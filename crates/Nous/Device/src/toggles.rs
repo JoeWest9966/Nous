@@ -71,10 +71,6 @@ impl Default for ModuleToggles {
     }
 }
 
-fn inner_saved(toggles: &ModuleToggles) -> String {
-    toggles.inner.read().unwrap_or_else(|p| p.into_inner()).saved_lines.clone()
-}
-
 impl std::fmt::Debug for ModuleToggles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ModuleToggles")
@@ -176,7 +172,9 @@ impl ModuleToggles {
         if let Some(receipt) = inner.receipts.get(request_id) {
             return receipt.clone();
         }
-        let changed = inner.overrides.get(name).copied() != Some(enabled);
+        // 有效状态比：没覆盖过的模块按清单默认（开）算，「本来就是开」再开一次不算变更。
+        let previous = inner.overrides.get(name).copied();
+        let changed = previous.unwrap_or(true) != enabled;
         let version = if changed {
             inner.next_version += 1;
             inner.overrides.insert(name.to_string(), enabled);
@@ -195,12 +193,23 @@ impl ModuleToggles {
             request_id: request_id.to_string(),
         };
         let lines = serialize_overrides(&inner.overrides);
-        if let Err(error) = self.write_disk(&lines) {
-            // 补偿：内存回到写之前。回执还没记，重放就是全新请求。
+        // 同内容不写第二次：saved_lines 在本临界区里比，write_disk 不许再碰锁
+        //（apply 持着写锁，里面再拿读锁就是自死锁 —— 2026-11-28 真踩过）。
+        let unchanged = lines == inner.saved_lines;
+        if unchanged {
+            // 盘上就是这份内容（或压根没有落盘路径）：直接算成功。
+        } else if let Err(error) = self.write_disk(&lines) {
+            // 补偿：内存回到写之前 —— 原来有覆盖行的**恢复原值**，没有的才删。
+            // 只会 remove 的话，「false → true 写失败」会把 false 行整个弄丢。
             if changed {
                 inner.next_version -= 1;
-                if inner.overrides.get(name).copied().is_some() {
-                    inner.overrides.remove(name);
+                match previous {
+                    Some(value) => {
+                        inner.overrides.insert(name.to_string(), value);
+                    }
+                    None => {
+                        inner.overrides.remove(name);
+                    }
                 }
             }
             eprintln!("nous-server: 写 {} 失败，模块开关只在内存里生效：{error}",
@@ -222,11 +231,9 @@ impl ModuleToggles {
         receipt
     }
 
+    /// 落盘：临时文件 → sync → rename。**不许碰 `inner` 的锁**（调用方持着写锁）。
     fn write_disk(&self, lines: &str) -> Result<(), String> {
         let Some(path) = &self.path else { return Ok(()) };
-        if lines == inner_saved(self) {
-            return Ok(());
-        }
         let parent = path.parent().ok_or_else(|| "开关文件没有父目录".to_string())?;
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("建 {}: {error}", parent.display()))?;
@@ -328,6 +335,22 @@ mod tests {
         let reopened = ModuleToggles::at_file(&path).unwrap();
         assert_eq!(reopened.is_enabled("Element_Core"), false, "启动读回来");
         assert_eq!(reopened.is_enabled("Device"), true, "没覆盖过就按清单");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn enable_on_a_never_overridden_module_is_no_change() {
+        // 死锁回归：apply 持写锁时 write_disk 不许再拿读锁（2026-11-28 真踩过）。
+        // 这条测试带落盘路径，死锁会挂死而不是失败。
+        let path = std::env::temp_dir().join(format!(
+            "nous-toggle-deadlock-{}-{:?}", std::process::id(), std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let toggles = ModuleToggles::at_file(&path).unwrap();
+        let count = |_: bool| 1;
+        let first = toggles.apply("x", true, "r1", "t1", 1, count);
+        assert_eq!((first.changed, first.version), (false, 0), "默认开的再开一次不算变更");
+        assert!(!path.exists(), "没变更就不落盘：{path:?}");
         let _ = std::fs::remove_file(&path);
     }
 
