@@ -53,8 +53,6 @@ pub struct AppState {
     combos: Option<nous_combos::ComboStore>,
     /// #82：试跑判定用的注入时钟与「时钟许可」这一外部事实，生产由 `main` 装配一次。
     combo_action: Option<nous_combos::Clock>,
-    module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
-    route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
     /// 模块运行时覆盖集（L2）：一份 RwLock，启动读一次盘，所有 handler 共享。
     module_toggles: Arc<nous_device::toggles::ModuleToggles>,
     /// 启动期折好的 (method, path) → module 表，middleware 请求期只查它。
