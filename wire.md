@@ -1206,9 +1206,17 @@ POST /v1/modules/Element_Core/enabled
 
 ```json
 { "name": "Element_Core", "enabled": false, "changed": true, "version": 1,
-  "appliedAt": "1794…", "routes": { "enabled": 0, "total": 8 },
-  "requestId": "toggle-1" }
+  "routes": { "enabled": 0, "total": 8 }, "…": "…" }
 ```
+
+| 字段 | 意思 |
+|---|---|
+| `name` / `enabled` | 改的是谁、改成了什么 |
+| `changed` | 这一次是不是有效变更（重复提交同一个状态是 `false`，但锚照记） |
+| `version` | 只按有效变更增长的计数；重放同锚不涨 |
+| `appliedAt` | 这次生效的时刻（重放回第一次的值，不重算） |
+| `routes` | 假设这个状态下，全引擎并着的路由数 / 总数（不落盘、不改真状态，只是把判据跑一遍） |
+| `requestId` | 这次的幂等锚，原样回显 |
 
 - `requestId` **必填**幂等锚：重放回第一次的回执，`version` 不重复涨；锚只留最近 50 个
   （与 sessions pin 同口径）。重放时回包逐字一致，连 `routes` 两格都不重算。

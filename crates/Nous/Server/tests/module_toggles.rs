@@ -41,6 +41,8 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
 }
 
 fn endpoint_in(view: &Value, path: &str) -> bool {
+    // `_routes` 的 route 是对象（比 `path` 字段）；`capabilities` 的 endpoints 是
+    // "GET /v1/elements" 这样的 `方法 路径` 串 —— 两种形状都得认，别只比裸路径。
     view["routes"]
         .as_array()
         .is_some_and(|routes| routes.iter().any(|route| route["path"] == path))
@@ -49,7 +51,13 @@ fn endpoint_in(view: &Value, path: &str) -> bool {
             .is_some_and(|modules| modules.iter().any(|module| {
                 module["endpoints"]
                     .as_array()
-                    .is_some_and(|endpoints| endpoints.iter().any(|e| e.as_str() == Some(path)))
+                    .is_some_and(|endpoints| {
+                        endpoints.iter().any(|e| {
+                            e.as_str().is_some_and(|e| {
+                                e == path || e.ends_with(&format!(" {path}"))
+                            })
+                        })
+                    })
             }))
 }
 

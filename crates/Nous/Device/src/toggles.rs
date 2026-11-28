@@ -159,6 +159,10 @@ impl ModuleToggles {
 
     /// 同一临界区里完成：查锚 → 改覆盖 → 涨版本 → 记回执 → 写盘。
     /// 写盘失败时回滚内存变更与回执，重放按全新请求执行（wire.md 的提交边界）。
+    ///
+    /// `enabled_routes` 在**锁外**先算：它是纯求值（「假设这个模块是这个状态，路由几条开」），
+    /// 但调用方很容易在闭包里反过来查 toggles（with_hypothesis / overridden）——
+    /// 那就是拿着写锁再拿读锁的自死锁（2026-11-28 真踩过，单测闭包不碰 toggles 所以没拦住）。
     pub fn apply<F: Fn(bool) -> usize>(
         &self,
         name: &str,
@@ -168,6 +172,7 @@ impl ModuleToggles {
         total_routes: usize,
         enabled_routes: F,
     ) -> ToggleReceipt {
+        let routes_count = enabled_routes(enabled);
         let mut inner = self.inner.write().unwrap_or_else(|poison| poison.into_inner());
         if let Some(receipt) = inner.receipts.get(request_id) {
             return receipt.clone();
@@ -188,14 +193,16 @@ impl ModuleToggles {
             changed,
             version,
             applied_at: now.to_string(),
-            enabled_routes: enabled_routes(enabled),
+            enabled_routes: routes_count,
             total_routes,
             request_id: request_id.to_string(),
         };
         let lines = serialize_overrides(&inner.overrides);
-        // 同内容不写第二次：saved_lines 在本临界区里比，write_disk 不许再碰锁
+        // 同内容不写第二次；**没变更就完全不碰盘**（空覆盖集也会序列化出注释头，
+        // 那不是用户改过任何东西，不该留一个只有注释的文件）。
+        // saved_lines 在本临界区里比，write_disk 不许再碰锁
         //（apply 持着写锁，里面再拿读锁就是自死锁 —— 2026-11-28 真踩过）。
-        let unchanged = lines == inner.saved_lines;
+        let unchanged = !changed || lines == inner.saved_lines;
         if unchanged {
             // 盘上就是这份内容（或压根没有落盘路径）：直接算成功。
         } else if let Err(error) = self.write_disk(&lines) {
@@ -336,6 +343,22 @@ mod tests {
         assert_eq!(reopened.is_enabled("Element_Core"), false, "启动读回来");
         assert_eq!(reopened.is_enabled("Device"), true, "没覆盖过就按清单");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn routes_callback_may_requery_toggles_without_deadlock() {
+        // 死锁回归 #2：apply 持写锁调 enabled_routes，闭包里反查 with_hypothesis /
+        // overridden（真 handler 就是这么用的）—— 回调必须已在锁外算完。
+        let toggles = ModuleToggles::default();
+        let receipt = toggles.apply("x", false, "r1", "t1", 9, |enabled| {
+            let hypothetical = toggles.with_hypothesis("x", enabled);
+            hypothetical.values().filter(|v| **v).count()
+        });
+        assert_eq!(receipt.enabled_routes, 0, "假设关掉后没有开着的覆盖行");
+        let replay = toggles.apply("x", true, "r1", "t2", 9, |enabled| {
+            toggles.with_hypothesis("x", enabled).len()
+        });
+        assert_eq!(replay, receipt, "重放回第一次回执");
     }
 
     #[test]
