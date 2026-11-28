@@ -6,6 +6,7 @@
 
 pub mod readme;
 pub mod routes;
+pub mod toggles;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

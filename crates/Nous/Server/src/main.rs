@@ -330,6 +330,11 @@ async fn run() -> Result<(), RunError> {
         nous_server::ImportedSource::open(&db)?,
         commands.clone(),
     );
+    // L2：模块运行时覆盖集在启动时读一次盘；NOUS_DATA 未设就只在内存里。
+    let data_root = std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from);
+    let toggles = nous_device::toggles::ModuleToggles::open(data_root.as_deref())
+        .map_err(|error| RunError::Failed(format!("module toggles: {error}").into()))?;
+    let state = state.with_module_toggles(toggles);
     commands.attach(SessionObserver::new(state.hub().clone()));
 
     // spec §3.4：监听地址是本进程自己的配置，不是「服务器地址发现」。生产配置里

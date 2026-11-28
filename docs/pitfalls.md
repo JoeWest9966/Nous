@@ -529,3 +529,24 @@ rsync 把源目录**名字**也带过去：内容成了 `/tmp/nous-docs/docs/plu
 判据已经有一条 —— `cargo test -p nous-server --test capabilities_manifest` 会逐列比对
 `MANIFEST` 与文档表，但**它只校验「写了的那几行」**，漏写一行不会红（行数断言是硬编码的）。
 所以新插件落地时，顺手把那条 `assert_eq!(manifest.len(), N)` 数一遍。
+
+## 2026-12-02 · 三处视图各自判 enabled，关掉模块只挡住一条路
+
+**症状**：`/v1/modules/Element_Core/enabled` 回 200，`_routes` 里 Element_Core 的端点没了，
+但 `capabilities` 仍声明它们、`openapi.json` 仍列着 paths；curl 打过去还 200。
+
+**根因**：启用判定写了三份（视图两份 + middleware 一份），新加的覆盖集只接到了其中一处。
+
+**解**：`nous_device::routes::line_enabled(manifest, module, overrides)` 收覆盖集参数，
+三个视图与 middleware 全调它；`enabledEndpoints` 也只转发这一份结果。判据要同时打三处视图：
+关掉一个模块后，`_routes.routes`、`capabilities.modules[].endpoints`、`openapi.json.paths`
+三处必须一起少掉它的端点。
+
+## 2026-12-02 · 回包里算 routes 两格时，不要用「当前覆盖集」重算
+
+**症状**：关闭请求回 `routes.enabled` 仍是 8，`changed:true` 却看起来没生效。
+
+**根因**：回包在覆盖集更新之前/之后读了两次不同的状态，或者用旧状态跑了判定。
+
+**解**：`line_enabled` 的判据只跑一次，但要用「假设这个模块是目标状态」的覆盖集
+（`with_hypothesis`）跑；重放则直接回第一次的整份回执，连 routes 两格也不重算。
