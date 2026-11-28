@@ -1,5 +1,5 @@
-//! `Device` 插件自己的端点：机器 / 模型 / 默认模型 / 自省（`_routes` / `capabilities` /
-//! `openapi.json`）/ 插件 README。
+//! `Device` 插件自己的端点：机器 / 模型 / 默认模型 / 模块运行时启停 / 自省
+//! （`_routes` / `capabilities` / `openapi.json`）/ 插件 README。
 //!
 //! 声明与 handler 在同一处（[`routes`] 里那条 `Route` 指向下面的函数），所以
 //! 「注册表里写着有」和「真能打到」不会再有机会分叉（规则 11）。
@@ -29,6 +29,7 @@
 //! 只有 `nous-routes`，`cargo tree -p nous-device` 里看不到 `nous-server`，
 //! 判据在 `tests/manifest.rs`。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::State;
@@ -41,6 +42,7 @@ use serde_json::{json, Value};
 use crate::{
     load_models, refresh_remote_catalog, save_default, CatalogEnvironment, ModelRef, ModelsResponse,
 };
+use crate::toggles::ModuleToggles;
 
 /// 模块全名（`docs/plugins.md` 规则 12）：`Device`。
 /// `/v1/_routes` 的 `module`、`/v1/capabilities` 的 `modules[].name` 都用这一个字面量。
@@ -147,6 +149,23 @@ pub trait Host {
 
     /// 这个引擎对外报的地址（`NOUS_ORIGIN` 解析后的那个）。
     fn origin(&self) -> String;
+
+    // —— 模块运行时开关 ——
+
+    /// 模块启停的覆盖集（只记改过的模块）。宿主装配一次，所有 handler 共享同一份。
+    fn module_toggles(&self) -> &ModuleToggles;
+
+    /// 当前时钟（epoch 毫秒）；kernel 不自己读时钟，`appliedAt` 由宿主给。
+    fn now_ms(&self) -> i64;
+
+    /// 清单里这个模块是不是 `required: true`。关 required 模块一律 422。
+    fn manifest_required(&self, name: &str) -> bool;
+
+    /// 当前注册表里属于该模块的端点数（开/关两态ilter），只从 host 注册表算一次。
+    fn module_route_counts(&self, name: &str) -> (usize, usize);
+
+    /// 名字在不在 MANIFEST（含清单关掉的模块）。
+    fn manifest_has(&self, name: &str) -> bool;
 }
 
 impl<T: Host + ?Sized> Host for Arc<T> {
@@ -191,6 +210,21 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn origin(&self) -> String {
         (**self).origin()
+    }
+    fn module_toggles(&self) -> &ModuleToggles {
+        (**self).module_toggles()
+    }
+    fn now_ms(&self) -> i64 {
+        (**self).now_ms()
+    }
+    fn manifest_required(&self, name: &str) -> bool {
+        (**self).manifest_required(name)
+    }
+    fn module_route_counts(&self, name: &str) -> (usize, usize) {
+        (**self).module_route_counts(name)
+    }
+    fn manifest_has(&self, name: &str) -> bool {
+        (**self).manifest_has(name)
     }
 }
 
@@ -332,6 +366,58 @@ pub async fn device<H: Host>(State(host): State<H>) -> Json<Value> {
     }))
 }
 
+/// `POST /v1/modules/{name}/enabled`：模块运行时启停（L2）。
+///
+/// `requestId` 是必填幂等锚：重放回第一次的回执，`version` 不重复涨。只改覆盖集与
+/// 注册表投影，**不重建 router、不停后台循环**（`decisions.md` 的 L2 决定）；已经在跑的
+/// SSE 自然收尾，不硬断。
+pub async fn set_module_enabled<H: Host>(
+    State(host): State<H>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, Refused> {
+    #[derive(Debug, Deserialize)]
+    struct ToggleBody {
+        enabled: bool,
+        #[serde(rename = "requestId")]
+        request_id: Option<String>,
+    }
+    let body: ToggleBody = serde_json::from_slice(&body)
+        .map_err(|error| Refused::bad_request(format!("enabled body: {error}")))?;
+    let request_id = body
+        .request_id
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Refused::bad_request("requestId is required"))?;
+    // 名字不在清单 = 404；required = 422。两者都在临界区之外判，不受幂等锚影响。
+    if !host.manifest_has(&name) {
+        return Err(Refused::unknown_module(&name));
+    }
+    if host.manifest_required(&name) {
+        return Err(Refused::module_required(&name));
+    }
+    let (total_routes, _) = host.module_route_counts(&name);
+    let toggles = host.module_toggles();
+    let manifest = host.manifest();
+    let registered = host.registered();
+    let per_state = |enabled: bool| {
+        let hypothetical = toggles.with_hypothesis(&name, enabled);
+        registered
+            .iter()
+            .filter(|route| route.module == name)
+            .filter(|route| line_enabled(&manifest, &route.module, &hypothetical))
+            .count()
+    };
+    let receipt = toggles.apply(
+        &name,
+        body.enabled,
+        &request_id,
+        &host.now_ms().to_string(),
+        total_routes,
+        per_state,
+    );
+    Ok(Json(receipt.to_json()))
+}
+
 /// `GET /v1/capabilities`：一个发行版一张清单，endpoints 全从注册表生成。
 ///
 /// 形状是前向兼容的：未来（#51）可能给 module 加可选的 `kind` 字段，那是**加法**，
@@ -344,7 +430,10 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
     } else {
         "没有配置真实 provider 凭证，发消息会 503"
     };
-    let mut body = capabilities_body(&host.manifest(), &host.registered(), &host.origin(), host.server_version());
+    let mut body = capabilities_body(
+        &host.manifest(), &host.registered(), &host.origin(), host.server_version(),
+        &host.module_toggles().overridden(),
+    );
     body["runtime"]["provider"] = json!({
         "configured": configured,
         "kind": kind,
@@ -359,7 +448,9 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
 /// 代码注册了的端点——和 enabled 模块的 `endpoints` 多重集相等（不声明不存在的端点，
 /// 未装配运行时的端点仍回 200 空清单，但真路径永远来自同一张表）。
 pub async fn routes_view<H: Host>(State(host): State<H>) -> Json<Value> {
-    Json(routes_body(&host.manifest(), &host.registered()))
+    Json(routes_body(
+        &host.manifest(), &host.registered(), &host.module_toggles().overridden(),
+    ))
 }
 
 /// `GET /v1/openapi.json`：从注册表（静态表 ∪ 插件声明）生成的只读机读视图。
@@ -368,6 +459,7 @@ pub async fn openapi<H: Host>(State(host): State<H>) -> Json<Value> {
         &host.manifest(),
         &host.registered(),
         host.server_version(),
+        &host.module_toggles().overridden(),
     ))
 }
 
@@ -381,12 +473,36 @@ pub async fn readme<H: Host>(
 
 // ── 视图组装：纯函数，能单测 ────────────────────────────────────────
 
-/// 某模块在清单里开着没有（`reason.is_none()`）。宿主侧判据也调这里，免得两份实现漂。
-pub fn line_enabled(manifest: &[ManifestLine], module: &str) -> bool {
+/// 某模块此刻是否开着：**清单 ∩ 运行时覆盖**，三处视图与 middleware 的唯一判据。
+///
+/// - `overrides` 里没有这一行 = 按清单走（`enabledSource: "manifest"`）；
+/// - 有这一行 = 覆盖清单（`enabledSource: "override"`），但 `required` 模块永不开不了：
+///   写端已经 422 挡住它，这里是防御性的第二道闸，免得手工改 TOML 把自省关掉。
+pub fn line_enabled(
+    manifest: &[ManifestLine],
+    module: &str,
+    overrides: &BTreeMap<String, bool>,
+) -> bool {
     manifest
         .iter()
         .find(|line| line.name == module)
-        .is_some_and(|line| line.reason.is_none())
+        .is_some_and(|line| {
+            if line.required {
+                return line.reason.is_none();
+            }
+            overrides
+                .get(module)
+                .copied()
+                .unwrap_or_else(|| line.reason.is_none())
+        })
+}
+
+/// 这个模块的开关是来自清单还是运行时覆盖（`capabilities[].enabledSource`）。
+pub fn line_source(
+    overrides: &BTreeMap<String, bool>,
+    module: &str,
+) -> &'static str {
+    if overrides.contains_key(module) { "override" } else { "manifest" }
 }
 
 /// 注册表 = 静态表 ∪ 插件声明，按清单开关过滤。
@@ -396,10 +512,11 @@ pub fn line_enabled(manifest: &[ManifestLine], module: &str) -> bool {
 fn enabled_routes<'a>(
     manifest: &'a [ManifestLine],
     registered: &'a [Declaration],
+    overrides: &'a BTreeMap<String, bool>,
 ) -> impl Iterator<Item = &'a Declaration> + 'a {
     registered
         .iter()
-        .filter(move |route| line_enabled(manifest, route.module))
+        .filter(move |route| line_enabled(manifest, route.module, overrides))
 }
 
 /// 注册表过滤后的端点 `(method, path, module)` —— 给宿主侧判据（`meta::endpoints`）用，
@@ -407,8 +524,9 @@ fn enabled_routes<'a>(
 pub fn enabled_endpoints(
     manifest: &[ManifestLine],
     registered: &[Declaration],
+    overrides: &BTreeMap<String, bool>,
 ) -> Vec<(&'static str, String, &'static str)> {
-    enabled_routes(manifest, registered)
+    enabled_routes(manifest, registered, overrides)
         .map(|route| (route.method, route.path.clone(), route.module))
         .collect()
 }
@@ -419,8 +537,9 @@ pub fn capabilities_body(
     registered: &[Declaration],
     origin: &str,
     server_version: &str,
+    overrides: &BTreeMap<String, bool>,
 ) -> Value {
-    let enabled: Vec<&Declaration> = enabled_routes(manifest, registered).collect();
+    let enabled: Vec<&Declaration> = enabled_routes(manifest, registered, overrides).collect();
     let modules: Vec<Value> = manifest
         .iter()
         .map(|line| {
@@ -453,12 +572,23 @@ pub fn capabilities_body(
             if line.version_from_release {
                 module["versionSource"] = json!("release");
             }
+            // 开关来源如实说清：手工改过 TOML 后这里从 manifest 变 override。
+            module["enabledSource"] = json!(line_source(overrides, name));
             match reason {
                 Some(refusal) => {
                     module["enabled"] = json!(false);
                     module["reason"] = json!({
                         "code": refusal.code,
                         "message": refusal.message,
+                    });
+                }
+                None if !line_enabled(manifest, name, overrides) => {
+                    // 运行时关掉：清单没关，但覆盖集关了。reason.code 仍守清单的四值封闭集，
+                    // 只用 message 说清是运行时关的；端点表按空集给。
+                    module["enabled"] = json!(false);
+                    module["reason"] = json!({
+                        "code": "disabled_by_manifest",
+                        "message": format!("{name} 已被运行时开关关掉"),
                     });
                 }
                 None => {
@@ -491,9 +621,13 @@ pub fn capabilities_body(
 }
 
 /// `/v1/_routes` 的正文。
-pub fn routes_body(manifest: &[ManifestLine], registered: &[Declaration]) -> Value {
+pub fn routes_body(
+    manifest: &[ManifestLine],
+    registered: &[Declaration],
+    overrides: &BTreeMap<String, bool>,
+) -> Value {
     json!({
-        "routes": enabled_routes(manifest, registered)
+        "routes": enabled_routes(manifest, registered, overrides)
             .map(|route| json!({
                 "module": route.module,
                 "method": route.method,
@@ -502,15 +636,24 @@ pub fn routes_body(manifest: &[ManifestLine], registered: &[Declaration]) -> Val
             .collect::<Vec<_>>(),
         "modules": manifest
             .iter()
-            .map(|line| json!({ "name": line.name, "enabled": line.reason.is_none() }))
+            .map(|line| json!({
+                "name": line.name,
+                "enabled": line_enabled(manifest, line.name, overrides),
+                "enabledSource": line_source(overrides, line.name),
+            }))
             .collect::<Vec<_>>(),
     })
 }
 
 /// `/v1/openapi.json` 的正文：paths 从同一张注册表折出来。
-pub fn openapi_body(manifest: &[ManifestLine], registered: &[Declaration], server_version: &str) -> Value {
+pub fn openapi_body(
+    manifest: &[ManifestLine],
+    registered: &[Declaration],
+    server_version: &str,
+    overrides: &BTreeMap<String, bool>,
+) -> Value {
     let mut paths = serde_json::Map::new();
-    for route in enabled_routes(manifest, registered) {
+    for route in enabled_routes(manifest, registered, overrides) {
         let entry = paths
             .entry(route.path.clone())
             .or_insert_with(|| json!({}));
@@ -553,6 +696,18 @@ impl Refused {
             message: message.into(),
         }
     }
+    pub fn unknown_module(name: &str) -> Self {
+        Self {
+            status: 404,
+            message: format!("unknown_module: {name}"),
+        }
+    }
+    pub fn module_required(name: &str) -> Self {
+        Self {
+            status: 422,
+            message: format!("module_required: {name} 是必需模块，不能关"),
+        }
+    }
 }
 
 impl axum::response::IntoResponse for Refused {
@@ -577,6 +732,9 @@ where
         nous_routes::Route::new("PUT", "/v1/default", MODULE, || put(put_default::<H>)),
         nous_routes::Route::new("POST", "/v1/catalog/refresh", MODULE, || {
             post(catalog_refresh::<H>)
+        }),
+        nous_routes::Route::new("POST", "/v1/modules/{name}/enabled", MODULE, || {
+            post(set_module_enabled::<H>)
         }),
         nous_routes::Route::new("GET", "/v1/device", MODULE, || get(device::<H>)),
         nous_routes::Route::new("GET", "/v1/capabilities", MODULE, || get(capabilities::<H>)),
@@ -620,7 +778,7 @@ mod tests {
     fn a_manifest_line_without_endpoints_is_not_implemented() {
         let manifest = vec![line("has", None), line("empty", None)];
         let registered = vec![route("GET", "/v1/x", "has")];
-        let body = capabilities_body(&manifest, &registered, "http://x", "9.9.9");
+        let body = capabilities_body(&manifest, &registered, "http://x", "9.9.9", &BTreeMap::new());
         let modules = body["modules"].as_array().unwrap();
         assert_eq!(modules[0]["enabled"], json!(true));
         assert_eq!(modules[0]["endpoints"], json!(["GET /v1/x"]));
@@ -639,10 +797,10 @@ mod tests {
             }),
         )];
         let registered = vec![route("GET", "/v1/x", "closed")];
-        let caps = capabilities_body(&manifest, &registered, "http://x", "9.9.9");
+        let caps = capabilities_body(&manifest, &registered, "http://x", "9.9.9", &BTreeMap::new());
         assert_eq!(caps["modules"][0]["enabled"], json!(false));
         assert!(caps["modules"][0].get("endpoints").is_none(), "关掉的模块不许带端点表");
-        let view = routes_body(&manifest, &registered);
+        let view = routes_body(&manifest, &registered, &BTreeMap::new());
         assert_eq!(view["routes"], json!([]), "注册表视图也不许出现关掉的端点");
     }
 
@@ -655,7 +813,7 @@ mod tests {
             route("POST", "/v1/b", "b"),
             route("GET", "/v1/b", "b"),
         ];
-        let caps = capabilities_body(&manifest, &registered, "http://x", "9.9.9");
+        let caps = capabilities_body(&manifest, &registered, "http://x", "9.9.9", &BTreeMap::new());
         let mut from_caps: Vec<String> = caps["modules"]
             .as_array()
             .unwrap()
@@ -670,7 +828,7 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let view = routes_body(&manifest, &registered);
+        let view = routes_body(&manifest, &registered, &BTreeMap::new());
         let mut from_view: Vec<String> = view["routes"]
             .as_array()
             .unwrap()
@@ -696,18 +854,45 @@ mod tests {
             route("GET", "/v1/a", "a"),
             route("POST", "/v1/a", "a"),
         ];
-        let body = openapi_body(&manifest, &registered, "9.9.9");
+        let body = openapi_body(&manifest, &registered, "9.9.9", &BTreeMap::new());
         assert_eq!(body["paths"]["/v1/a"]["get"]["operationId"], json!("GET /v1/a"));
         assert_eq!(body["paths"]["/v1/a"]["post"]["operationId"], json!("POST /v1/a"));
         assert_eq!(body["info"]["version"], json!("9.9.9"));
     }
 
     /// 回退不静默：版本取不到时带 `versionSource: "release"`。
+    /// 运行时覆盖集是三处视图的唯一判据：关掉一个模块，它的端点从三处一起消失。
+    #[test]
+    fn runtime_override_hides_endpoints_in_all_three_views() {
+        let manifest = vec![line("a", None), line("b", None)];
+        let registered = vec![route("GET", "/v1/a", "a"), route("GET", "/v1/b", "b")];
+        let overrides = BTreeMap::from([("b".to_string(), false)]);
+        let caps = capabilities_body(&manifest, &registered, "http://x", "9.9.9", &overrides);
+        assert_eq!(caps["modules"][0]["enabledSource"], json!("manifest"));
+        assert_eq!(caps["modules"][1]["enabledSource"], json!("override"));
+        assert_eq!(caps["modules"][1]["enabled"], json!(false));
+        assert!(caps["modules"][1].get("endpoints").is_none());
+        let view = routes_body(&manifest, &registered, &overrides);
+        assert_eq!(view["routes"].as_array().unwrap().len(), 1);
+        let openapi = openapi_body(&manifest, &registered, "9.9.9", &overrides);
+        assert_eq!(openapi["paths"].as_object().unwrap().len(), 1);
+        assert!(openapi["paths"].get("/v1/b").is_none());
+    }
+
+    /// required 模块即便盘上被手工写 false，也不许关掉（自省跟自己一起消失）。
+    #[test]
+    fn a_required_module_cannot_be_closed_by_a_stray_override() {
+        let mut required = line("a", None);
+        required.required = true;
+        let overrides = BTreeMap::from([("a".to_string(), false)]);
+        assert!(line_enabled(&[required], "a", &overrides));
+    }
+
     #[test]
     fn a_release_fallback_is_declared_not_silent() {
         let mut only = line("a", None);
         only.version_from_release = true;
-        let body = capabilities_body(&[only], &[route("GET", "/v1/a", "a")], "http://x", "9.9.9");
+        let body = capabilities_body(&[only], &[route("GET", "/v1/a", "a")], "http://x", "9.9.9", &BTreeMap::new());
         assert_eq!(body["modules"][0]["versionSource"], json!("release"));
     }
 }

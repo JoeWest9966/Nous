@@ -118,7 +118,9 @@ pub struct Endpoint {
 
 /// 注册表 = 静态表 ∪ 插件声明，已按清单开关过滤。
 pub fn endpoints() -> Vec<Endpoint> {
-    nous_device::routes::enabled_endpoints(&manifest_lines(), &registered())
+    // 运行时覆盖集：宿主没有第二份实现，交给 Device 的唯一判据 line_enabled。
+    let overrides = crate::app::AppState::runtime_overrides();
+    nous_device::routes::enabled_endpoints(&manifest_lines(), &registered(), &overrides)
         .into_iter()
         .map(|(method, path, module)| Endpoint {
             method,
@@ -130,7 +132,8 @@ pub fn endpoints() -> Vec<Endpoint> {
 
 /// 某模块在清单里开着没有。转发到插件，免得两份实现漂。
 pub fn route_enabled(module: &str) -> bool {
-    nous_device::routes::line_enabled(&manifest_lines(), module)
+    let overrides = crate::app::AppState::runtime_overrides();
+    nous_device::routes::line_enabled(&manifest_lines(), module, &overrides)
 }
 
 /// 全部由本进程注册的 `/v1/*` 路由。**新增端点先在这里落一行**。
@@ -224,7 +227,7 @@ pub const MANIFEST: &[ManifestEntry] = &[
     // 清单没跟上，于是它的两条端点既不在 `_routes` 也不在 `capabilities.modules`，
     // 桌面端「路由漂移」一直报它们「引擎没有」（2026-11-28 真机验出来）。
     ManifestEntry { name: "AboutME_ModuleRelationshipNetwork", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`aboutme-module-relationship-network`", description: "原料是各插件 `plugin.toml` 的 `[requires]`（`scripts/check-plugins.sh` 与 `cargo metadata` 双向逐条比对），构建期由 `build.rs` 抄成静态表内嵌 —— 图与产物同一份、启动零 IO；只表达 crate 边：「A 干活得靠 B」这种语义依赖内核里没有机器可读来源，缺的就不在图上，被依赖却没有对应模块的包名进 `unmapped`（不静默丢弃）" },
-    ManifestEntry { name: "Device", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-device`", description: "#65：从 server 提成独立插件；自带 9 条端点（机器 / 模型三件套 / `device` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**" },
+    ManifestEntry { name: "Device", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-device`", description: "#65：从 server 提成独立插件；自带 10 条端点（机器 / 模型三件套 / `device` / `POST /v1/modules/:name/enabled` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**；模块开关只挡新请求，不停后台循环（L2）" },
     ManifestEntry { name: "Nous_Prompts", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-prompts`", description: "默认根 `NOUS_PROMPTS=/opt/Nous-prompts`（#72，路径解析归 `env`）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 6 条 `/v1/prompts*` 端点" },
     ManifestEntry { name: "Extend", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`library-extend`", description: "已落地（#17–#37，#81 解冻：真清单 / 熔断 / 热重载，#84 补管理面）；自带 15 条 `/v1/extensions*` 端点（扩展管理面 + 编辑页 4 条走 `nous_repo::entries`）；`ext-host` 行是它后续的重划" },
     // 元素库：旧面板 `k3skws` 块的 Rust 落点；盘上真相 = 第五套私库。

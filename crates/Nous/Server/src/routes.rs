@@ -61,7 +61,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     for route in crate::plugins::routes() {
         router = route.mount(router);
     }
-    router.with_state(state.clone())
+    // L2：middleware 只查启动期折好的归属表，不重建 router、不停后台循环。
+    router
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::module_toggles::reject_disabled_modules,
+        ))
+        .with_state(state.clone())
 }
 
 /// 把会话 template 正文 + 选中的技能正文写进一条 `pi.system` entry，并回一条 message 给本轮

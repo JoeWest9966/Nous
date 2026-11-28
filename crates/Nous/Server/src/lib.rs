@@ -30,6 +30,7 @@ pub mod plugins;
 pub mod plugin_versions;
 pub mod providers;
 pub mod routes;
+pub mod module_toggles;
 pub mod repos;
 pub mod runtime;
 

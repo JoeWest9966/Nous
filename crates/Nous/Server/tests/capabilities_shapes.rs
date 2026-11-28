@@ -477,6 +477,7 @@ async fn capabilities_declares_modules_and_reasons() {
                 ("required", is_bool),
                 ("crate", is_string),
                 ("description", is_string),
+                ("enabledSource", is_string),
             ],
         );
         let kind = module["kind"].as_str().unwrap();

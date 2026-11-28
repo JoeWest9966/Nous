@@ -53,6 +53,12 @@ pub struct AppState {
     combos: Option<nous_combos::ComboStore>,
     /// #82：试跑判定用的注入时钟与「时钟许可」这一外部事实，生产由 `main` 装配一次。
     combo_action: Option<nous_combos::Clock>,
+    module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+    route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+    /// 模块运行时覆盖集（L2）：一份 RwLock，启动读一次盘，所有 handler 共享。
+    module_toggles: Arc<nous_device::toggles::ModuleToggles>,
+    /// 启动期折好的 (method, path) → module 表，middleware 请求期只查它。
+    route_owners: Arc<crate::module_toggles::RouteOwners>,
 }
 
 impl AppState {
@@ -84,6 +90,8 @@ impl AppState {
             ext_admin: None,
             combos: None,
             combo_action: None,
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -111,6 +119,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -161,6 +171,8 @@ impl AppState {
             ext_admin: None,
             combos: None,
             combo_action: None,
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         });
         commands.attach(SessionObserver::new(state.hub.clone()));
         Ok(state)
@@ -213,6 +225,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -263,6 +277,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -303,6 +319,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -319,6 +337,43 @@ impl AppState {
 
     pub fn runtime(&self) -> Option<Arc<AssembledRuntime>> {
         self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// 清单级读口用的空覆盖集：无状态的 `meta::endpoints()` / `route_enabled()` 调它。
+    /// 这些只读函数回答的是「注册表里有什么」，不回答「此刻能不能打」（那是 middleware 的事）。
+    pub fn runtime_overrides() -> std::collections::BTreeMap<String, bool> {
+        std::collections::BTreeMap::new()
+    }
+
+    /// 模块运行时开关（L2）：由 `main` 在监听前换入带盘面的那一份。
+    pub fn module_toggles(&self) -> &nous_device::toggles::ModuleToggles {
+        &self.module_toggles
+    }
+
+    /// 启动期折好的路由归属表，请求期 middleware 只读它，不重建 router。
+    pub fn route_owners(&self) -> &crate::module_toggles::RouteOwners {
+        &self.route_owners
+    }
+
+    /// #95：换入带数据根的覆盖集（生产装配只调一次）。
+    pub fn with_module_toggles(
+        self: Arc<Self>,
+        toggles: nous_device::toggles::ModuleToggles,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
+            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
+            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            injected_models: self.injected_models,
+            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            origin: self.origin.clone(), triggers: self.triggers.clone(),
+            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
+            variant_tables: self.variant_tables.clone(), presets: self.presets.clone(),
+            stats: self.stats.clone(), ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
+            combos: self.combos.clone(), combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(toggles),
+            route_owners: self.route_owners.clone(),
+        })
     }
 
     /// faux 轮次用的帧出口：把驱动器产出的状态帧送进**本进程唯一**的 Hub。
@@ -368,6 +423,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -389,6 +446,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -414,6 +473,8 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -442,6 +503,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -476,6 +539,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: Some(nous_combos::ComboStore::new(root, triggers)),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -509,6 +574,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: Some(nous_combos::Clock { clock, clock_allowed }),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -548,6 +615,8 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
             variant_tables: self.variant_tables.clone(),
@@ -586,6 +655,8 @@ impl AppState {
             }),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 
@@ -619,6 +690,8 @@ impl AppState {
             stats: Some(runtime),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
+            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
 

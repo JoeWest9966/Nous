@@ -451,4 +451,39 @@ impl nous_device::routes::Host for AppState {
     fn origin(&self) -> String {
         AppState::origin(self).to_string()
     }
+
+    fn module_toggles(&self) -> &nous_device::toggles::ModuleToggles {
+        AppState::module_toggles(self)
+    }
+
+    fn now_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or_default()
+    }
+
+    fn manifest_required(&self, name: &str) -> bool {
+        crate::meta::manifest_lines()
+            .iter()
+            .find(|line| line.name == name)
+            .is_some_and(|line| line.required)
+    }
+
+    fn module_route_counts(&self, name: &str) -> (usize, usize) {
+        let registered = crate::meta::registered();
+        let total = registered.iter().filter(|route| route.module == name).count();
+        let overrides = AppState::module_toggles(self).overridden();
+        let enabled = nous_device::routes::enabled_endpoints(
+            &crate::meta::manifest_lines(), &registered, &overrides,
+        )
+        .into_iter()
+        .filter(|(_, _, module)| *module == name)
+        .count();
+        (total, enabled)
+    }
+
+    fn manifest_has(&self, name: &str) -> bool {
+        crate::meta::manifest_lines().iter().any(|line| line.name == name)
+    }
 }

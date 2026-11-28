@@ -1189,6 +1189,53 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 **反悔点**：如果要把「最新」改成「最新 release tag」，只换上游源与解析层，回包形状不变；
 语义变了要改这一节（现在明确写的是 **`main` 上的版本**）。
 
+## 模块运行时启停（`POST /v1/modules/:name/enabled`，模块 `Device`）
+
+L2：**端点真 404，后台循环不停**。关掉的模块从 `/v1/_routes` / `/v1/capabilities` /
+`/v1/openapi.json` 三处一起消失；middleware 在请求期拦下它的端点，回
+`404 {"error":"module_disabled","module":"<name>"}` —— 这个 JSON 体跟 axum 自己的空 404
+能区分开。已经建立的 SSE 不硬断，自然收尾；后台循环（dispatcher 等）照旧跑。
+界面必须如实标注「循环还在跑」，那是客户端的事。
+
+```http
+POST /v1/modules/Element_Core/enabled
+{ "enabled": false, "requestId": "toggle-1" }
+```
+
+200 回：
+
+```json
+{ "name": "Element_Core", "enabled": false, "changed": true, "version": 1,
+  "appliedAt": "1794…", "routes": { "enabled": 0, "total": 8 },
+  "requestId": "toggle-1" }
+```
+
+- `requestId` **必填**幂等锚：重放回第一次的回执，`version` 不重复涨；锚只留最近 50 个
+  （与 sessions pin 同口径）。重放时回包逐字一致，连 `routes` 两格都不重算。
+- `version` 只按**有效变化**增长；重复提交同一个状态回 `changed:false`，不涨版本但仍记锚。
+- 名字不在 `MANIFEST` → `404 {"error":"unknown_module: <name>"}`；`required:true` 的模块
+  → `422 module_required`（`Device` 自己也 required，关了就没有自省）；body 缺 `requestId`
+  → `400 missing_request_id`。
+- 覆盖集：`$NOUS_DATA/module-toggles.toml`（只记**改过的**行，`"Element_Core" = false`），
+  启动时读一次；`NOUS_DATA` 没配就只在内存里，不猜数据根。手工把 required 模块写成 false
+  不生效（防御性闸）。无需重启。
+- `/v1/capabilities` 的每个 module 多一个 `enabledSource: "manifest" | "override"`：
+  只有被显式覆盖过的模块才是 `override`，如实说开关来自哪里。
+- **未知字段照旧透传**：body 用 `serde_json::Value` 收着，不 `deny_unknown_fields`；
+  只取 `enabled` / `requestId` 两格。
+
+### 坏法（模块开关）
+
+| 写法 | 坏在哪 |
+|---|---|
+| 关模块时重建 router / 重新 mount | 正在跑的 SSE 与在途请求被打断；L2 只要求新请求 404 |
+| 把关闭状态写进 `docs/plugins.md` 或 `plugin.toml` | 那是发行清单，不是运行时状态；改它需要重编译 |
+| 关掉 `Device` / 其它 required 模块 | 自省端点一起消失，客户端再也看不到「模块被关了」 |
+| 给关掉的模块回 axum 的空 404 | 客户端分不清「模块关了」与「端点不存在」，无法标注 |
+| `requestId` 留作可选 | 重放会翻两次开关，`version` 与回执分叉 |
+| 回包自己做第二遍 enabled 判定 | 三处视图和 middleware 必须共用 `line_enabled`，不许第二份实现 |
+| 把后台循环一起停掉 | 那不是 L2；端点关了不等于任务停了，界面要如实标注 |
+
 ## 引擎改了会怎么坏（按我们依赖的字段）
 
 | 引擎改动 | 我们会怎样 |
@@ -1220,6 +1267,9 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 | `modules[].latest` 换成 `outdated` 之类的状态位 | 客户端不读状态位，徽标全灭 —— 版本对照要的是两列事实，不是结论 |
 | `currentSource` 被去掉 / 恒为 `module` | 没有自报版本的模块会被拿来跟清单比，标出**假**的「可更新」 |
 | 边的方向反过来（`to` 变 `from`） | 依赖与被依赖两栏互换，看着像每个插件都在依赖自己的下游 |
+| `POST /v1/modules/:name/enabled` 没了 | 插件页的开关点了没反应（404），但端点与后台循环照旧 |
+| `modules[].enabledSource` 没了 / 恒 `manifest` | 界面看不出开关是清单给的还是运行时改的，重启后误判 |
+| `module_disabled` 404 换成空 body | 客户端只能把「关了」显示成「不存在」，L2 的诚实标注失效 |
 
 所以：启动时打 `GET /v1/device` 记引擎版本，About 里显示，出问题先对版本。
 
