@@ -27,7 +27,7 @@ pub use publish::{
     validate_manifest, CommitDetail, CommitFile, CommitResult, LifecycleResult, Pushed, WriteCommit,
     WriteCommitResult,
 };
-pub use upstream::{AdoptResult, CheckCache, ComparedFile, Source, SourceVersion, TreeItem, Upstream, UpstreamFile, UpstreamStatus};
+pub use upstream::{AdoptResult, CheckCache, ComparedFile, Preview, PreviewHome, Source, SourceVersion, TreeItem, Upstream, UpstreamFile, UpstreamStatus};
 pub use variants::{
     variants, BindVariant, BoundVariant, PruneVariant, PrunedVariant, PublishedVariant, VariantFamily,
 };

@@ -426,6 +426,16 @@ pub struct UpstreamBody {
     pub request_id: Option<String>,
 }
 
+/// `POST …/upstream/preview` 的入参：**还没订阅的**地址。
+#[derive(Debug, Deserialize)]
+pub struct PreviewBody {
+    pub url: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
 /// 上游只挂在 `skills` 私库上：sources.json 住技能仓，镜像来自 data/upstream。
 fn upstream<H: Host>(host: &H, kind: &str) -> std::result::Result<Upstream, HttpRefusal> {
     if kind != "skills" {
@@ -574,6 +584,16 @@ async fn adopt<H: Host>(
     ))
 }
 
+/// `POST …/upstream/preview`：订之前先看货。不写 sources.json、不留镜像。
+async fn preview_source<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Json(body): Json<PreviewBody>,
+) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    json_result(up.preview(&body.url, body.branch.as_deref(), body.prefix.as_deref()))
+}
+
 // ---------------------------------------------------------------- 声明
 
 /// 端点唯一真相：`/v1/_routes`、`/v1/capabilities`、`docs/plugin-versions.md`
@@ -614,6 +634,7 @@ where
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/tree", MODULE, || get(tree::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/file", MODULE, || get(file::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/files", MODULE, || get(files::<H>)),
+        nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/preview", MODULE, || post(preview_source::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/copy", MODULE, || post(copy::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/adopt", MODULE, || post(adopt::<H>)),
     ]

@@ -84,6 +84,31 @@ pub struct ComparedFile {
     pub size: usize,
 }
 
+/// `POST /v1/repos/skills/upstream/preview` 的回包：**订之前先看货**。
+///
+/// 只读一次远端：`git clone --depth=1 --no-checkout` 进 `data/preview/`，数完就删 ——
+/// 不订阅、不写 `sources.json`、不占盘。目录里有几个 `SKILL.md`、多大，就这些。
+#[derive(Debug, Clone, Serialize)]
+pub struct Preview {
+    pub url: String,
+    pub branch: String,
+    pub head: String,
+    pub prefix: String,
+    /// 含 `SKILL.md` 的目录数（= 能导入几条）。
+    pub entries: usize,
+    /// 这些目录的文件总字节数。
+    pub bytes: u64,
+    pub homes: Vec<PreviewHome>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PreviewHome {
+    /// 仓内相对路径（含 prefix），如 `skills/research`。
+    pub home: String,
+    pub files: usize,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AdoptResult {
     pub name: String,
@@ -96,6 +121,16 @@ pub struct Upstream {
     root: PathBuf,
     /// `data/upstream/<name>/` 镜像根：缓存，删了下次 refresh 重建。
     data: PathBuf,
+}
+
+/// 目录名用的短指纹：只做「同址同分支落同一个槽」的去重，不是安全边界。
+fn short_hash(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 fn clean_name(name: &str) -> Result<&str> {
@@ -455,6 +490,154 @@ impl Upstream {
             });
         }
         (out, errors)
+    }
+
+    /// 订前看货：拉一次浅克隆进临时目录，数完就删。
+    ///
+    /// **不订阅、不写 sources.json、不留盘。** 它回答的只有一个问题：
+    /// 「这个地址里有几条含 SKILL.md 的目录、多大」—— 决定要不要订。
+    pub fn preview(&self, url: &str, branch: Option<&str>, prefix: Option<&str>) -> Result<Preview> {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(RepoError::BadRequest("url 不能空".into()));
+        }
+        // 只认这几种写法：https / http / ssh / git 的仓，外加 `git@host:owner/repo`。
+        // 别的（`file://`、本地路径）一律拒 —— 预览会真的执行 git，别让它成为任意路径读取。
+        if !(url.starts_with("https://") || url.starts_with("http://") || url.starts_with("ssh://") || url.starts_with("git://") || url.starts_with("git@")) {
+            return Err(RepoError::BadRequest(format!("只认 http(s) / ssh / git 的仓地址：{url}")));
+        }
+        let prefix = clean_rel("prefix", prefix.unwrap_or(""))?;
+        let branch = clean_git_arg("branch", branch)?.unwrap_or_else(|| "main".to_string());
+
+        // 临时目录按「地址 + 分支」定名：同一个仓反复预览只占一份，用完删。
+        let slot = format!("{}-{}", short_hash(url), short_hash(&branch));
+        let dir = self.data.join("preview").join(&slot);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|e| RepoError::Io(e.to_string()))?;
+        }
+        fs::create_dir_all(dir.parent().unwrap()).map_err(|e| RepoError::Io(e.to_string()))?;
+
+        let clone = git::git_ok(
+            &self.data,
+            &[
+                "clone", "--quiet", "--depth=1", "--no-checkout", "--branch", &branch, url,
+                dir.to_str().unwrap_or(""),
+            ],
+        );
+        if let Err(error) = clone {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(RepoError::BadRequest(format!(
+                "拉不下来（分支 {branch}？）：{error}"
+            )));
+        }
+
+        let counted = self.preview_count(&dir, &prefix);
+        // 数完就删：预览不是缓存，盘上不该攒东西（连空的 data/preview/ 也收掉）。
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir(&self.data.join("preview"));
+        let (head, homes, bytes) = counted?;
+        Ok(Preview {
+            url: url.to_string(),
+            branch,
+            head,
+            prefix,
+            entries: homes.len(),
+            bytes,
+            homes,
+        })
+    }
+
+    /// 只给测试：走 `preview` 的同一份算术，但允许**本地路径**当上游。
+    ///
+    /// `preview()` 会拒绝本地路径（它会真的执行 git，不能变成任意路径读取）；
+    /// 集成测试没有可连的远端，所以这条口子单独开，函数体与生产路径共用 `preview_count`。
+    #[doc(hidden)]
+    pub fn preview_count_for_test(&self, local: &Path, prefix: &str) -> Result<Preview> {
+        let dir = self.data.join("preview").join("selftest");
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(dir.parent().unwrap()).map_err(|e| RepoError::Io(e.to_string()))?;
+        let clone = git::git_ok(
+            &self.data,
+            &["clone", "--quiet", "--depth=1", "--no-checkout", local.to_str().unwrap_or(""), dir.to_str().unwrap_or("")],
+        );
+        let counted = clone.as_ref().map(|_| ()).map_err(|e| e.clone()).and_then(|_| self.preview_count(&dir, prefix));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir(&self.data.join("preview"));
+        let (head, homes, bytes) = counted?;
+        Ok(Preview {
+            url: local.to_string_lossy().into_owned(),
+            branch: String::from("main"),
+            head,
+            prefix: prefix.to_string(),
+            entries: homes.len(),
+            bytes,
+            homes,
+        })
+    }
+
+    /// `preview` 的算术部分：`ls-tree -r -l <HEAD>` 里挑出含 `SKILL.md` 的目录。
+    fn preview_count(
+        &self,
+        dir: &Path,
+        prefix: &str,
+    ) -> Result<(String, Vec<PreviewHome>, u64)> {
+        let head = git::git_ok(dir, &["rev-parse", "HEAD"])?.trim().to_string();
+        let out = git::git_ok(dir, &["ls-tree", "-r", "-l", &head])?;
+        let mut rows: Vec<(String, u64)> = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let Some((left, path)) = line.split_once('\t') else { continue };
+            let fields: Vec<&str> = left.split_whitespace().collect();
+            if fields.len() < 4 {
+                continue;
+            }
+            rows.push((path.to_string(), fields[3].parse().unwrap_or(0)));
+        }
+        let under_prefix = |path: &str| -> Option<String> {
+            if prefix.is_empty() {
+                return Some(path.to_string());
+            }
+            path.strip_prefix(&format!("{prefix}/")).map(str::to_string)
+        };
+        // 目录 = 那一层的 `SKILL.md` 所在目录；隐藏目录和 node_modules 不算（和 scan 一档）。
+        let mut homes: Vec<String> = rows
+            .iter()
+            .filter_map(|(path, _)| {
+                let rel = under_prefix(path)?;
+                let home = rel.strip_suffix("SKILL.md")?.trim_end_matches('/').to_string();
+                if home.is_empty() || home.split('/').any(|p| p.starts_with('.') || p == "node_modules") {
+                    return None;
+                }
+                Some(home)
+            })
+            .collect();
+        homes.sort();
+        homes.dedup();
+        let mut bytes = 0u64;
+        let mut listed = Vec::new();
+        for home in &homes {
+            let mut files = 0usize;
+            let mut home_bytes = 0u64;
+            for (path, size) in &rows {
+                let Some(rel) = under_prefix(path) else { continue };
+                if rel == format!("{home}/SKILL.md") || rel.starts_with(&format!("{home}/")) {
+                    files += 1;
+                    home_bytes += size;
+                }
+            }
+            bytes += home_bytes;
+            listed.push(PreviewHome {
+                home: if prefix.is_empty() {
+                    home.clone()
+                } else {
+                    format!("{prefix}/{home}")
+                },
+                files,
+                bytes: home_bytes,
+            });
+        }
+        Ok((head, listed, bytes))
     }
 
     fn tree(&self, name: &str, path: &str) -> Result<Vec<TreeItem>> {

@@ -34,6 +34,11 @@ pub struct SkillEntry {
     pub file: Option<PathBuf>,
     /// 目录内除 SKILL.md 外的文件数。
     pub attachments: usize,
+    /// `nous.json` 的 `upstream` 脚标（`<源>/<路径>@<sha>`）。
+    ///
+    /// 有它才比得动差异、才认得出这条是从上游导进来的。**只读文件，不查 git。**
+    /// 老技能的清单里没这个键 = `None`（自建），和「读坏了」分开报。
+    pub upstream: Option<String>,
     pub load: LoadState,
 }
 
@@ -112,6 +117,7 @@ fn scan_skill(dir: &Path, dir_name: &str) -> SkillEntry {
         dir: dir.to_path_buf(),
         file: None,
         attachments: 0,
+        upstream: read_upstream(dir),
         load: LoadState { state: "ok".into(), detail: None },
     };
     skill.attachments = count_attachments(dir, 0);
@@ -208,6 +214,20 @@ fn unquote(value: &str) -> String {
 }
 
 /// 目录内文件数：跳过点开头、`node_modules`、`test`；目录本身不算。
+/// `nous.json` 里有 `upstream` 就拿出来；文件不在 / 不是 JSON / 没有这个键 = `None`。
+///
+/// 一条技能的清单坏掉不该让整份 `GET /v1/skills` 失败 —— 所以这里吞错误，
+/// 和 `scan_skill` 对 SKILL.md 的做法一致（坏在 `load` 里报，不在这里报）。
+fn read_upstream(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join("nous.json")).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    doc.get("upstream")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 fn count_attachments(dir: &Path, depth: usize) -> usize {
     if depth > 8 {
         return 0;

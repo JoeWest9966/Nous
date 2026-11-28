@@ -179,6 +179,8 @@ async fn skills<H: Host>(State(host): State<H>, Query(query): Query<UsageQuery>)
                 "dir": skill.dir.to_string_lossy().into_owned(),
                 "file": skill.file.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "attachments": skill.attachments,
+                // 上游脚标（null = 自建）。列表行靠它挂 chip，不必为每行再打一次 nous.json。
+                "upstream": skill.upstream,
                 "load": load,
             })
         })

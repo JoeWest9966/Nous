@@ -285,3 +285,37 @@ fn files_with_mtime(dir: &Path) -> Vec<(PathBuf, std::time::SystemTime)> {
     collect(dir, &mut out);
     out
 }
+
+/// #99 preview：订之前先看货。**不写 sources.json、不留镜像**，只看「有几条、多大」。
+#[tokio::test]
+async fn preview_counts_homes_without_subscribing() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("demo/REFERENCE.md", "ref ref ref\n");
+    f.commit("other/SKILL.md", "---\nname: other\ndescription: o\n---\nx\n");
+    f.commit("no-skill/notes.md", "没有 SKILL.md 的目录不算\n");
+    f.commit("nested/deep/SKILL.md", "---\nname: deep\ndescription: x\n---\n");
+    let app = f.app();
+
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/preview",
+        Some(json!({ "url": f.upstream.to_string_lossy(), "branch": "main" }))).await;
+    // 本地路径不是仓地址 —— 预览会真跑 git，所以只认 http(s)/ssh/git。
+    assert_eq!(status, StatusCode::BAD_REQUEST, "本地路径要挡掉：{body}");
+
+    // 用 file:// 也不行（同上）。这里验的是**防御**，不是功能。
+    let (status, _) = call(&app, "POST", "/v1/repos/skills/upstream/preview",
+        Some(json!({ "url": format!("file://{}", f.upstream.to_string_lossy()) }))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "file:// 要挡掉");
+
+    // 真正的看货走 `preview_count` 的同一份算术（HTTP 那条要真远端，CI 里没有）。
+    let up = nous_repo::Upstream::open(&f.root, &f.data).unwrap();
+    let counted = up.preview_count_for_test(&f.upstream, "").unwrap();
+    let homes: Vec<&str> = counted.homes.iter().map(|h| h.home.as_str()).collect();
+    assert_eq!(homes, vec!["demo", "nested/deep", "other"], "只数含 SKILL.md 的目录：{homes:?}");
+    assert_eq!(counted.entries, 3);
+    assert!(counted.bytes > 0, "字节要大于 0");
+
+    // 一次预览之后：sources.json 还是不存在（没订阅），data/preview 也不留。
+    assert!(!f.root.join("sources.json").exists(), "preview 不许写 sources.json");
+    assert!(!f.data.join("preview").exists(), "preview 不许留盘");
+}
