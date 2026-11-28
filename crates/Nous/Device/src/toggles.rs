@@ -163,14 +163,14 @@ impl ModuleToggles {
 
     /// 同一临界区里完成：查锚 → 改覆盖 → 涨版本 → 记回执 → 写盘。
     /// 写盘失败时回滚内存变更与回执，重放按全新请求执行（wire.md 的提交边界）。
-    pub fn apply(
+    pub fn apply<F: Fn(bool) -> usize>(
         &self,
         name: &str,
         enabled: bool,
         request_id: &str,
         now: &str,
         total_routes: usize,
-        enabled_routes: fn(bool) -> usize,
+        enabled_routes: F,
     ) -> ToggleReceipt {
         let mut inner = self.inner.write().unwrap_or_else(|poison| poison.into_inner());
         if let Some(receipt) = inner.receipts.get(request_id) {
