@@ -139,6 +139,35 @@ async fn disabling_a_module_hides_its_endpoints_everywhere_and_returns_module_di
 }
 
 #[tokio::test]
+async fn toggles_survive_the_with_chain_and_land_on_disk() {
+    // 回归：run() 里 with_module_toggles 之后还有一串 with_models / with_presets /
+    // with_triggers / with_stats —— 任何一个把 module_toggles 重置成 default，
+    // 落盘路径就没了：内存好使、盘永远不写、重启即丢（2026-11-28 真机抓到）。
+    let dir = std::env::temp_dir().join(format!(
+        "nous-toggle-chain-{}-{:?}", std::process::id(), std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let toggles = nous_device::toggles::ModuleToggles::open(Some(&dir)).unwrap();
+    let base = AppState::with_source(common::FakeSource::two_sessions());
+    let state = base
+        .with_module_toggles(toggles)
+        .with_models(nous_server::runtime::faux_catalog());
+    let app = router(state);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/modules/Element_Core/enabled",
+        Some(json!({ "enabled": false, "requestId": "chain-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = std::fs::read_to_string(dir.join("module-toggles.toml")).unwrap();
+    assert!(text.contains("\"Element_Core\" = false"), "落盘必须在 with_* 链之后仍然连着：{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn unknown_module_required_module_and_missing_request_id() {
     let app = app();
 

@@ -117,7 +117,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -223,7 +223,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -275,7 +275,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -317,7 +317,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -421,7 +421,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
@@ -444,7 +444,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
@@ -471,7 +471,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -501,7 +501,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
@@ -537,7 +537,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: Some(nous_combos::ComboStore::new(root, triggers)),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
@@ -572,7 +572,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: Some(nous_combos::Clock { clock, clock_allowed }),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
@@ -613,7 +613,7 @@ impl AppState {
             stats: self.stats.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
@@ -653,7 +653,7 @@ impl AppState {
             }),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
@@ -688,7 +688,7 @@ impl AppState {
             stats: Some(runtime),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
-            module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
+            module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
     }
