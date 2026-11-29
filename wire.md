@@ -1115,12 +1115,15 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 ```json
 { "generatedFor": "0.1.43",
   "nodes": ["Device", "sessions", "…"],
-  "nodeInfo": [
-    { "name": "Device", "layer": "app", "version": "0.11.0",
-      "crate": "nous-device", "vendor": "Nous" }
-  ],
   "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
   "unmapped": ["nous-fixture"] }
+```
+
+另有一节「册页」，与 `nodes` 同序同长，每个节点一格（键名照抄 `plugin.toml`）：
+
+```json
+{ "name": "Device", "layer": "app", "version": "0.11.0",
+  "crate": "nous-device", "vendor": "Nous" }
 ```
 
 - **`nodes` 是模块全名**，与 `/v1/capabilities` 的 `modules[].name` 同一套字面量（规则 12）：
