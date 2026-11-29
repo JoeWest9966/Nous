@@ -89,6 +89,7 @@
         "GET /v1/repos/:repo/upstream/file",
         "GET /v1/repos/:repo/upstream/files",
         "POST /v1/repos/:repo/upstream/preview",
+        "GET /v1/repos/:repo/upstream/states",
         "POST /v1/repos/:repo/upstream/copy",
         "POST /v1/repos/:repo/upstream/adopt"
       ]

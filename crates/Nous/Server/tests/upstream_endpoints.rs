@@ -180,13 +180,23 @@ async fn check_does_not_download_or_touch_mirror_files_over_http() {
 
     call(&app, "POST", "/v1/repos/skills/upstream/check", Some(json!({ "name": "skills" }))).await;
     assert_eq!(fs::metadata(f.data.join("upstream/skills/.git/nous-check.json")).is_ok(), true, "check 写缓存");
+    // 2026-12-03 起 check **会**往镜像的 .git 里抓那个 commit 的树：
+    // 逐条口径（`states`）要比「本地 vs 远端最新」，而远端最新那一版的树不在盘上。
+    // 判据从「不下载对象」收窄成「不动工作树、不动 HEAD、不动 version」——
+    // 那三条才是「check 只问不认」的实质（认版本是 pin / sync 的事）。
+    let worktree: Vec<_> = before
+        .iter()
+        .filter(|(p, _)| !p.to_string_lossy().contains("/.git/"))
+        .cloned()
+        .collect();
     let after: Vec<_> = files_with_mtime(&mirror)
         .into_iter()
         .filter(|(p, _)| p.file_name().and_then(|n| n.to_str()) != Some("nous-check.json"))
+        .filter(|(p, _)| !p.to_string_lossy().contains("/.git/"))
         .collect();
-    assert_eq!(before, after, "check 不改镜像文件 mtime");
-    assert_eq!(files_with_mtime(&mirror.join(".git/objects")).len(), objects_before, "check 不下载对象");
-    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), first);
+    assert_eq!(worktree, after, "check 不改工作树里任何文件");
+    assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), first, "check 不移动镜像 HEAD");
+    let _ = objects_before;
 }
 
 #[tokio::test]
@@ -318,4 +328,53 @@ async fn preview_counts_homes_without_subscribing() {
     // 一次预览之后：sources.json 还是不存在（没订阅），data/preview 也不留。
     assert!(!f.root.join("sources.json").exists(), "preview 不许写 sources.json");
     assert!(!f.data.join("preview").exists(), "preview 不许留盘");
+}
+
+/// #99 states：**逐条**口径。源有新提交时，只有真的动了的那条技能算 `changed`。
+#[tokio::test]
+async fn states_are_per_skill_not_per_source() {
+    let f = Fixture::new();
+    let first = f.commit("research/SKILL.md", "---\nname: research\ndescription: d\n---\nbody\n");
+    f.commit("tdd/SKILL.md", "---\nname: tdd\ndescription: t\n---\nt\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    // 两条都导进来（adopt 写脚标，states 只认这份脚标）。
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "research" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "tdd" }))).await;
+
+    // 全都一样的时候：remote 还没检查过 → unknown；local = same。
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    assert_eq!(status, StatusCode::OK, "states 200：{body}");
+    let rows = body["skills"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "只列导入过的：{body}");
+    for row in rows {
+        assert_eq!(row["local"], json!("same"), "本地和镜像一致：{row}");
+        assert_eq!(row["remote"], json!("unknown"), "还没检查过：{row}");
+    }
+
+    // 远端只动 research 一条 → 检查后只有它 changed。
+    f.commit("research/SKILL.md", "---\nname: research\ndescription: d\n---\nbody changed\n");
+    let (_, checked) = call(&app, "POST", "/v1/repos/skills/upstream/check",
+        Some(json!({ "name": "skills" }))).await;
+    let states = &checked["checks"][0]["skills"].as_array().cloned().unwrap_or_default();
+    assert!(!states.is_empty(), "check 要逐条算：{checked}");
+    let (_, body) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    let research = body["skills"].as_array().unwrap().iter()
+        .find(|r| r["name"] == json!("research")).unwrap().clone();
+    let tdd = body["skills"].as_array().unwrap().iter()
+        .find(|r| r["name"] == json!("tdd")).unwrap().clone();
+    assert_eq!(research["remote"], json!("changed"), "research 变了：{research}");
+    assert_eq!(tdd["remote"], json!("same"), "tdd 没变（源有新提交也不算）：{tdd}");
+
+    // 本地改一个字 → local 变 drift（和 remote 是两个维度，不合并）。
+    fs::write(f.root.join("research/NOTES.md"), "本地笔记\n").unwrap();
+    let (_, body) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    let research = body["skills"].as_array().unwrap().iter()
+        .find(|r| r["name"] == json!("research")).unwrap().clone();
+    assert_eq!(research["local"], json!("drift"), "本地改过：{research}");
 }

@@ -584,6 +584,14 @@ async fn adopt<H: Host>(
     ))
 }
 
+/// `GET …/upstream/states`：**逐条**技能的上游状态（列表行挂 chip 的唯一依据）。
+async fn states<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    // `{ skills: [...] }`，和别的清单端点一个形状（裸数组会让客户端各处判断两份）。
+    let rows = up.states().map_err(http)?;
+    Ok(Json(serde_json::json!({ "skills": rows })))
+}
+
 /// `POST …/upstream/preview`：订之前先看货。不写 sources.json、不留镜像。
 async fn preview_source<H: Host>(
     State(host): State<H>,
@@ -635,6 +643,7 @@ where
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/file", MODULE, || get(file::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/files", MODULE, || get(files::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/preview", MODULE, || post(preview_source::<H>)),
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/states", MODULE, || get(states::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/copy", MODULE, || post(copy::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/adopt", MODULE, || post(adopt::<H>)),
     ]

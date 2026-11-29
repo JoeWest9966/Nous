@@ -61,6 +61,35 @@ pub struct UpstreamStatus {
 pub struct CheckCache {
     pub head: String,
     pub at: String,
+    /// 这一次检查里，**每条导入过的技能**相对远端 HEAD 变没变。
+    /// 空表 = 没比（镜像没拉 / 拉不到那个 commit / 老版本的内核写的缓存）。
+    #[serde(default)]
+    pub skills: Vec<CheckSkill>,
+}
+
+/// 一条导入过的技能在「这次检查」里的结论。**逐条口径**，不是按源。
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CheckSkill {
+    /// 本地技能目录名（仓根下那一个）。
+    pub name: String,
+    /// 上游仓内路径（含 prefix）。
+    pub path: String,
+    /// `same` = 远端那一版和本地逐文件一样；`changed` = 至少一个文件不一样。
+    pub state: String,
+}
+
+/// `GET …/upstream/states` 的一行：这条技能现在到底什么状态。
+///
+/// 这是列表行挂 chip 的唯一依据 —— 别拿「源有新提交」冒充「这条变了」。
+#[derive(Debug, Clone, Serialize)]
+pub struct SkillState {
+    pub name: String,
+    pub source: String,
+    pub path: String,
+    /// 本地 vs 镜像里那一版：`same` / `drift` / `unknown`（没镜像、路径对不上）。
+    pub local: String,
+    /// 本地 vs **远端最新**：`changed` / `same` / `unknown`（还没检查过，或拉不到那个 commit）。
+    pub remote: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -403,13 +432,169 @@ impl Upstream {
             let head = remote_head(&raw, source.branch.as_deref()).ok_or_else(|| {
                 RepoError::BadRequest(format!("{}: 远端一个 ref 都没读出来", source.name))
             })?;
-            let cache = CheckCache { head, at: chrono_like_now() };
+            let cache = CheckCache { head: head.clone(), at: chrono_like_now(), skills: self.states_against(&source.name, &dir, &head) };
             let path = dir.join(CHECK_FILE);
             fs::write(&path, serde_json::to_string_pretty(&cache).unwrap_or_default())
                 .map_err(|e| RepoError::Io(e.to_string()))?;
             out.push(cache);
         }
         Ok(out)
+    }
+
+    /// 技能仓根下**导入过**的那些技能：`(本地目录名, 源名, 上游路径)`。
+    ///
+    /// 判据只有一个：它自己的 `nous.json` 里有 `upstream` 脚标。自建技能没有，不该进这张表
+    /// （「没导入过」和「导入过但没变」在界面上长得不一样）。
+    fn adopted_skills(&self) -> Vec<(String, String, String)> {
+        let Ok(entries) = fs::read_dir(&self.root) else { return Vec::new() };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !path.is_dir() || dir_name.starts_with('.') {
+                continue;
+            }
+            let Some(foot) = fs::read_to_string(path.join("nous.json")).ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|v| v.get("upstream").and_then(|s| s.as_str()).map(str::to_string))
+            else {
+                continue;
+            };
+            // 脚标长这样：`mattpocock/research@7f3a1c2`（源名里不允许 `/`，所以先切第一个 `/`）。
+            let Some((source, rest)) = foot.split_once('/') else { continue };
+            let home = rest.split('@').next().unwrap_or(rest).to_string();
+            if source.is_empty() || home.is_empty() {
+                continue;
+            }
+            out.push((dir_name.to_string(), source.to_string(), home));
+        }
+        out.sort();
+        out
+    }
+
+    /// 逐条比「本地 vs 给定 commit」：结果进 `check` 缓存（`states` 离线读它）。
+    ///
+    /// 三步都可能失败，**每一步失败都只是「不知道」**，不是错误：拿不到那个 commit、
+    /// 路径不在树上、本地目录被删了 —— 一律不进表（= `unknown`），页面照样能开。
+    fn states_against(&self, source: &str, dir: &Path, head: &str) -> Vec<CheckSkill> {
+        let mut out = Vec::new();
+        // 先把远端那个 commit 拉进镜像的对象库：`ls-tree` 要它的树。
+        // 拉不到（浅克隆 / 服务器不许按 sha 取）就整源 unknown —— 不猜。
+        if dir.join(".git").is_dir()
+            && git::git_ok(dir, &["cat-file", "-e", &format!("{head}^{{commit}}")]).is_err()
+        {
+            let _ = git::git_ok(dir, &["fetch", "--quiet", "--depth=1", "origin", head]);
+        }
+        for (name, skill_source, path) in self.adopted_skills() {
+            if skill_source != source {
+                continue;
+            }
+            let Ok(items) = self.tree_at(dir, head, &path) else { continue };
+            if items.is_empty() {
+                continue;
+            }
+            let Ok(files) = self.compare_at(source, &path, dir, head, &items) else { continue };
+            let state = if files.iter().all(|f| f.state == "same") {
+                "same"
+            } else {
+                "changed"
+            };
+            out.push(CheckSkill { name, path, state: state.to_string() });
+        }
+        out
+    }
+
+    /// `GET …/upstream/states`：列表行挂 chip 的唯一依据。
+    ///
+    /// - `local`：本地 vs 镜像里那一版（`compare`，离线；没镜像 = `unknown`）
+    /// - `remote`：本地 vs 远端最新（读最近一次 `check` 的缓存；没检查过 = `unknown`）
+    ///
+    /// 两个维度分开返回，界面对应两颗 chip：`drift` → 「本地改过」，
+    /// `remote=changed` → 「上游有新提交」。**不合成一个布尔** —— 那会丢掉「本地也改过」。
+    pub fn states(&self) -> Result<Vec<SkillState>> {
+        let adopted = self.adopted_skills();
+        let mut out = Vec::new();
+        for (name, source, path) in adopted {
+            let has_mirror = self.mirror(&source).map(|d| d.join(".git").is_dir()).unwrap_or(false);
+            let local = if has_mirror {
+                match self.compare(&source, &path) {
+                    Ok(files) if files.is_empty() => "unknown",
+                    // `compare` 只走「上游有、本地怎样」；本地**多出来**的文件它看不见。
+                    // 只看它会把「本地加了一份笔记」报成 same —— 那也是本地改过。
+                    Ok(files)
+                        if files.iter().all(|f| f.state == "same")
+                            && !self.has_local_extras(&name, &source, &path) =>
+                    {
+                        "same"
+                    }
+                    Ok(_) => "drift",
+                    Err(_) => "unknown",
+                }
+            } else {
+                "unknown"
+            };
+            // 远端最新 == 镜像 HEAD 时，不必查缓存里那条：此时「本地 vs 远端」就是
+            // 「本地 vs 镜像」，答案现成（sync / 刚 refresh 完都是这一档）。
+            // 只有远端领先（check.head != 镜像 HEAD）才需要 check 记下的逐条结论。
+            let remote = match self.check_cache(&source) {
+                Some(cache) => match self.mirror_head(&source) {
+                    Some(head) if head == cache.head => {
+                        if local == "same" { "same" } else { "changed" }.to_string()
+                    }
+                    _ => cache
+                        .skills
+                        .into_iter()
+                        .find(|s| s.name == name)
+                        .map(|s| s.state)
+                        .unwrap_or_else(|| "unknown".to_string()),
+                },
+                None => "unknown".to_string(),
+            };
+            out.push(SkillState { name, source, path, local: local.to_string(), remote });
+        }
+        Ok(out)
+    }
+
+    /// 本地这个技能目录里有没有**上游那一版没有**的文件（`nous.json` 不算 —— 那是我们的清单）。
+    ///
+    /// 为什么必须问这一句：`compare()` 的循环走的是上游的树，本地多出来的文件它一条都看不见，
+    /// 于是「加了一篇笔记」会被判成 `same`（真机验收里撞出来的）。
+    fn has_local_extras(&self, dir_name: &str, source: &str, home: &str) -> bool {
+        let Ok(items) = self.tree(source, home) else { return false };
+        let prefix = format!("{home}/");
+        let upstream: std::collections::BTreeSet<String> = items
+            .iter()
+            .map(|i| i.path.strip_prefix(&prefix).unwrap_or(&i.path).to_string())
+            .collect();
+        let root = self.root.join(dir_name);
+        let mut stack = vec![(root.clone(), String::new())];
+        while let Some((dir, rel_base)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == ".git" || (rel_base.is_empty() && name == "nous.json") {
+                    continue;
+                }
+                let rel = if rel_base.is_empty() { name.clone() } else { format!("{rel_base}/{name}") };
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push((path, rel));
+                } else if !upstream.contains(&rel) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// 镜像当前 HEAD（没镜像 = `None`）。只读盘，不联网。
+    fn mirror_head(&self, name: &str) -> Option<String> {
+        let source = self.source(name).ok()?;
+        let dir = self.mirror(name).ok()?;
+        if !dir.join(".git").is_dir() {
+            return None;
+        }
+        self.head(&dir, &source).ok()
     }
 
     fn check_cache(&self, name: &str) -> Option<CheckCache> {
@@ -644,9 +829,14 @@ impl Upstream {
         let source = self.source(name)?;
         let dir = self.mirror(name)?;
         let head = self.head(&dir, &source)?;
+        self.tree_at(&dir, &head, path)
+    }
+
+    /// 在**给定 commit**上列目录（不 checkout）。`check` 拿它比「远端最新那一版」。
+    fn tree_at(&self, dir: &Path, head: &str, path: &str) -> Result<Vec<TreeItem>> {
         let path = clean_rel("path", path)?;
-        let spec = if path.is_empty() { head.clone() } else { format!("{head}:{path}") };
-        let out = git::git_ok(&dir, &["ls-tree", "-r", "-l", &spec])?;
+        let spec = if path.is_empty() { head.to_string() } else { format!("{head}:{path}") };
+        let out = git::git_ok(dir, &["ls-tree", "-r", "-l", &spec])?;
         let mut items = Vec::new();
         for row in out.lines().filter(|l| !l.trim().is_empty()) {
             let (left, name_part) = match row.split_once('\t') {
@@ -688,13 +878,28 @@ impl Upstream {
     pub fn compare(&self, name: &str, path: &str) -> Result<Vec<ComparedFile>> {
         let source = self.source(name)?;
         let home = clean_rel("path", path)?;
+        let dir = self.mirror(&source.name)?;
+        let head = self.head(&dir, &source)?;
+        self.compare_at(&source.name, &home, &dir, &head, &self.tree(&source.name, &home)?)
+    }
+
+    /// 同一套算术，但树是**给定的 commit** —— `check` 用它比「本地 vs 远端最新」，
+    /// 不必先把镜像 checkout 到那个 commit（那是 refresh 的活儿）。
+    fn compare_at(
+        &self,
+        source: &str,
+        home: &str,
+        _dir: &Path,
+        head: &str,
+        upstream_items: &[TreeItem],
+    ) -> Result<Vec<ComparedFile>> {
         if home.is_empty() {
             return Err(RepoError::BadRequest("compare 的 path 不能空".into()));
         }
-        let adopted = self.find_adopted(&source.name, &home);
-        let local_dir = adopted.unwrap_or_else(|| PathBuf::from(Path::new(&home).file_name().unwrap_or_default()));
+        let adopted = self.find_adopted(source, home);
+        let local_dir = adopted.unwrap_or_else(|| PathBuf::from(Path::new(home).file_name().unwrap_or_default()));
         let mut out = Vec::new();
-        for item in self.tree(&source.name, &home)? {
+        for item in upstream_items.iter() {
             let rel = item.path.strip_prefix(&format!("{home}/")).unwrap_or(&item.path);
             let local = self.root.join(&local_dir).join(rel);
             let state = if !local.is_file() {
