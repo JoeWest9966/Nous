@@ -56,6 +56,7 @@ element-core = { path = "crates/Element/Core", version = "0.1.0" }
 element-models = { path = "crates/Element/Models", version = "0.1.0" }
 nous-prompts = { path = "crates/Nous/Prompts", version = "0.1.0" }
 nous-presets-admin = { path = "crates/Nous/PresetsAdmin", version = "0.1.0" }
+nous-presets = { path = "crates/Nous/Presets", version = "0.1.0" }
 nous-env-ssh = { path = "crates/Nous/EnvSsh", version = "0.1.0" }
 pi-durable = { path = "crates/Pi/Durable", version = "0.1.0" }
 nous-ai-types = { path = "crates/Nous/AiTypes", version = "0.1.0" }

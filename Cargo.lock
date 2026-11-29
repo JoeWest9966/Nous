@@ -1469,6 +1469,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nous-presets"
+version = "0.1.44"
+dependencies = [
+ "nous-presets-admin",
+]
+
+[[package]]
 name = "nous-presets-admin"
 version = "0.1.44"
 dependencies = [

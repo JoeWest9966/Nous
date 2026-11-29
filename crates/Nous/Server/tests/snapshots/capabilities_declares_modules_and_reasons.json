@@ -99,14 +99,13 @@
     },
     {
       "name": "presets",
-      "version": "0.1.44",
+      "version": "0.2.1",
       "kind": "编译期",
       "layer": "app",
       "required": false,
-      "crate": "—",
-      "vendor": null,
-      "description": "数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）",
-      "versionSource": "release",
+      "crate": "`nous-presets`",
+      "vendor": "Nous",
+      "description": "数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `presets-admin`",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
