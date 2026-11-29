@@ -472,33 +472,36 @@ impl Upstream {
         out
     }
 
-    /// 逐条比「本地 vs 给定 commit」：结果进 `check` 缓存（`states` 离线读它）。
+    /// 逐条比「**我们这一版**（镜像 HEAD 那棵树）vs 远端最新那棵树」。
     ///
-    /// 三步都可能失败，**每一步失败都只是「不知道」**，不是错误：拿不到那个 commit、
-    /// 路径不在树上、本地目录被删了 —— 一律不进表（= `unknown`），页面照样能开。
+    /// 为什么不是比本地：本地的改动是 `local` 那一列的事。拿本地比远端，
+    /// 你在技能里加一句笔记，引擎就会报「上游有新提交」—— 那是假警报。
     fn states_against(&self, source: &str, dir: &Path, head: &str) -> Vec<CheckSkill> {
-        let mut out = Vec::new();
-        // 先把远端那个 commit 拉进镜像的对象库：`ls-tree` 要它的树。
-        // 拉不到（浅克隆 / 服务器不许按 sha 取）就整源 unknown —— 不猜。
+        let Some(ours) = self.source(source).ok().and_then(|s| self.head(dir, &s).ok()) else {
+            return Vec::new();
+        };
+        // 远端那个 commit 的树不在盘上就拉一次（只抓对象，不动工作树 / HEAD）。
         if dir.join(".git").is_dir()
             && git::git_ok(dir, &["cat-file", "-e", &format!("{head}^{{commit}}")]).is_err()
         {
             let _ = git::git_ok(dir, &["fetch", "--quiet", "--depth=1", "origin", head]);
         }
+        let mut out = Vec::new();
         for (name, skill_source, path) in self.adopted_skills() {
             if skill_source != source {
                 continue;
             }
-            let Ok(items) = self.tree_at(dir, head, &path) else { continue };
-            if items.is_empty() {
+            let (Ok(a), Ok(b)) = (self.tree_at(dir, &ours, &path), self.tree_at(dir, head, &path)) else {
+                continue;
+            };
+            if a.is_empty() && b.is_empty() {
                 continue;
             }
-            let Ok(files) = self.compare_at(source, &path, dir, head, &items) else { continue };
-            let state = if files.iter().all(|f| f.state == "same") {
-                "same"
-            } else {
-                "changed"
+            // 只比「路径 + blob sha」：两棵树里同一个文件同一个内容才算没变。
+            let sig = |items: &[TreeItem]| -> Vec<(String, String)> {
+                items.iter().map(|i| (i.path.clone(), i.sha.clone())).collect()
             };
+            let state = if sig(&a) == sig(&b) { "same" } else { "changed" };
             out.push(CheckSkill { name, path, state: state.to_string() });
         }
         out
@@ -538,9 +541,10 @@ impl Upstream {
             // 只有远端领先（check.head != 镜像 HEAD）才需要 check 记下的逐条结论。
             let remote = match self.check_cache(&source) {
                 Some(cache) => match self.mirror_head(&source) {
-                    Some(head) if head == cache.head => {
-                        if local == "same" { "same" } else { "changed" }.to_string()
-                    }
+                    // 远端 HEAD == 镜像 HEAD：上游自从我们抓到这一版就没动过，
+                    // 所以 `remote` 必然是 same —— 本地改没改是 `local` 那一列的事，
+                    // 别把「本地改过」说成「上游有新提交」（真机上是这么发现写反的）。
+                    Some(head) if head == cache.head => "same".to_string(),
                     _ => cache
                         .skills
                         .into_iter()
