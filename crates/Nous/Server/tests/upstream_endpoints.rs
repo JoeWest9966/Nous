@@ -3,6 +3,8 @@
 mod common;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -63,6 +65,51 @@ impl Fixture {
             .with_upstream_data_for_test(&self.data);
         router(state)
     }
+
+    /// 把 `skills` 这条订阅搬到新地址：sources.json（check 用它）与镜像 origin
+    /// （refresh 用它）一起改 —— 上游「没了」就是这两处一起指向 404。
+    fn rehome(&self, url: &str) {
+        let path = self.root.join("sources.json");
+        let mut doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        doc["sources"][0]["url"] = json!(url);
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+        let mirror = self.data.join("upstream/skills");
+        if mirror.join(".git").is_dir() {
+            git(&mirror, &["remote", "set-url", "origin", url]);
+        }
+    }
+}
+
+/// 一个只回固定状态码的假上游（404 / 401 / 410）：git 会把它当远端错误。
+struct MockHttp {
+    url: String,
+}
+
+impl MockHttp {
+    fn status(code: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self { url: format!("http://{addr}/upstream.git") }
+    }
+}
+
+/// 一个「没人听」的端口：连接立刻被拒 —— 网络抖那种失败。
+fn refused_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}/upstream.git")
 }
 
 async fn call(app: &axum::Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
@@ -377,4 +424,164 @@ async fn states_are_per_skill_not_per_source() {
     let research = body["skills"].as_array().unwrap().iter()
         .find(|r| r["name"] == json!("research")).unwrap().clone();
     assert_eq!(research["local"], json!("drift"), "本地改过：{research}");
+}
+
+// ---------------------------------------------------------------- #102 死链稳定可判
+
+/// 404：refresh 的错误对象带 `kind`（老字段 `error` 还在），概览常驻红标，
+/// 但镜像还在 —— `tree` / `adopt` 照常。
+#[tokio::test]
+async fn dead_source_carries_kind_and_keeps_mirror_browsable() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    // 第二个源指向同一个本地仓（只是另一个名字）：验「坏的那条不影响别的」。
+    let mut other = source(&f.upstream.to_string_lossy());
+    other["name"] = json!("other");
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy()), other] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "other" }))).await;
+
+    let gone = MockHttp::status(404);
+    f.rehome(&gone.url);
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "上游死链是 502：{body}");
+    assert_eq!(body["kind"], json!("repo-gone"), "错误对象要带 kind：{body}");
+    assert_eq!(body["source"], json!("skills"), "错误对象要能定位源：{body}");
+    assert!(body["error"].as_str().is_some_and(|e| !e.is_empty()), "老字段 error 还在：{body}");
+
+    let (status, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    assert_eq!(status, StatusCode::OK, "overview 200：{overview}");
+    let row = &overview["sources"][0];
+    assert_eq!(row["dead"], json!(true), "404 一次就判死：{row}");
+    assert_eq!(row["dead_reason"], json!("repo-gone"));
+    assert_eq!(row["mirror"], json!("ready"), "只报不降级：{row}");
+    assert!(overview["errors"].as_array().is_some_and(|a| a.is_empty()), "死链不影响别的源：{overview}");
+    let other_row = &overview["sources"][1];
+    assert_eq!(other_row["name"], json!("other"));
+    assert_eq!(other_row["dead"], json!(false), "别的源照常：{other_row}");
+    assert_eq!(other_row["dead_reason"], Value::Null);
+
+    // 死的是远端更新，不是库存：还能看、还能导入。
+    let (status, tree) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_eq!(status, StatusCode::OK, "镜像还在 → tree 照常：{tree}");
+    let (status, adopted) = call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "镜像还在 → adopt 照常：{adopted}");
+}
+
+/// 一次网络抖：`check` 的批量回执里坏的那条带 `kind`，但还不判死。
+#[tokio::test]
+async fn check_failure_reports_kind_without_marking_dead() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+
+    f.rehome(&refused_url());
+    // 批量（name 空）：别的源照问，坏的那条进 errors。
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/check",
+        Some(json!({ "name": "" }))).await;
+    assert_eq!(status, StatusCode::OK, "批量 check 一条坏不拖垮全部：{body}");
+    assert_eq!(body["checks"].as_array().map(Vec::len), Some(0), "坏的那条不进 checks：{body}");
+    let error = &body["errors"][0];
+    assert_eq!(error["source"], json!("skills"));
+    assert_eq!(error["kind"], json!("unreachable"), "网络抖要报 unreachable：{body}");
+    assert!(error["error"].as_str().is_some_and(|e| !e.is_empty()), "老字段 error 还在：{body}");
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["dead"], json!(false), "一次抖动不判死：{row}");
+    assert_eq!(row["dead_reason"], Value::Null);
+
+    // 单条 check 失败 → 带 kind 的错误回执。
+    let (status, one) = call(&app, "POST", "/v1/repos/skills/upstream/check",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "单条 check 失败是 502：{one}");
+    assert_eq!(one["kind"], json!("unreachable"));
+}
+
+/// 401：凭证问题一次就判死（不会自愈）。
+#[tokio::test]
+async fn auth_failed_marks_dead_immediately() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+
+    let denied = MockHttp::status(401);
+    f.rehome(&denied.url);
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "401 是 502：{body}");
+    assert_eq!(body["kind"], json!("auth-failed"), "401 要报 auth-failed：{body}");
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["dead"], json!(true), "一次就判死：{row}");
+    assert_eq!(row["dead_reason"], json!("auth-failed"));
+}
+
+/// 超时/连不上：两次抖动不标 dead，第三次才升级成 `unreachable`。
+#[tokio::test]
+async fn unreachable_needs_three_strikes() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+
+    f.rehome(&refused_url());
+    for round in 1..nous_repo::DEAD_STRIKES {
+        let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+            Some(json!({ "name": "skills" }))).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "第 {round} 次抖动 502：{body}");
+        assert_eq!(body["kind"], json!("unreachable"));
+        let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+        assert_eq!(overview["sources"][0]["dead"], json!(false), "第 {round} 次抖动不判死：{overview}");
+    }
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["dead"], json!(true), "连续三振才判死：{row}");
+    assert_eq!(row["dead_reason"], json!("unreachable"));
+}
+
+/// 上游死了就不知道远端是哪一版：已导入技能的 `remote` 一律 `unknown`。
+#[tokio::test]
+async fn states_reports_unknown_for_dead() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "demo" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/check",
+        Some(json!({ "name": "skills" }))).await;
+    let (_, alive) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    assert_eq!(alive["skills"][0]["remote"], json!("same"), "远端没动 → same：{alive}");
+
+    f.rehome(&MockHttp::status(404).url);
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    let (status, dead) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    assert_eq!(status, StatusCode::OK, "states 200：{dead}");
+    assert_eq!(dead["skills"][0]["remote"], json!("unknown"), "死链源不许说 same：{dead}");
 }

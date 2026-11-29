@@ -1971,3 +1971,32 @@ vendor」区分，不再一律剥第一段。
 
 **反悔点**：若以后要把包名也改成 `<vendor>-<module>`，那是一次全仓 `cargo rename`，得单独
 一票、单独判据（`cargo metadata` 全量 + `Cargo.lock` 重建），不在本票里顺手做。
+
+## 2026-12-04 · #102 上游死链：证据落在镜像目录**之外**，成功一次就清零
+
+**决定**：`dead` 只由 `refresh` / `check` 出网后 git 的错误分类产生，四种证据存
+`data/upstream/.health/<name>.json`；`refresh` 或 `check` 成功一次就整份删掉（连败计数清零）。
+分类顺序是 `gone` → `auth` → `moved` → `unreachable`；错误回包状态码是 **502**，
+形状 `{error, source, kind}`，老字段 `error` 保留。
+
+**为什么**：
+
+- 证据放镜像 `.git/` 里不行：首拉就 404 时镜像目录根本不存在，`mirror()` 以
+  `.git/` 是否存在判 ready —— 为了存证据去建空 `.git` 会把「没拉过」谎报成「ready」。
+  放兄弟目录 `.health/` 就没这层耦合。票面建议「计数进 `CheckCache`」，但 `CheckCache`
+  的 `head` 是必填的成功侧产物（`check` 失败时根本没有 head），硬塞会把「没检查过」
+  和「检查失败」混成一份；所以计数单独落盘，口径仍是「连续 `unreachable` 三次才判死」。
+- 空仓（`ls-remote` 一个 ref 都没有）算 `repo-gone`：git 自己会跟重定向，分不出
+  「改名后空仓」还是「被清空」；两者都不再有远端更新，按票面并进同一档。
+- 成功一次就清零，而不是只在 `refresh` 清：`check` 的 `ls-remote` 也是一次真实出网，
+  能答上话就证明远端活着；网络抖过来的源不该红一星期。
+- `gone` 排在 `auth` 前：私有仓在 https 下就是回 404，而
+  `Could not read from remote repository` 在「仓没了」和「ssh 拒认」里都会出现；
+  前者更可能是地址问题，后者需要用户补凭证 —— 反过来排会把删仓说成「要凭证」。
+  真分不出来的（私有仓 404）就按票面归 `repo-gone`。
+- 502 而不是 500：死的是网关那头的仓库，不是我们算错；也用 500 会跟本地错误（盘满、
+  镜像目录坏了）混成同一档，而那一档**不**标 dead。
+
+**反悔点**：若客户端开始依赖「错误里直接带 `dead:true`」而不是重拉概览，得给
+`RepoError::Upstream` 加一格并用它做 502 回包；`unreachable` 的三振阈值若要按源配置，
+`DEAD_STRIKES` 就得从常量挪进 `sources.json`（现在是一个全局常量）。

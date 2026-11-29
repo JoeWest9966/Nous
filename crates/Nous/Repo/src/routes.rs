@@ -501,7 +501,9 @@ async fn check<H: Host>(
     let up = upstream(&host, &kind)?;
     let name = body.and_then(|Json(body)| if body.name.is_empty() { None } else { Some(body.name) });
     let checks = up.check(name.as_deref()).map_err(http)?;
-    Ok(Json(json!({ "ok": true, "checks": checks })))
+    // `errors` 是后加的（#102）：一条死链不该让批量 check 整个失败，
+    // 错误对象形如 `{source, error, kind}`。
+    Ok(Json(json!({ "ok": true, "checks": checks.checks, "errors": checks.errors })))
 }
 
 async fn sync<H: Host>(
