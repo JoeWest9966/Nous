@@ -975,11 +975,6 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `kind` 同上封闭枚举 —— 老客户端只读 `error` 也还能用）。
   `check {name?}` 回 `{ok, checks, errors}`：批量（`name` 空）时坏的那条进
   `errors:[{source,error,kind}]`，其余照常进 `checks`；单条失败则直接回 502。
-- `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
-  列表行挂 chip 的唯一依据。`local ∈ same|drift|unknown`（本地 vs 镜像）；
-  `remote ∈ changed|same|unknown`（本地 vs 远端最新，读最近一次 check 的缓存）。
-  #102 起**死链源下已导入技能的 `remote` 一律 `unknown`** —— 上游死了就没有「远端最新」
-  可言，不许拿上次缓存冒充 `same`。
 - `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}]}`（只读上游 tree）。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
@@ -988,6 +983,19 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，
   源不存在 → 400；写盘不提交，发布走 `/commit`。
+- `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
+  列表行挂 chip 的唯一依据；只列**导入过**的技能（`nous.json` 里有 `upstream` 脚标）。
+  `local ∈ same|drift|unknown`（本地 vs 镜像那一版；`same` 还要求本地没有上游之外的文件）。
+  `remote ∈ changed|same|unknown|orphan`（本地 vs 远端最新，读最近一次 check 的缓存）：
+  `unknown` = 还没 check 过 / 拉不到那个 commit；#102 起**死链源下已导入技能的 `remote`
+  一律 `unknown`** —— 上游死了就没有「远端最新」可言，不许拿上次缓存冒充 `same`；
+  **`orphan`（#100）= 脚标指向的源已经不在 `sources.json` 里**，这条技能照常出现在
+  `skills[]` 里，不许静默蒸发 —— 界面没 chip、治理页看不见就永远修不掉。
+- `POST /v1/repos/:repo/upstream/purge` `{name}` → `{ok,name,removed,bytes}`：删
+  `data/upstream/<name>` 整个目录。**`sources.json` 不动、已导入技能不动**（摘脚标是 Desk 的事）。
+  名字过 `clean_name`（不合法 400）；源不在订阅表 → 404（和 pin 同款：宁可响得明显）；
+  幂等：重复 purge 同名源回同一形状（`removed:false, bytes:0`），不写任何东西。
+  `removed:false` 表示本来就没有镜像，也是成功。
 
 - `:repo` 不在六值里 → 400；`If-Match` 不符 → 409（回包带磁盘当前正文）；内容闸失败 → 400
   且 `{field, problem}`，不 commit 不 push。推送失败不改盘上文件。

@@ -585,3 +585,168 @@ async fn states_reports_unknown_for_dead() {
     assert_eq!(status, StatusCode::OK, "states 200：{dead}");
     assert_eq!(dead["skills"][0]["remote"], json!("unknown"), "死链源不许说 same：{dead}");
 }
+
+/// #100 purge：删镜像**只删镜像** —— `sources.json` 逐字节不变、已导入技能零变化。
+#[tokio::test]
+async fn purge_removes_mirror_but_keeps_sources_and_skill_library() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("demo/attach.md", "附件原文\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt", Some(json!({ "name": "skills", "path": "demo" }))).await;
+
+    let mirror = f.data.join("upstream/skills");
+    assert!(mirror.join(".git").is_dir(), "先有镜像：{}", mirror.display());
+    let sources_before = fs::read(f.root.join("sources.json")).unwrap();
+    let skills_before = files_with_mtime(&f.root)
+        .into_iter()
+        .filter(|(p, _)| !p.ends_with("sources.json"))
+        .map(|(p, _)| {
+            let body = fs::read(&p).unwrap();
+            (p, body)
+        })
+        .collect::<Vec<_>>();
+
+    let (status, purged) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "purge 200：{purged}");
+    assert_eq!(purged["ok"], json!(true));
+    assert_eq!(purged["name"], json!("skills"));
+    assert_eq!(purged["removed"], json!(true), "真删了要报 removed:true：{purged}");
+    assert!(purged["bytes"].as_u64().is_some_and(|b| b > 0), "要报删掉多少字节：{purged}");
+
+    assert!(!mirror.exists(), "purge 之后镜像目录必须消失：{}", mirror.display());
+    assert_eq!(fs::read(f.root.join("sources.json")).unwrap(), sources_before, "sources.json 逐字节不变");
+    let skills_after = files_with_mtime(&f.root)
+        .into_iter()
+        .filter(|(p, _)| !p.ends_with("sources.json"))
+        .map(|(p, _)| {
+            let body = fs::read(&p).unwrap();
+            (p, body)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(skills_after, skills_before, "已导入技能一个字节都不许动");
+    // 订阅表还在 → 概览照常有一行，只是镜像缺了。
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    assert_eq!(overview["sources"].as_array().map(Vec::len), Some(1), "订阅不许被 purge 顺手删：{overview}");
+    assert_eq!(overview["sources"][0]["mirror"], json!("missing"));
+}
+
+/// #100 purge 幂等：重复调用回同一个回执形状（`removed:false`），不写任何东西。
+#[tokio::test]
+async fn purge_is_idempotent() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+
+    let (status, first) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["removed"], json!(true));
+
+    let sources_before = fs::read(f.root.join("sources.json")).unwrap();
+    let (status, second) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "重放也是成功，不是 404/500：{second}");
+    assert_eq!(second["ok"], json!(true));
+    assert_eq!(second["name"], json!("skills"));
+    assert_eq!(second["removed"], json!(false), "本来就没有镜像：removed:false");
+    assert_eq!(second["bytes"], json!(0));
+    assert_eq!(fs::read(f.root.join("sources.json")).unwrap(), sources_before, "幂等：不写 sources.json");
+    assert!(!f.data.join("upstream/skills").exists(), "幂等：不重建镜像");
+}
+
+/// #100 purge 的拒绝语义：源不在订阅表 → 404；名字不合法 → 400。
+#[tokio::test]
+async fn purge_unknown_source_is_404_and_bad_name_is_400() {
+    let f = Fixture::new();
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+        Some(json!({ "name": "not-subscribed" }))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "没订阅这个名字 → 404，不是 200：{body}");
+
+    for bad in ["../etc", "Skills", "", "a b"] {
+        let (status, body) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+            Some(json!({ "name": bad }))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "名字不合法要 400（{bad}）：{body}");
+    }
+}
+
+/// #100 orphan：脚标指向的源已不在订阅表 → 那条技能**照常列出来**，`remote:"orphan"`。
+///
+/// 旧口径在 `states_against` 里 `self.source(..).ok()` 失败就整张表清空，这条技能于是
+/// 从 `states` 里静默蒸发：没 chip、不进带子、治理页看不见。
+#[tokio::test]
+async fn orphan_states_are_listed_not_dropped() {
+    let f = Fixture::new();
+    f.commit("research/SKILL.md", "---\nname: research\ndescription: d\n---\nbody\n");
+    f.commit("tdd/SKILL.md", "---\nname: tdd\ndescription: t\n---\nt\n");
+    // 第二条上游：验证「源被摘了但镜像还在」时 local 那一列照旧算得出来。
+    let other = f._tmp.path().join("upstream-other");
+    fs::create_dir_all(other.join("keeper")).unwrap();
+    fs::write(other.join("keeper/SKILL.md"), "---\nname: keeper\ndescription: k\n---\nk\n").unwrap();
+    git(&other, &["init", "-q"]);
+    git(&other, &["config", "user.email", "t@e"]);
+    git(&other, &["config", "user.name", "T"]);
+    git(&other, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&other, &["add", "keeper"]);
+    git(&other, &["commit", "-qm", "keeper"]);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources", Some(json!({ "sources": [
+        source(&f.upstream.to_string_lossy()),
+        json!({ "name": "other", "url": other.to_string_lossy(), "branch": "main" }),
+    ] }))).await;
+    for name in ["skills", "other"] {
+        let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+            Some(json!({ "name": name }))).await;
+        assert_eq!(status, StatusCode::OK, "refresh {name} 200：{refreshed}");
+    }
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt", Some(json!({ "name": "skills", "path": "research" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt", Some(json!({ "name": "skills", "path": "tdd" }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/adopt", Some(json!({ "name": "other", "path": "keeper" }))).await;
+
+    // skills：先 purge 掉镜像（还在订阅时），再摘订阅 → research / tdd 成孤儿、没镜像可比。
+    let (status, purged) = call(&app, "POST", "/v1/repos/skills/upstream/purge",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "purge 200：{purged}");
+    call(&app, "POST", "/v1/repos/skills/sources", Some(json!({ "sources": [
+        json!({ "name": "other", "url": other.to_string_lossy(), "branch": "main" }),
+    ] }))).await;
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    assert_eq!(status, StatusCode::OK, "孤儿不许把 states 弄成报错：{body}");
+    let rows = body["skills"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "孤儿必须照常列出来，不许蒸发：{body}");
+    let research = rows.iter().find(|r| r["name"] == json!("research")).unwrap();
+    let keeper = rows.iter().find(|r| r["name"] == json!("keeper")).unwrap();
+    assert_eq!(research["source"], json!("skills"));
+    assert_eq!(research["remote"], json!("orphan"), "源不在订阅表 → orphan：{research}");
+    assert_eq!(research["local"], json!("unknown"), "镜像被 purge 了，没得比：{research}");
+    assert_eq!(keeper["remote"], json!("unknown"), "keeper 的源还在表里，不是孤儿：{keeper}");
+
+    // 再摘掉 other 的订阅（**镜像留在盘上**）：keeper 也成孤儿，但 local 照旧可比。
+    call(&app, "POST", "/v1/repos/skills/sources", Some(json!({ "sources": [] }))).await;
+    let (_, body) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    let keeper = body["skills"].as_array().unwrap().iter()
+        .find(|r| r["name"] == json!("keeper")).unwrap().clone();
+    assert_eq!(keeper["remote"], json!("orphan"), "镜像还在也算孤儿（源没了就没远端）：{keeper}");
+    assert_eq!(keeper["local"], json!("same"), "local 是本地 vs 镜像，口径照旧：{keeper}");
+
+    // 重新订阅回来 → 不再是孤儿（口径是「源在不在表里」，不是一次性标记）。
+    call(&app, "POST", "/v1/repos/skills/sources", Some(json!({ "sources": [
+        json!({ "name": "other", "url": other.to_string_lossy(), "branch": "main" }),
+    ] }))).await;
+    let (_, back) = call(&app, "GET", "/v1/repos/skills/upstream/states", None).await;
+    let keeper = back["skills"].as_array().unwrap().iter()
+        .find(|r| r["name"] == json!("keeper")).unwrap().clone();
+    assert_ne!(keeper["remote"], json!("orphan"), "重新订阅后不是孤儿：{keeper}");
+}

@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 30 条（#75 / #76 / #77）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 33 条（#75 / #76 / #77）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -8,8 +8,8 @@
 //!
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
-//! - 前 20 条是私库本体（status / pending / history / archive / variants）；
-//! - 后 10 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
+//! - 前 18 条是私库本体（status / pending / history / archive / variants）；
+//! - 后 15 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -594,6 +594,24 @@ async fn states<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>
     Ok(Json(serde_json::json!({ "skills": rows })))
 }
 
+/// `POST …/upstream/purge`：删镜像目录（`data/upstream/<name>`），不改订阅表、不动已导入技能。
+///
+/// 名字先过 `clean_name`（不合法 400）；源不在订阅表里 404 —— 不猜、不当成功。
+async fn purge_upstream<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Json(body): Json<UpstreamBody>,
+) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    let purged = up.purge(&body.name).map_err(http)?;
+    Ok(Json(json!({
+        "ok": true,
+        "name": purged.name,
+        "removed": purged.removed,
+        "bytes": purged.bytes,
+    })))
+}
+
 /// `POST …/upstream/preview`：订之前先看货。不写 sources.json、不留镜像。
 async fn preview_source<H: Host>(
     State(host): State<H>,
@@ -613,7 +631,7 @@ where
     H: Host + Clone + Send + Sync + 'static,
 {
     vec![
-        // 私库本体（20 条）
+        // 私库本体（18 条）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/status", MODULE, || get(status::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/pending", MODULE, || get(pending::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/pending/diff", MODULE, || get(pending_diff::<H>)),
@@ -633,7 +651,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/publish", MODULE, || post(variant_publish::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/prune", MODULE, || post(variant_prune::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/variants/usage", MODULE, || get(variant_usage::<H>)),
-        // 上游追踪（#77，10 条）
+        // 上游追踪（#77，15 条）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/sources", MODULE, || get(sources::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/sources", MODULE, || post(write_sources::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream", MODULE, || get(overview::<H>)),
@@ -648,5 +666,7 @@ where
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/states", MODULE, || get(states::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/copy", MODULE, || post(copy::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/adopt", MODULE, || post(adopt::<H>)),
+        // #100：删订阅的内核半边 —— 删镜像不动订阅表；states 把孤儿报成 `orphan`。
+        nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/purge", MODULE, || post(purge_upstream::<H>)),
     ]
 }
