@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 33 条（#75 / #76 / #77）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 34 条（#75 / #76 / #77 / #101）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -9,12 +9,14 @@
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
 //! - 前 18 条是私库本体（status / pending / history / archive / variants）；
-//! - 后 15 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
+//! - 后 16 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Json;
 use nous_routes::HttpRefusal;
@@ -44,6 +46,14 @@ pub trait Host {
     /// 上游镜像的 `data/` 根（`NOUS_DATA`）。没有它上游无处落盘。
     fn upstream_data(&self) -> Option<PathBuf>;
 
+    /// 头像上游的基地址（#101）：`None` = 生产的 `https://github.com`。
+    ///
+    /// 只有测试会实现成别的值（一个本地假上游）—— 判据要能在不出网的情况下
+    /// 验「取到就落缓存 / 取不到回 404」。
+    fn avatar_base(&self) -> Option<String> {
+        None
+    }
+
     /// `variants/usage` 的反查：谁在引用这个变体。会话记录归 durable，插件不自己开库。
     fn source_usage(&self, field: &str) -> Result<Value, HttpRefusal>;
 }
@@ -58,6 +68,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn upstream_data(&self) -> Option<PathBuf> {
         (**self).upstream_data()
+    }
+    fn avatar_base(&self) -> Option<String> {
+        (**self).avatar_base()
     }
     fn source_usage(&self, field: &str) -> Result<Value, HttpRefusal> {
         (**self).source_usage(field)
@@ -446,7 +459,9 @@ fn upstream<H: Host>(host: &H, kind: &str) -> std::result::Result<Upstream, Http
         HttpRefusal::conflict("没有 data 根：上游镜像无处落盘（设 NOUS_DATA）")
     })?;
     std::fs::create_dir_all(&data).map_err(|e| HttpRefusal::internal(e.to_string()))?;
-    Upstream::open(repo.root(), data).map_err(http)
+    Upstream::open(repo.root(), data)
+        .map_err(http)
+        .map(|up| up.with_avatar_base(host.avatar_base()))
 }
 
 async fn sources<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {
@@ -463,8 +478,35 @@ async fn write_sources<H: Host>(
         return Err(HttpRefusal::bad_request(format!("未知私库：{kind}")));
     }
     let up = upstream(&host, &kind)?;
-    let sources = up.write_sources(&body.sources).map_err(http)?;
+    let sources = up.subscribe(&body.sources).await.map_err(http)?;
     Ok(Json(json!({ "ok": true, "sources": sources })))
+}
+
+/// `GET …/upstream/avatar?owner=` 的查询参数。
+#[derive(Debug, Deserialize, Default)]
+pub struct AvatarQuery {
+    pub owner: Option<String>,
+}
+
+/// `GET …/upstream/avatar?owner=` → `image/png` 字节流（#101）。
+///
+/// 这是 repo 端点里**第一个非 JSON 回包**：没头像一律 404，客户端据此当「没有头像」
+/// 处理，不必解析错误体。缓存命中不出网，同一 owner 反复 GET 回同一份字节。
+async fn avatar<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Query(query): Query<AvatarQuery>,
+) -> std::result::Result<Response, HttpRefusal> {
+    let up = upstream(&host, &kind)?;
+    let bytes = up.avatar(query.owner.as_deref().unwrap_or_default()).await.map_err(http)?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, crate::avatar::CACHE_CONTROL),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn overview<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {
@@ -651,7 +693,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/publish", MODULE, || post(variant_publish::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/prune", MODULE, || post(variant_prune::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/variants/usage", MODULE, || get(variant_usage::<H>)),
-        // 上游追踪（#77，15 条）
+        // 上游追踪（#77，16 条）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/sources", MODULE, || get(sources::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/sources", MODULE, || post(write_sources::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream", MODULE, || get(overview::<H>)),
@@ -668,5 +710,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/adopt", MODULE, || post(adopt::<H>)),
         // #100：删订阅的内核半边 —— 删镜像不动订阅表；states 把孤儿报成 `orphan`。
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/purge", MODULE, || post(purge_upstream::<H>)),
+        // #101：头像（字节流）。订阅表里没有这个 owner 的 GitHub 源 → 404。
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/avatar", MODULE, || get(avatar::<H>)),
     ]
 }

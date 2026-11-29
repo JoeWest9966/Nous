@@ -950,8 +950,11 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 #### 上游追踪（#77，`:repo` 恒为 `skills`）
 
 镜像是 `data/upstream/<name>/` 缓存（不进内核库），订阅清单 `sources.json` 在技能私库里，
-`{v, sources:[{name,url,branch?,prefix?,version?}]}`，整份替换后走 `/commit` 才进历史。
+`{v, sources:[{name,url,branch?,prefix?,version?,avatar?}]}`，整份替换后走 `/commit` 才进历史。
 `version` 只由 `pin` / `sync` 与首拉基线写，其余动作一律不改。
+`avatar`（#101）是 **owner 名**（文件按 owner 定位 `data/avatars/<owner>.png`），不是路径；
+只有新增的 GitHub 源（`https://github.com/<owner>/<repo>` / `git@github.com:<owner>/<repo>`）
+取图成功才写，取不到不写键（订阅照常成功）。
 
 - `GET/POST /v1/repos/:repo/sources` → `{v, sources:[...]}`；GET 只读盘上正文，POST 整份替换（写盘不提交）。
 - `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
@@ -991,6 +994,12 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   一律 `unknown`** —— 上游死了就没有「远端最新」可言，不许拿上次缓存冒充 `same`；
   **`orphan`（#100）= 脚标指向的源已经不在 `sources.json` 里**，这条技能照常出现在
   `skills[]` 里，不许静默蒸发 —— 界面没 chip、治理页看不见就永远修不掉。
+- `GET /v1/repos/:repo/upstream/avatar?owner=` → **`image/png` 字节流**（repo 里唯一非 JSON 回包）
+  + `Cache-Control: max-age=604800`。缓存优先：`data/avatars/<owner>.png` 在就不出网、
+  同 owner 幂等。owner 过 GitHub 白名单（字母 / 数字 / 连字符，≤39，`400`）—— 这同时是
+  **SSRF 防线**：只拼 `https://github.com/<owner>.png?size=64` 一个固定模板，owner 不进域名 / 协议位。
+  订阅表里没有这个 owner 的 GitHub 源（内网源）或取不到（5s 超时 / 上游 404）一律 **404**，
+  客户端当「没有头像」处理，不回 500。
 - `POST /v1/repos/:repo/upstream/purge` `{name}` → `{ok,name,removed,bytes}`：删
   `data/upstream/<name>` 整个目录。**`sources.json` 不动、已导入技能不动**（摘脚标是 Desk 的事）。
   名字过 `clean_name`（不合法 400）；源不在订阅表 → 404（和 pin 同款：宁可响得明显）；
