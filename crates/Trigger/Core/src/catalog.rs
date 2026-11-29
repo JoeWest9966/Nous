@@ -547,7 +547,7 @@ pub async fn categories<H: Host>(
 }
 
 /// `GET /v1/triggers`：观测清单 + 调度健康（#58）。装配了 store 就读真行；
-/// 空库仍回 `{triggers:[],root:null}`（#49 空表契约保留）。
+/// 空库仍回 `{triggers:[],scheduler:{…}}`（#49 空表契约：形状在，列表空，不是 404）。
 ///
 /// body 与 CLI `nous-app --triggers` **同一个函数、同一份序列化**（#58 判据 4）。
 pub async fn list<H: Host>(State(host): State<H>) -> std::result::Result<Json<Value>, HttpRefusal> {
@@ -555,7 +555,6 @@ pub async fn list<H: Host>(State(host): State<H>) -> std::result::Result<Json<Va
         // 没装配不等于没形状：scheduler 一样在场，只是诚实回空（#58 的顶层带调度健康）。
         return Ok(Json(json!({
             "triggers": [],
-            "root": Value::Null,
             "scheduler": {
                 "lastTickAt": Value::Null,
                 "lagMs": 0,

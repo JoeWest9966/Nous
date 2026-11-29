@@ -1,11 +1,11 @@
 {
  "release": "0.1.44",
- "generatedAt": "2026-11-29T03:18:30Z",
+ "generatedAt": "2026-11-29T04:22:27Z",
  "modules": [
   {
    "name": "AboutME_ModuleRelationshipNetwork",
    "crate": "aboutme-module-relationship-network",
-   "version": "0.2.0"
+   "version": "0.3.0"
   },
   {
    "name": "Data_Archive",
@@ -50,7 +50,7 @@
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.3.0"
+   "version": "0.4.0"
   },
   {
    "name": "ai",
@@ -130,7 +130,7 @@
   {
    "name": "server",
    "crate": "nous-server",
-   "version": "0.5.0"
+   "version": "0.5.1"
   },
   {
    "name": "sessions",

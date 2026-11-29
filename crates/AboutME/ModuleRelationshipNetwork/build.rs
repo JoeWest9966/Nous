@@ -29,6 +29,9 @@ fn main() {
 /// - `pub const PLUGIN_VERSIONS: &[(&str, &str)] = &[(模块全名, 自己声明的版本)]`
 ///   —— `GET /v1/modules/updates` 的 `current`。**空串 = 这份清单没写版本**（不许拿
 ///   发行版号顶上：那会让「模块落后」变成「引擎落后」）。
+/// - `pub const PLUGIN_DETAILS: &[(&str, &str, &str, &str, &str)] = &[(模块全名, layer,
+///   版本, 包名, vendor)]` —— 图上每个节点的「册页」。`/v1/capabilities` 只收录自带端点的
+///   模块，图里的依赖层库没有那几格；这几格在清单里本来就有，跟着图一起发零成本。
 ///
 /// `cargo:rerun-if-changed` 盯住**每一份** plugin.toml 与两层目录（新增 / 删除插件时目录
 /// mtime 会变）：少了这一条，改了 `[requires]` 不重编 = 图上还是旧的边，那是假绿。
@@ -48,6 +51,8 @@ fn emit_plugin_catalog() {
 
     let mut entries: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut versions: Vec<(String, String)> = Vec::new();
+    // 节点的「册页」：名字之外那几格元数据（规则 8 的版本、规则 12 的层、规则 10 的出品方）。
+    let mut details: Vec<(String, String, String, String, String)> = Vec::new();
     for vendor in read_dirs(&crates) {
         println!("cargo:rerun-if-changed={}", vendor.display());
         for module in read_dirs(&vendor) {
@@ -76,12 +81,22 @@ fn emit_plugin_catalog() {
             let version = read_field(&text, "version")
                 .filter(|value| is_semver(value))
                 .unwrap_or_default();
-            versions.push((name.clone(), version));
+            versions.push((name.clone(), version.clone()));
+            // 图层里没有 `caps` 那份元数据，所以这几格必须跟着图一起发 —— 否则客户端
+            // 只能对库显示「—」，而盘上每份清单其实都写着它们。
+            details.push((
+                name.clone(),
+                read_field(&text, "layer").unwrap_or_default(),
+                version.clone(),
+                package.clone(),
+                read_field(&text, "vendor").unwrap_or_default(),
+            ));
             entries.push((name, package, read_requires(&text)));
         }
     }
     entries.sort();
     versions.sort();
+    details.sort();
 
     let mut out = String::from(
         "// 由 crates/AboutME/ModuleRelationshipNetwork/build.rs 生成 —— 别手改。\n\
@@ -92,6 +107,11 @@ fn emit_plugin_catalog() {
     out.push_str("pub const PLUGIN_VERSIONS: &[(&str, &str)] = &[\n");
     for (name, version) in &versions {
         writeln!(out, "    ({name:?}, {version:?}),").unwrap();
+    }
+    out.push_str("];\n\n");
+    out.push_str("pub const PLUGIN_DETAILS: &[(&str, &str, &str, &str, &str)] = &[\n");
+    for (name, layer, version, package, vendor) in &details {
+        writeln!(out, "    ({name:?}, {layer:?}, {version:?}, {package:?}, {vendor:?}),").unwrap();
     }
     out.push_str("];\n\n");
     out.push_str("pub const PLUGIN_CATALOG: &[(&str, &str, &[&str])] = &[\n");

@@ -16,13 +16,21 @@
 //! ## 形状（`wire.md`）
 //!
 //! ```json
-//! { "generatedFor": "0.1.42",
+//! { "generatedFor": "0.1.43",
 //!   "nodes": ["Device", "…"],
+//!   "nodeInfo": [ { "name": "Device", "layer": "app", "version": "0.11.0",
+//!                   "crate": "nous-device", "vendor": "Nous" } ],
 //!   "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
 //!   "unmapped": ["nous-fixture"] }
 //! ```
 //!
 //! - `nodes` 是模块全名（与 `/v1/capabilities` 的 `modules[].name` 同一套字面量）。
+//!   **一直是字符串数组**，别改成对象数组 —— 老客户端按字符串解析，改了就是断合约。
+//! - `nodeInfo` 是同一批节点的**册页**（layer / version / crate / vendor），按名字升序。
+//!   它存在的唯一理由：`/v1/capabilities` 只收录自带端点的模块，图里的依赖层库在那里
+//!   没有条目，客户端只能显示 `—`；而这四格在盘上每份 `plugin.toml` 里都写着，
+//!   构建期已经读过了，跟着图发一次不增加任何「第二份真相」。
+//!   缺清单的字段给空串（不编、不拿发行版号顶）。
 //! - `via` 是被用到的**包名**：Desk 想显示「因为用了 `nous-routes`」时有据可查。
 //! - `unmapped` 是「被依赖、但没有对应模块」的包名（例如只给 `dev` 层用的夹具）。
 //!   **不静默丢弃**：丢一条边却不说，图就会在没人察觉的地方变得不完整。
@@ -67,9 +75,23 @@ pub fn graph() -> serde_json::Value {
     unmapped.sort_unstable();
     unmapped.dedup();
 
+    let node_info: Vec<serde_json::Value> = PLUGIN_DETAILS
+        .iter()
+        .map(|(name, layer, version, package, vendor)| {
+            serde_json::json!({
+                "name": name,
+                "layer": layer,
+                "version": version,
+                "crate": package,
+                "vendor": vendor,
+            })
+        })
+        .collect();
+
     serde_json::json!({
         "generatedFor": RELEASE,
         "nodes": nodes,
+        "nodeInfo": node_info,
         "edges": edges,
         "unmapped": unmapped,
     })
@@ -114,6 +136,54 @@ mod tests {
             device.contains(&"nous-routes"),
             "Device 的 [requires] 里有 nous-routes，收不进来就是解析坏了"
         );
+    }
+
+    /// `nodeInfo` 与 `nodes` 是**同一批**节点：一个不多、一个不少、同样有序。
+    ///
+    /// 这两份必须对齐，否则客户端会拿到「图里有、册页里没有」的节点，那格又变成 `—`。
+    #[test]
+    fn node_info_covers_every_node_exactly_once() {
+        let value = graph();
+        let nodes: Vec<&str> = value["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item.as_str().unwrap())
+            .collect();
+        let info = value["nodeInfo"].as_array().expect("nodeInfo 是数组");
+        let names: Vec<&str> = info
+            .iter()
+            .map(|item| item["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, nodes, "nodeInfo 的名字序列必须与 nodes 逐字相同（同序同长）");
+    }
+
+    /// 册页的每一格都在清单里写着：已知模块的 layer / version / crate / vendor 不许空。
+    ///
+    /// 空串的含义只有一种 ——「这份 `plugin.toml` 里确实没写」。所以只要挑几个
+    /// 确定写了的模块来钉：`Device` 写全了四格，`routes` 是依赖层库也写全了。
+    #[test]
+    fn node_info_carries_the_manifest_fields() {
+        let value = graph();
+        let info = value["nodeInfo"].as_array().unwrap();
+        let find = |name: &str| {
+            info.iter()
+                .find(|item| item["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("{name} 不在 nodeInfo 里"))
+                .clone()
+        };
+        let device = find("Device");
+        assert_eq!(device["layer"], "app");
+        assert_eq!(device["crate"], "nous-device");
+        assert_eq!(device["vendor"], "Nous");
+        assert!(
+            !device["version"].as_str().unwrap().is_empty(),
+            "Device 的 plugin.toml 写了 version，册页不该是空串"
+        );
+        // 依赖层库：`/v1/capabilities` 里没有它的条目，这几格只有图能给。
+        let routes = find("routes");
+        assert_eq!(routes["layer"], "platform");
+        assert_eq!(routes["crate"], "nous-routes");
     }
 
     /// 每条边的两端都得是图里有的模块；不许自环；不许重复。

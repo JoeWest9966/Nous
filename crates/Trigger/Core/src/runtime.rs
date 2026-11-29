@@ -209,7 +209,6 @@ pub fn observation_report(
     }
     Ok(json!({
         "triggers": items,
-        "root": Value::Null,
         "scheduler": {
             "lastTickAt": last_tick_at,
             "lagMs": scheduler_lag(now_ms, last_tick_at, SCHEDULER_TICK_MS),
