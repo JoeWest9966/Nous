@@ -132,7 +132,11 @@ fi
 # 用**我们自己写的标记**：每次 verify 把「这棵树在哪」记进 `$CARGO_TARGET_DIR/.verify-tree`。
 # 下次在另一棵树跑同一个 target 就看出来了 —— 一次运行就能种下第一个标记。
 step "0f. target 目录归属（多工作树共用 CARGO_TARGET_DIR 的提醒）"
-if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+	ok "没有设 CARGO_TARGET_DIR（用 ./target，天然按树隔离）"
+elif [ ! -d "$CARGO_TARGET_DIR" ]; then
+	skip "CARGO_TARGET_DIR=$CARGO_TARGET_DIR 还不存在（首次构建会创建，本次不种标记）"
+else
 	MARKER="$CARGO_TARGET_DIR/.verify-tree"
 	HERE=$(pwd -P)
 	if [ -f "$MARKER" ]; then
@@ -147,8 +151,6 @@ if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
 		skip "target 目录还没有标记（首次用，已种下）"
 	fi
 	printf '%s\n' "$HERE" > "$MARKER"
-else
-	ok "没有设 CARGO_TARGET_DIR（用 ./target，天然按树隔离）"
 fi
 
 # 1. 单元测试 + 一致性套件
