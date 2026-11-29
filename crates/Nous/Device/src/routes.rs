@@ -127,6 +127,14 @@ pub trait Host {
     /// 清单的每一行（含版本）。
     fn manifest(&self) -> Vec<ManifestLine>;
 
+    /// 盘上 `plugin.toml` 全集（`(模块名, 插件自己的版本)`），含依赖层的库。
+    ///
+    /// `/v1/plugins/{name}/readme` 的白名单就是它：文档由 `scripts/deploy.sh` 遍历**所有**
+    /// `plugin.toml` 发布，只认 [`Host::manifest`] 那 16 个端点模块会把库的正文一律 404
+    /// （内核 `#97`）。表是构建期生成的（`server/build.rs` 扫 `crates/*/*/plugin.toml`），
+    /// 不手写第二份。
+    fn plugin_directory(&self) -> &'static [(&'static str, &'static str)];
+
     /// 注册表 = 静态表（还没搬的端点）∪ 各插件的 `routes()` 声明。**未过滤**：
     /// 按清单开关过滤是本插件的事（`enabled` 的判定在 `capabilities` 里）。
     fn registered(&self) -> Vec<Declaration>;
@@ -192,6 +200,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn manifest(&self) -> Vec<ManifestLine> {
         (**self).manifest()
+    }
+    fn plugin_directory(&self) -> &'static [(&'static str, &'static str)] {
+        (**self).plugin_directory()
     }
     fn registered(&self) -> Vec<Declaration> {
         (**self).registered()
@@ -468,7 +479,7 @@ pub async fn readme<H: Host>(
     State(host): State<H>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> axum::response::Response {
-    crate::readme::readme(&host.manifest(), &name)
+    crate::readme::readme(host.plugin_directory(), &host.manifest(), &name)
 }
 
 // ── 视图组装：纯函数，能单测 ────────────────────────────────────────

@@ -109,6 +109,22 @@ else
 	fi
 fi
 
+# #97 任务 A：白名单是盘上 plugin.toml 全集，依赖层的库也要能读。拿 durable 当探针
+# （它在 MANIFEST 里没有行，老代码必 404 unknown_module）。
+LIB_JSON=$(api /v1/plugins/durable/readme 2>/dev/null || true)
+if [ -z "$LIB_JSON" ]; then
+	bad 'GET /v1/plugins/durable/readme 没有 200（库文档白名单没扩到 plugin.toml 全集）'
+else
+	LIB_MODULE=$(printf '%s' "$LIB_JSON" | jq -r '.module // ""')
+	LIB_BYTES=$(printf '%s' "$LIB_JSON" | jq -r '.bytes // 0')
+	LIB_VERSION=$(printf '%s' "$LIB_JSON" | jq -r '.version // ""')
+	if [ "$LIB_MODULE" = durable ] && [ "${LIB_BYTES:-0}" -gt 0 ] && [ -n "$LIB_VERSION" ]; then
+		ok "durable（库）README 可读（bytes=$LIB_BYTES version=$LIB_VERSION）"
+	else
+		bad "库 readme 形状不对：module=$LIB_MODULE bytes=$LIB_BYTES version=$LIB_VERSION"
+	fi
+fi
+
 step '判据 6：manifest ↔ 备份库一致（schema_version）'
 MANIFEST=$(ls -1t "$DATA_DIR"/backups/nous-*.json 2>/dev/null | head -1 || true)
 if [ -n "$MANIFEST" ] && [ -x "$CURRENT" ]; then

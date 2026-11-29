@@ -8,11 +8,13 @@
 //! 目录顺序：`NOUS_DOCS_DIR`（部署脚本/运维显式指定）→ `<exe 所在目录>/docs/plugins`
 //! （跟着版本目录走，回退旧版本时文档也一起回退）。
 //!
-//! 名字只认清单的 module 列：不是白名单里的名字一律 404，顺带把 `..` / 绝对路径这类
-//! 路径穿越挡在门外（文件名由我们拼，不接用户输入）。
+//! 名字只认**盘上 `plugin.toml` 全集**（构建期生成，含依赖层的库）：不是白名单里的名字
+//! 一律 404，顺带把 `..` / 绝对路径这类路径穿越挡在门外（文件名由我们拼，不接用户输入）。
 //!
-//! 清单从 [`crate::routes::Host::manifest`] 拿 —— 这个端点搬进插件后，
-//! 白名单和版本号都走宿主交出来的那一份，本 crate 不自己抄。
+//! 白名单与版本都从宿主交出来的两份表里拿：
+//! - [`crate::routes::Host::plugin_directory`] —— 盘上全集的 `(名字, 版本)`（端点模块与库）；
+//! - [`crate::routes::Host::manifest`] —— 端点模块的清单行，只用来兜底「版本回退发行版号」。
+//! 本 crate 不自己扫盘，也不自己抄名单。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -47,12 +49,22 @@ pub fn docs_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("docs/plugins"))
 }
 
-/// 模块名 → 文档文件。名字必须在清单里，否则 `None`（= 404）。
-fn doc_path(root: &Path, module: &str, manifest: &[ManifestLine]) -> Option<PathBuf> {
-    if !manifest.iter().any(|line| line.name == module) {
-        return None;
+/// 这个名字的 `(version, version_from_release)`；不在全集里 → `None`（= 404）。
+///
+/// 先问盘上全集（端点模块与库都在里面），再回落清单行：生成表读不到版本
+/// （清单写坏了）时才走清单那份，并把「回退发行版号」如实带出去。
+fn catalog_entry(
+    directory: &[(&str, &str)],
+    manifest: &[ManifestLine],
+    module: &str,
+) -> Option<(String, bool)> {
+    if let Some((_, version)) = directory.iter().find(|(name, _)| *name == module) {
+        return Some(((*version).to_string(), false));
     }
-    Some(root.join(format!("{module}.md")))
+    manifest
+        .iter()
+        .find(|line| line.name == module)
+        .map(|line| (line.version.clone(), line.version_from_release))
 }
 
 /// 读一页文档（带缓存）。返回 `None` = 文件不在或读不出来，由调用方决定 404 的措辞。
@@ -78,17 +90,18 @@ fn read_doc(path: &Path) -> Option<String> {
 /// `GET /v1/plugins/{name}/readme`
 ///
 /// 200：`{ module, version, markdown, bytes }`（取不到插件版本时另带 `versionSource: "release"`）。
-/// 404 `unknown_module`：名字不在清单（拼错、或不是插件）。
-/// 404 `readme_not_installed`：名单里有，但产物里没带这份文档（部署漏同步 / 老产物）。
-pub fn readme(manifest: &[ManifestLine], name: &str) -> Response {
+/// 404 `unknown_module`：名字不在盘上 `plugin.toml` 全集（拼错、或不是插件）。
+/// 404 `readme_not_installed`：全集里有，但产物里没带这份文档（部署漏同步 / 老产物）。
+pub fn readme(directory: &[(&str, &str)], manifest: &[ManifestLine], name: &str) -> Response {
     let root = docs_root();
-    let Some(path) = doc_path(&root, name, manifest) else {
+    let Some((version, fallback)) = catalog_entry(directory, manifest, name) else {
         return not_found(
             "unknown_module",
             name,
-            format!("`{name}` 不在 capabilities 的模块清单里"),
+            format!("`{name}` 不在盘上 plugin.toml 全集里"),
         );
     };
+    let path = root.join(format!("{name}.md"));
     let Some(markdown) = read_doc(&path) else {
         return not_found(
             "readme_not_installed",
@@ -98,11 +111,6 @@ pub fn readme(manifest: &[ManifestLine], name: &str) -> Response {
                 path.display()
             ),
         );
-    };
-    let line = manifest.iter().find(|line| line.name == name);
-    let (version, fallback) = match line {
-        Some(line) => (line.version.clone(), line.version_from_release),
-        None => (String::new(), false),
     };
     let mut body = serde_json::json!({
         "module": name,
@@ -128,4 +136,53 @@ fn not_found(code: &str, module: &str, hint: String) -> Response {
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::catalog_entry;
+    use crate::routes::ManifestLine;
+
+    fn line(name: &'static str, version: &str, fallback: bool) -> ManifestLine {
+        ManifestLine {
+            name,
+            reason: None,
+            layer: "app",
+            kind: "编译期",
+            required: false,
+            crate_name: "—",
+            description: "",
+            version: version.to_string(),
+            vendor: None,
+            version_from_release: fallback,
+        }
+    }
+
+    /// 盘上全集优先：端点模块和库都从这里拿版本，且**不是**「回退发行版号」。
+    #[test]
+    fn directory_entry_wins_and_is_not_a_release_fallback() {
+        let dir = [("sessions", "0.4.0"), ("durable", "0.2.0")];
+        assert_eq!(
+            catalog_entry(&dir, &[], "durable"),
+            Some(("0.2.0".to_string(), false)),
+            "库也在盘上全集里 —— 这正是 #97 任务 A 要放开的那一段"
+        );
+    }
+
+    /// 生成表读不到（清单写坏了）才回落清单行，并把回退如实带出去。
+    #[test]
+    fn manifest_line_is_only_a_fallback_and_keeps_the_flag() {
+        let dir: [(&str, &str); 0] = [];
+        assert_eq!(
+            catalog_entry(&dir, &[line("sessions", "0.1.99", true)], "sessions"),
+            Some(("0.1.99".to_string(), true))
+        );
+    }
+
+    #[test]
+    fn unknown_name_has_no_entry() {
+        let dir = [("sessions", "0.4.0")];
+        assert_eq!(catalog_entry(&dir, &[], "not-a-plugin"), None);
+        assert_eq!(catalog_entry(&dir, &[], ""), None);
+    }
 }
