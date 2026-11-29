@@ -1513,6 +1513,7 @@ dependencies = [
  "axum",
  "nous-env",
  "nous-routes",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
