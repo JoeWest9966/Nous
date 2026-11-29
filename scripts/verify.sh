@@ -123,6 +123,31 @@ else
 	bad "plugin-versions.json 与盘上的 plugin.toml 不一致（跑 python3 scripts/plugin-versions.py --write-json）"
 fi
 
+# 0f. 共享 target 的坑（2026-11-28 真栽过）：`CARGO_TARGET_DIR` 指到别的 worktree 用过的
+#     目录时，增量判断会**复用别的树编出来的 rlib**，于是跑的是别人的代码、红的是别人的报错
+#     —— 而报错里的字符串在本树 `grep` 不到，极难判断是自己坏了还是缓存串了。
+#     这里只做**提示**，不拦：多树共用 target 是有人故意省磁盘，硬拦会挡正道。
+step "0f. target 目录归属（多工作树共用 CARGO_TARGET_DIR 的提醒）"
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+	DEP_INFO=$(ls "$CARGO_TARGET_DIR"/debug/deps/nous_server-*.d 2>/dev/null | head -1)
+	if [ -n "$DEP_INFO" ]; then
+		# .d 里记着源文件路径：若第一条不是本树的，说明这个 target 被别的树用过。
+		FOREIGN=$(grep -o '/[^ :]*/crates/Nous/Server/src/lib\.rs' "$DEP_INFO" 2>/dev/null | head -1)
+		HERE=$(cd crates/Nous/Server && pwd)
+		if [ -n "$FOREIGN" ] && [ "${FOREIGN%/crates/Nous/Server/src/lib.rs}" != "$HERE" ]; then
+			printf '  \033[33m!\033[0m CARGO_TARGET_DIR=%s 里有别的树的产物（%s）\n' \
+				"$CARGO_TARGET_DIR" "${FOREIGN%/crates/Nous/Server/src/lib.rs}"
+			printf '    增量构建可能复用它们的 rlib：报错里的字符串在本树 grep 不到时，先在本树自己的 target 复现一次\n'
+		else
+			ok "target 目录里的产物来自本树（或首次构建）"
+		fi
+	else
+		skip "target 目录里还没有编过，跳过归属检查"
+	fi
+else
+	ok "没有设 CARGO_TARGET_DIR（用 ./target，天然按树隔离）"
+fi
+
 # 1. 单元测试 + 一致性套件
 if [ "$WHAT" = all ] || [ "$WHAT" = unit ]; then
 	step "1. cargo test --workspace（含改写自 pi testing 的一致性套件）"
