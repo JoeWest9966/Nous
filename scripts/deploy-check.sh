@@ -96,9 +96,9 @@ else
 fi
 
 step '判据 12：插件 README 已随产物发布'
-README_JSON=$(api /v1/plugins/sessions/readme 2>/dev/null || true)
+README_JSON=$(api /v1/plugins/Sessions/readme 2>/dev/null || true)
 if [ -z "$README_JSON" ]; then
-	bad 'GET /v1/plugins/sessions/readme 没有 200（产物里缺 docs/plugins/）'
+	bad 'GET /v1/plugins/Sessions/readme 没有 200（产物里缺 docs/plugins/）'
 else
 	READ_MODULE=$(printf '%s' "$README_JSON" | jq -r '.module // ""')
 	READ_BYTES=$(printf '%s' "$README_JSON" | jq -r '.bytes // 0')
