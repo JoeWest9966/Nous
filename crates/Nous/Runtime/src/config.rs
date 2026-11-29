@@ -1,5 +1,5 @@
 //! Host-supplied configuration and provider-scoped credentials. No file access.
-use nous_ai::{Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevelMap};
+use pi_ai::{Api, InputModality, Model, ModelCost, StreamingProtocolCompat, ThinkingLevelMap};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 pub const DEFAULT_PROVIDER_ID: &str = "anthropic";
@@ -126,15 +126,15 @@ pub fn model_compat_warnings(config: &ModelsConfig) -> Vec<String> {
     for (provider, cfg) in &config.providers {
         let defaults = match cfg.api.as_deref() {
             Some("openai-completions") => {
-                serde_json::to_value(nous_ai::model::OpenaiCompletionsCompat::default())
+                serde_json::to_value(pi_ai::model::OpenaiCompletionsCompat::default())
                     .expect("compat defaults serialize")
             }
             Some("openai-responses") => {
-                serde_json::to_value(nous_ai::model::OpenaiResponsesCompat::default())
+                serde_json::to_value(pi_ai::model::OpenaiResponsesCompat::default())
                     .expect("compat defaults serialize")
             }
             _ if provider_is_anthropic_compatible(cfg) => {
-                serde_json::to_value(nous_ai::model::AnthropicMessagesCompat::default())
+                serde_json::to_value(pi_ai::model::AnthropicMessagesCompat::default())
                     .expect("compat defaults serialize")
             }
             _ => continue,
@@ -162,15 +162,15 @@ pub fn model_compat_warnings(config: &ModelsConfig) -> Vec<String> {
                 }
             }
             let parsed = if provider_is_openai_completions(cfg) {
-                serde_json::from_value::<nous_ai::model::OpenaiCompletionsCompat>(
+                serde_json::from_value::<pi_ai::model::OpenaiCompletionsCompat>(
                     normalize_completions_compat(value.clone()),
                 )
                 .map(|_| ())
             } else if provider_is_anthropic_compatible(cfg) {
-                serde_json::from_value::<nous_ai::model::AnthropicMessagesCompat>(value.clone())
+                serde_json::from_value::<pi_ai::model::AnthropicMessagesCompat>(value.clone())
                     .map(|_| ())
             } else {
-                serde_json::from_value::<nous_ai::model::OpenaiResponsesCompat>(value.clone())
+                serde_json::from_value::<pi_ai::model::OpenaiResponsesCompat>(value.clone())
                     .map(|_| ())
             };
             if let Err(error) = parsed {
@@ -333,7 +333,7 @@ fn parse_input_modalities(input: Option<&[String]>) -> Vec<InputModality> {
 }
 
 /// The first-party Anthropic endpoint — used as the fallback `base_url` when a
-/// models.json provider omits it. Kept here (not imported from `nous_ai`) so the
+/// models.json provider omits it. Kept here (not imported from `pi_ai`) so the
 /// config layer never depends on the provider's private `models` module.
 /// Public so [`crate::RuntimeConfig::resolve`] can tell a gateway model (whose
 /// `base_url` differs from this) from a built-in Anthropic model.

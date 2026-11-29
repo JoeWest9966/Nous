@@ -1910,3 +1910,23 @@ dispatcher 的节拍与在途轮次照旧；已经在跑的 SSE 不硬断，自�
 **反悔点**：若需求升级到「关模块 = 停它的后台任务/释放进程」，那要重新定义模块生命周期
 （启动/停止/重启的状态机、任务收敛语义与跨重启的覆盖顺序），并在 `wire.md` 改 L2 的措辞；
 不许在 middleware 里顺手 `abort` 任务。若模块数涨到需要热插拔编译，清单那一层也要跟着改成可重装。
+
+## 2026-11-29 · #97 vendor 重划与改名：包名只在 Pi 三件上跟着换
+
+**拍板**：`ai` / `chord` / `durable` 归 `Pi` 且包名跟着换（`pi-ai` / `pi-chord` / `pi-durable`）；
+`Dispatcher` 归 `Trigger`、`Extend-Probe` / `Extend-SDK` 归 `Library`，**包名保留 `nous-*`**。
+其余改名（`Routes` / `Runtime` / `Server` / `Store` / `Telemetry` / `Tools` / `Wire` / `Fixture`）
+只动 `plugin.toml` 的 `name` 与目录，包名不动。
+
+**为什么**：包名进 `Cargo.toml` 依赖键与 `use` 路径，换一个要跟 237 个文件；Pi 三件的语义
+（上游 `rpi@v0.24.2` / `pi@v1.5.2` 出身）值得这份代价，其余只是命名空间归位。判据
+`check-plugins.sh` 的包名检查因此改成与清单 `crate` 列同源，不再现推 `<vendor>-<module>`。
+
+**连字符**：`Extend-Probe` / `Extend-SDK` 是本仓第一次出现「大写段内带 `-`」的全名。
+`check-plugins.sh` 的 `NAME_OK` 放开；`_words`（`check-plugins.sh` 与 `layer-paths.sh` 两份实现）
+保留连续大写缩写，`Extend-SDK` 不再拆成 `extend-s-d-k`。`provides.capability` 跟着模块派生
+（`extend-probe` / `extend-sdk`），不保留旧值。
+
+**反悔点**：若真要让非 Pi 模块也换包名（或 `ai-providers` 拆出来），那是一次全仓
+`cargo rename`，得单独一票、单独判据（`cargo metadata` 全量 + `Cargo.lock` 重建），
+不在 #97 里顺手做。

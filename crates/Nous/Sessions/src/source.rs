@@ -16,12 +16,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nous_durable::storage::cursor::{Cursor, ScanOrder};
-use nous_durable::storage::import::ImportedStore;
-use nous_durable::storage::sessions::{
+use pi_durable::storage::cursor::{Cursor, ScanOrder};
+use pi_durable::storage::import::ImportedStore;
+use pi_durable::storage::sessions::{
     render_entries_page, render_live_message, SessionItem,
 };
-pub use nous_durable::SearchItem;
+pub use pi_durable::SearchItem;
 use serde_json::{json, Value};
 
 use crate::error::{self, Result, SessionError};
@@ -135,12 +135,12 @@ impl SessionSource for ImportedSource {
 
     fn sessions(&self) -> Result<Vec<SessionItem>> {
         let levels = self.model_levels.lock().unwrap_or_else(|e| e.into_inner());
-        nous_durable::storage::sessions::render_sessions_with_levels(&self.store()?, &levels)
+        pi_durable::storage::sessions::render_sessions_with_levels(&self.store()?, &levels)
         .map_err(|error| SessionError::Internal(format!("render /v1/sessions: {error}")))
     }
 
     fn entries(&self, session: i64) -> Result<Vec<Value>> {
-        nous_durable::storage::sessions::render_entries(&self.store()?, session)
+        pi_durable::storage::sessions::render_entries(&self.store()?, session)
             .map_err(|error| SessionError::Internal(format!("render entries: {error}")))
     }
 
@@ -163,11 +163,11 @@ impl SessionSource for ImportedSource {
         let store = self.store()?;
         let map_err = |error| SessionError::Internal(format!("search {kind}: {error}"));
         let mut items = match kind {
-            "sessions" => nous_durable::search_sessions(&store, query).map_err(map_err)?,
-            "documents" => nous_durable::search_documents(&store, query).map_err(map_err)?,
+            "sessions" => pi_durable::search_sessions(&store, query).map_err(map_err)?,
+            "documents" => pi_durable::search_documents(&store, query).map_err(map_err)?,
             _ => {
-                let mut items = nous_durable::search_sessions(&store, query).map_err(map_err)?;
-                items.extend(nous_durable::search_documents(&store, query).map_err(map_err)?);
+                let mut items = pi_durable::search_sessions(&store, query).map_err(map_err)?;
+                items.extend(pi_durable::search_documents(&store, query).map_err(map_err)?);
                 items
             }
         };
@@ -189,7 +189,7 @@ impl SessionSource for ImportedSource {
     }
 
     fn usage(&self, field: &str) -> Result<Value> {
-        nous_durable::usage(&self.store()?, field)
+        pi_durable::usage(&self.store()?, field)
             .map_err(|error| SessionError::Internal(format!("usage {field}: {error}")))
     }
 }

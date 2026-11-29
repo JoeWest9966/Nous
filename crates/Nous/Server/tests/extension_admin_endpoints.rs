@@ -302,12 +302,12 @@ async fn core_extensions_cannot_be_uninstalled() {
 async fn usage_lists_the_session_that_uses_an_extension() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("usage.db");
-    let session = nous_durable::session::Session::open(&path).unwrap();
+    let session = pi_durable::session::Session::open(&path).unwrap();
     session.commit(
-        vec![nous_durable::StorageWrite::Conversation(json!({
+        vec![pi_durable::StorageWrite::Conversation(json!({
             "id": 42, "extensions": ["alpha", "beta"]
         }))],
-        nous_durable::session::CommitOptions::default(),
+        pi_durable::session::CommitOptions::default(),
     ).await.unwrap();
     session.close().await.unwrap();
 

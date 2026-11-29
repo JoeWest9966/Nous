@@ -14,8 +14,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nous_ai::{AssistantMessageEvent, AssistantMessageEventStream, Context, Model, Provider};
-use nous_ai::{SimpleStreamOptions, StopReason};
+use pi_ai::{AssistantMessageEvent, AssistantMessageEventStream, Context, Model, Provider};
+use pi_ai::{SimpleStreamOptions, StopReason};
 use element_models::KeyLookup;
 use nous_runtime::{ModelRequest, ProviderRegistry, RuntimeConfig, ValueSource};
 
@@ -233,11 +233,11 @@ impl Provider for ProviderSet {
 
 /// 分派不到的模型：回一条**错误流**，让轮次照常收敛成 `model_error`，不静默空转。
 async fn unbound(model: &Model, message: String) -> AssistantMessageEventStream {
-    let (mut producer, stream) = nous_ai::event_stream::create_assistant_message_event_stream();
+    let (mut producer, stream) = pi_ai::event_stream::create_assistant_message_event_stream();
     producer
         .push(AssistantMessageEvent::Error {
-            reason: nous_ai::types::ErrorReason::Error,
-            error: nous_ai::types::AssistantMessage::terminal(
+            reason: pi_ai::types::ErrorReason::Error,
+            error: pi_ai::types::AssistantMessage::terminal(
                 model.api.clone(),
                 model.provider.clone(),
                 model.id.clone(),

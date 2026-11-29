@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::session::Session;
+use pi_durable::session::Session;
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -152,16 +152,16 @@ async fn fixture(tag: &str, with_extension: bool) -> (axum::Router, i64) {
     std::env::set_var("NOUS_PROMPTS", base.join("no-prompts"));
 
     let session = Arc::new(Session::open(&db).unwrap());
-    let provider = nous_ai::providers::faux::FauxProvider::new(
-        nous_ai::providers::faux::FauxScript::new().with_text("ok"),
+    let provider = pi_ai::providers::faux::FauxProvider::new(
+        pi_ai::providers::faux::FauxScript::new().with_text("ok"),
     );
-    let tools: Arc<BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
     let runtime = nous_server::runtime::assemble_with_provider(provider, tools, session.clone());
     let mut state = AppState::durable_with_commands(
         nous_server::ImportedSource::open(&db).unwrap(),
         nous_server::DurableCommands::with_session(
             session,
-            nous_durable::session::ObserverRegistry::new(),
+            pi_durable::session::ObserverRegistry::new(),
         ),
     )
     .with_models(nous_server::runtime::faux_catalog())

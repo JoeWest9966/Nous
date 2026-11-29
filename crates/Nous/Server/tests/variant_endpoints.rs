@@ -147,8 +147,8 @@ async fn usage_returns_session_ids_for_a_variant_name() {
     let db = tmp.path().join("sessions.sqlite");
     // 真 durable 库：会话 7 的 skills 字段挂 alpha。
     {
-        use nous_durable::session::{CommitOptions, Session};
-        use nous_durable::StorageWrite;
+        use pi_durable::session::{CommitOptions, Session};
+        use pi_durable::StorageWrite;
         let session = Session::open(&db).unwrap();
         session.commit(
             vec![StorageWrite::Conversation(json!({

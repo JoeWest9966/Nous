@@ -1,0 +1,1516 @@
+//! `#22` 端点背后的三条**命令**：发消息 / 中止 / fork。
+//!
+//! ## 为什么住在 `session` 的子模块
+//!
+//! 三条命令都要「铸 id + 一次提交 + 把 publication 交给观察者」，而 id 分配器与提交锁都在
+//! [`Session`] 里（`Storage::mint_id` 不落盘，必须和下一次提交在同一个事务里推进）。
+//! 把这三步拆到端点层，等于让 `nous-server` 自己重做一遍提交语义 —— 那正是 `AGENTS.md`
+//! §二 要避免的事。子模块能碰父模块的私有字段（`storage` / `observers`），但**不动
+//! `Session` 的五个方法公开面**（`tests/session.rs` 扫源码钉着那张表）。
+//!
+//! ## 幂等不是「返回同一个 202 就行」
+//!
+//! `requestId` 的语义是**库里只有一条** submission。第二次打进来必须查到第一次那条，
+//! 而不是又写一条再回同一个 id（那会让提交计数、未读、重放全部漂）。查找按
+//! `conversationId + requestId`，走 [`Storage::submissions`]。
+//!
+//! ## 这些函数**不**做传输
+//!
+//! 返回值是给 `nous-server` 的普通结构；HTTP 状态码映射在端点层（404 / 409 / 400）。
+//! 中止与 fork 的前置条件（会话存在、没有活跃任务）在这里判，因为它们是会话语义，
+//! 不是 HTTP 语义。
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use pi_chord::context::Context;
+use pi_chord::watch::WatchEnd;
+use serde_json::{json, Value};
+
+use crate::actor::Actor;
+use crate::harness::generation::LIVE_KIND;
+use crate::storage::writes::StorageWrite;
+use crate::types::{EntryRecord, TerminalReason};
+use crate::{DocumentContent, DocumentPoint, Id, Storage, StorageError};
+
+use super::session_document::{merge_session_document, session_scope_document, upsert_session_document};
+use super::{publication_of, CommitPublication, Session, SessionEnd, SessionError};
+
+/// 命令失败。`Session` 是「会话已经不能用了」，另外三条是调用方要看到的语义错误。
+#[derive(Debug)]
+pub enum CommandError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Session(SessionError),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommandError::BadRequest(message)
+            | CommandError::NotFound(message)
+            | CommandError::Conflict(message) => f.write_str(message),
+            CommandError::Session(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+impl From<StorageError> for CommandError {
+    fn from(error: StorageError) -> Self {
+        CommandError::Session(SessionError::Storage(error))
+    }
+}
+
+impl From<SessionError> for CommandError {
+    fn from(error: SessionError) -> Self {
+        CommandError::Session(error)
+    }
+}
+
+/// `POST /v1/sessions/:id/messages` 的入参。`content` 原样存（字符串或段落数组都行）。
+#[derive(Debug, Clone)]
+pub struct SubmitRequest {
+    pub conversation: Id,
+    pub content: Value,
+    pub request_id: Option<String>,
+}
+
+/// 受理结果。`status` 现在是 `"queued"` —— 真正的生成由 harness 接手，端点只负责受理。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitOutcome {
+    pub submission_id: Id,
+    pub entry_id: Id,
+    pub status: String,
+}
+
+/// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission。
+pub async fn submit_message(
+    session: &Session,
+    request: SubmitRequest,
+    actor: &Actor,
+) -> Result<SubmitOutcome, CommandError> {
+    if !valid_content(&request.content) {
+        return Err(CommandError::BadRequest(
+            "content must be a string or an array of content parts".to_string(),
+        ));
+    }
+    let mut guard = session.storage.lock().await;
+    let (entry_id, submission_id) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+
+        // 幂等：同一条 requestId 已经受理过就原样返回它，**不再写第二条**。
+        if let Some(request_id) = request.request_id.as_deref() {
+            if let Some(existing) = storage
+                .submissions(request.conversation)?
+                .into_iter()
+                .find(|record| record.get("requestId").and_then(Value::as_str) == Some(request_id))
+            {
+                return Ok(SubmitOutcome {
+                    submission_id: id_of(&existing)?,
+                    entry_id: existing
+                        .get("entry")
+                        .and_then(Value::as_i64)
+                        .unwrap_or_default(),
+                    status: existing
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .unwrap_or("queued")
+                        .to_string(),
+                });
+            }
+        }
+
+        (storage.mint_id()?, storage.mint_id()?)
+    };
+
+    let entry = json!({
+        "id": entry_id,
+        "conversationId": request.conversation,
+        "kind": "pi.user",
+        "model": [{
+            "role": "user",
+            "content": request.content,
+            "timestamp": now_ms(),
+        }],
+        "actor": actor,
+    });
+    // `input/queued` 的合法形状里**没有** `entry`（`types::SubmissionFields::validate` 的
+    // 矩阵：entry 要等 `placed` 才出现）。这里写 `entry` 会被提交拒绝 —— 那不是类型啰嗦，
+    // 是「还没进转录」这个事实。
+    let mut submission = json!({
+        "id": submission_id,
+        "conversationId": request.conversation,
+        "type": "input",
+        "status": "queued",
+        "actor": actor,
+    });
+    if let Some(request_id) = request.request_id {
+        submission["requestId"] = Value::String(request_id);
+    }
+
+    commit_and_publish(
+        session,
+        &mut guard,
+        vec![
+            StorageWrite::Entry(entry),
+            StorageWrite::Submission(submission),
+        ],
+    )
+    .await?;
+
+    Ok(SubmitOutcome {
+        submission_id,
+        entry_id,
+        status: "queued".to_string(),
+    })
+}
+
+/// 取消结果。`tasks` 是这次被打上 `abortRequested` 的任务；`terminal_entry` 是终态那条 entry。
+///
+/// 两次取消返回**同一个结构**（同任务、同 entry id、同 reason），所以响应逐字节相等。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CancelOutcome {
+    pub tasks: Vec<Id>,
+    pub terminal_entry: Option<Id>,
+}
+
+/// 终止的形状对调用方（abort / 超时 / 扩展死）暴露的只有这三个字段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelRequest {
+    pub conversation: Id,
+    pub reason: TerminalReason,
+}
+
+/// 唯一的取消实现：客户端 abort、内核超时、扩展进程死都调这里。
+///
+/// ## 一条通道、一个实现（S7）
+///
+/// 触发源只造 `CancelRequest`。token 的 `cancel()` 由本函数发起，落库也只在这里。
+/// 全库唯一的 `abortRequested` 写点是 [`mark_abort_requested`]。
+///
+/// ## 事务与终态
+///
+/// 取消不打断事务：它**在事务结束之后**作为一条新提交落下。终态与它的正文写在
+/// 同一条 entry、同一次提交里 —— 否则 kill -9 会切出「有正文无终态」。
+///
+/// ## 幂等
+///
+/// 已经有终态 entry 就原样返回（第一个写下的归因赢），不报错、不改写。
+pub async fn cancel(
+    session: &Session,
+    request: CancelRequest,
+) -> Result<CancelOutcome, CommandError> {
+    // 唯一的取消动作：三个触发源共用这一个 handle（clone 出去仍是同一个 token）。
+    // 后面落库的终态 entry 是这次取消的可见事实，不是第二套「取消实现」。
+    session.cancellation.cancel();
+
+    let mut guard = session.storage.lock().await;
+    let (outcome, writes) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+        if let Some(existing) = terminal_entry(storage, request.conversation)? {
+            return Ok(existing);
+        }
+
+        let tasks = live_task_ids(storage, request.conversation)?;
+        // #70：真 provider 的轮次不建 task（它只在 durable 的 live 文档里留痕），
+        // 所以「没有 task」不等于「没有正在跑的轮次」——有未收敛的 input submission
+        // 就说明有一轮还活着，abort 必须停 token 并落终态，不能回 409 假装没事。
+        let live_submissions = if tasks.is_empty() {
+            let pending: Vec<Value> = storage
+                .submissions(request.conversation)?
+                .into_iter()
+                .filter(|record| {
+                    record.get("type").and_then(Value::as_str) == Some("input")
+                        && matches!(
+                            record.get("status").and_then(Value::as_str),
+                            Some("queued") | Some("placed")
+                        )
+                })
+                .collect();
+            if pending.is_empty() {
+                return Err(CommandError::Conflict(
+                    "session has no running task to abort".to_string(),
+                ));
+            }
+            pending
+        } else {
+            Vec::new()
+        };
+        let entry_id = storage.mint_id()?;
+        // 终态与正文同一条 entry、同一次提交。若 pi.live 里已有落库的 partial，
+        // 把它搬进来（并清 generation）—— 重连看到的是「有结局的一段文本」。
+        let (body, clear) = terminal_body(storage, request.conversation)?;
+        let mut writes = vec![StorageWrite::Entry(json!({
+            "id": entry_id,
+            "conversationId": request.conversation,
+            "kind": "pi.assistant",
+            "model": [body],
+            "reason": request.reason.as_str(),
+        }))];
+        if let Some(write) = clear {
+            writes.push(write);
+        }
+        for id in &tasks {
+            let Some(mut task) = storage.task(*id)? else {
+                continue;
+            };
+            mark_abort_requested(&mut task);
+            writes.push(StorageWrite::Task(task));
+        }
+        // #70：submission 也必须跟着收敛，不能停在 queued。
+        for record in &live_submissions {
+            let mut record = record.clone();
+            record["status"] = Value::String("unanswered".to_string());
+            record["reason"] = Value::String(request.reason.as_str().to_string());
+            writes.push(StorageWrite::Submission(record));
+        }
+        (
+            CancelOutcome {
+                tasks,
+                terminal_entry: Some(entry_id),
+            },
+            writes,
+        )
+    };
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(outcome)
+}
+
+/// `POST /v1/sessions/:id/abort`：客户端触发源，只把语义翻成 `user_cancel` 后调 [`cancel`]。
+pub async fn abort(session: &Session, conversation: Id) -> Result<CancelOutcome, CommandError> {
+    cancel(
+        session,
+        CancelRequest {
+            conversation,
+            reason: TerminalReason::UserCancel,
+        },
+    )
+    .await
+}
+
+/// 全库**唯一**的 `abortRequested` 写点。任务状态机是不透明 JSON（docs/storage.md §12.5），
+/// 所以只改这一个标记，不碰 `state`。
+fn mark_abort_requested(task: &mut Value) {
+    task["abortRequested"] = Value::Bool(true);
+}
+
+/// 从 `pi.live.generation.message` 取已落库的正文，并生成一条清掉 `generation` 的写。
+/// 没有 live / 没有 partial 时给一条空的 assistant 消息，不清任何文档。
+fn terminal_body(
+    storage: &Storage,
+    conversation: Id,
+) -> Result<(Value, Option<StorageWrite>), CommandError> {
+    let documents = storage
+        .scan_documents(
+            &crate::DocumentQuery {
+                scope: json!({ "kind": "conversation", "conversationId": conversation }),
+                kind: Some(LIVE_KIND.to_string()),
+                at: crate::DocumentPoint::Current,
+            },
+            10_000,
+            None,
+        )?
+        .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+    for record in documents.items {
+        let document_id = id_of(&record)?;
+        let Some(doc) = storage.materialize(document_id, crate::DocumentPoint::Current)? else {
+            continue;
+        };
+        let Some(message) = doc.value.get("generation").and_then(|g| g.get("message")) else {
+            continue;
+        };
+        if message.is_null() {
+            continue;
+        }
+        let mut body = message.clone();
+        if let Some(object) = body.as_object_mut() {
+            object.insert("stopReason".to_string(), json!("aborted"));
+        }
+        let current = pi_chord::delta::Revision::new(doc.version as u64);
+        let mut draft = pi_chord::delta::draft::Draft::new(&doc.value, current);
+        draft
+            .remove(&[pi_chord::delta::Seg::key("generation")])
+            .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+        let trusted = draft
+            .prepare(current)
+            .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+        let clear = StorageWrite::DocumentChange {
+            id: document_id,
+            content: DocumentContent::Delta {
+                version: doc.version,
+                ops: Value::Array(pi_chord::delta::codec::Encoder::new().encode(&trusted.into_ops())),
+            },
+        };
+        return Ok((body, Some(clear)));
+    }
+    Ok((
+        json!({ "role": "assistant", "content": [], "stopReason": "aborted" }),
+        None,
+    ))
+}
+
+/// 这个会话里最新的一条带终态的 entry；顺便还原当时的 tasks（幂等返回值）。
+///
+/// 热路径：SQL 直接走 partial index，`LIMIT 1`，不反序列化整条会话的 entry。
+fn terminal_entry(
+    storage: &Storage,
+    conversation: Id,
+) -> Result<Option<CancelOutcome>, CommandError> {
+    let Some(record) = storage.terminal_entry_in(conversation)? else {
+        return Ok(None);
+    };
+    let entry: EntryRecord = serde_json::from_value(record)
+        .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+    // 幂等返回值不读 `abortRequested`：那个字段全库只有一处能碰（S7）。
+    // 同一个会话第二次取消时，第一次打过标记的任务还在，按「还活着的」报回去
+    // 与第一次逐字节相等（状态机由任务自己走，读它的标记就是第二处写语义）。
+    let tasks = live_task_ids(storage, conversation)?;
+    Ok(Some(CancelOutcome {
+        tasks,
+        terminal_entry: Some(entry.id),
+    }))
+}
+
+fn live_task_ids(storage: &Storage, conversation: Id) -> Result<Vec<Id>, CommandError> {
+    storage
+        .tasks(conversation)?
+        .into_iter()
+        .filter(|task| !is_terminal(task))
+        .map(|task| id_of(&task))
+        .collect()
+}
+
+/// 启动扫描：整机崩 / 重启留下的孤儿补一条 `abandoned`（spec ch7）。
+///
+/// **幂等**：先写终态 entry（first-wins），再清 `pi.live.generation`；下次启动看不到
+/// 有正文无终态的 live，就不会再补。连重启三次只多一条。
+/// 进程熔断**不调这里** —— 那是 `extension_crash`，两件事（S6）。
+pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
+    // 启动一次的扫描上限。撞到上限必须打印 —— 否则「重启三次只多一条」在长会话上是假绿。
+    const SCAN_LIMIT: usize = 10_000;
+    let mut guard = session.storage.lock().await;
+    let (writes, count) = {
+        let storage = storage_mut(&mut guard)?;
+        let conversations = storage
+            .scan_conversations(
+                &crate::ConversationQuery {
+                    owner_conversation_id: None,
+                    owner_task_id: None,
+                    order: None,
+                },
+                SCAN_LIMIT,
+                None,
+            )?
+            .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+        if conversations.next.is_some() {
+            eprintln!(
+                "pi-durable: 启动扫描被 {SCAN_LIMIT} 条会话截断，可能漏了更多会话的孤儿"
+            );
+        }
+        let mut writes = Vec::new();
+        let mut count = 0usize;
+        for conversation in conversations.items {
+            let conversation_id = id_of(&conversation)?;
+            if terminal_entry(storage, conversation_id)?.is_some() {
+                continue;
+            }
+            let documents = storage
+                .scan_documents(
+                    &crate::DocumentQuery {
+                        scope: json!({ "kind": "conversation", "conversationId": conversation_id }),
+                        kind: Some(LIVE_KIND.to_string()),
+                        at: crate::DocumentPoint::Current,
+                    },
+                    SCAN_LIMIT,
+                    None,
+                )?
+                .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+            if documents.next.is_some() {
+                eprintln!(
+                    "pi-durable: 启动扫描被 {SCAN_LIMIT} 份 pi.live 文档截断，会话 {conversation_id} 可能漏了孤儿"
+                );
+            }
+            for record in documents.items {
+                let document_id = id_of(&record)?;
+                let Some(doc) = storage.materialize(document_id, crate::DocumentPoint::Current)?
+                else {
+                    continue;
+                };
+                let Some(message) = doc.value.get("generation").and_then(|g| g.get("message"))
+                else {
+                    continue;
+                };
+                if message.is_null() {
+                    continue;
+                }
+                let entry_id = storage.mint_id()?;
+                let (body, clear) = terminal_body(storage, conversation_id)?;
+                writes.push(StorageWrite::Entry(json!({
+                    "id": entry_id,
+                    "conversationId": conversation_id,
+                    "kind": "pi.assistant",
+                    "model": [body],
+                    "reason": TerminalReason::Abandoned.as_str(),
+                })));
+                if let Some(write) = clear {
+                    writes.push(write);
+                }
+                count += 1;
+            }
+        }
+        (writes, count)
+    };
+    if !writes.is_empty() {
+        commit_and_publish(session, &mut guard, writes).await?;
+    }
+    Ok(count)
+}
+
+/// `POST /v1/sessions/:id/fork` 的入参。`at == None` 表示从最后一条 entry 分叉。
+#[derive(Debug, Clone)]
+pub struct ForkRequest {
+    pub conversation: Id,
+    pub at: Option<Id>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkOutcome {
+    pub id: Id,
+    pub at: Id,
+}
+
+/// `POST /v1/sessions/:id/fork`：开一条带 `parent: {conversationId, at}` 的新会话。
+///
+/// **名字不给就是空串**（`wire.md`：本库不生成默认名）。给了名字就并进 session 作用域
+/// 那份单例 `qrd3wh.sessions` 的 `names` 表（和 create/rename 同一条路）：该地址只允许一个
+/// 在世化身，再 DocumentCreate 会以地址冲突失败。空闲才允许分叉：正在跑的会话分出去，
+/// 两个会话会共享同一条还在写的生成态。
+pub async fn fork(session: &Session, request: ForkRequest) -> Result<ForkOutcome, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let (id, at, writes) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+        if storage
+            .tasks(request.conversation)?
+            .iter()
+            .any(|task| !is_terminal(task))
+        {
+            return Err(CommandError::Conflict(
+                "session is busy; fork after it settles".to_string(),
+            ));
+        }
+
+        let at = match request.at {
+            Some(at) => at,
+            None => storage
+                .latest_entry_id(request.conversation)?
+                .unwrap_or_default(),
+        };
+        let id = storage.mint_id()?;
+        let record = json!({
+            "id": id,
+            "parent": { "conversationId": request.conversation, "at": at },
+        });
+
+        let mut writes = vec![StorageWrite::Conversation(record)];
+        let name = request.name.unwrap_or_default();
+        if !name.is_empty() {
+            // 同 create/rename：改单例文档的 names 一个键，pins / origins 等别的键原样留着。
+            let mut document_writes =
+                merge_session_document(storage, NAMES_KIND, "names", |names| {
+                    names[id.to_string()] = json!(name);
+                })?;
+            writes.append(&mut document_writes);
+        }
+        (id, at, writes)
+    };
+
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(ForkOutcome { id, at })
+}
+
+// ---------------------------------------------------------------------------
+// #47：rename / read / unread；#74：origins
+//
+// 四种读写都走 `commit_and_publish` / 同一 Session 的存储引用（只读扫描），不另开第二条
+// Storage。名字 / 置顶 / 血缘住在同一份 `qrd3wh.sessions` 文档里，水位单独一份；键是会话 id。
+// ---------------------------------------------------------------------------
+
+const NAMES_KIND: &str = "qrd3wh.sessions";
+const UNREAD_KIND: &str = "qrd3wh.unread";
+
+/// `POST /v1/sessions/:id/pin` 的入参。`request_id` 是必填的幂等锚。
+#[derive(Debug, Clone)]
+pub struct PinRequest {
+    pub conversation: Id,
+    pub pinned: bool,
+    pub request_id: String,
+}
+
+/// 置顶回执，同时也是存进 `pins.requests` 的锚值。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinOutcome {
+    pub id: Id,
+    pub pinned: bool,
+    pub changed: bool,
+    pub request_id: String,
+    pub version: i64,
+}
+
+/// 每个会话保留的最近锚数。按 version 淘汰旧的。
+const PIN_ANCHOR_LIMIT: usize = 50;
+
+/// 置顶/取消置顶：读 pins → 判幂等 → 算回执 → 一次提交 + 广播。
+///
+/// 状态住在 `qrd3wh.sessions` 的 `pins` 键里：`{ ids, requests }`。整份文档用 base
+/// 覆盖写（同 rename 的 `upsert_session_document`），`names` 必须原样保留。
+pub async fn set_pin(session: &Session, request: PinRequest) -> Result<PinOutcome, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let (writes, outcome) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+        let (existing_id, existing) = session_scope_document(storage, NAMES_KIND)?;
+        let mut value = existing.unwrap_or_else(|| json!({}));
+        if !value.is_object() {
+            value = json!({});
+        }
+        let mut pins = value.get("pins").cloned().unwrap_or_else(|| json!({}));
+        if !pins.is_object() {
+            pins = json!({});
+        }
+        let mut ids: Vec<String> = pins
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut requests = pins
+            .get("requests")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        // 幂等锚：重放第一次的回包，不落新提交、不涨版本。
+        if let Some(previous) = requests.get(&request.request_id) {
+            if let Ok(outcome) = serde_json::from_value::<PinOutcome>(previous.clone()) {
+                return Ok(outcome);
+            }
+        }
+
+        let version = requests
+            .values()
+            .filter_map(|value| value.get("version").and_then(Value::as_i64))
+            .max()
+            .unwrap_or_default()
+            + 1;
+        let key = request.conversation.to_string();
+        let present = ids.iter().any(|id| id == &key);
+        let changed = if request.pinned {
+            if present {
+                false
+            } else {
+                ids.insert(0, key);
+                true
+            }
+        } else if present {
+            ids.retain(|id| id != &key);
+            true
+        } else {
+            false
+        };
+        let outcome = PinOutcome {
+            id: request.conversation,
+            pinned: request.pinned,
+            changed,
+            request_id: request.request_id.clone(),
+            version,
+        };
+        let stored = serde_json::to_value(&outcome).map_err(|error| {
+            CommandError::Session(SessionError::Shape(error.to_string()))
+        })?;
+        requests.insert(request.request_id.clone(), stored);
+        while requests.len() > PIN_ANCHOR_LIMIT {
+            let oldest = requests
+                .iter()
+                .filter_map(|(id, value)| {
+                    value
+                        .get("version")
+                        .and_then(Value::as_i64)
+                        .map(|version| (version, id.clone()))
+                })
+                .min()
+                .map(|(_, id)| id);
+            let Some(oldest) = oldest else { break };
+            requests.remove(&oldest);
+        }
+        pins["ids"] = json!(ids);
+        pins["requests"] = Value::Object(requests);
+        value["pins"] = pins;
+        let writes = upsert_session_document(storage, NAMES_KIND, existing_id, value)?;
+        (writes, outcome)
+    };
+    drop(guard);
+    commit_and_publish_with_new_guard(session, writes).await?;
+    Ok(outcome)
+}
+const NAME_MAX_LEN: usize = 120;
+
+/// `POST /v1/sessions/:id/rename` 的结果（回包就是生效值）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenamedOutcome {
+    pub id: Id,
+    pub name: String,
+}
+
+/// `POST /v1/read/:id` 的回执。`read_at` 是 epoch 毫秒；水位只进不退。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkReadOutcome {
+    pub id: Id,
+    pub read_at: i64,
+    pub unread: u64,
+}
+
+/// 会话改名：trim、空串拒绝、最长 120（旧引擎语义）。
+///
+/// 名字住在 `qrd3wh.sessions` 的 `names` 表里 —— `render_sessions` 合并所有这种文档的
+/// names。session 作用域的同地址文档只有一份在世化身，内容用整份 base 覆盖。
+pub async fn rename_session(
+    session: &Session,
+    id: Id,
+    raw_name: &str,
+) -> Result<RenamedOutcome, CommandError> {
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(CommandError::BadRequest("name 是空的".to_string()));
+    }
+    let name = name.chars().take(NAME_MAX_LEN).collect::<String>();
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    if storage.conversation(id)?.is_none() {
+        return Err(CommandError::NotFound(format!("session {id} not found")));
+    }
+    // 只替换 names 的一个键，整份值（pins / archived / 旧键）原样写回。
+    let writes = merge_session_document(storage, NAMES_KIND, "names", |names| {
+        names[id.to_string()] = json!(name);
+    })?;
+    drop(guard);
+    commit_and_publish_with_new_guard(session, writes).await?;
+    Ok(RenamedOutcome { id, name })
+}
+
+/// 一次触发器点火的血缘。住在 `qrd3wh.sessions` 的 `origins` 键里，键是会话 id
+/// （与 names / pins 同一份文档，同一条写者）。`forced` 只记手动 launch —— 本库不写它。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginRecord {
+    pub id: Id,
+    pub ultimate: String,
+    pub trigger: String,
+    pub at: i64,
+    pub forced: bool,
+}
+
+/// 记一次点火的血缘：**与点火时的 conversation 创建 / submit 经同一个 `Session`**，
+/// 这里只产出一批写；调用方把它并进同一批提交（跨库补偿由应用层负责顺序）。
+pub fn origin_writes(storage: &mut Storage, origin: &OriginRecord) -> Result<Vec<crate::StorageWrite>, CommandError> {
+    let value = json!({
+        "id": origin.id,
+        "ultimate": origin.ultimate,
+        "trigger": origin.trigger,
+        "at": origin.at,
+        "forced": origin.forced,
+    });
+    Ok(merge_session_document(storage, NAMES_KIND, "origins", |origins| {
+        origins[origin.id.to_string()] = value;
+    })?)
+}
+
+/// 经同一个 `Session` 记一次血缘（独立提交；点火已经成功落账，这一步只是补投影）。
+pub async fn record_origin(session: &Session, origin: OriginRecord) -> Result<(), CommandError> {
+    let mut guard = session.storage.lock().await;
+    let writes = origin_writes(storage_mut(&mut guard)?, &origin)?;
+    drop(guard);
+    commit_and_publish_with_new_guard(session, writes).await?;
+    Ok(())
+}
+
+/// 调度器一拍：把「下一拍」的等待写成一条 `sleeping` 任务（`kind = nous.dispatcher.tick`）。
+///
+/// **id 必须由 `Storage::mint_id` 铸造**：`record_ids` 是全库唯一的，拿拍号当 id 会撞上
+/// 真实会话 / 文档 / entry（线上表现为整批写被 `IdAlreadyBelongs` 拒掉，心跳一条都记不上）。
+/// 拍号住在调用方给的 `input.seq` 里，不占 id；记录的其余字段（状态、wakeAt）原样落库。
+pub async fn arm_sleeping_tick(session: &Session, mut record: Value) -> Result<Id, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let id = storage_mut(&mut guard)?.mint_id()?;
+    record["id"] = json!(id);
+    commit_and_publish(session, &mut guard, vec![StorageWrite::Task(record)]).await?;
+    Ok(id)
+}
+
+/// 一条会话当前挂的模板名（#72：建会话时记下的单值，重启后仍在）。
+/// 放在 commands 面而不是 `Session`：后者的 async 公共面被 A3 判据钉死六条。
+pub async fn session_template(session: &Session, id: Id) -> Result<Option<String>, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard.as_ref().ok_or(CommandError::Session(SessionError::Closed))?;
+    let Some(value) = session_scope_document(storage, NAMES_KIND)?.1 else {
+        return Ok(None);
+    };
+    Ok(value.get("templates")
+        .and_then(|map| map.get(id.to_string()))
+        .and_then(Value::as_str)
+        .map(str::to_string))
+}
+
+/// 一条会话选中的技能名（#83：conversation 作用域的 `pi.agent` 文档，顺序即选中顺序）。
+/// 和 template 一样放在 commands 面，不动 `Session` 的 A3 六方法表。
+pub async fn session_skills(session: &Session, id: Id) -> Result<Vec<String>, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard.as_ref().ok_or(CommandError::Session(SessionError::Closed))?;
+    let Some(document_id) = storage.find_document(
+        &json!({
+            "kind": "pi.agent",
+            "scope": { "kind": "conversation", "conversationId": id },
+        }),
+        DocumentPoint::Current,
+    )?.and_then(|record| record.get("id").and_then(Value::as_i64)) else {
+        return Ok(Vec::new());
+    };
+    let Some(document) = storage.materialize(document_id, DocumentPoint::Current)? else {
+        return Ok(Vec::new());
+    };
+    Ok(document.value.get("skills")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect())
+}
+
+/// 血缘反查：`{items: [...]}`，按 `trigger` 过滤（`None` = 不过滤）。只读扫描，不另开写者。
+pub async fn origins_map(session: &Session, trigger: Option<&str>) -> Result<Value, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard.as_ref().ok_or(CommandError::Session(SessionError::Closed))?;
+    let origins = session_scope_document(storage, NAMES_KIND)?
+        .1
+        .and_then(|value| value.get("origins").cloned())
+        .unwrap_or_else(|| json!({}));
+    let mut items = origins
+        .as_object()
+        .map(|map| map.values().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+    if let Some(trigger) = trigger {
+        items.retain(|item| item.get("trigger").and_then(Value::as_str) == Some(trigger));
+    }
+    Ok(json!({ "items": items }))
+}
+
+/// 全部会话的未读状态：`{"id": {"unread": N, "readAt": ms|null}}`。
+///
+/// `unread` = 「水位 entry id 之后还有几条 entry」；水位文档缺席给 `{0, null}`。
+pub async fn unread_map(session: &Session) -> Result<Value, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard.as_ref().ok_or(CommandError::Session(SessionError::Closed))?;
+    let conversations = storage
+        .scan_conversations(
+            &crate::ConversationQuery {
+                owner_conversation_id: None,
+                owner_task_id: None,
+                order: None,
+            },
+            10_000,
+            None,
+        )?
+        .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+    let marks = session_scope_document(storage, UNREAD_KIND)?
+        .1
+        .and_then(|value| value.get("marks").cloned())
+        .unwrap_or_else(|| json!({}));
+    let mut result = serde_json::Map::new();
+    for conversation in conversations.items {
+        let id = id_of(&conversation)?;
+        let mark = marks.get(id.to_string());
+        let watermark = mark
+            .and_then(|entry| entry.get("entryId"))
+            .and_then(Value::as_i64)
+            .unwrap_or_default();
+        // 没有水位 = 引擎种的 0（wire.md：没标过已读也给 0，不是把全部 history 算成未读）。
+        let unread = if mark.is_none() {
+            0
+        } else {
+            let entries = storage.scan_entries(
+                &crate::storage::storage::EntryQuery {
+                    conversation_id: id,
+                    min_entry_id: Some(watermark.saturating_add(1)),
+                    max_entry_id: None,
+                    order: None,
+                },
+                10_000,
+                None,
+            )?
+            .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+            entries.items.len() as u64
+        };
+        result.insert(
+            id.to_string(),
+            json!({
+                "unread": unread,
+                "readAt": mark.and_then(|entry| entry.get("readAt")).cloned().unwrap_or(Value::Null),
+            }),
+        );
+    }
+    Ok(Value::Object(result))
+}
+
+/// 标已读：水位推到该会话当前最新 entry id（只进不退），并广播。
+pub async fn mark_read(
+    session: &Session,
+    id: Id,
+) -> Result<MarkReadOutcome, CommandError> {
+    let read_at = now_ms();
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    if storage.conversation(id)?.is_none() {
+        return Err(CommandError::NotFound(format!("session {id} not found")));
+    }
+    let latest = storage.latest_entry_id(id)?.unwrap_or_default();
+    let (existing_id, existing) = session_scope_document(storage, UNREAD_KIND)?;
+    let mut marks = existing
+        .as_ref()
+        .and_then(|value| value.get("marks").cloned())
+        .unwrap_or_else(|| json!({}));
+    let previous = marks
+        .get(id.to_string())
+        .and_then(|entry| entry.get("entryId"))
+        .and_then(Value::as_i64)
+        .unwrap_or(i64::MIN);
+    let effective_watermark = previous.max(latest);
+    let effective_read_at = marks
+        .get(id.to_string())
+        .and_then(|entry| entry.get("readAt"))
+        .and_then(Value::as_i64)
+        .unwrap_or(read_at)
+        .max(read_at);
+    marks[id.to_string()] =
+        json!({ "entryId": effective_watermark, "readAt": effective_read_at });
+
+    let writes = upsert_session_document(storage, UNREAD_KIND, existing_id, json!({ "marks": marks }))?;
+    drop(guard);
+    commit_and_publish_with_new_guard(session, writes).await?;
+    Ok(MarkReadOutcome {
+        id,
+        read_at: effective_read_at,
+        unread: 0,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 提交：与 `Session::commit` 同一条路径（同一把锁、同一个事务、同一份 publication）
+// ---------------------------------------------------------------------------
+
+/// 与 [`commit_and_publish`] 同一条提交/广播路径，只是自己拿锁。
+/// 用在「先只读扫描 + mint_id，再放开锁提交」的命令里（rename / read）。
+async fn commit_and_publish_with_new_guard(
+    session: &Session,
+    batch: Vec<StorageWrite>,
+) -> Result<CommitPublication, CommandError> {
+    let mut guard = session.storage.lock().await;
+    commit_and_publish(session, &mut guard, batch).await
+}
+
+async fn commit_and_publish(
+    session: &Session,
+    guard: &mut Option<Storage>,
+    batch: Vec<StorageWrite>,
+) -> Result<CommitPublication, CommandError> {
+    let committed = {
+        let storage = guard.as_mut().expect("checked by the caller");
+        storage.commit(&[batch], |_, _| {})
+    };
+    let result = match committed {
+        Ok(result) => result,
+        Err(error) => {
+            // 存储失败 → 会话自己关掉（与 `Session::commit` 同一条语义）。先把存储从槽里取出来，
+            // 关掉的存储之后每次调用都失败（`StorageError::Closed`）；`settle` 用的是另一个 mutex，
+            // 不会撞锁。
+            let message = error.to_string();
+            if let Some(mut storage) = guard.take() {
+                let _ = storage.close();
+            }
+            session.end_all(&WatchEnd::Failed {
+                error: message.clone(),
+            });
+            session.settle(SessionEnd::Failed { error: message }).await;
+            return Err(CommandError::Session(SessionError::Storage(error)));
+        }
+    };
+    if let Some(refusal) = result.refused {
+        return Err(CommandError::BadRequest(refusal.to_string()));
+    }
+    let Some(batch) = result.batches.first() else {
+        return Err(CommandError::Conflict(
+            "nothing was stored for this command".to_string(),
+        ));
+    };
+    let publication = publication_of(batch)
+        .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+    session.observers.publish(&publication, &Context::new());
+    Ok(publication)
+}
+
+// ---------------------------------------------------------------------------
+// #64：selection / config / purge
+//
+// 三条都走 `commit_and_publish`：同一把写锁、同一个事务、同一份广播。
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/selection` 的入参语义：`None` 表示清空（文档里记 `null`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionRequest {
+    pub id: Option<Id>,
+}
+
+/// selection 的回包：`{id}`，和 `wire.md` 一条字段。
+pub type SelectionResult = SelectionRequest;
+
+/// 读 selection：不存在就是 `null`；指向已删会话时顺手清掉死指针（同一条 `Session` 写者）。
+pub async fn read_selection(session: &Session) -> Result<SelectionResult, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    let (_, value) = session_scope_document(storage, NAMES_KIND)?;
+    let id = value
+        .as_ref()
+        .and_then(|value| value.get("selection"))
+        .and_then(Value::as_i64)
+        .filter(|id| storage.conversation(*id).ok().flatten().is_some());
+    let alive = id.is_some();
+    let stale = value
+        .as_ref()
+        .and_then(|value| value.get("selection"))
+        .and_then(Value::as_i64)
+        .is_some()
+        && !alive;
+    drop(guard);
+    if stale {
+        let mut guard = session.storage.lock().await;
+        let storage = storage_mut(&mut guard)?;
+        let (existing, value) = session_scope_document(storage, NAMES_KIND)?;
+        let mut value = value.unwrap_or_else(|| json!({}));
+        if !value.is_object() {
+            value = json!({});
+        }
+        value["selection"] = Value::Null;
+        let writes = upsert_session_document(storage, NAMES_KIND, existing, value)?;
+        commit_and_publish(session, &mut guard, writes).await?;
+    }
+    Ok(SelectionResult { id })
+}
+
+/// 写 selection：非空 id 必须存在，否则 404；写进 `qrd3wh.sessions.selection`，经同一写者广播。
+pub async fn set_selection(
+    session: &Session,
+    id: Option<Id>,
+) -> Result<SelectionResult, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    if let Some(id) = id {
+        if storage.conversation(id)?.is_none() {
+            return Err(CommandError::NotFound(format!("session {id} not found")));
+        }
+    }
+    let (existing, value) = session_scope_document(storage, NAMES_KIND)?;
+    let mut value = value.unwrap_or_else(|| json!({}));
+    if !value.is_object() {
+        value = json!({});
+    }
+    value["selection"] = id.map(Value::from).unwrap_or(Value::Null);
+    let writes = upsert_session_document(storage, NAMES_KIND, existing, value)?;
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(SelectionResult { id })
+}
+
+/// `POST /v1/sessions/:id/config` 的结果：生效值逐键回包。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigResult {
+    pub id: Id,
+    pub value: Value,
+}
+
+/// 逐键覆盖会话配置。只改请求里出现的键：`readOnly` / `model` / `thinkingLevel` /
+/// `skills` / `extensions` / `template` / `machine` / `cwd`；`skills` / `extensions`
+/// 是相对增删（patch 里的 `add` / `remove` 数组）。换模型后按新模型的档位表夹档位，
+/// 应用层填的 `thinkingLevels` 随配置一起落库（durable 不认识模型目录，只执行规则）。
+pub async fn configure_session(
+    session: &Session,
+    id: Id,
+    patch: Value,
+) -> Result<ConfigResult, CommandError> {
+    let patch = patch.as_object().cloned().unwrap_or_default();
+    if patch.is_empty() {
+        return Err(CommandError::BadRequest("config patch is empty".to_string()));
+    }
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    if storage.conversation(id)?.is_none() {
+        return Err(CommandError::NotFound(format!("session {id} not found")));
+    }
+    let agent_id = storage
+        .find_document(
+            &json!({
+                "kind": "pi.agent",
+                "scope": { "kind": "conversation", "conversationId": id },
+            }),
+            DocumentPoint::Current,
+        )?
+        .and_then(|record| record.get("id").and_then(Value::as_i64));
+    let mut value = agent_id
+        .and_then(|agent_id| storage.materialize(agent_id, DocumentPoint::Current).ok().flatten())
+        .map(|document| document.value)
+        .unwrap_or_else(|| json!({}));
+    if !value.is_object() {
+        value = json!({});
+    }
+    for key in [
+        "readOnly",
+        "model",
+        "thinkingLevel",
+        "thinkingLevels",
+        "skills",
+        "extensions",
+        "template",
+        "machine",
+        "cwd",
+    ] {
+        // #83：`skills` / `extensions` 的请求值是 {add,remove} patch，不是生效值本身；
+        // 必须在下面单独做相对增删，不能被这一段整份覆盖掉（否则第二次 config 只剩 add 项）。
+        if key == "skills" || key == "extensions" {
+            continue;
+        }
+        if let Some(next) = patch.get(key) {
+            value[key] = next.clone();
+        }
+    }
+    // `skills` / `extensions` 是相对增删：{add:[...], remove:[...]}，从当前集合出发。
+    for key in ["skills", "extensions"] {
+        if let Some(change) = patch.get(key).filter(|value| value.is_object()) {
+            let mut current = value[key].as_array().cloned().unwrap_or_default();
+            if let Some(add) = change.get("add").and_then(Value::as_array) {
+                for item in add {
+                    if !current.contains(item) {
+                        current.push(item.clone());
+                    }
+                }
+            }
+            if let Some(remove) = change.get("remove").and_then(Value::as_array) {
+                current.retain(|item| !remove.contains(item));
+            }
+            value[key] = Value::Array(current);
+        }
+    }
+    // 换模型：档位表随之换。请求没带 thinkingLevel 就取新表的第二档（off 之后第一档），
+    // 带了就按新表夹；没有表就退成 off。
+    if patch.contains_key("model") {
+        let levels = value
+            .get("thinkingLevels")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| vec![json!("off")]);
+        let fallback = json!("off");
+        let level = value.get("thinkingLevel").cloned().unwrap_or(fallback.clone());
+        let effective = levels
+            .iter()
+            .find(|candidate| **candidate == level)
+            .cloned()
+            .or_else(|| levels.get(1).cloned())
+            .or_else(|| levels.first().cloned())
+            .unwrap_or(fallback);
+        value["thinkingLevel"] = effective;
+    }
+    let writes = match agent_id {
+        Some(id) => vec![StorageWrite::DocumentChange {
+            id,
+            content: DocumentContent::Base {
+                version: 1,
+                value: value.clone(),
+            },
+        }],
+        None => {
+            let document_id = storage.mint_id()?;
+            vec![StorageWrite::DocumentCreate {
+                id: document_id,
+                record: json!({
+                    "id": document_id,
+                    "kind": "pi.agent",
+                    "scope": { "kind": "conversation", "conversationId": id },
+                    "history": "latest", "fork": "current",
+                }),
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: value.clone(),
+                },
+            }]
+        }
+    };
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(ConfigResult { id, value })
+}
+
+/// `POST /v1/sessions/:id/purge` 的回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgeResult {
+    pub id: Id,
+    pub at: i64,
+}
+
+/// 真删一条会话：一次事务删干净九张表里属于它的行，墓碑翻 purged=true。
+/// 会话不存在 → 404；未归档 / 已 purged → 409（#67：purge 必须先有墓碑）。
+pub async fn purge_session(
+    session: &Session,
+    id: Id,
+    _actor: Actor,
+) -> Result<PurgeResult, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    let (_, value) = session_scope_document(storage, NAMES_KIND)?;
+    let tomb = generations::tombstone(value.as_ref().unwrap_or(&json!({})), id);
+    // 顺序要紧：已撕过的第二次永远 409（不是因为会话没了的 404）；
+    // 从没归档过的活会话也想撕 → 409；不存在的 id → 404。
+    if tomb.as_ref().is_some_and(|t| t.purged) {
+        return Err(CommandError::Conflict(format!("session {id} already purged")));
+    }
+    if storage.conversation(id)?.is_none() {
+        return Err(CommandError::NotFound(format!("session {id} not found")));
+    }
+    if tomb.is_none() {
+        return Err(CommandError::Conflict(format!(
+            "session {id} 还没有归档墓碑，先 archive 再 purge"
+        )));
+    }
+    let gen = tomb.map(|t| t.gen).unwrap_or_default();
+    let at = now_ms();
+    storage.purge_conversation(id, at, &gen)?;
+    drop(guard);
+    session.observers.publish(
+        &CommitPublication::new(at, vec![]),
+        &Context::new(),
+    );
+    Ok(PurgeResult { id, at })
+}
+
+/// 一次通用的文档写入。应用层（#48 的 `documents`）用它写任何 kind 的文档：
+/// durable 只认 `StorageWrite`，产品词只留在应用层。
+///
+/// [`DocumentMutation::Create`] 的 id 由**同一把写锁下**的分配器铸出，和写一起落库；
+/// 调用方不需要（也不许）自己猜一个 id —— 那是第二条写者才需要的做法。
+///
+/// 和 [`submit_message`](super::commands::submit_message) / [`fork`](super::commands::fork)
+/// 走**同一条** `commit_and_publish`：同一把写锁、同一个事务、同一个 `ObserverRegistry`。
+#[derive(Debug, Clone)]
+pub enum DocumentMutation {
+    /// 新建一份文档。`kind` 是 opaque 字符串（例如 `"presets.Session-Template"`）。
+    Create { kind: String, key: String, value: Value },
+    /// 改一份已有文档的内容。`base_version` 是当前 base 的版本（乐观锁），
+    /// `value` 是新的整份值；durable 自己 diff 出 delta，历史因此逐次累积。
+    Change { id: Id, base_version: i64, value: Value },
+    /// 追加一批 delta 操作（中性 op 数组，durable 不解释内容）。
+    Delta { id: Id, version: i64, ops: Value },
+    /// 退役一份文档（名字改动 = 旧名退役 + 新名创建，同一批里）。
+    Retire { id: Id },
+}
+
+impl DocumentMutation {
+    /// 聚成一批 `StorageWrite`。只有 `Create` 需要 id 分配器。
+    fn into_write(self, storage: &mut Storage) -> Result<StorageWrite, CommandError> {
+        Ok(match self {
+            DocumentMutation::Create { kind, key, value } => {
+                let id = storage.mint_id()?;
+                StorageWrite::DocumentCreate {
+                    id,
+                    record: json!({
+                        "id": id, "kind": kind, "key": key,
+                        "scope": { "kind": "session" },
+                    }),
+                    content: DocumentContent::Base { version: 1, value },
+                }
+            }
+            DocumentMutation::Change { id, base_version, value } => {
+                let before = storage.materialize(id, DocumentPoint::Current)?
+                    .ok_or_else(|| CommandError::NotFound(format!("document {id} not found")))?;
+                if before.version != base_version {
+                    return Err(CommandError::Conflict(format!(
+                        "document {id} version changed: expected {base_version}, found {}", before.version
+                    )));
+                }
+                let trusted = pi_chord::delta::diff::diff_revisions(&before.value, &value);
+                let ops = Value::Array(pi_chord::delta::codec::Encoder::new().encode(trusted.as_ops()));
+                StorageWrite::DocumentChange {
+                    id,
+                    content: DocumentContent::Delta { version: before.version, ops },
+                }
+            }
+            DocumentMutation::Delta { id, version, ops } => StorageWrite::DocumentChange {
+                id,
+                content: DocumentContent::Delta { version, ops },
+            },
+            DocumentMutation::Retire { id } => StorageWrite::DocumentRetire { id },
+        })
+    }
+}
+
+pub async fn write_document(
+    session: &Session,
+    mutations: Vec<DocumentMutation>,
+) -> Result<CommitPublication, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let writes = {
+        let storage = storage_mut(&mut guard)?;
+        mutations.into_iter()
+            .map(|mutation| mutation.into_write(storage))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    commit_and_publish(session, &mut guard, writes).await
+}
+
+/// 会话已经关了（或在排队期间关的）→ 409。
+fn storage_mut(guard: &mut Option<Storage>) -> Result<&mut Storage, CommandError> {
+    guard
+        .as_mut()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))
+}
+
+fn is_terminal(task: &Value) -> bool {
+    task.get("state")
+        .and_then(|state| state.get("status"))
+        .and_then(Value::as_str)
+        == Some("terminal")
+}
+
+fn valid_content(content: &Value) -> bool {
+    content.is_string()
+        || content
+            .as_array()
+            .is_some_and(|parts| parts.iter().all(Value::is_object))
+}
+
+fn id_of(record: &Value) -> Result<Id, CommandError> {
+    record
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| CommandError::Session(SessionError::Shape("record has no id".to_string())))
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
+/// 会话取消 token 的只读视图。不是 `Session` 的公开方法（A3 面不许动），
+/// 应用层停 provider 流时用它；落库终态仍只走 [`cancel`]。
+pub fn cancel_token(session: &Session) -> tokio_util::sync::CancellationToken {
+    session.cancellation.token().clone()
+}
+
+/// #70：把一条 `input/queued` 或 `input/placed` 的 submission 推到 `done`。
+///
+/// 只改 `status` 与 `answer` 两个键，其余字段（requestId / actor / trace）原样保留；
+/// 与 assistant entry 分开提交（entry 提交成功才算答上）。重复调用是幂等的：
+/// 已经是 `done` 就直接返回。
+pub async fn settle_submission(
+    session: &Session,
+    submission: Id,
+    answer: Id,
+) -> Result<(), CommandError> {
+    let mut guard = session.storage.lock().await;
+    let record = {
+        let storage = storage_mut(&mut guard)?;
+        storage
+            .submission(submission)?
+            .ok_or_else(|| CommandError::NotFound(format!("submission {submission} not found")))?
+    };
+    let mut record = record;
+    let status = record.get("status").and_then(Value::as_str).unwrap_or_default();
+    if status == "done" || status == "unanswered" {
+        return Ok(());
+    }
+    record["status"] = Value::String("done".to_string());
+    record["answer"] = json!(answer);
+    record["entry"] = json!(answer);
+    commit_and_publish(session, &mut guard, vec![StorageWrite::Submission(record)]).await?;
+    Ok(())
+}
+
+/// #70：轮次失败（没有可用模型 / provider 出错 / 用户取消）时把 submission 收敛到
+/// `unanswered`，让 `queued` 不留在库里。reason 是五值终态的语义串。
+pub async fn fail_submission(
+    session: &Session,
+    submission: Id,
+    reason: &str,
+    detail: Option<Value>,
+) -> Result<(), CommandError> {
+    let mut guard = session.storage.lock().await;
+    let record = {
+        let storage = storage_mut(&mut guard)?;
+        storage
+            .submission(submission)?
+            .ok_or_else(|| CommandError::NotFound(format!("submission {submission} not found")))?
+    };
+    let mut record = record;
+    let status = record.get("status").and_then(Value::as_str).unwrap_or_default();
+    if status == "done" || status == "unanswered" {
+        return Ok(());
+    }
+    record["status"] = Value::String("unanswered".to_string());
+    record["reason"] = Value::String(reason.to_string());
+    if let Some(detail) = detail {
+        record["detail"] = detail;
+    }
+    commit_and_publish(session, &mut guard, vec![StorageWrite::Submission(record)]).await?;
+    Ok(())
+}
+
+/// #70：这个会话有没有未收敛的 input submission（= 还有一轮在跑）。
+/// 只读，不另开写者；`whenBusy=interrupt` 用它判定是否需要先停当前轮次。
+pub async fn has_pending_submission(session: &Session, conversation: Id) -> Result<bool, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    Ok(storage.submissions(conversation)?.into_iter().any(|record| {
+        record.get("type").and_then(Value::as_str) == Some("input")
+            && matches!(
+                record.get("status").and_then(Value::as_str),
+                Some("queued") | Some("placed")
+            )
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// #67：世代归档（archive / archive_list / restore）
+//
+// 与 rename / pin / purge 同一条写者：墓碑经 `commit_and_publish` 落库并广播；
+// generation 文件的读写是 storage 的能力，调用方只拿写锁串行化。
+// ---------------------------------------------------------------------------
+
+use crate::storage::archive as generations;
+
+fn archive_error(error: generations::ArchiveError) -> CommandError {
+    match error {
+        generations::ArchiveError::NotFound(id) => CommandError::NotFound(format!("session {id} not found")),
+        generations::ArchiveError::Busy(_) | generations::ArchiveError::LiveDescendants(..)
+        | generations::ArchiveError::AlreadyLive(_) => CommandError::Conflict(error.to_string()),
+        generations::ArchiveError::MissingGeneration { .. } => CommandError::NotFound(error.to_string()),
+        generations::ArchiveError::Storage(storage) => CommandError::Session(SessionError::Storage(storage)),
+    }
+}
+
+/// `POST /v1/sessions/:id/archive` 的回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveResult {
+    pub gen: String,
+    pub ids: Vec<i64>,
+    pub rows: usize,
+}
+
+/// `POST /v1/archive/:id/restore` 的回执。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreResult {
+    pub restored: Vec<i64>,
+    pub gen: String,
+    pub rows: usize,
+}
+
+/// 归档：闭包复印进 gen 文件 + 写墓碑。忙/活后代冲突 → 409。
+pub async fn archive_conversation(
+    session: &Session,
+    id: Id,
+    at: i64,
+    gen: Option<String>,
+) -> Result<ArchiveResult, CommandError> {
+    let gen = gen.unwrap_or_else(|| generations::gen_for(at));
+    generations::read_gen(&gen).map_err(archive_error)?;
+    let db_path = {
+        let guard = session.storage.lock().await;
+        guard.as_ref().ok_or(CommandError::Conflict("session is closed".into()))?.db_path()
+    };
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    generations::check_archive(storage, id).map_err(archive_error)?;
+    let closure = generations::read_live_closure(storage, id).map_err(archive_error)?;
+    let rows = closure.rows;
+    // gen 文件在活库写锁下写：同日二次归档不会和别的会话写撞在一起。
+    generations::write_generation(&db_path, &gen, &closure).map_err(archive_error)?;
+    let write = generations::tombstone_write(storage, id, at, &gen, false, false).map_err(archive_error)?;
+    if std::env::var("NOUS_TEST_ARCHIVE_FAIL_BEFORE_TOMBSTONE").as_deref() == Ok(gen.as_str()) {
+        let _ = std::fs::remove_file(generations::generation_path(&db_path, &gen));
+        return Err(CommandError::Conflict("injected tombstone failure".into()));
+    }
+    if let Err(error) = commit_and_publish(session, &mut guard, vec![write]).await {
+        // 墓碑提交失败 → 抹掉刚写的 generation，绝不留「有复印件、没墓碑」的孤儿。
+        let _ = std::fs::remove_file(generations::generation_path(&db_path, &gen));
+        return Err(error);
+    }
+    Ok(ArchiveResult { gen, ids: vec![id], rows })
+}
+
+/// `GET /v1/archive`：世代列表 + 墓碑 + live。
+pub fn list_archives(session: &Session) -> Result<Vec<generations::Generation>, CommandError> {
+    // 只读快路径：拿不到写锁就返回 409，而不是在 async 上下文里阻塞等待。
+    let guard = session.storage.try_lock().map_err(|_| {
+        CommandError::Conflict("session is busy".to_string())
+    })?;
+    let storage = guard.as_ref().ok_or(CommandError::Conflict("session is closed".into()))?;
+    generations::list(storage).map_err(archive_error)
+}
+
+/// 打捞：从 gen 文件读回闭包、写进活库、抹墓碑。原件还在 → 409。
+pub async fn restore_conversation(
+    session: &Session,
+    id: Id,
+    gen: String,
+    at: i64,
+) -> Result<RestoreResult, CommandError> {
+    generations::read_gen(&gen).map_err(archive_error)?;
+    let db_path = {
+        let guard = session.storage.lock().await;
+        guard.as_ref().ok_or(CommandError::Conflict("session is closed".into()))?.db_path()
+    };
+    let mut guard = session.storage.lock().await;
+    let storage = storage_mut(&mut guard)?;
+    if storage.conversation(id)?.is_some() {
+        return Err(archive_error(generations::ArchiveError::AlreadyLive(id)));
+    }
+    let closure = generations::read_generation_closure(&db_path, id, &gen).map_err(archive_error)?;
+    let rows = closure.rows;
+    generations::restore_into(storage, &closure).map_err(archive_error)?;
+    let write = generations::tombstone_write(storage, id, at, &gen, false, true).map_err(archive_error)?;
+    if let Err(error) = commit_and_publish(session, &mut guard, vec![write]).await {
+        // 抹墓碑失败 → 库里行已写回、墓碑还在（下次可重试）；generation 文件是恢复的
+        // 唯一来源，**必须保留**，不能删 —— 与 archive 的补偿方向相反。
+        return Err(error);
+    }
+    Ok(RestoreResult { restored: vec![id], gen, rows })
+}

@@ -15,8 +15,8 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_ai::{Context, Model, SimpleStreamOptions, StopReason};
-use nous_durable::session::Session;
+use pi_ai::{Context, Model, SimpleStreamOptions, StopReason};
+use pi_durable::session::Session;
 use nous_runtime::{ProviderRegistry, RuntimeConfig};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -119,13 +119,13 @@ fn model_of(provider: &str) -> Model {
     Model::new(
         format!("{provider}-model"),
         provider,
-        nous_ai::Api::OpenaiCompletions,
+        pi_ai::Api::OpenaiCompletions,
         provider,
         "http://localhost:1",
     )
 }
 
-async fn answer(handle: &Arc<dyn nous_ai::Provider>, provider: &str) -> nous_ai::types::AssistantMessage {
+async fn answer(handle: &Arc<dyn pi_ai::Provider>, provider: &str) -> pi_ai::types::AssistantMessage {
     tokio::time::timeout(Duration::from_secs(3), async {
         handle
             .stream_simple(
@@ -145,12 +145,12 @@ async fn answer(handle: &Arc<dyn nous_ai::Provider>, provider: &str) -> nous_ai:
     .unwrap()
 }
 
-fn text_of(message: &nous_ai::types::AssistantMessage) -> String {
+fn text_of(message: &pi_ai::types::AssistantMessage) -> String {
     message
         .content
         .iter()
         .filter_map(|block| match block {
-            nous_ai::Content::Text(text) => Some(text.text.clone()),
+            pi_ai::Content::Text(text) => Some(text.text.clone()),
             _ => None,
         })
         .collect()
@@ -344,8 +344,8 @@ async fn seed_conversation(path: &PathBuf) {
     let session = Session::open(path).unwrap();
     session
         .commit(
-            vec![nous_durable::StorageWrite::Conversation(json!({ "id": 1 }))],
-            nous_durable::session::CommitOptions::default(),
+            vec![pi_durable::StorageWrite::Conversation(json!({ "id": 1 }))],
+            pi_durable::session::CommitOptions::default(),
         )
         .await
         .unwrap();

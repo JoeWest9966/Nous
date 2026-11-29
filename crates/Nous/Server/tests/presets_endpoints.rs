@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::storage::sessions::SessionItem;
+use pi_durable::storage::sessions::SessionItem;
 use nous_presets_admin::ModelLevels;
 use nous_presets_admin::routes::Sources;
 use nous_server::{router, AppState, ServerError, SessionSource};

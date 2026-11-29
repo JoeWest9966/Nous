@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use nous_durable::{Storage, StorageWrite};
+use pi_durable::{Storage, StorageWrite};
 use serde_json::{json, Value};
 
 pub struct Db {

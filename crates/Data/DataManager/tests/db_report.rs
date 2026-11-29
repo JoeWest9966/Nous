@@ -23,7 +23,7 @@ fn db_report_uses_the_same_check_reader_as_the_cli() {
     assert_eq!(d["quickCheck"], json!("ok"));
     assert_eq!(p["quickCheck"], json!("ok"));
     // 与 `nous-app --check` 的同一个函数、同一个 schema 值。
-    assert_eq!(d["schema"], json!(nous_durable::ops::check(durable_path).unwrap()));
+    assert_eq!(d["schema"], json!(pi_durable::ops::check(durable_path).unwrap()));
     assert_eq!(p["schema"], json!(nous_store::Store::open(&plugins_path).unwrap().schema_version().unwrap()));
     assert!(d["bytes"].as_i64().unwrap() > 0);
     assert!(p["bytes"].as_i64().unwrap() > 0);

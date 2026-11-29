@@ -12,9 +12,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use nous_ai::tool::{AgentError, AgentTool};
-use nous_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
-use nous_ai::types::{ConstrainedSamplingConfig, ConstrainedStrictness, Tool};
+use pi_ai::tool::{AgentError, AgentTool};
+use pi_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use pi_ai::types::{ConstrainedSamplingConfig, ConstrainedStrictness, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ impl WriteTool {
             description: "Write content to a file. Creates the file if it doesn't exist, \
                           overwrites if it does. Automatically creates parent directories."
                 .to_string(),
-            parameters: nous_ai::types::Schema::new(
+            parameters: pi_ai::types::Schema::new(
                 serde_json::to_value(params).unwrap_or_default(),
             ),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema {

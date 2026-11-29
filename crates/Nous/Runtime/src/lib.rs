@@ -18,7 +18,7 @@ pub use values::ValueSource;
 #[derive(Clone)]
 pub struct ProviderDeclaration {
     pub id: String,
-    pub models: Vec<nous_ai::Model>,
+    pub models: Vec<pi_ai::Model>,
     pub api_key_env: Option<String>,
     pub requires_auth: bool,
 }
@@ -40,9 +40,9 @@ pub struct RuntimeSettings {
 pub struct ModelRequest<'a> {
     pub provider: Option<&'a str>,
     /// Select a wire protocol when a provider exposes the same ID through several APIs.
-    pub api: Option<nous_ai::Api>,
+    pub api: Option<pi_ai::Api>,
     pub model: Option<&'a str>,
-    pub thinking: Option<nous_ai::ThinkingLevel>,
+    pub thinking: Option<pi_ai::ThinkingLevel>,
     pub api_key: Option<&'a str>,
     pub base_url: Option<&'a str>,
 }
@@ -126,7 +126,7 @@ impl RuntimeConfig {
         &self,
         providers: &ProviderRegistry,
         values: &dyn ValueSource,
-    ) -> (Vec<nous_ai::Model>, Vec<String>) {
+    ) -> (Vec<pi_ai::Model>, Vec<String>) {
         provider::catalog_with_diagnostics(self.models.clone(), &providers.manifests, values)
     }
 }

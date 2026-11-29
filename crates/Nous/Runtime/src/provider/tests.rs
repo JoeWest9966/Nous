@@ -62,7 +62,7 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
     let model = Model::new(
         "default",
         "Default",
-        nous_ai::Api::OpenaiCompletions,
+        pi_ai::Api::OpenaiCompletions,
         "proxy",
         "http://127.0.0.1/v1",
     );
@@ -84,7 +84,7 @@ fn extension_api_defaults_are_resolved_before_compat_diagnostics() {
         &crate::test_host::TestValues,
     )
     .unwrap();
-    let Some(nous_ai::StreamingProtocolCompat::OpenaiCompletions(compat)) = &models[0].compat else {
+    let Some(pi_ai::StreamingProtocolCompat::OpenaiCompletions(compat)) = &models[0].compat else {
         panic!("extension protocol must retain model overrides");
     };
     assert_eq!(compat.requires_reasoning_content, Some(true));
@@ -107,7 +107,7 @@ fn anthropic_messages_models_keep_their_compat() {
         &crate::test_host::TestValues,
     )
     .unwrap();
-    let Some(nous_ai::StreamingProtocolCompat::AnthropicMessages(compat)) = &models[0].compat else {
+    let Some(pi_ai::StreamingProtocolCompat::AnthropicMessages(compat)) = &models[0].compat else {
         panic!("anthropic-messages compat must reach the model");
     };
     assert_eq!(compat.force_adaptive_thinking, Some(true));
@@ -1198,7 +1198,7 @@ fn openai_completions_models_json_is_a_complete_provider_config() {
 
     let resolved = resolve(None, None, None, None, None).unwrap();
     assert_eq!(resolved.model.id, "gpt-5.6-sol");
-    assert_eq!(resolved.model.api, nous_ai::Api::OpenaiCompletions);
+    assert_eq!(resolved.model.api, pi_ai::Api::OpenaiCompletions);
     assert_eq!(resolved.model.provider, "routeryo");
     assert_eq!(resolved.provider.id(), "routeryo");
     assert!(resolved.has_provider_key);
@@ -1250,7 +1250,7 @@ fn openai_completions_provider_alias_excludes_responses_models() {
     .unwrap();
 
     let resolved = resolve(Some("openai-completions"), None, None, None, None).unwrap();
-    assert_eq!(resolved.model.api, nous_ai::Api::OpenaiCompletions);
+    assert_eq!(resolved.model.api, pi_ai::Api::OpenaiCompletions);
     assert_eq!(resolved.model.provider, "chat-gateway");
     assert_eq!(resolved.model.id, "chat-model");
 }

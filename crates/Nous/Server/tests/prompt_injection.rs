@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::session::Session;
+use pi_durable::session::Session;
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -51,10 +51,10 @@ async fn fixture(tag: &str, template: Option<&str>) -> (i64, axum::Router, std::
     let created = session.create_conversation(config).await.unwrap();
     let id = created["id"].as_i64().unwrap();
 
-    let provider = nous_ai::providers::faux::FauxProvider::new(
-        nous_ai::providers::faux::FauxScript::new().with_text("ok"),
+    let provider = pi_ai::providers::faux::FauxProvider::new(
+        pi_ai::providers::faux::FauxScript::new().with_text("ok"),
     );
-    let tools: Arc<BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
     let runtime = nous_server::runtime::assemble_with_provider(provider, tools, session.clone());
     // #70：messages 现在要求模型来源。给 #72 的夹具注入一个最小 catalog，
     // 让这两条判据继续只验「template 注入 / 缺模板诊断」，不被模型解析挡掉。
@@ -72,7 +72,7 @@ async fn fixture(tag: &str, template: Option<&str>) -> (i64, axum::Router, std::
     };
     let state = AppState::durable_with_commands(
         nous_server::ImportedSource::open(&db).unwrap(),
-        nous_server::DurableCommands::with_session(session, nous_durable::session::ObserverRegistry::new()),
+        nous_server::DurableCommands::with_session(session, pi_durable::session::ObserverRegistry::new()),
     ).with_models(catalog).with_runtime(Arc::new(runtime));
     (id, router(state), root.join("X/PROMPT.md"))
 }

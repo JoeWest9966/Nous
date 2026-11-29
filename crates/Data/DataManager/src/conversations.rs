@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use nous_chord::sqlite::{SqliteExecutor, SqliteRow, SqliteValue};
+use pi_chord::sqlite::{SqliteExecutor, SqliteRow, SqliteValue};
 use serde_json::{json, Value};
 
 use crate::util;

@@ -18,7 +18,7 @@
 //! 与 `crate::json_parse::parse_streaming_json` 的分工：那个是**容错前缀解析**（每次整段重解，
 //! 给「现在读到哪」）；这个是**增量解析器**（一次读一遍，给「这一片改了哪个路径」）。
 //! 拿新旧快照做 diff 也能得到 change，但那是 O(n²)，而且会把「同值重复出现」误判成 change ——
-//! `nous-durable` 的 `PartialChanges` 靠的正是「只报真的变了的地方」。
+//! `pi-durable` 的 `PartialChanges` 靠的正是「只报真的变了的地方」。
 
 use serde_json::{Map, Number, Value};
 

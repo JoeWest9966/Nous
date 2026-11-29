@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::session::publish::{Context, WatchEnd};
-use nous_durable::session::{
+use pi_durable::session::publish::{Context, WatchEnd};
+use pi_durable::session::{
     CommitObserver, CommitOptions, CommitPublication, ObserverRegistry, Session,
 };
-use nous_durable::{Storage, StorageWrite};
+use pi_durable::{Storage, StorageWrite};
 use nous_server::{router, AppState, DurableCommands};
 use serde_json::{json, Value};
 use tower::ServiceExt;

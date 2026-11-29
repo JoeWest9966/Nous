@@ -4,14 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Built-in agent tools (read/write/edit/bash/grep/find/ls) — frozen port of rpi-tools@v0.24.2, with tools depending only on nous-ai + nous-env"
+description = "Built-in agent tools (read/write/edit/bash/grep/find/ls) — frozen port of rpi-tools@v0.24.2, with tools depending only on pi-ai + nous-env"
 readme = "README.md"
 
 # AGENTS.md §二：`nous-tools → ai, env`，没有第三条内部边（票 #7）。
-# 上游的 `rpi-agent` 五个符号已在 #5 搬进 nous-ai::tool / nous-ai::types；
+# 上游的 `rpi-agent` 五个符号已在 #5 搬进 pi-ai::tool / pi-ai::types；
 # `rpi-plugin-sdk` 的两个环境变量名内联成 &str（见 os_env.rs）。
 [dependencies]
-nous-ai = { workspace = true }
+pi-ai = { workspace = true }
 nous-env = { workspace = true }
 async-trait = { workspace = true }
 tokio = { workspace = true }

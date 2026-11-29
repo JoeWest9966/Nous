@@ -1,6 +1,6 @@
 {
  "release": "0.1.44",
- "generatedAt": "2026-11-29T07:01:00Z",
+ "generatedAt": "2026-11-29T08:00:59Z",
  "modules": [
   {
    "name": "AboutME_ModuleRelationshipNetwork",
@@ -10,7 +10,7 @@
   {
    "name": "Data_Archive",
    "crate": "data-archive",
-   "version": "0.3.0"
+   "version": "0.3.1"
   },
   {
    "name": "Data_DataManager",
@@ -23,6 +23,11 @@
    "version": "0.13.0"
   },
   {
+   "name": "Dispatcher",
+   "crate": "nous-dispatcher",
+   "version": "0.3.0"
+  },
+  {
    "name": "Element_Core",
    "crate": "element-core",
    "version": "0.4.0"
@@ -31,6 +36,21 @@
    "name": "Extend",
    "crate": "library-extend",
    "version": "0.10.0"
+  },
+  {
+   "name": "Extend-Probe",
+   "crate": "nous-ext-probe",
+   "version": "0.3.0"
+  },
+  {
+   "name": "Extend-SDK",
+   "crate": "nous-ext-sdk",
+   "version": "0.3.0"
+  },
+  {
+   "name": "Fixture",
+   "crate": "nous-fixture",
+   "version": "0.3.0"
   },
   {
    "name": "Models",
@@ -43,9 +63,39 @@
    "version": "0.5.0"
   },
   {
+   "name": "Routes",
+   "crate": "nous-routes",
+   "version": "0.4.0"
+  },
+  {
+   "name": "Runtime",
+   "crate": "nous-runtime",
+   "version": "0.3.0"
+  },
+  {
+   "name": "Server",
+   "crate": "nous-server",
+   "version": "0.6.0"
+  },
+  {
    "name": "Skill",
    "crate": "library-skill",
    "version": "0.5.0"
+  },
+  {
+   "name": "Store",
+   "crate": "nous-store",
+   "version": "0.3.0"
+  },
+  {
+   "name": "Telemetry",
+   "crate": "nous-telemetry",
+   "version": "0.3.0"
+  },
+  {
+   "name": "Tools",
+   "crate": "nous-tools",
+   "version": "0.3.0"
   },
   {
    "name": "Trigger_Core",
@@ -53,58 +103,43 @@
    "version": "0.4.0"
   },
   {
+   "name": "Wire",
+   "crate": "nous-wire",
+   "version": "0.3.0"
+  },
+  {
    "name": "ai",
-   "crate": "nous-ai",
-   "version": "0.2.2"
+   "crate": "pi-ai",
+   "version": "0.3.0"
   },
   {
    "name": "ai-types",
    "crate": "nous-ai-types",
-   "version": "0.2.0"
+   "version": "0.2.1"
   },
   {
    "name": "chord",
-   "crate": "nous-chord",
-   "version": "0.2.0"
+   "crate": "pi-chord",
+   "version": "0.3.0"
   },
   {
    "name": "combos",
    "crate": "nous-combos",
-   "version": "0.2.7"
-  },
-  {
-   "name": "dispatcher",
-   "crate": "nous-dispatcher",
-   "version": "0.2.0"
+   "version": "0.2.8"
   },
   {
    "name": "durable",
-   "crate": "nous-durable",
-   "version": "0.2.0"
+   "crate": "pi-durable",
+   "version": "0.3.0"
   },
   {
    "name": "env",
    "crate": "nous-env",
-   "version": "0.3.3"
+   "version": "0.3.4"
   },
   {
    "name": "env-ssh",
    "crate": "nous-env-ssh",
-   "version": "0.2.0"
-  },
-  {
-   "name": "ext-probe",
-   "crate": "nous-ext-probe",
-   "version": "0.2.2"
-  },
-  {
-   "name": "ext-sdk",
-   "crate": "nous-ext-sdk",
-   "version": "0.2.0"
-  },
-  {
-   "name": "fixture",
-   "crate": "nous-fixture",
    "version": "0.2.0"
   },
   {
@@ -118,44 +153,9 @@
    "version": "0.7.0"
   },
   {
-   "name": "routes",
-   "crate": "nous-routes",
-   "version": "0.3.0"
-  },
-  {
-   "name": "runtime",
-   "crate": "nous-runtime",
-   "version": "0.2.0"
-  },
-  {
-   "name": "server",
-   "crate": "nous-server",
-   "version": "0.5.2"
-  },
-  {
    "name": "sessions",
    "crate": "nous-sessions",
    "version": "0.8.0"
-  },
-  {
-   "name": "store",
-   "crate": "nous-store",
-   "version": "0.2.0"
-  },
-  {
-   "name": "telemetry",
-   "crate": "nous-telemetry",
-   "version": "0.2.0"
-  },
-  {
-   "name": "tools",
-   "crate": "nous-tools",
-   "version": "0.2.0"
-  },
-  {
-   "name": "wire",
-   "crate": "nous-wire",
-   "version": "0.2.0"
   }
  ]
 }

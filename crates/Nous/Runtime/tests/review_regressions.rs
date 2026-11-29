@@ -1,4 +1,4 @@
-use nous_ai::{Api, ThinkingLevel};
+use pi_ai::{Api, ThinkingLevel};
 use nous_runtime::{
     credentials::{AuthStatus, CredentialSource},
     ModelRequest, ProviderDeclaration, ProviderRegistry, Runtime, RuntimeConfig, ValueSource,

@@ -2,7 +2,7 @@
 //!
 //! ## 与 durable 各走各的
 //!
-//! `nous-durable` 的版本表叫 `durable_schema`，版本数到 2；这里叫 `schema_version`，从 1 起。
+//! `pi-durable` 的版本表叫 `durable_schema`，版本数到 2；这里叫 `schema_version`，从 1 起。
 //! 两张表名字不同、版本号各自数 —— 这不是洁癖，是判据 2 的靶子：**借用对方的版本表**，
 //! 删掉一边的库就会让另一边读成 `SchemaTooNew`，或者干脆跳到对方那一版。
 //!

@@ -89,30 +89,30 @@ impl std::error::Error for SessionError {}
 
 pub type Result<T> = std::result::Result<T, SessionError>;
 
-/// 会话层的存储错误（`nous_durable::session::SessionError`）→ 本层的 409/500。
+/// 会话层的存储错误（`pi_durable::session::SessionError`）→ 本层的 409/500。
 ///
 /// 逐字照抄搬家前 `commands.rs` 的那两个分支：`Closed` 是「现在不行」（409），
 /// 其余是「后端出问题了」（500）。
-pub fn from_session(error: nous_durable::session::SessionError) -> SessionError {
+pub fn from_session(error: pi_durable::session::SessionError) -> SessionError {
     match error {
-        nous_durable::session::SessionError::Closed => {
+        pi_durable::session::SessionError::Closed => {
             SessionError::Conflict("session is closed".to_string())
         }
         other => SessionError::Internal(other.to_string()),
     }
 }
 
-/// 写命令错误（`nous_durable::session::commands::CommandError`）→ 本层。
+/// 写命令错误（`pi_durable::session::commands::CommandError`）→ 本层。
 ///
 /// 逐字照抄搬家前 `commands.rs` 的 `command_error`：`Busy` 与 `Closed` 都是 409
 /// （「正在跑」/「已关闭」），不是 400。
-pub fn from_command(error: nous_durable::session::commands::CommandError) -> SessionError {
-    use nous_durable::session::commands::CommandError;
+pub fn from_command(error: pi_durable::session::commands::CommandError) -> SessionError {
+    use pi_durable::session::commands::CommandError;
     match error {
         CommandError::BadRequest(message) => SessionError::BadRequest(message),
         CommandError::NotFound(message) => SessionError::NotFound(message),
         CommandError::Conflict(message) => SessionError::Conflict(message),
-        CommandError::Session(nous_durable::session::SessionError::Closed) => {
+        CommandError::Session(pi_durable::session::SessionError::Closed) => {
             SessionError::Conflict("session is closed".to_string())
         }
         CommandError::Session(other) => SessionError::Internal(other.to_string()),

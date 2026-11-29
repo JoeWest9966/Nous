@@ -10,7 +10,7 @@ if ! command -v rg >/dev/null 2>&1; then
 	exit 1
 fi
 
-HITS=$(rg -n 'SystemTime|Instant::now' crates/Nous/Dispatcher || true)
+HITS=$(rg -n 'SystemTime|Instant::now' crates/Trigger/Dispatcher || true)
 if [ -n "$HITS" ]; then
 	printf 'RED: dispatcher 直接读时钟（应为 0 命中）：\n%s\n' "$HITS" >&2
 	exit 1

@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::actor::{Actor, ActorKind};
-use nous_durable::harness::clock::{Clock, ManualClock};
-use nous_durable::session::{ObserverRegistry, Session};
-use nous_durable::Storage;
+use pi_durable::actor::{Actor, ActorKind};
+use pi_durable::harness::clock::{Clock, ManualClock};
+use pi_durable::session::{ObserverRegistry, Session};
+use pi_durable::Storage;
 use trigger_core::{FireOutcome, TemplateLookup, TriggerRuntime};
 use nous_server::{router, AppState, DurableCommands, ImportedSource, SessionSource};
 use nous_store::{FireState, NewTriggerDefinition as NewTrigger, Store as TriggerStore};
@@ -77,14 +77,14 @@ fn fixture(tag: &str) -> Fixture {
     let lookup: TemplateLookup = Arc::new(move |name: &str| {
         templates.iter().find(|(key, _)| key == name).map(|(_, body)| body.clone())
     });
-    let provider = nous_ai::providers::faux::FauxProvider::new({
-        let script = nous_ai::providers::faux::FauxScript::new();
-        script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-            nous_ai::providers::faux::faux_assistant_message("hello from faux", nous_ai::StopReason::Stop)
+    let provider = pi_ai::providers::faux::FauxProvider::new({
+        let script = pi_ai::providers::faux::FauxScript::new();
+        script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+            pi_ai::providers::faux::faux_assistant_message("hello from faux", pi_ai::StopReason::Stop)
         })]);
         script
     });
-    let tools: Arc<std::collections::BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>>> =
+    let tools: Arc<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> =
         Arc::new(Default::default());
     let durable_for_driver = durable.clone();
     let driver_factory: Arc<dyn Fn(&Actor) -> Arc<dyn nous_sessions::turn::TurnDriver> + Send + Sync> = Arc::new(
@@ -185,7 +185,7 @@ async fn one_tick_records_heartbeat_and_fires_exactly_one_turn() {
     assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
 
     // 把一拍的 sleeping 待办写进 durable（#73：不自己写循环，等 Clock 到点）。
-    let session = nous_durable::session::Session::open(&fixture.durable_db).unwrap();
+    let session = pi_durable::session::Session::open(&fixture.durable_db).unwrap();
     nous_dispatcher::arm_next_tick(
         &session,
         &(fixture.clock.clone() as Arc<dyn Clock>),
@@ -377,7 +377,7 @@ async fn a_stuck_first_tick_makes_the_next_tick_skipped_busy_through_the_schedul
     let session = Session::open(&fixture.durable_db).unwrap();
     let created = session.create_conversation(json!({"name": "busy"})).await.unwrap();
     let conversation = created["id"].as_i64().unwrap();
-    session.commit(vec![nous_durable::StorageWrite::Task(json!({
+    session.commit(vec![pi_durable::StorageWrite::Task(json!({
         "id": 9_001,
         "conversationId": conversation,
         "kind": "pi.generation",

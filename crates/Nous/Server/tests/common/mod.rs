@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nous_durable::storage::sessions::SessionItem;
+use pi_durable::storage::sessions::SessionItem;
 use nous_server::{ServerError, SessionSource};
 // `SessionSource` 的方法返回插件自己的错误类型（搬家后 trait 住在 `nous-sessions`）。
 use nous_sessions::Result;
@@ -85,8 +85,8 @@ pub fn item(id: i64, name: &str) -> SessionItem {
 }
 
 /// 一条 `pi.live` 文档记录（只用到 kind 与作用域；其余字段 `wire.md` 不依赖）。
-pub fn live_record(id: i64, conversation: i64) -> nous_durable::types::DocumentRecord {
-    use nous_durable::types::{DocumentHistory, DocumentRecord, DocumentScope};
+pub fn live_record(id: i64, conversation: i64) -> pi_durable::types::DocumentRecord {
+    use pi_durable::types::{DocumentHistory, DocumentRecord, DocumentScope};
     DocumentRecord {
         id,
         kind: "pi.live".to_string(),

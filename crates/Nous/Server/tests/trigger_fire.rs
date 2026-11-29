@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::actor::{Actor, ActorKind};
-use nous_durable::session::{ObserverRegistry, Session};
-use nous_durable::{EntryQuery, Storage};
+use pi_durable::actor::{Actor, ActorKind};
+use pi_durable::session::{ObserverRegistry, Session};
+use pi_durable::{EntryQuery, Storage};
 use trigger_core::{FireOutcome, TemplateLookup, TriggerRuntime};
 use nous_server::{router, AppState, DurableCommands, ImportedSource};
 use nous_store::{FireState, NewTriggerDefinition as NewTrigger, Store as TriggerStore};
@@ -68,24 +68,24 @@ fn fixture(tag: &str, templates: &[(&str, &str)]) -> Fixture {
         templates.iter().find(|(key, _)| key == name).map(|(_, body)| body.clone())
     });
     // faux driver：判据 5 要 user + assistant 两条 entry（#51 的确定性轮次）。
-    let provider = nous_ai::providers::faux::FauxProvider::new({
-        let script = nous_ai::providers::faux::FauxScript::new();
-        script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-            nous_ai::providers::faux::faux_assistant_message("hello from faux", nous_ai::StopReason::Stop)
+    let provider = pi_ai::providers::faux::FauxProvider::new({
+        let script = pi_ai::providers::faux::FauxScript::new();
+        script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+            pi_ai::providers::faux::faux_assistant_message("hello from faux", pi_ai::StopReason::Stop)
         })]);
         script
     });
-    let tools: std::collections::BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>> = Default::default();
+    let tools: std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>> = Default::default();
     let assembled = nous_server::runtime::assemble_with_provider(provider, Arc::new(tools), durable.clone());
     let provider_for_actor = {
-        let provider = nous_ai::providers::faux::FauxProvider::new({
-            let script = nous_ai::providers::faux::FauxScript::new();
-            script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-                nous_ai::providers::faux::faux_assistant_message("hello from faux", nous_ai::StopReason::Stop)
+        let provider = pi_ai::providers::faux::FauxProvider::new({
+            let script = pi_ai::providers::faux::FauxScript::new();
+            script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+                pi_ai::providers::faux::faux_assistant_message("hello from faux", pi_ai::StopReason::Stop)
             })]);
             script
         });
-        let tools: Arc<std::collections::BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>>> = Arc::new(Default::default());
+        let tools: Arc<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(Default::default());
         let d = durable.clone();
         Arc::new(move |actor: &Actor| -> Arc<dyn nous_sessions::turn::TurnDriver> {
             Arc::new(nous_sessions::turn::HarnessTurnDriver::new(
@@ -177,14 +177,14 @@ async fn http_fire_returns_200_and_writes_ledger_and_two_entries() {
         fixture.durable.clone(),
         Arc::new(|_: &str| Some("hello {{code}}".to_string())),
         Some({
-            let provider = nous_ai::providers::faux::FauxProvider::new({
-                let script = nous_ai::providers::faux::FauxScript::new();
-                script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-                    nous_ai::providers::faux::faux_assistant_message("hello from faux", nous_ai::StopReason::Stop)
+            let provider = pi_ai::providers::faux::FauxProvider::new({
+                let script = pi_ai::providers::faux::FauxScript::new();
+                script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+                    pi_ai::providers::faux::faux_assistant_message("hello from faux", pi_ai::StopReason::Stop)
                 })]);
                 script
             });
-            let tools: std::collections::BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>> = Default::default();
+            let tools: std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>> = Default::default();
             nous_server::runtime::assemble_with_provider(provider, Arc::new(tools), fixture.durable.clone()).driver.clone()
         }),
         None,
@@ -222,14 +222,14 @@ async fn serial_policy_skips_when_the_target_has_a_live_task() {
         .durable
         .commit(
             vec![
-                nous_durable::StorageWrite::Conversation(json!({ "id": 1 })),
-                nous_durable::StorageWrite::Task(json!({
+                pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+                pi_durable::StorageWrite::Task(json!({
                     "id": 10, "conversationId": 1, "kind": "pi.generation",
                     "version": 1, "input": {}, "background": false,
                     "abortRequested": false, "state": { "status": "running" },
                 })),
             ],
-            nous_durable::session::CommitOptions::default(),
+            pi_durable::session::CommitOptions::default(),
         )
         .await
         .unwrap();

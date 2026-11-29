@@ -8,7 +8,7 @@ description = "Embeddable model catalog, credential resolution and provider exec
 readme = "README.md"
 
 [dependencies]
-nous-ai = { workspace = true, features = ["providers"] }
+pi-ai = { workspace = true, features = ["providers"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 indexmap = { workspace = true }

@@ -31,6 +31,6 @@ trait Host {
 
 ## 别忘了
 
-- **点火只有一条写通道**：`nous_durable::session::commands`。
+- **点火只有一条写通道**：`pi_durable::session::commands`。
 - **`--triggers` 与 `GET /v1/triggers` 是同一个函数**（#58 判据 4）：`runtime::observation_report`。
 - **起进程只走 `nous_tools::os_env::run_capture_async`**，`publish` 跑 cargo 也不例外。

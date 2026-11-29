@@ -11,10 +11,10 @@ use std::{
 
 use async_trait::async_trait;
 use jsonschema::JSONSchema;
-use nous_ai::tool::AgentTool;
-use nous_ai::tool::AgentError;
-use nous_ai::tool::{AgentToolResult, ToolResultPartial};
-use nous_ai::types::{Schema, Tool};
+use pi_ai::tool::AgentTool;
+use pi_ai::tool::AgentError;
+use pi_ai::tool::{AgentToolResult, ToolResultPartial};
+use pi_ai::types::{Schema, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -410,8 +410,8 @@ impl AgentTool for ExternalTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nous_ai::tool::TextContentOrImage;
-    use nous_ai::types::{ImageContent, ImageContentType};
+    use pi_ai::tool::TextContentOrImage;
+    use pi_ai::types::{ImageContent, ImageContentType};
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 

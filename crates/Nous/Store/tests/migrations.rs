@@ -110,7 +110,7 @@ fn a_durable_side_version_table_is_left_alone_and_never_reads_as_ours() {
 #[test]
 fn deleting_one_file_leaves_the_other_library_alone() {
     // 判据 2 的两半放在同一个目录里看：两库是两个文件，删哪一个都不该动到另一个。
-    // （真 `nous-durable` 不在这里打开 —— 本 crate 依赖它就把判据 1 破了。所以「durable 形状」
+    // （真 `pi-durable` 不在这里打开 —— 本 crate 依赖它就把判据 1 破了。所以「durable 形状」
     //   用它的版本表 + 一张真表模拟：我们证明的是**文件与版本表**互不相干。）
     let dir = temp();
     let nous = nous_db(&dir);

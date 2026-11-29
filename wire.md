@@ -4,7 +4,7 @@
 
 - 描述的是本库对 Nous 客户端（桌面 / 手机）暴露的 `/v1/*`。
   宿主那层 `__nous/*`（`resolve` / `doc` / `ctx`）随旧面板 2026-11-18 下线，本库不提供。
-- 端点分两层：**内核端点**由 `nous-durable` 提供，**领域端点**（归档 / 模板 / 技能 / 提示词 / 机器 / 目录）由 Nous 的服务层提供 —— 但契约只有这一份。
+- 端点分两层：**内核端点**由 `pi-durable` 提供，**领域端点**（归档 / 模板 / 技能 / 提示词 / 机器 / 目录）由 Nous 的服务层提供 —— 但契约只有这一份。
 - 字段只写"我们依赖的"；其余一律 `serde_json::Value` 收着透传，不 `deny_unknown_fields`。
 
 ---
@@ -208,7 +208,7 @@
 
 两个库各一份读数：`{ durable: {...}, plugins: {...} }`，每份含 `bytes`（主文件长度）、
 `rows`（关键表计数对象）、`quickCheck`（`"ok"` 或诊断串）、`schema`（整数版本）。
-durable 这一份与 `nous-app --check` 共用 `nous_durable::ops::check` 的读口；
+durable 这一份与 `nous-app --check` 共用 `pi_durable::ops::check` 的读口；
 plugins 这一份与 `nous-app --check` 之后那条插件库检查共用 `Store` 的只读读口。
 `nous-plugins.db` 不存在时按空插件库读（schema/rows 为 0），不 404/500。
 
@@ -374,7 +374,7 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 - `name` 只认**盘上 `plugin.toml` 全集**（`#97` 任务 A：端点模块与依赖层的库一视同仁；
   白名单来自 `server/build.rs` 生成的静态表，不是手抄的 `MANIFEST`）：不在全集里 → **404**
   `{ error: "unknown_module", module, hint }`（`..` 之类的路径穿越也落在这里）。
-  所以 `durable` / `wire` / `routes` 这类库的 README 也能读 —— `scripts/deploy.sh` 本来
+  所以 `durable` / `Wire` / `Routes` 这类库的 README 也能读 —— `scripts/deploy.sh` 本来
   就遍历所有 `plugin.toml` 发布文档。
 - 清单里有、产物里没带这份文档 → **404**
   `{ error: "readme_not_installed", module, hint }`。客户端按「暂无文档」展示，不当错误弹窗。
@@ -1119,7 +1119,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 ```json
 { "generatedFor": "0.1.44",
   "nodes": ["Device", "sessions", "…"],
-  "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
+  "edges": [ { "from": "Device", "to": "Routes", "via": "nous-routes" } ],
   "unmapped": ["nous-fixture"] }
 ```
 
@@ -1142,7 +1142,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `nodes`，但**必须显示或至少不要假装不存在**：丢一条边又不说话，图会在没人察觉的地方不完整。
 - **`nodeInfo`（0.1.43 起）是节点的册页**，与 `nodes` 同序同长：`name` / `layer` / `version` /
   `crate` / `vendor`，四格全部照抄各自 `plugin.toml`。**为什么它必须在图上**：
-  `/v1/capabilities` 只收录**自带端点**的模块，图里的依赖层库（`routes` / `durable` / `wire` …）
+  `/v1/capabilities` 只收录**自带端点**的模块，图里的依赖层库（`Routes` / `durable` / `Wire` …）
   在那里没有条目 —— 客户端想知道「这个库是哪一层、什么版本、哪个 crate」只有图这一处来源。
   缺清单的字段给**空串**（不是省略、也不拿发行版号顶）：空串就一个含义「清单里确实没写」。
   老引擎没有这个键 → 客户端按「没有册页」降级成 `—`，不报错。

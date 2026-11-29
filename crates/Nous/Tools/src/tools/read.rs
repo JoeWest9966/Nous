@@ -7,9 +7,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nous_ai::tool::{AgentError, AgentTool};
-use nous_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
-use nous_ai::types::{
+use pi_ai::tool::{AgentError, AgentTool};
+use pi_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use pi_ai::types::{
     ConstrainedSamplingConfig, ConstrainedStrictness, ImageContent, ImageContentType, Tool,
 };
 use schemars::JsonSchema;
@@ -121,7 +121,7 @@ impl ReadTool {
                  the full file, continue with offset until complete.",
                 kb = DEFAULT_MAX_BYTES / 1024
             ),
-            parameters: nous_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
+            parameters: pi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
             constrained_sampling: Some(ConstrainedSamplingConfig::JsonSchema { strict: ConstrainedStrictness::Prefer }),
         }
     }

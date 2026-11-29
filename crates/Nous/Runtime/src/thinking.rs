@@ -1,5 +1,5 @@
 //! Shared thinking-level parsing.
-use nous_ai::ThinkingLevel;
+use pi_ai::ThinkingLevel;
 pub const VALID_THINKING_LEVELS: &[&str] =
     &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 pub fn parse_thinking_level(s: &str) -> Option<ThinkingLevel> {

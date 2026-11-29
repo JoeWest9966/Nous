@@ -30,8 +30,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
-use nous_durable::storage::cursor::{Cursor, ScanOrder};
-use nous_durable::storage::sessions::{ENTRIES_MAX_LIMIT};
+use pi_durable::storage::cursor::{Cursor, ScanOrder};
+use pi_durable::storage::sessions::{ENTRIES_MAX_LIMIT};
 use nous_sessions::turn::TurnRequest;
 use nous_wire::{Generation, RemoteEvent};
 use serde::Deserialize;
@@ -81,7 +81,7 @@ async fn inject_prompt_section(
     state: &Arc<AppState>,
     session_id: i64,
     submitted: &crate::commands::SubmitResult,
-) -> Option<nous_ai::Message> {
+) -> Option<pi_ai::Message> {
     let template_name = state.commands().template(session_id).await.ok().flatten();
     let prompts_root = nous_env::PROMPTS.resolve();
     let template_text = template_name.map(|template_name| {
@@ -100,7 +100,7 @@ async fn inject_prompt_section(
         _ => return None,
     };
     let actor = "prompts".to_string();
-    let message_value = serde_json::to_value(nous_ai::transform::system::section_patch(
+    let message_value = serde_json::to_value(pi_ai::transform::system::section_patch(
         &[("prompts", Some(text.as_str()))], 0,
     )).ok()?;
     let durable = state.durable_session()?;
@@ -113,11 +113,11 @@ async fn inject_prompt_section(
         "actor": { "kind": "system", "id": actor },
     });
     let _ = durable.commit(
-        vec![nous_durable::StorageWrite::Entry(entry)],
-        nous_durable::session::CommitOptions::default(),
+        vec![pi_durable::StorageWrite::Entry(entry)],
+        pi_durable::session::CommitOptions::default(),
     ).await;
-    Some(nous_ai::Message::System(Box::new(
-        nous_ai::transform::system::section_patch(&[("prompts", Some(text.as_str()))], 0),
+    Some(pi_ai::Message::System(Box::new(
+        pi_ai::transform::system::section_patch(&[("prompts", Some(text.as_str()))], 0),
     )))
 }
 
@@ -146,7 +146,7 @@ async fn inject_extension_section(
     state: &Arc<AppState>,
     session_id: i64,
     submitted: &crate::commands::SubmitResult,
-) -> Option<nous_ai::Message> {
+) -> Option<pi_ai::Message> {
     let runtime = state.ext()?.clone();
     let skills = state.commands().skills(session_id).await.ok().unwrap_or_default();
     let template = state.commands().template(session_id).await.ok().flatten();
@@ -166,7 +166,7 @@ async fn inject_extension_section(
     if text.trim().is_empty() {
         return None;
     }
-    let message_value = serde_json::to_value(nous_ai::transform::system::section_patch(
+    let message_value = serde_json::to_value(pi_ai::transform::system::section_patch(
         &[("extensions", Some(text.as_str()))],
         0,
     ))
@@ -182,11 +182,11 @@ async fn inject_extension_section(
         "actor": { "kind": "system", "id": "extensions" },
     });
     let _ = durable.commit(
-        vec![nous_durable::StorageWrite::Entry(entry)],
-        nous_durable::session::CommitOptions::default(),
+        vec![pi_durable::StorageWrite::Entry(entry)],
+        pi_durable::session::CommitOptions::default(),
     ).await;
-    Some(nous_ai::Message::System(Box::new(
-        nous_ai::transform::system::section_patch(&[("extensions", Some(text.as_str()))], 0),
+    Some(pi_ai::Message::System(Box::new(
+        pi_ai::transform::system::section_patch(&[("extensions", Some(text.as_str()))], 0),
     )))
 }
 
@@ -275,10 +275,10 @@ async fn messages(
         let commands = state.commands().clone();
         // #51：faux 验收模式没显式指定模型时仍用固定 echo 模型；否则用解析出的引用构造。
         let model = if faux && body.model.is_none() {
-            nous_ai::Model::new(
+            pi_ai::Model::new(
                 crate::runtime::FAUX_MODEL_ID,
                 "Faux Echo",
-                nous_ai::Api::Faux,
+                pi_ai::Api::Faux,
                 "faux",
                 "http://localhost:0",
             )
@@ -290,7 +290,7 @@ async fn messages(
         let system_message = inject_prompt_section(&state, session, &submitted).await;
         // 扩展的段排在模板/技能之后：preamble 在最前，条目细节在后。
         let extension_message = inject_extension_section(&state, session, &submitted).await;
-        let mut turn_context = nous_ai::Context::new(Vec::new());
+        let mut turn_context = pi_ai::Context::new(Vec::new());
         if let Some(message) = extension_message {
             turn_context.messages.push(message);
         }

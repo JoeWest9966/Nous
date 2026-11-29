@@ -1,4 +1,4 @@
-use nous_ai::{Context, SimpleStreamOptions, StopReason};
+use pi_ai::{Context, SimpleStreamOptions, StopReason};
 use nous_runtime::{ModelRequest, ProviderRegistry, RuntimeConfig};
 use std::collections::BTreeMap;
 use std::sync::{

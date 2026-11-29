@@ -21,8 +21,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::Json;
-use nous_durable::session::commands::{ArchiveResult, RestoreResult};
-use nous_durable::storage::archive::Generation;
+use pi_durable::session::commands::{ArchiveResult, RestoreResult};
+use pi_durable::storage::archive::Generation;
 use nous_routes::Route;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -191,7 +191,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nous_durable::storage::archive::{ArchiveItem, ArchivedTombstone};
+    use pi_durable::storage::archive::{ArchiveItem, ArchivedTombstone};
 
     /// 假宿主：三条命令都给固定结果，用来钉「回包形状」与「参数错怎么答」。
     #[derive(Clone)]

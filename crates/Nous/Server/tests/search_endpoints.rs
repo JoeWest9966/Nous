@@ -11,8 +11,8 @@ use std::time::Instant;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
-use nous_durable::session::{CommitOptions, Session};
-use nous_durable::StorageWrite;
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::StorageWrite;
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -82,7 +82,7 @@ async fn seed_conversations(path: &Path) {
                         "id": 30, "kind": "presets.Session-Template",
                         "scope": { "kind": "session" }, "key": "eggplant-note"
                     }),
-                    content: nous_durable::DocumentContent::Base {
+                    content: pi_durable::DocumentContent::Base {
                         version: 1,
                         value: json!({ "summary": "茄子文档标题很普通", "description": "正文里有茄子，snippet 要来自这里" }),
                     },

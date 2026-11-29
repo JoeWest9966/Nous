@@ -1,4 +1,4 @@
-//! `CommitObserver` 适配：把 `nous-durable` 的同步回调接成 SSE 扇出。
+//! `CommitObserver` 适配：把 `pi-durable` 的同步回调接成 SSE 扇出。
 //!
 //! `advance` 是**同步**契约（`session/publish.rs`）：不许 await、不许回调 Session、不许抛。
 //! 所以这里只做两件事：投影（纯函数，见 [`crate::project`]）+ `broadcast::send`（不阻塞）。
@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use nous_durable::session::publish::{CommitObserver, CommitPublication, Context, WatchEnd};
+use pi_durable::session::publish::{CommitObserver, CommitPublication, Context, WatchEnd};
 
 use crate::hub::Hub;
 use crate::project;

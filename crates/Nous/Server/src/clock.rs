@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use nous_durable::harness::clock::Clock;
+use pi_durable::harness::clock::Clock;
 
 /// 生产时钟：毫秒 epoch；`wait_until` 用 tokio 定时器（只有 app 层允许等待）。
 #[derive(Debug)]

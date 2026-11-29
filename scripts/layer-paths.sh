@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 路径选择子：从 `docs/plugins.md` 的 `layer` 列输出模块**路径**（空格分隔）。
 #
-#   K=$(scripts/layer-paths.sh kernel)   # 例如 crates/Nous/Wire crates/Nous/Chord …
+#   K=$(scripts/layer-paths.sh kernel)   # 例如 crates/Nous/Wire crates/Pi/Chord …
 #   A=$(scripts/layer-paths.sh app)
 #
 # 规矩（spec §3.0）：
@@ -69,9 +69,13 @@ def dir_of(name):
     与 `check-plugins.sh` 的 `_pascal` 同一算法：按大写字母断词，再把每段首字母大写。
     """
     tail = name.split('_', 1)[1] if '_' in name else name
-    spaced = re.sub(r'(?<=[A-Za-z0-9])(?=[A-Z])', '-', tail)
-    words = [w for w in re.split(r'[-_]+', spaced) if w]
-    return ''.join(w[:1].upper() + w[1:].lower() for w in words)
+    words = []
+    for part in re.split(r'[-_]+', tail):
+        if not part:
+            continue
+        # 与 check-plugins.sh 的 `_words` 同一算法：连续大写缩写整段保留（`SDK` 不拆）。
+        words.extend(re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+|[A-Z]', part))
+    return ''.join(w if w.isupper() else w[:1].upper() + w[1:].lower() for w in words)
 
 
 out = []

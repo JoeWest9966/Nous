@@ -4,7 +4,7 @@
 
 **什么时候用**：面板要列出「哪些组合现在能用」、要拨一个开关、要试跑一次、要手动起一条。
 
-**不负责**：不判定触发器该不该点火（`nous-dispatcher` 的纯函数），不起会话（`nous-durable`
+**不负责**：不判定触发器该不该点火（`nous-dispatcher` 的纯函数），不起会话（`pi-durable`
 的命令面），不写 git。盘面只有 `<root>/<section>/<name>/preset.json` 和一份幂等回执目录。
 
 ## 四条端点

@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::session::publish::{Context, WatchEnd};
-use nous_durable::session::{
+use pi_durable::session::publish::{Context, WatchEnd};
+use pi_durable::session::{
     CommitObserver, CommitOptions, CommitPublication, ObserverRegistry, Session,
 };
-use nous_durable::Storage;
+use pi_durable::Storage;
 use nous_server::{router, AppState, DurableCommands};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -244,13 +244,13 @@ async fn named_fork_reuses_the_session_scope_document_and_preserves_other_keys()
     let record = raw
         .find_document(
             &json!({ "kind": "qrd3wh.sessions", "scope": { "kind": "session" } }),
-            nous_durable::DocumentPoint::Current,
+            pi_durable::DocumentPoint::Current,
         )
         .unwrap()
         .expect("单例文档应该在");
     let doc_id = record["id"].as_i64().unwrap();
     let value = raw
-        .materialize(doc_id, nous_durable::DocumentPoint::Current)
+        .materialize(doc_id, pi_durable::DocumentPoint::Current)
         .unwrap()
         .expect("单例文档值应该在")
         .value;

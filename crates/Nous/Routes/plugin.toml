@@ -1,6 +1,6 @@
-name = "routes"
+name = "Routes"
 vendor = "Nous"
-version = "0.3.0"  # 新增 HttpRefusal（状态码数值 + 回包体 → HTTP 响应）= 新公开面，minor
+version = "0.4.0"  # 新增 HttpRefusal（状态码数值 + 回包体 → HTTP 响应）= 新公开面，minor
 layer = "platform"
 crate = "nous-routes"
 

@@ -1,4 +1,4 @@
-use nous_ai::{Api, AssistantMessageEventStream, Context, Model, Provider, SimpleStreamOptions};
+use pi_ai::{Api, AssistantMessageEventStream, Context, Model, Provider, SimpleStreamOptions};
 use nous_runtime::{
     config::{AuthStore, Credential},
     credentials::{AuthStatus, CredentialSource},
@@ -33,11 +33,11 @@ impl Provider for HostProvider {
             .lock()
             .unwrap()
             .push((model.clone(), options.clone()));
-        let (mut producer, stream) = nous_ai::event_stream::create_assistant_message_event_stream();
+        let (mut producer, stream) = pi_ai::event_stream::create_assistant_message_event_stream();
         producer
-            .push(nous_ai::AssistantMessageEvent::Done {
-                reason: nous_ai::DoneReason::Stop,
-                message: nous_ai::AssistantMessage::empty(
+            .push(pi_ai::AssistantMessageEvent::Done {
+                reason: pi_ai::DoneReason::Stop,
+                message: pi_ai::AssistantMessage::empty(
                     model.api.clone(),
                     model.provider.clone(),
                     model.id.clone(),
@@ -208,7 +208,7 @@ fn model_request_can_disambiguate_one_provider_by_wire_api() {
     });
     let mut selection = request();
     selection.api = Some(Api::OpenaiResponses);
-    selection.thinking = Some(nous_ai::ThinkingLevel::Max);
+    selection.thinking = Some(pi_ai::ThinkingLevel::Max);
     let resolved = RuntimeConfig::default()
         .resolve(&selection, &providers, &FixedTime)
         .unwrap();
@@ -216,11 +216,11 @@ fn model_request_can_disambiguate_one_provider_by_wire_api() {
     assert_eq!(resolved.selection().identity.api, Api::OpenaiResponses);
     assert_eq!(
         resolved.selection().requested_thinking,
-        nous_ai::ThinkingLevel::Max
+        pi_ai::ThinkingLevel::Max
     );
     assert_eq!(
         resolved.selection().effective_thinking,
-        nous_ai::ThinkingLevel::Off
+        pi_ai::ThinkingLevel::Off
     );
 }
 

@@ -1,6 +1,6 @@
 //! 写命令的后端。端点只认这个 trait：路由不直接碰 `Session`。
 //!
-//! 生产实现 [`DurableCommands`] 把 `nous_durable::session::commands` 包了一层，并把
+//! 生产实现 [`DurableCommands`] 把 `pi_durable::session::commands` 包了一层，并把
 //! `CommitObserver` 挂到同一个 `ObserverRegistry` 上 —— 提交落库后帧立刻进 `Hub`，
 //! 端点不用自己「发一条 message_start」。
 //!
@@ -11,17 +11,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nous_durable::actor::Actor;
-use nous_durable::session::commands::{
+use pi_durable::actor::Actor;
+use pi_durable::session::commands::{
     abort, configure_session, fork, mark_read, purge_session, read_selection, rename_session,
     scan_orphans, set_pin, set_selection, submit_message, unread_map, CommandError,
     ConfigResult, ForkRequest, PinOutcome, PinRequest, PurgeResult, SelectionResult,
     SubmitRequest,
     archive_conversation, list_archives, restore_conversation, ArchiveResult, RestoreResult,
 };
-use nous_durable::storage::archive::Generation;
-use nous_durable::session::{CommitObserver, ObserverRegistry, Session};
-use nous_durable::Storage;
+use pi_durable::storage::archive::Generation;
+use pi_durable::session::{CommitObserver, ObserverRegistry, Session};
+use pi_durable::Storage;
 use serde_json::{json, Value};
 
 use crate::error::{self, Result, SessionError};
@@ -242,7 +242,7 @@ impl CommandSource for DurableCommands {
     }
 
     async fn busy(&self, session: i64) -> Result<bool> {
-        nous_durable::session::commands::has_pending_submission(&self.session, session)
+        pi_durable::session::commands::has_pending_submission(&self.session, session)
             .await
             .map_err(command_error)
     }
@@ -253,7 +253,7 @@ impl CommandSource for DurableCommands {
         submission: i64,
         reason: &str,
     ) -> Result<()> {
-        nous_durable::session::commands::fail_submission(
+        pi_durable::session::commands::fail_submission(
             &self.session,
             submission,
             reason,
@@ -264,12 +264,12 @@ impl CommandSource for DurableCommands {
     }
 
     async fn template(&self, session: i64) -> Result<Option<String>> {
-        nous_durable::session::commands::session_template(&self.session, session)
+        pi_durable::session::commands::session_template(&self.session, session)
             .await.map_err(command_error)
     }
 
     async fn skills(&self, session: i64) -> Result<Vec<String>> {
-        nous_durable::session::commands::session_skills(&self.session, session)
+        pi_durable::session::commands::session_skills(&self.session, session)
             .await.map_err(command_error)
     }
 

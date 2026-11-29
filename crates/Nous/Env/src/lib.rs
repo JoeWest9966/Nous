@@ -13,9 +13,9 @@
 //! - **没有 IO 实现**。本地实现、SSH / 远端实现、测试用的 InMemory 都在这个 trait 之下
 //!   （AGENTS.md §二：`ExecutionEnv` 只有一份）。私库路径的解析同样是纯的：只查进程
 //!   环境并给默认值，不碰盘（[`content`]）。
-//! - **内部依赖只有两个：`nous-chord`**（[`Context`]：取消 + 作用域值）**和
+//! - **内部依赖只有两个：`pi-chord`**（[`Context`]：取消 + 作用域值）**和
 //!   `nous-routes`**（端点契约：一条声明同时是注册与登记）。`cargo tree -p nous-env`
-//!   里出现 `nous-ai` / `nous-durable` / `nous-tools` / `reqwest` / `rusqlite`
+//!   里出现 `pi-ai` / `pi-durable` / `nous-tools` / `reqwest` / `rusqlite`
 //!   就是契约图破了。
 //!
 //! ## 它自带一条端点
@@ -36,7 +36,7 @@
 //! ## 结构性改动只有一处
 //!
 //! 所有方法统一收 `&Context`（TS 是每方法最后一个 `context` 参数）。这个 `Context`
-//! **就是 `nous-chord` 那一份**（`pub use`，不是新类型）：TS 侧只有一份，本库也只有一份。
+//! **就是 `pi-chord` 那一份**（`pub use`，不是新类型）：TS 侧只有一份，本库也只有一份。
 //! 进度是挂在它上面的一个 key（[`PROGRESS_KEY`]），不是结构体字段。
 //!
 //! ## 三档能力

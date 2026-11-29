@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nous_ai::tool::AgentTool;
-use nous_ai::{Api, Model};
-use nous_durable::actor::Actor;
+use pi_ai::tool::AgentTool;
+use pi_ai::{Api, Model};
+use pi_durable::actor::Actor;
 use nous_runtime::{ProviderRegistry, ValueSource};
 use nous_sessions::turn::{AbortWatcher, HarnessTurnDriver, TurnDriver, TurnRuntime};
 use nous_tools::tools::tool_context::ExecutionToolContext as ToolsExecutionToolContext;
@@ -20,9 +20,9 @@ use nous_device::{ModelItem, ModelRef, ModelsResponse};
 
 /// #51 钉死的假回复。测试与生产共用同一个常量，避免两边各写一份然后漂移。
 ///
-/// 模型 id 的**定义**搬到了 `nous-ai`（`FauxProvider` 在那里，点火路径也要用同一个
+/// 模型 id 的**定义**搬到了 `pi-ai`（`FauxProvider` 在那里，点火路径也要用同一个
 /// id）；这里只转出去，让既有调用点一个字都不用改。
-pub use nous_ai::FAUX_MODEL_ID;
+pub use pi_ai::FAUX_MODEL_ID;
 pub const FAUX_REPLY: &str = "provider=faux model=echo（假回复，别当真）";
 
 /// `NOUS_PROVIDER` 的取值。除 `faux` 外一律走真装配。
@@ -61,16 +61,16 @@ pub fn resolve_model_ref(
     catalog.default.clone()
 }
 
-/// 把 wire 的模型引用变成轮次用的 `nous_ai::Model`。
+/// 把 wire 的模型引用变成轮次用的 `pi_ai::Model`。
 /// faux 用 `Api::Faux`，真 provider 用 `Api::OpenaiCompletions` 作为协议占位：
 /// 本票只决定「用哪个模型」，凭证/端点绑定由组装根的 provider 完成。
-pub fn model_from_ref(reference: &nous_device::ModelRef) -> nous_ai::Model {
+pub fn model_from_ref(reference: &nous_device::ModelRef) -> pi_ai::Model {
     let (api, base_url) = if reference.provider == "faux" {
-        (nous_ai::Api::Faux, "http://localhost:0")
+        (pi_ai::Api::Faux, "http://localhost:0")
     } else {
-        (nous_ai::Api::OpenaiCompletions, "http://localhost:1")
+        (pi_ai::Api::OpenaiCompletions, "http://localhost:1")
     };
-    nous_ai::Model::new(
+    pi_ai::Model::new(
         &reference.model_id,
         &reference.model_id,
         api,
@@ -106,8 +106,8 @@ pub fn faux_catalog() -> ModelsResponse {
 
 /// faux 的 provider 实例：固定文本 + 无节流的多帧流，终态 stop。
 /// 用 factory 每次现造一条脚本，连发多条消息也都是同一句固定回复（不是一次性队列）。
-fn faux_provider() -> Arc<dyn nous_ai::Provider> {
-    use nous_ai::providers::faux::{
+fn faux_provider() -> Arc<dyn pi_ai::Provider> {
+    use pi_ai::providers::faux::{
         faux_assistant_message, FauxProvider, FauxScript, FauxStep,
     };
     let model = Model::new(
@@ -119,7 +119,7 @@ fn faux_provider() -> Arc<dyn nous_ai::Provider> {
     );
     let script = FauxScript::new();
     script.append_responses(vec![FauxStep::factory(|_| {
-        faux_assistant_message(FAUX_REPLY, nous_ai::StopReason::Stop)
+        faux_assistant_message(FAUX_REPLY, pi_ai::StopReason::Stop)
     })]);
     FauxProvider::with_models(script, vec![model])
 }
@@ -149,7 +149,7 @@ pub struct AssembledRuntime {
 pub fn assemble(
     cwd: impl AsRef<Path>,
     values: &dyn ValueSource,
-    session: Arc<nous_durable::session::Session>,
+    session: Arc<pi_durable::session::Session>,
 ) -> Result<AssembledRuntime> {
     assemble_in(cwd, values, session, nous_env::ELEMENTS.resolve())
 }
@@ -158,7 +158,7 @@ pub fn assemble(
 pub fn assemble_with_elements(
     cwd: impl AsRef<Path>,
     values: &dyn ValueSource,
-    session: Arc<nous_durable::session::Session>,
+    session: Arc<pi_durable::session::Session>,
     elements: impl AsRef<Path>,
 ) -> Result<AssembledRuntime> {
     assemble_in(cwd, values, session, elements.as_ref().to_path_buf())
@@ -167,7 +167,7 @@ pub fn assemble_with_elements(
 fn assemble_in(
     cwd: impl AsRef<Path>,
     values: &dyn ValueSource,
-    session: Arc<nous_durable::session::Session>,
+    session: Arc<pi_durable::session::Session>,
     elements: PathBuf,
 ) -> Result<AssembledRuntime> {
     // 构造点：模型注册表从宿主配置解析，工具注册表从本地执行环境装箱。
@@ -255,7 +255,7 @@ fn assemble_in(
     for note in provider_notes {
         eprintln!("nous-server: provider: {note}");
     }
-    let faux_or_offline: Arc<dyn nous_ai::Provider> = if kind == "faux" {
+    let faux_or_offline: Arc<dyn pi_ai::Provider> = if kind == "faux" {
         faux_provider()
     } else {
         real_provider.unwrap_or_else(|| {
@@ -302,9 +302,9 @@ fn assemble_in(
 
 /// 用一个 faux provider 组装一套可跑的轮次（测试/离线用）。
 pub fn assemble_with_provider(
-    providers: Arc<dyn nous_ai::Provider>,
+    providers: Arc<dyn pi_ai::Provider>,
     tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>>,
-    session: Arc<nous_durable::session::Session>,
+    session: Arc<pi_durable::session::Session>,
 ) -> AssembledRuntime {
     let registry = ProviderRegistry::default();
     let runtime = TurnRuntime { providers, tools };
@@ -371,6 +371,6 @@ impl ValueSource for ProcessEnvValues {
 }
 
 /// 离线/测试用的 provider。生产走 [`crate::providers::build`] 绑定真实供应商。
-pub fn offline_provider() -> Arc<dyn nous_ai::Provider> {
-    nous_ai::providers::faux::FauxProvider::new(nous_ai::providers::faux::FauxScript::new())
+pub fn offline_provider() -> Arc<dyn pi_ai::Provider> {
+    pi_ai::providers::faux::FauxProvider::new(pi_ai::providers::faux::FauxScript::new())
 }

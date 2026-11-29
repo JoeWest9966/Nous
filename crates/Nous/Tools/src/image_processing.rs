@@ -224,8 +224,8 @@ pub struct InlineImageProcessor;
 
 /// Normalize image blocks while retaining order and surfacing omissions as
 /// text, rather than sending an invalid image to a provider.
-pub fn normalize_image_blocks(blocks: &mut Vec<nous_ai::types::Content>) {
-    use nous_ai::types::Content;
+pub fn normalize_image_blocks(blocks: &mut Vec<pi_ai::types::Content>) {
+    use pi_ai::types::Content;
     let mut output = Vec::with_capacity(blocks.len());
     for block in std::mem::take(blocks) {
         if let Content::Image(mut img) = block {
@@ -603,14 +603,14 @@ mod tests {
             .unwrap();
         let processed = prepare_inline_image(&bmp.into_inner()).unwrap();
         assert_eq!(processed.mime_type, "image/png");
-        let mut blocks = vec![nous_ai::types::Content::Image(nous_ai::types::ImageContent {
-            kind: nous_ai::types::ImageContentType,
+        let mut blocks = vec![pi_ai::types::Content::Image(pi_ai::types::ImageContent {
+            kind: pi_ai::types::ImageContentType,
             data: "invalid".into(),
             mime_type: "image/png".into(),
         })];
         normalize_image_blocks(&mut blocks);
         assert!(
-            matches!(&blocks[0], nous_ai::types::Content::Text(text) if text.text.contains("Image omitted"))
+            matches!(&blocks[0], pi_ai::types::Content::Text(text) if text.text.contains("Image omitted"))
         );
     }
 

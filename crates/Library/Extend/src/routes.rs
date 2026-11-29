@@ -14,7 +14,7 @@
 //!   这一层不另存注册表。
 //! - **清单与重载 2 条**（`GET /v1/extensions`、`POST /v1/extensions/reload`）：
 //!   只读投影 + 按盘上现状重装。[`Host::ext_usage`] 那条是 `?usage=1` 的反查（#85）：
-//!   会话记录归 `nous-durable`，插件不自己开库。
+//!   会话记录归 `pi-durable`，插件不自己开库。
 
 use std::sync::Arc;
 
