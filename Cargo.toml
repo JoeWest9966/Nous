@@ -54,16 +54,16 @@ nous-env = { path = "crates/Nous/Env", version = "0.1.0" }
 nous-repo = { path = "crates/Nous/Repo", version = "0.1.0" }
 element-core = { path = "crates/Element/Core", version = "0.1.0" }
 element-models = { path = "crates/Element/Models", version = "0.1.0" }
-nous-prompts = { path = "crates/Nous/Prompts", version = "0.1.0" }
-nous-presets-admin = { path = "crates/Nous/PresetsAdmin", version = "0.1.0" }
-nous-presets = { path = "crates/Nous/Presets", version = "0.1.0" }
+nous-prompts = { path = "crates/Library/Prompts", version = "0.1.0" }
+nous-presets-admin = { path = "crates/Template/PresetsAdmin", version = "0.1.0" }
+nous-presets = { path = "crates/Template/Presets", version = "0.1.0" }
 nous-env-ssh = { path = "crates/Nous/EnvSsh", version = "0.1.0" }
 pi-durable = { path = "crates/Pi/Durable", version = "0.1.0" }
 nous-ai-types = { path = "crates/Nous/AiTypes", version = "0.1.0" }
 pi-ai = { path = "crates/Pi/Ai", version = "0.1.0" }
 nous-tools = { path = "crates/Nous/Tools", version = "0.1.0" }
 nous-routes = { path = "crates/Nous/Routes", version = "0.1.0" }
-nous-combos = { path = "crates/Nous/Combos", version = "0.1.0" }
+nous-combos = { path = "crates/Template/Combos", version = "0.1.0" }
 nous-runtime = { path = "crates/Nous/Runtime", version = "0.1.0" }
 library-extend = { path = "crates/Library/Extend", version = "0.1.0" }
 nous-ext-probe = { path = "crates/Library/ExtendProbe", version = "0.1.0" }
@@ -77,4 +77,4 @@ data-archive = { path = "crates/Data/Archive", version = "0.1.0" }
 nous-store = { path = "crates/Nous/Store", version = "0.1.0" }
 trigger-core = { path = "crates/Trigger/Core", version = "0.1.0" }
 nous-dispatcher = { path = "crates/Trigger/Dispatcher", version = "0.1.0" }
-aboutme-module-relationship-network = { path = "crates/AboutME/ModuleRelationshipNetwork", version = "0.1.0" }
+aboutme-module-relationship-network = { path = "crates/Settings/About_Modules", version = "0.1.0" }

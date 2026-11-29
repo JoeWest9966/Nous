@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "combos 插件：终极模板里「触发器 + 会话模板」的名册投影与开关写穿（app 层）"
+description = "Combos 插件：终极模板里「触发器 + 会话模板」的名册投影与开关写穿（app 层）"
 
 [dependencies]
 async-trait = { workspace = true }

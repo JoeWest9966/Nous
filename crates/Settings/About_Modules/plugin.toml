@@ -1,0 +1,11 @@
+name = "About_Modules"
+vendor = "Settings"
+version = "0.4.0"  # #99 归 Settings vendor + 全名 AboutME_ModuleRelationshipNetwork → About_Modules（身份变更，minor）；此前 0.3.0
+layer = "app"          # 必须 == docs/plugins.md 的 layer 列
+crate = "aboutme-module-relationship-network"
+
+[requires]                 # cargo metadata 里的内部 workspace 依赖（= 这张图的原料）
+nous-routes = "^0.1"
+
+[provides]
+capability = "about-modules"

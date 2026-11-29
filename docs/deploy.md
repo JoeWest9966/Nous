@@ -28,6 +28,9 @@ unit 里写这四个变量就会变成两份真相 —— 要换路径只在环�
    涨某个插件的 `plugin.toml` 版本时，`dispatches` 快照里那条 `modules[].version` 也要同步
    （2026-11-25 又踩一次：29 个插件集体涨 minor，`presets-admin` 快照红）。
    没有 `BLESS` 开关，`sed` 一把最省事：`sed -i 's/"0\.1\.28"/"0.1.29"/g' <快照>`。
+   2026-11-29 #99 的模块改名（`Sessions` / `Repo` / `Presets` / `Presets-Admin` / `Combos` /
+   `Prompts` / `About_Modules`）同样会让能力的 `name` / `vendor` / `version` 快照红；旧名叫法
+   留在历史条目里，新的按新名改。
    2026-11-25 真踩过：`v0.1.29` 的 tag 打完后才跑判据，两个快照全红。
 3. 判据顺序：`plugin-versions.py --check --doc-check` → `verify.sh` → `cargo test --workspace`，
    全绿再 `git tag -a vX.Y.Z`。
@@ -42,6 +45,10 @@ unit 里写这四个变量就会变成两份真相 —— 要换路径只在环�
 
 **当前只有 `presets` 一个是这种**（`crates/Nous/Presets/` 不存在，`plugin.toml` 也没有；
 `meta.rs` 的 MANIFEST 里 `crate_name: "—"`）。所以涨版本时：
+
+> 2026-11-29 #99 补记（旧文保留）：#98 已给 `Presets` 补了身体（现目录
+> `crates/Template/Presets/`），上面这句「只有 `presets` 没有清单」已不成立；
+> 当前回退集合为空。判断办法与下面几条照旧。
 
 - `server.version` → 跟着涨（就是发行版号）。
 - `modules[]` 里**带 `versionSource: "release"` 的那些** → 跟着涨，**其它一律不动**。

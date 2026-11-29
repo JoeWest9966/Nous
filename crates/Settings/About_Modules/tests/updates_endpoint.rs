@@ -20,7 +20,7 @@ use tower::ServiceExt;
 const MANIFEST: &str = r#"{
   "release": "9.9.9",
   "modules": [
-    { "name": "AboutME_ModuleRelationshipNetwork", "crate": "aboutme-module-relationship-network", "version": "9.9.9" }
+    { "name": "About_Modules", "crate": "aboutme-module-relationship-network", "version": "9.9.9" }
   ]
 }"#;
 
@@ -137,7 +137,7 @@ async fn endpoint_is_declared_under_this_module() {
         declared.contains(&(
             "GET".to_string(),
             "GET /v1/modules/updates".to_string(),
-            "AboutME_ModuleRelationshipNetwork",
+            "About_Modules",
         )),
         "端点没声明在注册表里：{declared:?}"
     );
@@ -167,7 +167,7 @@ async fn router_fetches_once_then_serves_cache() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|item| item["name"] == "AboutME_ModuleRelationshipNetwork")
+        .find(|item| item["name"] == "About_Modules")
         .expect("自己在 modules 里");
     let declared = aboutme_module_relationship_network::PLUGIN_VERSIONS
         .iter()
@@ -226,7 +226,7 @@ async fn not_modified_reuses_cache_and_sends_etag() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["name"] == "AboutME_ModuleRelationshipNetwork")
+            .find(|item| item["name"] == "About_Modules")
             .unwrap()["latest"],
         serde_json::json!("9.9.9"),
         "304 之后数据还在"
@@ -276,7 +276,7 @@ async fn stale_cache_survives_upstream_failure() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|item| item["name"] == "AboutME_ModuleRelationshipNetwork")
+            .find(|item| item["name"] == "About_Modules")
             .unwrap()["latest"],
         serde_json::json!("9.9.9"),
         "旧数据还在"

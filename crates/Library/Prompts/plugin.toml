@@ -1,0 +1,13 @@
+name = "Prompts"
+vendor = "Library"
+version = "0.6.0"  # #99 归 Library vendor + 全名 Nous_Prompts → Prompts（身份变更，minor）；此前 0.5.0
+layer = "app"
+crate = "nous-prompts"
+
+[requires]
+nous-env = "^0.1"
+nous-repo = "^0.1"
+nous-routes = "^0.1"
+
+[provides]
+capability = "prompts"

@@ -8,7 +8,7 @@
 #   - 成员**只从 `docs/plugins.md` 读**，本脚本里不写死任何模块名，也不写死 vendor 名；
 #   - 跳过 `crate` 列为 `(待建) …` 或 `—` 的行（目录不存在，不是判据载体）；
 #   - 清单缺失 / 不可解析 → 退出码 1（= 判据 RED，不是 SKIP）；参数缺失 → 退出码 2（用法错误）；
-#   - 目录名由**模块全名**推出（`docs/plugins.md` 规则 12）：`Nous_PresetsAdmin` → `crates/Nous/PresetsAdmin`，
+#   - 目录名由**模块全名**推出（`docs/plugins.md` 规则 12）：`Presets-Admin` → `crates/Template/PresetsAdmin`，
 #     老的小写连字符名 `data-manager` → 目录名就是它自己。
 set -uo pipefail
 
@@ -62,13 +62,22 @@ if not rows:
     print(f'RED: {path} 不可解析（一行模块都没读出来）', file=sys.stderr)
     raise SystemExit(1)
 
-def dir_of(name):
+KNOWN_VENDORS = {vendor.strip('`').lower() for _, vendor, _, _ in rows if vendor.strip('`')}
+
+
+def dir_of(name, vendor):
     """规则 12：全名 → 目录名（PascalCase，照 Magento 的 `app/code/Amasty/Shiprestriction`）。
     `Nous_Device` → `Device`；`Nous_PresetsAdmin` → `PresetsAdmin`。
 
     与 `check-plugins.sh` 的 `_pascal` 同一算法：按大写字母断词，再把每段首字母大写。
+    `About_Modules`（#99）第一段不是 vendor，整个全名就是目录名（`crates/Settings/About_Modules`）。
     """
-    tail = name.split('_', 1)[1] if '_' in name else name
+    if '_' in name:
+        head, tail = name.split('_', 1)
+        if head.lower() not in KNOWN_VENDORS:
+            return name  # 短名里的 `_` 是词分隔，不是 vendor 段（About_Modules）
+    else:
+        tail = name
     words = []
     for part in re.split(r'[-_]+', tail):
         if not part:
@@ -85,7 +94,7 @@ for module, vendor, crate, layer in rows:
     # `(待建) nous-sessions` = 目录还不存在；`—` = 不是 crate。两种都不是判据载体。
     if crate.startswith('(待建)') or crate in ('—', '-', ''):
         continue
-    out.append(f'crates/{vendor}/{dir_of(module)}')
+    out.append(f'crates/{vendor}/{dir_of(module, vendor)}')
 
 print(' '.join(out))
 PY

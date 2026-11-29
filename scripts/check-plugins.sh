@@ -45,7 +45,10 @@ def cell_text(value):
 NAME_OK = re.compile(r'^(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*(?:_[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*)?|[a-z][a-z0-9-]*)$')
 
 
-def split_name(name):
+KNOWN_VENDORS = set()  # 从 docs/plugins.md 的 vendor 列收集，不在脚本里抄第二份
+
+
+def split_name(name, vendor=None):
     """模块全名 → (vendor 段的小写, 目录名 PascalCase)。规则 12。
 
     `Nous_Device` → ('nous', 'Device')；`Nous_PresetsAdmin` → ('nous', 'PresetsAdmin')；
@@ -54,9 +57,15 @@ def split_name(name):
     目录名 = 尾段按大写字母断词、再**首字母大写连起来**（Magento 的 `app/code/Amasty/Shiprestriction`）：
     `PresetsAdmin` → `PresetsAdmin`、`DataManager` → `DataManager`。只 `.lower()` 会把
     `presets-admin` 推成 `presetsadmin`，跟仓里目录对不上。
+
+    `About_Modules`（#99）是唯一带 `_`、第一段却不是 vendor 的短名：`About` 是词分隔，
+    不是出品方；目录就是全名本身（`crates/Settings/About_Modules`）。区分靠「第一段是不是
+    已登记的 vendor」：是别的 vendor → 抓错配；不是任何 vendor → 按短名处理。
     """
     if '_' in name:
         head, tail = name.split('_', 1)
+        if head.lower() not in KNOWN_VENDORS:
+            return None, name
         return head.lower(), _pascal(tail)
     return None, _pascal(name)
 
@@ -93,28 +102,35 @@ def read_plugins_rows():
     duplicates = []
     all_modules = set()
     with open(PLUGINS_DOC, encoding='utf-8') as handle:
-        for line in handle:
-            if not line.lstrip().startswith('|'):
-                continue
-            cells = [c.strip() for c in line.strip().strip('|').split('|')]
-            if len(cells) < 4:
-                continue
-            module = cell_text(cells[0])
-            # 只认反引号包起来的模块名；表头 `module` 与分隔行 `---` 都不是模块。
-            if not (cells[0].strip().startswith('`') and NAME_OK.fullmatch(module)):
-                continue
-            if module in all_modules:
-                duplicates.append(module)
-            all_modules.add(module)
-            crate_raw = cells[2]
-            if crate_raw.startswith('(待建)') or cell_text(crate_raw) in ('—', '-', ''):
-                continue  # 待建 / 外挂行不是 crate 目录
-            rows[module] = {
-                'dir': split_name(module)[1],
-                'vendor': cell_text(cells[1]),
-                'crate': cell_text(crate_raw),
-                'layer': cell_text(cells[3]),
-            }
+        lines = [line.strip() for line in handle if line.lstrip().startswith('|')]
+    # 先把所有 vendor 收齐：`split_name` 靠它区分「vendor_Module」与 `About_Modules` 这种短名。
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) < 4 or not cells[0].startswith('`'):
+            continue
+        module = cell_text(cells[0])
+        if NAME_OK.fullmatch(module):
+            KNOWN_VENDORS.add(cell_text(cells[1]).lower())
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) < 4:
+            continue
+        module = cell_text(cells[0])
+        # 只认反引号包起来的模块名；表头 `module` 与分隔行 `---` 都不是模块。
+        if not (cells[0].strip().startswith('`') and NAME_OK.fullmatch(module)):
+            continue
+        if module in all_modules:
+            duplicates.append(module)
+        all_modules.add(module)
+        crate_raw = cells[2]
+        if crate_raw.startswith('(待建)') or cell_text(crate_raw) in ('—', '-', ''):
+            continue  # 待建 / 外挂行不是 crate 目录
+        rows[module] = {
+            'dir': split_name(module, cell_text(cells[1]))[1],
+            'vendor': cell_text(cells[1]),
+            'crate': cell_text(crate_raw),
+            'layer': cell_text(cells[3]),
+        }
     if duplicates:
         report(f'{PLUGINS_DOC} 模块名重复（后者不再静默覆盖前者）：{sorted(set(duplicates))}', True)
     if not rows:
@@ -258,7 +274,7 @@ for directory in dirs:
     if not isinstance(full_name, str) or not NAME_OK.fullmatch(full_name):
         failures.append(f'name={full_name!r}（规则 12 要 `Vendor_Module` 或老的小写连字符名）')
         full_name = module
-    name_vendor, name_dir = split_name(full_name)
+    name_vendor, name_dir = split_name(full_name, pm.get('vendor'))
     if name_dir != module:
         failures.append(f'目录名={module!r}（由全名 {full_name!r} 推出应为 {name_dir!r}）')
     # vendor 是 PascalCase 出品方（`Nous` / `Element` / `Data`），且必须就是目录名。

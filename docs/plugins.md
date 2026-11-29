@@ -66,15 +66,21 @@
     - **包名**（`Cargo.toml` 的 `[package] name`）= `<vendor>-<module>`，全小写连字符：
       `nous-stats`、`data-data-manager`
 
-    所以「换出品方」不是改一行文档：目录挪到 `crates/<新 vendor>/`、包名跟着换前缀、
+    所以「换出品方」不是改一行文档：目录挪到 `crates/<新 vendor>/`（#99 起这批只换目录与全名，
+    包名保留避免全仓 cargo rename）、
     `docs/dependency-graph.toml` 与 `docs/harness.md` §7 的边名一起改（这些是票面要写清的）。
-    现状五家：`Nous`（多数）、`Data`（`data-manager` / `archive`）、`Element`（`Models`）、
-    `Trigger`（`Trigger_Core` / `Dispatcher`）、`Pi`（`ai` / `chord` / `durable`）。
+    现状七家：`Nous`（多数）、`Data`（`data-manager` / `archive`）、`Element`（`Models`）、
+    `Trigger`（`Trigger_Core` / `Dispatcher`）、`Pi`（`ai` / `chord` / `durable`）、
+    `Template`（`Presets` / `Presets-Admin` / `Combos`）、`Settings`（`About_Modules`）。
+    语义（#99 拍板）：`Template` = 预设 / 模板域（三者同数据根 `NOUS_PRESETS`）；
+    `Settings` = 设置 / 信息页域（About 面板）；`Library` = 内容库（`Skill` / `Extend` / `Prompts`）。
+    vendor 是出品方，不是功能分类 —— 这三句只解释这批为什么换家，不是新的分类法。
     **`vendor = "Pi"` 是出身标签**（对应 `SOURCES.md` 提货台账里 `rpi@v0.24.2` / `pi@v1.5.2`
     的上游行，上游更新时回头核这一批），**不是**「无端点」的分类；端点 / 无端点仍按运行时事实判。
     #97 的 vendor 重划：`ai` / `chord` / `durable` 归 `Pi` 且包名跟着换（`pi-*`）；
-    `Dispatcher` 归 `Trigger`、`Extend-Probe` / `Extend-SDK` 归 `Library`，
-    **但包名保留 `nous-*`**（避免全仓 cargo rename）—— 这条例外写在这里，判据跟 `crate` 列同源。后三家是「同一台装里另一个出品方」的真用例 ——
+    `Dispatcher` 归 `Trigger`、`Extend-Probe` / `Extend-SDK` 归 `Library`；
+    #99 把预设 / 模板域归 `Template`、设置 / 信息页域归 `Settings`、内容库留 `Library`，
+    **但包名保留 `nous-*` / `aboutme-*`**（避免全仓 cargo rename）—— 这条例外写在这里，判据跟 `crate` 列同源。后三家是「同一台装里另一个出品方」的真用例 ——
     `Trigger_Core` 就是照这条整份换供应商的（目录、包名、全名、capability 一起动，
     URL 与私库键一个字没动），详见 `docs/decisions.md` 2026-11-26 那条。
     判据：`scripts/check-plugins.sh` 逐条比对（目录 / 清单行 / `plugin.toml` / 包名四处同源）。
@@ -91,33 +97,37 @@
 
     | 概念 | 形态 | 例 |
     |---|---|---|
-    | 模块全名（`plugin.toml` 的 `name`、`/v1/capabilities` 的 `modules[].name`、`GET /v1/plugins/:name/*`） | `<Vendor>_<Module>`，`_` 分段，每段首字母大写 | `Amasty_Shiprestriction` / `Nous_PresetsAdmin` |
-    | vendor（出品方，规则 10；`plugin.toml` 的 `vendor`、`/v1/capabilities` 的 `modules[].vendor`、目录名） | **PascalCase**，等于全名第一段 | `Amasty` / `Nous` / `Element` / `Data` |
-    | 目录 | `crates/<Vendor>/<Module>`，Module = 全名去掉 vendor 段、按大写字母断词后**每段首字母大写** | `crates/Amasty/Shiprestriction` / `crates/Nous/PresetsAdmin` |
-    | 包名（`Cargo.toml` 的 `name`） | `<vendor 小写>-<module 小写连字符>`：cargo 的世界全小写 | `amasty-shiprestriction` / `nous-presets-admin` |
-    | capability（`provides.capability`） | 同「小写连字符模块名」，判据与机器比对用 | `shiprestriction` / `presets-admin` |
+    | 模块全名（`plugin.toml` 的 `name`、`/v1/capabilities` 的 `modules[].name`、`GET /v1/plugins/:name/*`） | `<Vendor>_<Module>`，`_` 分段，每段首字母大写；短名不带 vendor 段 | `Trigger_Core` / `Presets-Admin` |
+    | vendor（出品方，规则 10；`plugin.toml` 的 `vendor`、`/v1/capabilities` 的 `modules[].vendor`、目录名） | **PascalCase**，等于全名第一段（短名由清单独立给） | `Trigger` / `Template` / `Library` |
+    | 目录 | `crates/<Vendor>/<Module>`，Module = 全名去掉 vendor 段、按大写字母断词后**每段首字母大写**（`About_Modules` 例外：整个全名就是目录名） | `crates/Trigger/Core` / `crates/Template/PresetsAdmin` / `crates/Settings/About_Modules` |
+    | 包名（`Cargo.toml` 的 `name`） | `<vendor 小写>-<module 小写连字符>`：cargo 的世界全小写（#97/#99 的 vendor 重划保留旧包名，判据跟 `crate` 列） | `trigger-core` / `nous-presets-admin` |
+    | capability（`provides.capability`） | 同「小写连字符模块名」，判据与机器比对用 | `trigger-core` / `presets-admin` / `about-modules` |
 
     四句话记住：
-    ① **全名与 vendor 首字母大写**（命名空间的样子，`Nous_PresetsAdmin` / `Nous`）；
-    ② **目录跟着 PascalCase 走**（`crates/Nous/PresetsAdmin`，与 Magento 的 `app/code/...` 同构）；
+    ① **全名与 vendor 首字母大写**（命名空间的样子，`Trigger_Core` / `Trigger`）；
+    ② **目录跟着 PascalCase 走**（`crates/Template/PresetsAdmin`，与 Magento 的 `app/code/...` 同构）；
     ③ **包名与 capability 全小写连字符**（cargo 与机器名只认这个，`nous-presets-admin` / `presets-admin`）；
     ④ 三者**由全名推出来，不另存第二份**：`check-plugins.sh` 的 `_pascal` / `_kebab`、
     `layer-paths.sh` 的 `dir_of`、`plugin-versions.rs` 的 `dir_of` 是同一算法的三份实现，改一处必须改全部。
 
     **断词规则**：尾段是 CamelCase 或 kebab，都先按大写字母/连字符拆成词，再拼 ——
-    `PresetsAdmin` / `presets-admin` → 目录 `PresetsAdmin`、包名 `presets-admin`。只 `.lower()`
+    `PresetsAdmin` / `Presets-Admin` → 目录 `PresetsAdmin`、包名 `presets-admin`。只 `.lower()`
     会把 `presets-admin` 推成 `presetsadmin`，跟仓里目录对不上（这条踩过）。
 
     「vendor 永远是 B 形态」：**vendor 是目录与包名的一部分，模块由 vendor 独立命名，包名 `vendor-module`**
     —— 不存在「vendor 只活在字段里、目录平铺」的 A 形态。这句话是一次性决定，别再翻案。
-    老模块的小写连字符全名（`sessions`、`env`、`repo`）继续有效：无 `_` 时目录名 = 全名断词后
-    PascalCase（`Sessions` / `Env`）、包名 = `<vendor 小写>-<全名>`，**逐个改成全名**，
+    老模块的小写连字符全名（`sessions` / `repo` 已按 #99 改成 `Sessions` / `Repo`；`env` 仍是短名）：
+    无 `_` 时目录名 = 全名断词后 PascalCase（`Sessions` / `Env`）、包名 = `<vendor 小写>-<全名>`，**逐个改成全名**，
     不做一次性改名。
     判据：`scripts/check-plugins.sh` 由全名**推出**目录名 / 包名 / capability，再与磁盘、清单、
     `docs/plugins.md` 三处逐条比对；`vendor` 必须等于目录名（PascalCase）。
-    **全名带 `_` 时**第一段 == vendor 的小写；**不带 `_` 的短名**（`sessions`、`Skill`、`Extend`、
-    `Extend-Probe`、`Extend-SDK`、Pi 的 `ai` / `chord` / `durable`）vendor 由清单独立给，
-    不从名字里推 —— 这批名字本来就不带 vendor 段。
+    **全名带 `_` 时**第一段若是 vendor 的小写就剥掉，目录 = 尾段的 PascalCase；
+    **不带 vendor 段的短名**（`Sessions`、`Skill`、`Extend`、`Extend-Probe`、`Extend-SDK`、
+    Pi 的 `ai` / `chord` / `durable`，以及 `About_Modules` 这种用 `_` 当词分隔的短名）
+    vendor 由清单独立给，目录 = 全名本身 —— 这批名字本来就不带 vendor 段。
+    **`About_Modules` 是唯一带 `_` 却不以 vendor 开头的短名**（#99：vendor `Settings`，
+    目录 `crates/Settings/About_Modules`）；判据按「第一段是不是任何已知 vendor」区分两种写法，
+    不再一律剥第一段。
 
 ## 表
 
@@ -126,8 +136,8 @@
 | `Wire` | Nous | `nous-wire` | kernel | 编译期 | `/v1/*` 事件与实体类型 | 是 | 契约层，零依赖优先 |
 | `chord` | Pi | `pi-chord` | kernel | 编译期 | context / json / delta / sqlite / watch / output | 是 | 语义基元 |
 | `durable` | Pi | `pi-durable` | kernel | 编译期 | 提交 / 文档 / 会话与 entry 查询 / scans | 是 | 存储与事务边界 |
-| `env` | Nous | `nous-env` | platform | 编译期 | `FileSystem` + `Shell` 两张 trait + 四条私库路径解析（`content.rs`：#63）+ **自带 `GET /v1/fs/dirs`**（`routes.rs`；`NOUS_START_DIRS` 只在这里读，远端分支是宿主能力 trait） | 是 | 契约；实现见 `env-local` / `env-ssh`。`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` / `NOUS_EXTEND` 一处解析，unit 不写；写回私库归 `skills-admin` / `presets-admin`。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环） |
-| `repo` | Nous | `nous-repo` | platform | 编译期 | 六套私库的文件 CRUD + git 发布 / 归档三代 / pending / diff / history（#75）+ 技能/扩展变体 worktree + 绑定表 + prune/publish/usage（#76）+ 上游追踪（sources / mirror / check / pin / sync / tree / file / copy / adopt；#77）；`/v1/repos/*` 三十条端点自带 handler（`routes.rs`，宿主实现 `Host`） | 是 | 唯一的 git 进程调用面；六条私库路径解析沿用 `env` |
+| `env` | Nous | `nous-env` | platform | 编译期 | `FileSystem` + `Shell` 两张 trait + 四条私库路径解析（`content.rs`：#63）+ **自带 `GET /v1/fs/dirs`**（`routes.rs`；`NOUS_START_DIRS` 只在这里读，远端分支是宿主能力 trait） | 是 | 契约；实现见 `env-local` / `env-ssh`。`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` / `NOUS_EXTEND` 一处解析，unit 不写；写回私库归 `skills-admin` / `Presets-Admin`。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环） |
+| `Repo` | Nous | `nous-repo` | platform | 编译期 | 六套私库的文件 CRUD + git 发布 / 归档三代 / pending / diff / history（#75）+ 技能/扩展变体 worktree + 绑定表 + prune/publish/usage（#76）+ 上游追踪（sources / mirror / check / pin / sync / tree / file / copy / adopt；#77）；`/v1/repos/*` 三十条端点自带 handler（`routes.rs`，宿主实现 `Host`） | 是 | 唯一的 git 进程调用面；六条私库路径解析沿用 `env` |
 | `env-local` | Nous | (待建) `nous-env-local` | platform | 编译期 | `ExecutionEnv` 本地实现 | 是 | 今天的 `os_env.rs` 落点 |
 | `env-ssh` | Nous | `nous-env-ssh` | platform | 编译期 | `ExecutionEnv` 远端实现（ssh/scp + ControlMaster + 临时密钥） | 否 | 今天 `ssh-env.js`（631 行）；#78 落地 |
 | `ai-types` | Nous | `nous-ai-types` | kernel | 编译期 | TSchema / Message / Usage（纯） | 是 | 从 `pi-ai` 拆出，零 IO 零时钟（T2 已落地） |
@@ -138,8 +148,8 @@
 | `Telemetry` | Nous | `nous-telemetry` | platform | 编译期 | span / event 契约，默认 noop | 否 |  |
 | `Store` | Nous | `nous-store` | platform | 编译期 | `open` / `backup_to` / `schema_version`，`triggers` / `fires` / `reclaim` | 否 | Nous 自己的库 `nous.db`（第二个数据面入口）：独立迁移链，**不依赖 `pi-durable`**（#56） |
 | `Device` | Nous | `nous-device` | app | 编译期 | 机器编目 / 模型编目 / 默认模型 / 模块运行时启停 / 自省 | 是 | #65：从 server 提成独立插件；自带 10 条端点（机器 / 模型三件套 / `device` / `POST /v1/modules/:name/enabled` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**；模块开关只挡新请求，不停后台循环（L2） |
-| `sessions` | Nous | `nous-sessions` | app | 编译期 | 起轮次 / 取消 / 终态五值 | 是 | **pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）；`/v1/sessions*` 十七条里 十六条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入） |
-| `Nous_Prompts` | Nous | `nous-prompts` | app | 编译期 | 7 条端点自带 handler（`crates/Nous/Prompts/src/routes.rs`）：`GET /v1/prompts` 只读投影 + `files`/`file`/`create`/`publish` 编辑面；盘面规矩在 `nous-repo`，状态码翻译在 `nous-routes` | 是 | 默认根 `NOUS_PROMPTS=/opt/Nous-prompts`（#72，路径解析归 `env`）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点 |
+| `Sessions` | Nous | `nous-sessions` | app | 编译期 | 起轮次 / 取消 / 终态五值 | 是 | **pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）；`/v1/sessions*` 十七条里 十六条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入） |
+| `Prompts` | Library | `nous-prompts` | app | 编译期 | 7 条端点自带 handler（`crates/Library/Prompts/src/routes.rs`）：`GET /v1/prompts` 只读投影 + `files`/`file`/`create`/`publish` 编辑面；盘面规矩在 `nous-repo`，状态码翻译在 `nous-routes` | 是 | 默认根 `NOUS_PROMPTS=/opt/Nous-prompts`（#72，路径解析归 `env`）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点 |
 | `Extend` | Library | `library-extend` | app | 编译期 | 扩展装载 / 帧协议 / 进程监管 / 熔断 / 热加载 / 热重载 / 真清单 + 15 条端点自带 handler（`crates/Library/Extend/src/routes.rs`）：清单 / 重载 / 管理面 9 条（create / duplicate / install / uninstall / categories / category / trash）+ 编辑页 4 条（`files` / `file` / `publish`，盘面规矩与 git 提交复用 `nous-repo`） | 否 | 已落地（#17–#37，#81 解冻：真清单 / 熔断 / 热重载，#84 补管理面）；自带 15 条 `/v1/extensions*` 端点（扩展管理面 + 编辑页 4 条走 `nous_repo::entries`）；`ext-host` 行是它后续的重划 |
 | `Extend-Probe` | Library | `nous-ext-probe` | dev | 编译期 | 起一个扩展、逐帧验协议 | 否 | 探针 binary（`dev`：不进 systemd、不进发布包） |
 | `Extend-SDK` | Library | `nous-ext-sdk` | platform | 编译期 | 扩展侧 SDK（`exts/*` 用它编） | 否 | 契约层；扩展 crate 唯一的外部依赖 |
@@ -157,14 +167,14 @@
 | `Data_Archive` | Data | `data-archive` | app | 编译期 | 会话归档：`POST /v1/sessions/:id/archive` · `GET /v1/archive` · `POST /v1/archive/:id/restore`（#67：闭包复印进 `archives/gen-YYYYMMDD.db`，墓碑住 `qrd3wh.sessions`；purge 走 sessions） | 否 | 三条端点自带 handler（`crates/Data/Archive/src/routes.rs`）；供应商 `data`，包名 `data-archive` |
 | `Data_DataManager` | Data | `data-data-manager` | app | 编译期 | `GET /v1/stats/usage` + `GET /v1/stats/tasks` + `GET /v1/stats/db`（#62：只读聚合，不建表、不写库）+ 六屏明细 `overview` / `conversations` / `conversation/:id` / `cost` / `health`（数据监控室复原：dbstat 真页数 / prompt 重建 / usage 分项 + byHour / 健康明细） | 否 | 归口监控六屏；与 `--check` 共读口，tasks 现算 |
 | `build-worker` | Nous | — | app | 运行时外挂 | 待定（编译派发） | 否 | 将来 |
-| `presets` | Nous | `nous-presets` | app | 编译期 | 模板 / 终极模板名册 + `/v1/presets`（13 条归本模块、19 条归 `presets-admin`；#60 搬家静态表原样。判定归 `presets-admin`） | 否 | 数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `presets-admin` |
-| `combos` | Nous | `nous-combos` | app | 编译期 | `GET /v1/combos/:section` + `PATCH /v1/combos/:section/:name`（#61：名册扫 `NOUS_PRESETS` 目录，enabled 由引擎算，写穿 `spec.enabled`，If-Match + requestId 幂等） + `POST /v1/combos/:section/:name/fire` + `POST /v1/presets/Ultimate-Template/launch`（#82：试跑复用 #73 的 evaluate，写 #74 血缘）；**四条端点自带 handler**（`routes.rs`） | 否 | 数据根 `NOUS_PRESETS`（与 `presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘 |
-| `Skill` | Library | `library-skill` | app | 编译期 | 7 条端点自带 handler（`crates/Library/Skill/src/routes.rs`）：`GET /v1/skills`（只读投影，`?usage=1` 反查谁在用）+ `/v1/skills/{files,file,create,publish}`（编辑页） | 否 | 默认根 `NOUS_SKILLS=/opt/Nous-skills`（#63，路径解析归 `env`）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`） |
-| `AboutME_ModuleRelationshipNetwork` | AboutME | `aboutme-module-relationship-network` | app | 编译期 | 2 条端点自带 handler（`crates/AboutME/ModuleRelationshipNetwork/src/routes.rs`）：`GET /v1/modules/graph`（整张依赖图一次给全）、`GET /v1/modules/updates`（当前版本 vs 仓库最新版本，一次取全 + 3s 外网超时 + 6h 缓存 + `?refresh=1`） | 否 | 原料是各插件 `plugin.toml` 的 `[requires]`（`scripts/check-plugins.sh` 与 `cargo metadata` 双向逐条比对），构建期由 `build.rs` 抄成静态表内嵌 —— 图与产物同一份、启动零 IO；只表达 crate 边：「A 干活得靠 B」这种语义依赖内核里没有机器可读来源，缺的就不在图上，被依赖却没有对应模块的包名进 `unmapped`（不静默丢弃） |
+| `Presets` | Template | `nous-presets` | app | 编译期 | 模板 / 终极模板名册 + `/v1/presets`（13 条归本模块、19 条归 `Presets-Admin`；#60 搬家静态表原样。判定归 `Presets-Admin`） | 否 | 数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `Presets-Admin` |
+| `Combos` | Template | `nous-combos` | app | 编译期 | `GET /v1/combos/:section` + `PATCH /v1/combos/:section/:name`（#61：名册扫 `NOUS_PRESETS` 目录，enabled 由引擎算，写穿 `spec.enabled`，If-Match + requestId 幂等） + `POST /v1/combos/:section/:name/fire` + `POST /v1/presets/Ultimate-Template/launch`（#82：试跑复用 #73 的 evaluate，写 #74 血缘）；**四条端点自带 handler**（`routes.rs`） | 否 | 数据根 `NOUS_PRESETS`（与 `Presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘 |
+| `Skill` | Library | `library-skill` | app | 编译期 | 7 条端点自带 handler（`crates/Library/Skill/src/routes.rs`）：`GET /v1/skills`（只读投影，`?usage=1` 反查谁在用）+ `/v1/skills/{files,file,create,publish}`（编辑页） | 否 | 默认根 `NOUS_SKILLS=/opt/Nous-skills`（#63，路径解析归 `env`）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`） |
+| `About_Modules` | Settings | `aboutme-module-relationship-network` | app | 编译期 | 2 条端点自带 handler（`crates/Settings/About_Modules/src/routes.rs`）：`GET /v1/modules/graph`（整张依赖图一次给全）、`GET /v1/modules/updates`（当前版本 vs 仓库最新版本，一次取全 + 3s 外网超时 + 6h 缓存 + `?refresh=1`） | 否 | 原料是各插件 `plugin.toml` 的 `[requires]`（`scripts/check-plugins.sh` 与 `cargo metadata` 双向逐条比对），构建期由 `build.rs` 抄成静态表内嵌 —— 图与产物同一份、启动零 IO；只表达 crate 边：「A 干活得靠 B」这种语义依赖内核里没有机器可读来源，缺的就不在图上，被依赖却没有对应模块的包名进 `unmapped`（不静默丢弃） |
 | `prompt-text` | Nous | — | app | 声明式 | `*.md` 正文 | 是 | 数据 |
 | `trigger-spec` | Nous | — | app | 声明式 | `nous.json` 参数声明 + `index.json` | 否 | 数据 |
 | `skills-admin` | Nous | (待建) `nous-skills-admin` | app | 声明式 + 管理 API | skill 仓库管理（装/卸/variant） | 否 | 今天 `skills-api.js` 1,604 + `skills-variants.js` 371 |
-| `presets-admin` | Nous | `nous-presets-admin` | app | 编译期 | 模板管理：形状闸 / 引用解析（`resolved`）/ 名册投影 + **自己的 32 条 `/v1/presets*` 端点**（`routes.rs`；13 条归 `presets`、19 条归 `presets-admin`，照搬家前静态表原样） | 否 | 从 TS 内核 `presets.js` 750 + `presets-api.js` 947 归位；段清单读 `<root>/sections.json` |
+| `Presets-Admin` | Template | `nous-presets-admin` | app | 编译期 | 模板管理：形状闸 / 引用解析（`resolved`）/ 名册投影 + **自己的 32 条 `/v1/presets*` 端点**（`routes.rs`；13 条归 `Presets`、19 条归 `Presets-Admin`，照搬家前静态表原样） | 否 | 从 TS 内核 `presets.js` 750 + `presets-api.js` 947 归位；段清单读 `<root>/sections.json` |
 
 ## 待判（还没归位，归位前不许进仓）
 
@@ -173,7 +183,7 @@
 | `locks.ts` | 文件锁——坑里记过"不许移植进 Rust" | 删掉，用 durable 的提交序列代替 |
 | `tree.ts` / `docname.ts` | 内容树：数据访问还是工具？ | 并入 `server` 的投影层，不单独成 crate |
 | `archive.js`（443） | 归档是维护动作还是插件？ | 有独立入口（命令/端点）= 插件；否则工具函数 |
-| `upstream.js`（672） | 上游追踪 | #77 归入 `repo` 插件（镜像在 data/，订阅清单在技能私库） |
+| `upstream.js`（672） | 上游追踪 | #77 归入 `Repo` 插件（镜像在 data/，订阅清单在技能私库） |
 | `unread.js`（111） | 未读投影 | 并入 `server` 投影层 |
 | `catalog.js`（225） | 编目 | 机器编目 → `Dispatcher` 或 `Server` |
 | `maintenance.js`（75） | 维护动作 | 工具函数 |
@@ -187,18 +197,18 @@
 ## 注：`Dispatcher` 的层归属
 
 「调度」是内核三件之一（契约 / 装载器 / 调度）。但 `Dispatcher` 作为 crate 标 `app`，
-因为它的**实现**要调用会话引擎（`sessions`）。**内核三件里的"调度"指的是契约与节拍原语
+因为它的**实现**要调用会话引擎（`Sessions`）。**内核三件里的"调度"指的是契约与节拍原语
 （`Dispatcher` 的 trait），不是它的实现**——那个 trait 落在 `wire` 或独立 `kernel-sched`，
 `Dispatcher` 只是它的默认实现。
 
 ## 注：与 `ls -d crates/*/*/` 的一一对应
 
-今天 `crates/*/*` 下 32 个目录（`crates/Nous/` 25 个 + `crates/Library/` 2 个 + `crates/Data/` 2 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/AboutME/` 1 个），
+今天 `crates/*/*` 下 32 个目录（`crates/Nous/` 21 个 + `crates/Library/` 3 个 + `crates/Template/` 3 个 + `crates/Data/` 2 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/Settings/` 1 个），
 本表里 `crate` 列不是 `(待建)`、也不是 `—` 的正好 32 行：
 `Wire` `chord` `durable` `env` `ai` `ai-types` `Tools` `Runtime` `Telemetry`
-`Store` `Extend` `Extend-Probe` `Extend-SDK` `sessions` `Server` `Fixture` `Element_Core` `env-ssh` `repo`
-`Routes` `Nous_Prompts` `presets` `presets-admin` `Dispatcher` `Device` `Skill` `Models` `combos`
-`Data_DataManager` `Data_Archive` `Trigger_Core` `AboutME_ModuleRelationshipNetwork`。
+`Store` `Extend` `Extend-Probe` `Extend-SDK` `Sessions` `Server` `Fixture` `Element_Core` `env-ssh` `Repo`
+`Routes` `Prompts` `Presets` `Presets-Admin` `Dispatcher` `Device` `Skill` `Models` `Combos`
+`Data_DataManager` `Data_Archive` `Trigger_Core` `About_Modules`。
 新增模块 → 先加一行；删模块 → 先删一行。
 
 （`ai` 今天住着 `pi-ai` 一个包：目录不叫 `ai-providers`，是因为 spec 判据 6b 用

@@ -33,7 +33,7 @@ use serde_json::{json, Value};
 use nous_store::PresetRevision as Revision;
 
 /// 这个插件在注册表里的模块名（`docs/plugins.md` 的 module 列）。
-pub const MODULE: &str = "presets-admin";
+pub const MODULE: &str = "Presets-Admin";
 
 /// 一条端点的拒绝理由：搬家前 `ServerError` 的六个分支，状态码与文案一字没改。
 ///
@@ -2013,7 +2013,7 @@ where
     // 写面在 `presets-admin`。同一路径的两个方法分属两个模块（`GET order` 在 admin、
     // `PUT order` 在 presets；`GET categories` 在 presets、`POST categories` 在 admin）
     // 是搬家前就有的手写漂移，收敛它是**另一票的口径变更**，这里不夹带。
-    const P: &str = "presets";
+    const P: &str = "Presets";
     const A: &str = MODULE;
     vec![
         route!("GET", "/v1/presets", P, || get(sections::<H>)),

@@ -54,7 +54,7 @@ use crate::source::SessionSource;
 /// 它要的是宿主组装根（`AssembledRuntime` 的 driver / completions）与提示词注入
 /// （`nous-prompts` / skills 库），都是 app 层的装配物，不是会话语义。它注册时仍报
 /// `MODULE`，所以 `/v1/capabilities` 上 sessions 还是 17 条。
-pub const MODULE: &str = "sessions";
+pub const MODULE: &str = "Sessions";
 
 /// 宿主能力：这个插件只认识四件事。
 pub trait Host {

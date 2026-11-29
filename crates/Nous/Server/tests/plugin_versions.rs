@@ -27,8 +27,14 @@ fn repo_root() -> PathBuf {
 ///
 /// `Nous_Device` → `Device`、`Nous_PresetsAdmin` → `PresetsAdmin`、`data-manager` → `DataManager`。
 /// 与 `scripts/check-plugins.sh` 的 `_pascal`、`scripts/layer-paths.sh` 的 `dir_of` 同算法。
-fn dir_of(module: &str) -> String {
-    let tail = module.split_once('_').map(|(_, tail)| tail).unwrap_or(module);
+fn dir_of(module: &str, vendor: &str) -> String {
+    // 规则 12：`<Vendor>_<Module>` 剥掉 vendor 段；`About_Modules` 这种短名的 `_` 是词分隔，
+    // 第一段不是 vendor，目录就是全名本身（crates/Settings/About_Modules）。
+    let tail = match module.split_once('_') {
+        Some((head, tail)) if head.eq_ignore_ascii_case(vendor) => tail,
+        Some(_) => return module.to_string(),
+        None => module,
+    };
     // 先按 camel hump 断词（`PresetsAdmin` → `Presets` + `Admin`），再按连字符/下划线断。
     let humped = {
         let mut out = String::new();
@@ -106,7 +112,7 @@ fn plugin_dirs() -> BTreeMap<String, PathBuf> {
         let dir = repo_root()
             .join("crates")
             .join(cells[1])
-            .join(dir_of(module));
+            .join(dir_of(module, cells[1]));
         if dir.join("plugin.toml").is_file() {
             rows.insert(module.to_string(), dir);
         }
@@ -145,12 +151,13 @@ async fn capabilities(app: &Router) -> Value {
 /// 规则 12 的两条纯函数先钉一遍：目录推导错了，上面那条比对就会扫到空目录而静默跳过。
 #[test]
 fn rule12_name_and_dir_derivation() {
-    assert_eq!(dir_of("Nous_Device"), "Device");
-    assert_eq!(dir_of("Nous_Device"), "Device");
-    assert_eq!(dir_of("Nous_PresetsAdmin"), "PresetsAdmin");
-    assert_eq!(dir_of("data-manager"), "DataManager");
-    assert_eq!(dir_of("Skill"), "Skill");
-    assert_eq!(dir_of("Models"), "Models");
+    assert_eq!(dir_of("Nous_Device", "Nous"), "Device");
+    assert_eq!(dir_of("Presets-Admin", "Template"), "PresetsAdmin");
+    assert_eq!(dir_of("Data_PresetsAdmin", "Data"), "PresetsAdmin");
+    assert_eq!(dir_of("data-manager", "Data"), "DataManager");
+    assert_eq!(dir_of("Skill", "Library"), "Skill");
+    assert_eq!(dir_of("Models", "Element"), "Models");
+    assert_eq!(dir_of("About_Modules", "Settings"), "About_Modules");
     assert!(module_name_ok("Nous_Device"));
     assert!(module_name_ok("data-manager"));
     assert!(module_name_ok("Skill"), "单段 PascalCase 全名必须进版本比对面");
@@ -274,9 +281,9 @@ fn bumping_a_manifest_version_changes_capabilities() {
         eprintln!("跳过 bumping_a_manifest_version_changes_capabilities（设 NOUS_SLOW_TESTS=1 才跑，会真编译两次）");
         return;
     }
-    let module = "sessions";
+    let module = "Sessions";
     let dirs = plugin_dirs();
-    let dir = dirs.get(module).expect("sessions 必须在清单里");
+    let dir = dirs.get(module).expect("Sessions 必须在清单里");
     let manifest = dir.join("plugin.toml");
     let original = std::fs::read_to_string(&manifest).unwrap();
     let old = manifest_version(module);

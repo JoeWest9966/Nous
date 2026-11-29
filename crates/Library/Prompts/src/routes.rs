@@ -32,7 +32,7 @@ use nous_routes::HttpRefusal;
 /// 模块全名（规则 12：`<Vendor>_<Module>`）：`/v1/capabilities` 的 `modules[].name`、
 /// `/v1/_routes` 的 `module` 标签、`GET /v1/plugins/:name/readme` 都按全名说话。
 /// URL 路径 `/v1/prompts*` 与私库键 `prompts` 是小写世界，**不跟着改名**。
-pub const MODULE: &str = "Nous_Prompts";
+pub const MODULE: &str = "Prompts";
 
 /// 私库在宿主仓库表里的键（`repos::from_env` 的名字）。
 pub const REPO_KEY: &str = "prompts";
@@ -311,7 +311,7 @@ mod tests {
     #[test]
     fn module_name_is_the_lowercase_contract_name() {
         for route in routes::<Arc<NullHost>>() {
-            assert_eq!(route.module(), "Nous_Prompts");
+            assert_eq!(route.module(), "Prompts");
         }
     }
 

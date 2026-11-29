@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     for path in [
-        "crates/AboutME/ModuleRelationshipNetwork/build.rs",
-        "crates/AboutME/ModuleRelationshipNetwork/Cargo.toml",
+        "crates/Settings/About_Modules/build.rs",
+        "crates/Settings/About_Modules/Cargo.toml",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -99,7 +99,7 @@ fn emit_plugin_catalog() {
     details.sort();
 
     let mut out = String::from(
-        "// 由 crates/AboutME/ModuleRelationshipNetwork/build.rs 生成 —— 别手改。\n\
+        "// 由 crates/Settings/About_Modules/build.rs 生成 —— 别手改。\n\
          // 来源：crates/<vendor>/<module>/plugin.toml 的 name / crate / version / [requires]。\n",
     );
     let release = read_workspace_version(&root.join("Cargo.toml")).unwrap_or_default();

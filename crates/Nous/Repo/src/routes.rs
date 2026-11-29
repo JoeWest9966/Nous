@@ -25,7 +25,7 @@ use crate::{Refusal, Repo, RepoError, Source, Upstream, VariantFamily};
 
 /// 模块名（规则 12 的全名是小写 `repo`）：`/v1/capabilities` 的 `modules[].name`、
 /// `/v1/_routes` 的 `module` 标签都用它。
-pub const MODULE: &str = "repo";
+pub const MODULE: &str = "Repo";
 
 /// 六套私库的名字。`:repo` 不是任意字符串，未知值必须 400。
 pub const REPO_KINDS: &[&str] = &["presets", "skills", "prompts", "extend", "triggers", "elements"];
