@@ -48,7 +48,7 @@ pub struct Clock {
 pub use store::{ComboStore, SECTIONS};
 
 /// 这个插件在注册表里的模块名（`docs/plugins.md` 的 module 列）。
-pub const MODULE: &str = "combos";
+pub const MODULE: &str = "Combos";
 
 
 /// 一条触发器的判定视图（`nous_dispatcher::SpecView` 的取法在插件里，不在宿主）。

@@ -62,13 +62,19 @@ if not rows:
     print(f'RED: {path} 不可解析（一行模块都没读出来）', file=sys.stderr)
     raise SystemExit(1)
 
-def dir_of(name):
+def dir_of(name, vendor):
     """规则 12：全名 → 目录名（PascalCase，照 Magento 的 `app/code/Amasty/Shiprestriction`）。
     `Nous_Device` → `Device`；`Nous_PresetsAdmin` → `PresetsAdmin`。
 
     与 `check-plugins.sh` 的 `_pascal` 同一算法：按大写字母断词，再把每段首字母大写。
+    `About_Modules`（#99）第一段不是 vendor，整个全名就是目录名（`crates/Settings/About_Modules`）。
     """
-    tail = name.split('_', 1)[1] if '_' in name else name
+    if '_' in name:
+        head, tail = name.split('_', 1)
+        if head.lower() != vendor.lower():
+            return name  # 短名里的 `_` 是词分隔，不是 vendor 段（About_Modules）
+    else:
+        tail = name
     words = []
     for part in re.split(r'[-_]+', tail):
         if not part:
@@ -85,7 +91,7 @@ for module, vendor, crate, layer in rows:
     # `(待建) nous-sessions` = 目录还不存在；`—` = 不是 crate。两种都不是判据载体。
     if crate.startswith('(待建)') or crate in ('—', '-', ''):
         continue
-    out.append(f'crates/{vendor}/{dir_of(module)}')
+    out.append(f'crates/{vendor}/{dir_of(module, vendor)}')
 
 print(' '.join(out))
 PY

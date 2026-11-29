@@ -135,24 +135,24 @@ async fn readme_says_so_when_the_doc_was_not_published() {
 
 #[tokio::test]
 async fn readme_reports_presets_own_version_once_it_has_a_body() {
-    // #98：`presets` 以前只有 `meta::MANIFEST` 一行、盘上没有 `plugin.toml`。
+    // #98：`Presets` 以前只有 `meta::MANIFEST` 一行、盘上没有 `plugin.toml`。
     // 白名单回落到清单行 → 版本只能借发行版号（`versionSource: "release"`），
     // 而 `scripts/deploy.sh` 是按 `plugin.toml` 遍历拷 README 的 → `presets.md` 永远缺席，
     // 真机上 `GET /v1/plugins/presets/readme` 404 `readme_not_installed`。
-    // 补了 `crates/Nous/Presets/{plugin.toml,README.md}` 之后：版本是插件自己的，文档有得发布。
+    // 补了 `crates/Template/Presets/{plugin.toml,README.md}` 之后：版本是插件自己的，文档有得发布。
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
-    let markdown = "# presets\n\n模板名册的读面。\n";
-    std::fs::write(dir.path().join("presets.md"), markdown).unwrap();
+    let markdown = "# Presets\n\n模板名册的读面。\n";
+    std::fs::write(dir.path().join("Presets.md"), markdown).unwrap();
     std::env::set_var("NOUS_DOCS_DIR", dir.path());
 
-    let (status, body) = get("/v1/plugins/presets/readme").await;
+    let (status, body) = get("/v1/plugins/Presets/readme").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["module"], "presets");
+    assert_eq!(body["module"], "Presets");
     assert_eq!(body["markdown"], markdown);
     assert_eq!(
         body["version"],
-        manifest_version("crates/Nous/Presets/plugin.toml").as_str(),
+        manifest_version("crates/Template/Presets/plugin.toml").as_str(),
         "版本要来自插件自己的清单：{body}"
     );
     assert!(body.get("versionSource").is_none(), "插件自己的版本不是回退值：{body}");

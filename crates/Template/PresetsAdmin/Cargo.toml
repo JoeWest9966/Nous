@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "模板管理（Nous_PresetsAdmin）：形状闸 / 引用解析 / 名册投影 + 自己的 32 条端点"
+description = "模板管理（Presets-Admin）：形状闸 / 引用解析 / 名册投影 + 自己的 32 条端点"
 
 [dependencies]
 axum = { workspace = true }

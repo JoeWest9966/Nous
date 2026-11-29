@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "模板名册的读面（presets）：13 条 /v1/presets* 的登记身体（#98）"
+description = "模板名册的读面（Presets）：13 条 /v1/presets* 的登记身体（#98）"
 readme = "README.md"
 
 # app 层。本票只补身体、不动端点归属：实现暂时薄壳转发 `nous-presets-admin`，

@@ -410,6 +410,11 @@ op 就发一帧" → 0 帧负向红。
 | `trigger-core` | `nous-store` `pi-durable` `nous-sessions` `pi-ai` `nous-dispatcher` `nous-repo` `nous-tools` `nous-routes` | 触发器插件：定义面（点火六步 + 观测读口 + 调度健康，11 条）+ 工程面（盘上的 cargo 项目与发布 + 排序，15 条）；git 只在 `nous-repo`、起进程只走 `nous-tools` |
 | `aboutme-module-relationship-network` | `nous-routes` | 模块关系网插件：`plugin.toml [requires]` / `version` 的只读投影（构建期静态表）+ `GET /v1/modules/graph` + `GET /v1/modules/updates`。不依赖任何插件，否则图会污染自己 |
 
+**#99 改名后**：本表按包名列边（包名不动），所以 `nous-sessions` / `nous-repo` / `nous-prompts` /
+`nous-combos` / `nous-presets` / `nous-presets-admin` / `aboutme-module-relationship-network`
+的键与边名不变；变的是模块全名（`Sessions` / `Repo` / `Prompts` / `Combos` / `Presets` /
+`Presets-Admin` / `About_Modules`）与目录（`Template` / `Settings` / `Library`）。
+
 **这张表不是许可证**：它只回答「这条边有没有人签字」，不替代判据 2（内核层不许依赖应用层）
 或判据 §1.1（`nous-app` 的 normal 依赖里不许有 `rusqlite` / `pi-chord`）。扩边只在实现真的
 需要该能力时做，并在上表标出票号；判据脚本里的阈值与断言不动。

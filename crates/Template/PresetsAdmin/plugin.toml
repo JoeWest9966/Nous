@@ -1,0 +1,16 @@
+name = "Presets-Admin"
+vendor = "Template"
+version = "0.4.0"  # #99 归 Template vendor + 全名 presets-admin → Presets-Admin（身份变更，minor）；此前 0.3.4（semver，独立演进；docs/plugins.md 规则 8）
+layer = "app"
+crate = "nous-presets-admin"
+
+[requires]
+nous-device = "^0.1"
+nous-env = "^0.1"
+nous-prompts = "^0.1"
+nous-repo = "^0.1"
+nous-routes = "^0.1"
+nous-store = "^0.1"
+
+[provides]
+capability = "presets-admin"

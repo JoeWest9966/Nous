@@ -1,4 +1,4 @@
-//! `AboutME_ModuleRelationshipNetwork`：把「谁依赖谁」投影成一张只读的图。
+//! `About_Modules`：把「谁依赖谁」投影成一张只读的图。
 //!
 //! ## 它回答的问题，以及它**不**回答的问题
 //!
@@ -46,7 +46,7 @@ pub mod updates;
 use std::collections::BTreeMap;
 
 /// 这个插件在注册表里的模块名（`docs/plugins.md` 的 module 列）。
-pub const MODULE: &str = "AboutME_ModuleRelationshipNetwork";
+pub const MODULE: &str = "About_Modules";
 
 /// 整张图。纯函数：同样的静态表永远给同样的 JSON（键序也稳定，便于快照比对）。
 pub fn graph() -> serde_json::Value {

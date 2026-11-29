@@ -200,23 +200,23 @@ async fn capabilities_enable_presets_without_a_reason() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["name"] == json!("presets"))
-        .expect("capabilities 必须声明 presets 模块");
-    assert_eq!(module["enabled"], json!(true), "presets 必须由清单打开：{module}");
+        .find(|m| m["name"] == json!("Presets"))
+        .expect("capabilities 必须声明 Presets 模块");
+    assert_eq!(module["enabled"], json!(true), "Presets 必须由清单打开：{module}");
     assert!(module.get("reason").is_none(), "enabled:true 不该带 reason：{module}");
     assert!(
         module["endpoints"]
             .as_array()
             .is_some_and(|list| list.iter().any(|e| e.as_str() == Some("GET /v1/presets/:section"))),
-        "presets 的端点必须从注册表声明出来：{module}"
+        "Presets 的端点必须从注册表声明出来：{module}"
     );
     let admin = body["modules"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["name"] == json!("presets-admin"))
-        .expect("capabilities 必须声明 presets-admin 模块");
-    assert_eq!(admin["enabled"], json!(true), "presets-admin 的端点已挂上：{admin}");
+        .find(|m| m["name"] == json!("Presets-Admin"))
+        .expect("capabilities 必须声明 Presets-Admin 模块");
+    assert_eq!(admin["enabled"], json!(true), "Presets-Admin 的端点已挂上：{admin}");
 }
 
 /// 新契约（TS 内核同形）：`preset.json` 是**扁平**配置，`spec` 就是整份 body。

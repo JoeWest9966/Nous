@@ -30,12 +30,12 @@ fn endpoint_is_declared_under_this_module() {
             (
                 "GET".to_string(),
                 "GET /v1/modules/graph".to_string(),
-                "AboutME_ModuleRelationshipNetwork",
+                "About_Modules",
             ),
             (
                 "GET".to_string(),
                 "GET /v1/modules/updates".to_string(),
-                "AboutME_ModuleRelationshipNetwork",
+                "About_Modules",
             ),
         ]
     );
@@ -68,7 +68,7 @@ async fn graph_endpoint_returns_the_whole_graph() {
         .iter()
         .map(|item| item.as_str().unwrap())
         .collect();
-    assert!(nodes.contains(&"AboutME_ModuleRelationshipNetwork"));
+    assert!(nodes.contains(&"About_Modules"));
 
     let edges = body["edges"].as_array().unwrap();
     assert!(!edges.is_empty(), "一条边都没有，图没生成");

@@ -388,7 +388,7 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 `{ id }` 或 `{ id: null }` —— 「现在盯着哪个对话」。桌面端三栏同屏时，左栏高亮当前会话就用它，
 **别为左栏开 N 条 SSE**。SSE 只连当前会话，其余靠 `GET /v1/sessions` 低频轮询。
 
-本库把这两条归到 `sessions` 模块（selection 是两行状态，不是独立能力面）。状态落 durable
+本库把这两条归到 `Sessions` 模块（selection 是两行状态，不是独立能力面）。状态落 durable
 会话库（`qrd3wh.sessions` 文档），重启后还在；指向已删会话时 `GET` 回 `null` 并清掉死指针。
 
 ### POST /v1/sessions/:id/config
@@ -481,7 +481,7 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
   `"versionSource": "release"` 如实说明回退（回退不静默）。
   `GET /v1/plugins/:name/readme` 的 `version` 同一来源。
 - `modules[].name` 是**模块全名**（`docs/plugins.md` 规则 12）：照 Magento 2 的 `Vendor_Module`
-  长相，例如 `Nous_Device`；老模块的小写连字符名（`data-manager` / `sessions`）继续有效。
+  长相，例如 `Nous_Device`；老模块的小写连字符名（`data-manager` / `env`）继续有效。
   `name` 是 `/v1/plugins/:name/*` 与 `/v1/_routes` 的 `module` 标签，也是桌面端的显示名。
   **同一样东西的三套写法**（`docs/plugins.md` 规则 12）：全名 `Nous_Device`、目录
   `crates/Nous/Device`（PascalCase）、包名 `nous-device`（cargo 全小写）与 capability
@@ -640,7 +640,7 @@ body `{"gen":"YYYYMMDD"}`（哪一份复印件，取自 `GET /v1/archive`）。
 和 `ref` / `value`；`model` 另带 `thinkingLevels`（编目里那几档），`template` / `cwd` /
 `machine` 另带 `mode`（`default` / `none` / `picked`）；`readOnly` 是布尔；`absence` 是
 八个「键在不在」的布尔值（给面板画 chip 用，不参与判定）。字段名以
-`crates/Nous/PresetsAdmin/src/resolve.rs` 为准 —— 这里不抄第二份。
+`crates/Template/PresetsAdmin/src/resolve.rs` 为准 —— 这里不抄第二份。
 
 - `state` 只有三值：`ok`（钉住了 / 走默认，两种都成立）、`auto`（**只有 `model`**：
   没钉模型，跟设备默认走）、`invalid`（引用失效，现在开不了）。
@@ -684,7 +684,7 @@ session: { state, ref }, enabled }`。`params[].state` 是 `ok` / `invalid` / `m
 组合（终极模板里「触发器 + 会话模板」那一条）的开关面。**段只有一个值：`Ultimate-Template`**
 （`Session-Template` 的条目是「开一条会话用什么」，没有触发器，不是组合；传它一律 `400`，
 不静默返回空清单）。名册由扫 `<root>/Ultimate-Template/<name>/preset.json` 得出
-（`<root>` 是 `NOUS_PRESETS`，与 `presets` 共用数据根），进程内不留常驻名单。
+（`<root>` 是 `NOUS_PRESETS`，与 `Presets` 共用数据根），进程内不留常驻名单。
 
 `GET` 回 `{ combos: [...] }`，每条：
 
@@ -713,7 +713,7 @@ session: { state, ref }, enabled }`。`params[].state` 是 `ok` / `invalid` / `m
 ### POST /v1/combos/:section/:name/fire（#82）
 
 试跑一次组合：用 `#73` 的 `evaluate` **问一次触发器**，判定 `fire:true` 才建会话；
-不 fire 就不建会话（`sessions` 条数不变），也不写血缘。只在 `Ultimate-Template` 段上成立。
+不 fire 就不建会话（`Sessions` 条数不变），也不写血缘。只在 `Ultimate-Template` 段上成立。
 body 必带幂等锚 `requestId`。回包给判定结果 `fired`、人话 `reason` 和可选 `sessionId`；
 不 fire 时 `sessionId` 为 `null`。
 
@@ -1111,14 +1111,14 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `extensions` 这个键 = 引擎给默认（全开），跟原来那条可能不一样。要补上得先让会话对象带上它。
 
 
-## 模块依赖图（`GET /v1/modules/graph`，模块 `AboutME_ModuleRelationshipNetwork`）
+## 模块依赖图（`GET /v1/modules/graph`，模块 `About_Modules`）
 
 插件页的「依赖 / 被依赖」用它。**一次给全**，不按模块分页：30 来个模块、几十条边，
 逐个查会多 30 次往返，还会拿到「查了 A 之后 B 变了」的半个视图。
 
 ```json
 { "generatedFor": "0.1.44",
-  "nodes": ["Device", "sessions", "…"],
+  "nodes": ["Device", "Sessions", "…"],
   "edges": [ { "from": "Device", "to": "Routes", "via": "nous-routes" } ],
   "unmapped": ["nous-fixture"] }
 ```
@@ -1155,7 +1155,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   清单」两份真相。**反悔点**：如果以后要在不改二进制的情况下看到图的变化，就得改成读盘 + mtime
   缓存（照 `GET /v1/plugins/{name}/readme` 那套），那时 `generatedFor` 会失去意义。
 
-## 模块版本对照（`GET /v1/modules/updates`，模块 `AboutME_ModuleRelationshipNetwork`）
+## 模块版本对照（`GET /v1/modules/updates`，模块 `About_Modules`）
 
 插件页要显示「这个模块落后没有」。端点给两列版本，**不做比较**：哪个版本「更新」是展示层
 自己的判定（预发布 / build metadata / 非 semver 字符串都得处理），内核只提供事实。
@@ -1290,7 +1290,7 @@ POST /v1/modules/Element_Core/enabled
 | `live` 没了 / 恒为 true | 「已捞回」和「无墓碑」颠倒，该给「打捞」的不给 |
 | `restore` 收 `gen` 改成收别的 | 打捞 400，归档库页点了没反应 |
 | `combos[].enabled` 改成客户端自己算 | 开关状态跟引擎分叉，Desk 灰掉的页会误亮 |
-| `combos` 的 `problem` 不再是人话 / 恒空 | 引用失效的组合看着像能用，点了才报错 |
+| `Combos` 的 `problem` 不再是人话 / 恒空 | 引用失效的组合看着像能用，点了才报错 |
 | `PATCH /v1/combos` 丢了 `If-Match` 或 `requestId` | 并发覆盖 / 重放翻两次开关，version 与盘面分叉 |
 | `/v1/modules/graph` 没了 / `edges` 改名 | 插件详情的「依赖 / 被依赖」整块空掉（我们显示「引擎未提供」，不猜） |
 | `/v1/modules/updates` 没了（老引擎 404） | 插件页的版本徽标整块不出现（页面与今天一模一样） |

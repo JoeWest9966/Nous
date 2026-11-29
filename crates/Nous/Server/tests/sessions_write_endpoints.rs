@@ -301,7 +301,7 @@ async fn capabilities_drops_selection_and_routes_attribute_it_to_sessions() {
     );
     let sessions = modules
         .iter()
-        .find(|m| m["name"] == json!("sessions"))
+        .find(|m| m["name"] == json!("Sessions"))
         .unwrap();
     let endpoints = sessions["endpoints"].as_array().unwrap();
     for route in [
@@ -319,10 +319,10 @@ async fn capabilities_drops_selection_and_routes_attribute_it_to_sessions() {
     let (_, routes) = call(&router, "GET", "/v1/_routes", None).await;
     for route in routes["routes"].as_array().unwrap() {
         if route["path"].as_str() == Some("/v1/selection") {
-            assert_eq!(route["module"], json!("sessions"), "_routes 归属 sessions");
+            assert_eq!(route["module"], json!("Sessions"), "_routes 归属 Sessions");
         }
         if route["path"].as_str() == Some("/v1/sessions/:id/purge") {
-            assert_eq!(route["module"], json!("sessions"));
+            assert_eq!(route["module"], json!("Sessions"));
         }
     }
 

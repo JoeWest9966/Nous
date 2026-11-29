@@ -1943,3 +1943,31 @@ minor），加目录的这次算 patch。考古推出 0.2.1、`--check` 要求�
 
 **反悔点**：若将来规定「模块出生前不计端点经历」，先改 `plugin-versions.py` 与
 `docs/plugin-versions.md` 的口径，再回头统一降版；单独降 `presets` 会让 `--check` 红。
+
+## 2026-11-29 · #99 端点模块整理：Template / Settings 两家 vendor，7 个模块改名
+
+**决定**：`Sessions` / `Repo` / `Prompts`（原 `Nous_Prompts`）/ `Presets` / `Presets-Admin` /
+`Combos` / `About_Modules`（原 `AboutME_ModuleRelationshipNetwork`）改成这些全名；
+预设 / 模板域整体迁到 `Template`，设置 / 信息页域迁到 `Settings`（`AboutME` vendor 删除），
+`Prompts` 归 `Library`。**包名一律不动**（`nous-sessions` / `nous-repo` / `nous-prompts` /
+`nous-presets` / `nous-presets-admin` / `nous-combos` / `aboutme-module-relationship-network`），
+只有目录与全名换 —— 跟 #97 的 Pi 三件不同，这次不给 cargo 加改名面。
+
+**为什么**：vendor 是出品方（规则 10），不是功能分类；但 #98 之后 `Presets` 已经是一个有
+身体的模块，`presets` / `presets-admin` / `combos` 同用 `NOUS_PRESETS` 数据根，却分别挂在
+`Nous` 下，看不出它们是一家。`Template` 让「同一份模板数据的三张脸」归到同一出品方；
+`Settings` 让 About 面板不再是孤零零的 `AboutME` vendor。`About_Modules` 是短名（第一段
+`About` 不是 vendor），目录按 #99 票面写成 `crates/Settings/About_Modules`，不做 PascalCase
+折叠 —— 这是规则 12 唯一的「带 `_` 却不以 vendor 开头」例，判据按「第一段是不是任何已知
+vendor」区分，不再一律剥第一段。
+
+**版本**：7 个模块各涨 minor（身份变更，规则 8）：`Sessions` 0.9.0、`Repo` 0.8.0、`Presets`
+0.3.0、`Presets-Admin` 0.4.0、`Combos` 0.3.0、`Prompts` 0.6.0、`About_Modules` 0.4.0。
+端点归属、URL、capability（除 `About_Modules` 的 `module-relationship-network` →
+`about-modules`）都不动；协议形状不变。
+
+**破的是谁**：客户端（NousDesk）按模块全名对能力表，7 个名字变了要跟（`NousDesk#28`）；
+旧产物仍报旧名，客户端按 `module_aliases` 过渡。服务端调用方只认 `/v1/*` 路径，路径一格未动。
+
+**反悔点**：若以后要把包名也改成 `<vendor>-<module>`，那是一次全仓 `cargo rename`，得单独
+一票、单独判据（`cargo metadata` 全量 + `Cargo.lock` 重建），不在本票里顺手做。

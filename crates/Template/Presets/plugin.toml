@@ -1,0 +1,11 @@
+name = "Presets"
+vendor = "Template"
+version = "0.3.0"  # #99 归 Template vendor + 全名 presets → Presets（身份变更，minor）；此前 0.2.1
+layer = "app"
+crate = "nous-presets"
+
+[requires]  # cargo metadata 里的内部 workspace 依赖
+nous-presets-admin = "^0.1"
+
+[provides]
+capability = "presets"

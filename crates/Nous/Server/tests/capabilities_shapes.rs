@@ -503,17 +503,17 @@ async fn capabilities_declares_modules_and_reasons() {
         .collect();
     // 名字 == docs/plugins.md 的 module 列（评论拍板：ext，不是 extensions）。
     for name in [
-        "sessions",
+        "Sessions",
         "env",
-        "repo",
-        "presets",
-        "presets-admin",
+        "Repo",
+        "Presets",
+        "Presets-Admin",
         "Data_Archive",
-        "combos",
+        "Combos",
         "Trigger_Core",
         "extensions",
         "Skill",
-        "Nous_Prompts",
+        "Prompts",
         "Device",
         "Extend",
     ] {
@@ -562,10 +562,10 @@ async fn capabilities_declares_modules_and_reasons() {
         !by_name.contains_key("extensions") && !by_name.contains_key("ext"),
         "模块全名是 Extend / Skill（规则 12），URL 段才是 extensions / skills"
     );
-    assert_eq!(by_name["sessions"]["enabled"], json!(true));
+    assert_eq!(by_name["Sessions"]["enabled"], json!(true));
     // #60：presets 不再是 not_implemented，Desk「模板」页的 gate 才能打开。
-    assert_eq!(by_name["presets"]["enabled"], json!(true));
-    assert!(by_name["presets"].get("reason").is_none(), "enabled:true 不该带 reason");
+    assert_eq!(by_name["Presets"]["enabled"], json!(true));
+    assert!(by_name["Presets"].get("reason").is_none(), "enabled:true 不该带 reason");
     // #81：扩展运行时解冻；15 条端点已归 `Extend` 插件自带（搬家票）。
     assert_eq!(by_name["Extend"]["enabled"], json!(true));
     let ext_endpoints = by_name["Extend"]["endpoints"]
@@ -577,9 +577,9 @@ async fn capabilities_declares_modules_and_reasons() {
     assert!(ext_endpoints.iter().any(|e| e == "PUT /v1/extensions/file"));
     assert!(by_name["Extend"].get("reason").is_none(), "enabled:true 不带 reason");
     // #61：combos 也不再是 not_implemented，Desk「终极模板」页的 gate 才能打开。
-    assert_eq!(by_name["combos"]["enabled"], json!(true));
-    assert!(by_name["combos"].get("reason").is_none(), "enabled:true 不该带 reason");
-    let combos_endpoints = by_name["combos"]["endpoints"].as_array().unwrap();
+    assert_eq!(by_name["Combos"]["enabled"], json!(true));
+    assert!(by_name["Combos"].get("reason").is_none(), "enabled:true 不该带 reason");
+    let combos_endpoints = by_name["Combos"]["endpoints"].as_array().unwrap();
     assert_eq!(combos_endpoints.len(), 4, "combos 现有列 + 开关 + 试跑 + launch 四条");
     assert!(combos_endpoints.iter().any(|e| e == "GET /v1/combos/:section"));
     assert!(combos_endpoints.iter().any(|e| e == "PATCH /v1/combos/:section/:name"));
