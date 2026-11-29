@@ -127,23 +127,26 @@ fi
 #     目录时，增量判断会**复用别的树编出来的 rlib**，于是跑的是别人的代码、红的是别人的报错
 #     —— 而报错里的字符串在本树 `grep` 不到，极难判断是自己坏了还是缓存串了。
 #     这里只做**提示**，不拦：多树共用 target 是有人故意省磁盘，硬拦会挡正道。
+#
+# 判据不用 cargo 内部文件（`.d` 的布局随 profile / 编译方式变，读它等于猜），
+# 用**我们自己写的标记**：每次 verify 把「这棵树在哪」记进 `$CARGO_TARGET_DIR/.verify-tree`。
+# 下次在另一棵树跑同一个 target 就看出来了 —— 一次运行就能种下第一个标记。
 step "0f. target 目录归属（多工作树共用 CARGO_TARGET_DIR 的提醒）"
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-	DEP_INFO=$(ls "$CARGO_TARGET_DIR"/debug/deps/nous_server-*.d 2>/dev/null | head -1)
-	if [ -n "$DEP_INFO" ]; then
-		# .d 里记着源文件路径：若第一条不是本树的，说明这个 target 被别的树用过。
-		FOREIGN=$(grep -o '/[^ :]*/crates/Nous/Server/src/lib\.rs' "$DEP_INFO" 2>/dev/null | head -1)
-		HERE=$(cd crates/Nous/Server && pwd)
-		if [ -n "$FOREIGN" ] && [ "${FOREIGN%/crates/Nous/Server/src/lib.rs}" != "$HERE" ]; then
-			printf '  \033[33m!\033[0m CARGO_TARGET_DIR=%s 里有别的树的产物（%s）\n' \
-				"$CARGO_TARGET_DIR" "${FOREIGN%/crates/Nous/Server/src/lib.rs}"
-			printf '    增量构建可能复用它们的 rlib：报错里的字符串在本树 grep 不到时，先在本树自己的 target 复现一次\n'
+if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -d "$CARGO_TARGET_DIR" ]; then
+	MARKER="$CARGO_TARGET_DIR/.verify-tree"
+	HERE=$(pwd -P)
+	if [ -f "$MARKER" ]; then
+		THERE=$(cat "$MARKER" 2>/dev/null || true)
+		if [ -n "$THERE" ] && [ "$THERE" != "$HERE" ]; then
+			printf '  \033[33m!\033[0m CARGO_TARGET_DIR=%s 上一次是给 %s 用的\n' "$CARGO_TARGET_DIR" "$THERE"
+			printf '    增量构建可能复用那边的 rlib：报错里的字符串在本树 grep 不到时，先在本树自己的 target 复现一次\n'
 		else
-			ok "target 目录里的产物来自本树（或首次构建）"
+			ok "target 目录里的产物来自本树"
 		fi
 	else
-		skip "target 目录里还没有编过，跳过归属检查"
+		skip "target 目录还没有标记（首次用，已种下）"
 	fi
+	printf '%s\n' "$HERE" > "$MARKER"
 else
 	ok "没有设 CARGO_TARGET_DIR（用 ./target，天然按树隔离）"
 fi
