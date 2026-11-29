@@ -62,6 +62,9 @@ if not rows:
     print(f'RED: {path} 不可解析（一行模块都没读出来）', file=sys.stderr)
     raise SystemExit(1)
 
+KNOWN_VENDORS = {vendor.strip('`').lower() for _, vendor, _, _ in rows if vendor.strip('`')}
+
+
 def dir_of(name, vendor):
     """规则 12：全名 → 目录名（PascalCase，照 Magento 的 `app/code/Amasty/Shiprestriction`）。
     `Nous_Device` → `Device`；`Nous_PresetsAdmin` → `PresetsAdmin`。
@@ -71,7 +74,7 @@ def dir_of(name, vendor):
     """
     if '_' in name:
         head, tail = name.split('_', 1)
-        if head.lower() != vendor.lower():
+        if head.lower() not in KNOWN_VENDORS:
             return name  # 短名里的 `_` 是词分隔，不是 vendor 段（About_Modules）
     else:
         tail = name

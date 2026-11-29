@@ -45,7 +45,7 @@ def cell_text(value):
 NAME_OK = re.compile(r'^(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*(?:_[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*)?|[a-z][a-z0-9-]*)$')
 
 
-KNOWN_VENDORS = {'nous', 'data', 'element', 'trigger', 'pi', 'library', 'template', 'settings', 'aboutme'}
+KNOWN_VENDORS = set()  # 从 docs/plugins.md 的 vendor 列收集，不在脚本里抄第二份
 
 
 def split_name(name, vendor=None):
@@ -102,28 +102,35 @@ def read_plugins_rows():
     duplicates = []
     all_modules = set()
     with open(PLUGINS_DOC, encoding='utf-8') as handle:
-        for line in handle:
-            if not line.lstrip().startswith('|'):
-                continue
-            cells = [c.strip() for c in line.strip().strip('|').split('|')]
-            if len(cells) < 4:
-                continue
-            module = cell_text(cells[0])
-            # 只认反引号包起来的模块名；表头 `module` 与分隔行 `---` 都不是模块。
-            if not (cells[0].strip().startswith('`') and NAME_OK.fullmatch(module)):
-                continue
-            if module in all_modules:
-                duplicates.append(module)
-            all_modules.add(module)
-            crate_raw = cells[2]
-            if crate_raw.startswith('(待建)') or cell_text(crate_raw) in ('—', '-', ''):
-                continue  # 待建 / 外挂行不是 crate 目录
-            rows[module] = {
-                'dir': split_name(module, cell_text(cells[1]))[1],
-                'vendor': cell_text(cells[1]),
-                'crate': cell_text(crate_raw),
-                'layer': cell_text(cells[3]),
-            }
+        lines = [line.strip() for line in handle if line.lstrip().startswith('|')]
+    # 先把所有 vendor 收齐：`split_name` 靠它区分「vendor_Module」与 `About_Modules` 这种短名。
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) < 4 or not cells[0].startswith('`'):
+            continue
+        module = cell_text(cells[0])
+        if NAME_OK.fullmatch(module):
+            KNOWN_VENDORS.add(cell_text(cells[1]).lower())
+    for line in lines:
+        cells = [c.strip() for c in line.strip().strip('|').split('|')]
+        if len(cells) < 4:
+            continue
+        module = cell_text(cells[0])
+        # 只认反引号包起来的模块名；表头 `module` 与分隔行 `---` 都不是模块。
+        if not (cells[0].strip().startswith('`') and NAME_OK.fullmatch(module)):
+            continue
+        if module in all_modules:
+            duplicates.append(module)
+        all_modules.add(module)
+        crate_raw = cells[2]
+        if crate_raw.startswith('(待建)') or cell_text(crate_raw) in ('—', '-', ''):
+            continue  # 待建 / 外挂行不是 crate 目录
+        rows[module] = {
+            'dir': split_name(module, cell_text(cells[1]))[1],
+            'vendor': cell_text(cells[1]),
+            'crate': cell_text(crate_raw),
+            'layer': cell_text(cells[3]),
+        }
     if duplicates:
         report(f'{PLUGINS_DOC} 模块名重复（后者不再静默覆盖前者）：{sorted(set(duplicates))}', True)
     if not rows:
