@@ -7,8 +7,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::session::Session;
-use nous_durable::{Storage, StorageWrite};
+use pi_durable::session::Session;
+use pi_durable::{Storage, StorageWrite};
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -68,7 +68,7 @@ async fn seed(path: &PathBuf, id: i64, entries: &[i64]) {
             "history": "latest",
             "fork": "current",
         }),
-        content: nous_durable::DocumentContent::Base {
+        content: pi_durable::DocumentContent::Base {
             version: 1,
             value: json!({ "text": "归档文档" }),
         },

@@ -4,7 +4,7 @@
 //!
 //! 契约面只有一条：**序列化后的字段名**（`camelCase`，`Option` 字段不吐 `null`）。
 //! 所以这里没有逻辑、没有 IO、没有内部依赖 —— 只有 `serde` + `serde_json`，
-//! `cargo tree -p nous-wire` 里一旦出现 `nous-ai` / `tokio` / `reqwest` 就是契约图破了。
+//! `cargo tree -p nous-wire` 里一旦出现 `pi-ai` / `tokio` / `reqwest` 就是契约图破了。
 //!
 //! 范围：只做 `GET /v1/sessions/:id/events` 的事件类型。REST 响应体
 //! （`/v1/sessions` 的会话树、`/v1/entries` 的历史…）等真服务落地时再投影，

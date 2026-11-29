@@ -1,12 +1,12 @@
 //! 进程内的装配点：数据源 + 广播通道，以及「一次提交 → 这个会话的订阅者」这一跳。
 //!
-//! 生产里 `advance` 由 `nous_durable::session::Session` 的 `CommitObserver` 同步调用。
+//! 生产里 `advance` 由 `pi_durable::session::Session` 的 `CommitObserver` 同步调用。
 //! 那一层不许 await（上游契约），所以这里整条路径是同步的：投影 → `broadcast::send`。
 //! 合帧在连接侧（[`crate::coalesce`]），不在提交侧 —— 提交侧攒帧会让「工具启动」晚到。
 
 use std::sync::Arc;
 
-use nous_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
+use pi_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
 use nous_wire::RemoteEvent;
 
 use crate::commands::{CommandSource, DurableCommands, ReadOnlyCommands};
@@ -190,7 +190,7 @@ impl AppState {
     }
 
     /// 只读投影（origins / unread）用的 `Session`：只读装配没有。
-    pub fn durable_session(&self) -> Option<Arc<nous_durable::session::Session>> {
+    pub fn durable_session(&self) -> Option<Arc<pi_durable::session::Session>> {
         self.commands.session()
     }
 
@@ -547,7 +547,7 @@ impl AppState {
     /// #82：注入试跑判定的时钟与时钟许可（生产在 `main` 装配一次，测试用假时钟）。
     pub fn with_combos_action_clock(
         self: Arc<Self>,
-        clock: Arc<dyn nous_durable::harness::clock::Clock>,
+        clock: Arc<dyn pi_durable::harness::clock::Clock>,
         clock_allowed: bool,
     ) -> Arc<Self> {
         Arc::new(Self {

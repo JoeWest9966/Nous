@@ -7,7 +7,7 @@
 //!
 //! 归档不是只读：它要在活库写锁下写 gen 文件、再提交墓碑，失败还要按方向补偿
 //! （archive 失败删复印件；restore 失败**保留**复印件）。这套语义住在
-//! `nous_durable::session::commands`，插件只声明「我要 archive / archives / restore 三件事」。
+//! `pi_durable::session::commands`，插件只声明「我要 archive / archives / restore 三件事」。
 //!
 //! ## 判据的接缝
 //!

@@ -1,7 +1,7 @@
 # Nous 唯一 workspace（spec §1：一个仓、一个 workspace、一个产物）。
 # 目录只管所有权，层写在 `docs/plugins.md` 的 layer 列（spec §3.0）：
 #   crates/<vendor>/<module>/   —— vendor 是所有者，module 是模块名（≠ 包名）
-#   crates/Nous/Durable  的包名仍是 nous-durable（crate 名不因搬家而改）
+#   crates/Pi/Durable  的包名是 pi-durable（#97：vendor 换 Pi 时包名跟着换；其余搬家只改目录与名字）
 [workspace]
 resolver = "2"
 members = [
@@ -31,7 +31,7 @@ schemars = { version = "0.8", features = ["preserve_order"] }
 # `default-features = false`：默认开的是 `cli`（→ clap）、`resolve-http`（→ reqwest → hyper、
 # tower-http）、`resolve-file`，都是 JSON Schema **命令行工具**和**远程 `$ref` 抓取**才要的。
 # 我们用它的只有 `JSONSchema::compile` + `validate`，schema 自包含。不关的话
-# `cargo tree -p nous-durable` 里会冒出 hyper/tower-http —— 语义层就"绑上传输"了。
+# `cargo tree -p pi-durable` 里会冒出 hyper/tower-http —— 语义层就"绑上传输"了。
 jsonschema = { version = "0.18", default-features = false }
 indexmap = { version = "2", features = ["serde"] }
 rusqlite = { version = "0.31", features = ["bundled", "backup"] }
@@ -46,9 +46,9 @@ bytes = "1"
 tempfile = "3"
 eventsource-stream = "0.2"
 
-nous-ext-sdk = { path = "crates/Nous/ExtSdk", version = "0.1.0" }
+nous-ext-sdk = { path = "crates/Library/ExtendSDK", version = "0.1.0" }
 nous-telemetry = { path = "crates/Nous/Telemetry", version = "0.1.0" }
-nous-chord = { path = "crates/Nous/Chord", version = "0.1.0" }
+pi-chord = { path = "crates/Pi/Chord", version = "0.1.0" }
 nous-wire = { path = "crates/Nous/Wire", version = "0.1.0" }
 nous-env = { path = "crates/Nous/Env", version = "0.1.0" }
 nous-repo = { path = "crates/Nous/Repo", version = "0.1.0" }
@@ -57,15 +57,15 @@ element-models = { path = "crates/Element/Models", version = "0.1.0" }
 nous-prompts = { path = "crates/Nous/Prompts", version = "0.1.0" }
 nous-presets-admin = { path = "crates/Nous/PresetsAdmin", version = "0.1.0" }
 nous-env-ssh = { path = "crates/Nous/EnvSsh", version = "0.1.0" }
-nous-durable = { path = "crates/Nous/Durable", version = "0.1.0" }
+pi-durable = { path = "crates/Pi/Durable", version = "0.1.0" }
 nous-ai-types = { path = "crates/Nous/AiTypes", version = "0.1.0" }
-nous-ai = { path = "crates/Nous/Ai", version = "0.1.0" }
+pi-ai = { path = "crates/Pi/Ai", version = "0.1.0" }
 nous-tools = { path = "crates/Nous/Tools", version = "0.1.0" }
 nous-routes = { path = "crates/Nous/Routes", version = "0.1.0" }
 nous-combos = { path = "crates/Nous/Combos", version = "0.1.0" }
 nous-runtime = { path = "crates/Nous/Runtime", version = "0.1.0" }
 library-extend = { path = "crates/Library/Extend", version = "0.1.0" }
-nous-ext-probe = { path = "crates/Nous/ExtProbe", version = "0.1.0" }
+nous-ext-probe = { path = "crates/Library/ExtendProbe", version = "0.1.0" }
 nous-server = { path = "crates/Nous/Server", version = "0.1.0" }
 nous-device = { path = "crates/Nous/Device", version = "0.1.0" }
 library-skill = { path = "crates/Library/Skill", version = "0.1.0" }
@@ -75,5 +75,5 @@ data-data-manager = { path = "crates/Data/DataManager", version = "0.1.0" }
 data-archive = { path = "crates/Data/Archive", version = "0.1.0" }
 nous-store = { path = "crates/Nous/Store", version = "0.1.0" }
 trigger-core = { path = "crates/Trigger/Core", version = "0.1.0" }
-nous-dispatcher = { path = "crates/Nous/Dispatcher", version = "0.1.0" }
+nous-dispatcher = { path = "crates/Trigger/Dispatcher", version = "0.1.0" }
 aboutme-module-relationship-network = { path = "crates/AboutME/ModuleRelationshipNetwork", version = "0.1.0" }

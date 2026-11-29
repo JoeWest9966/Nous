@@ -10,13 +10,13 @@
 //! - `Task` 只产一种帧：**终态且 outcome.failed** 才发 `task_failed`。中途状态与
 //!   `completed` / `restart` 都不发（不解释状态机本身，只认终态里的失败归因）。
 //!
-//! 消息增量与工具卡片的投影都在 `nous-durable`：前者是 `harness::project::message_changes`，
+//! 消息增量与工具卡片的投影都在 `pi-durable`：前者是 `harness::project::message_changes`，
 //! 后者是 `harness::project::tool_changes`（它必须解 `ops`，而本 crate 的契约面不含
-//! `nous_chord`）。这一层只做「类型 → 事件」的搬运，不重算语义。
+//! `pi_chord`）。这一层只做「类型 → 事件」的搬运，不重算语义。
 
-use nous_durable::harness::project::{message_changes, tool_changes, ToolChange};
-use nous_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
-use nous_durable::types::{EntryRecord, SubmissionRecord, TaskRecord};
+use pi_durable::harness::project::{message_changes, tool_changes, ToolChange};
+use pi_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
+use pi_durable::types::{EntryRecord, SubmissionRecord, TaskRecord};
 use nous_wire::{RemoteEvent, SubmissionRecord as WireSubmission};
 use serde_json::{json, Value};
 
@@ -133,7 +133,7 @@ pub fn entry_events(entry: &EntryRecord) -> Vec<RemoteEvent> {
 pub fn submission_events(submission: &SubmissionRecord) -> Vec<RemoteEvent> {
     if !matches!(
         submission.fields.status,
-        nous_durable::types::SubmissionStatus::Unanswered
+        pi_durable::types::SubmissionStatus::Unanswered
     ) {
         return Vec::new();
     }

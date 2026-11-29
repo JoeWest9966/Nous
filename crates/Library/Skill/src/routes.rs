@@ -12,7 +12,7 @@
 //!   这里只做 HTTP ↔ 那层的翻译。**不 spawn git、不另建锁** ——
 //!   `nous-repo` 是唯一的 git 进程调用面。
 //!
-//! `?usage=1` 的反查（#85）走宿主能力 [`Host::usage`]：会话记录归 `nous-durable`，
+//! `?usage=1` 的反查（#85）走宿主能力 [`Host::usage`]：会话记录归 `pi-durable`，
 //! 插件不自己开库。
 
 use std::path::PathBuf;

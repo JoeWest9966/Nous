@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nous_chord::sqlite::SqliteExecutor;
+use pi_chord::sqlite::SqliteExecutor;
 use serde_json::{json, Value};
 
 use crate::util;
@@ -48,7 +48,7 @@ fn read_tasks(db: &dyn SqliteExecutor) -> Vec<Task> {
     .map(|row| {
         let record = row
             .get("record")
-            .and_then(nous_chord::sqlite::SqliteValue::as_str)
+            .and_then(pi_chord::sqlite::SqliteValue::as_str)
             .and_then(util::parse_record)
             .unwrap_or(Value::Null);
         let started = record.get("startedAt").and_then(Value::as_i64).unwrap_or(0);
@@ -222,8 +222,8 @@ pub fn health(durable_db: &Path, now_ms: i64) -> Result<Value> {
     };
 
     let wal_bytes = util::sidecar_bytes(durable_db, "-wal");
-    let page_size = util::pragma_i64(&db, nous_chord::sqlite::inspect::Pragma::PageSize);
-    let freelist = util::pragma_i64(&db, nous_chord::sqlite::inspect::Pragma::FreelistCount);
+    let page_size = util::pragma_i64(&db, pi_chord::sqlite::inspect::Pragma::PageSize);
+    let freelist = util::pragma_i64(&db, pi_chord::sqlite::inspect::Pragma::FreelistCount);
     let freelist_bytes = freelist * page_size;
 
     Ok(json!({
@@ -271,7 +271,7 @@ fn maintenance(durable_db: &Path, wal_bytes: i64, freelist: i64, freelist_bytes:
         json!({
             "label": "把 WAL 收回去",
             "why": format!("WAL 现在 {wal_bytes} 字节。checkpoint 只读的页面做不了，得由写者或 sqlite3 来。"),
-            "cmd": nous_chord::sqlite::inspect::advice_wal_checkpoint(durable_db),
+            "cmd": pi_chord::sqlite::inspect::advice_wal_checkpoint(durable_db),
             "danger": false,
         }),
         json!({
@@ -283,7 +283,7 @@ fn maintenance(durable_db: &Path, wal_bytes: i64, freelist: i64, freelist_bytes:
         json!({
             "label": "看它到底是不是好的",
             "why": "integrity_check 会把整库走一遍；库大了要几分钟。",
-            "cmd": nous_chord::sqlite::inspect::advice_integrity_check(durable_db),
+            "cmd": pi_chord::sqlite::inspect::advice_integrity_check(durable_db),
             "danger": false,
         }),
     ]

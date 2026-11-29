@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use nous_durable::{DocumentContent, EntryQuery, ScanOrder, Storage, StorageWrite};
+use pi_durable::{DocumentContent, EntryQuery, ScanOrder, Storage, StorageWrite};
 use serde_json::{json, Value};
 
 use crate::error::{ExtError, ExtResult};
@@ -399,6 +399,6 @@ impl Audit {
     }
 }
 
-fn storage(error: nous_durable::StorageError) -> ExtError {
+fn storage(error: pi_durable::StorageError) -> ExtError {
     ExtError::Spawn(format!("storage: {error}"))
 }

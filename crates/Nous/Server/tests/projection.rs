@@ -6,8 +6,8 @@
 mod common;
 
 use common::{live_record, FakeSource};
-use nous_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
-use nous_durable::types::{EntryRecord, SubmissionRecord};
+use pi_durable::session::publish::{CommitChange, CommitPublication, DocumentCommitChange};
+use pi_durable::types::{EntryRecord, SubmissionRecord};
 use nous_server::AppState;
 // 投影层已下沉进 `nous-sessions`（会话事件流的语义归它）。
 use nous_sessions::project;

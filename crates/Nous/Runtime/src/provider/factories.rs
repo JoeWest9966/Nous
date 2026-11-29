@@ -16,7 +16,7 @@ trait ProviderFactory: Send + Sync {
     ) -> Result<Arc<dyn Provider>, ResolveError>;
 }
 
-struct ProtocolFactory(nous_ai::Api);
+struct ProtocolFactory(pi_ai::Api);
 impl ProviderFactory for ProtocolFactory {
     fn create(
         &self,
@@ -26,18 +26,18 @@ impl ProviderFactory for ProtocolFactory {
         values: &dyn ValueSource,
     ) -> Result<Arc<dyn Provider>, ResolveError> {
         let fallback = match self.0 {
-            nous_ai::Api::AnthropicMessages => "https://api.anthropic.com",
-            nous_ai::Api::GoogleGenerativeAi => {
+            pi_ai::Api::AnthropicMessages => "https://api.anthropic.com",
+            pi_ai::Api::GoogleGenerativeAi => {
                 "https://generativelanguage.googleapis.com/v1beta"
             }
             _ => "https://api.openai.com/v1",
         };
         let http = provider_http_client(&models, fallback, settings, values)?;
         let provider: Arc<dyn Provider> = match self.0 {
-            nous_ai::Api::AnthropicMessages => Arc::new(
+            pi_ai::Api::AnthropicMessages => Arc::new(
                 AnthropicProvider::with_models_without_env_api_key(None, http, models),
             ),
-            nous_ai::Api::OpenaiCompletions => {
+            pi_ai::Api::OpenaiCompletions => {
                 Arc::new(OpenAiCompletionsProvider::with_models_without_env_api_key(
                     provider_id,
                     None,
@@ -45,7 +45,7 @@ impl ProviderFactory for ProtocolFactory {
                     models,
                 ))
             }
-            nous_ai::Api::OpenaiResponses => {
+            pi_ai::Api::OpenaiResponses => {
                 Arc::new(OpenAiResponsesProvider::with_models_without_env_api_key(
                     provider_id,
                     None,
@@ -53,7 +53,7 @@ impl ProviderFactory for ProtocolFactory {
                     models,
                 ))
             }
-            nous_ai::Api::GoogleGenerativeAi => Arc::new(
+            pi_ai::Api::GoogleGenerativeAi => Arc::new(
                 GoogleGenerativeAiProvider::with_models(None, http, models),
             ),
             _ => unreachable!("only supported wire protocols are registered"),
@@ -85,10 +85,10 @@ pub struct RuntimeFactories {
 impl Default for RuntimeFactories {
     fn default() -> Self {
         let protocols = [
-            nous_ai::Api::AnthropicMessages,
-            nous_ai::Api::OpenaiCompletions,
-            nous_ai::Api::OpenaiResponses,
-            nous_ai::Api::GoogleGenerativeAi,
+            pi_ai::Api::AnthropicMessages,
+            pi_ai::Api::OpenaiCompletions,
+            pi_ai::Api::OpenaiResponses,
+            pi_ai::Api::GoogleGenerativeAi,
         ]
         .into_iter()
         .map(|api| {
@@ -115,7 +115,7 @@ impl RuntimeFactories {
     }
     /// Register a host-owned implementation. Its Arc keeps the original loader
     /// lease alive for all requests resolved from this registry.
-    pub fn register(&mut self, provider: Arc<dyn Provider>, api: nous_ai::Api) {
+    pub fn register(&mut self, provider: Arc<dyn Provider>, api: pi_ai::Api) {
         let id = provider.id().to_string();
         self.providers.insert(
             (id, api.as_str().into()),
@@ -162,7 +162,7 @@ impl RuntimeFactories {
     pub(super) fn configure(
         &self,
         provider_id: &str,
-        api: &nous_ai::Api,
+        api: &pi_ai::Api,
         models: Vec<Model>,
         auth: RequestAuth,
         settings: &crate::RuntimeSettings,
@@ -175,7 +175,7 @@ impl RuntimeFactories {
     pub(super) fn configure_with_oauth(
         &self,
         provider_id: &str,
-        api: &nous_ai::Api,
+        api: &pi_ai::Api,
         models: Vec<Model>,
         auth: RequestAuth,
         oauth: Option<OAuthLease>,
@@ -294,15 +294,15 @@ async fn error_stream(
     provider_id: &str,
     message: String,
 ) -> AssistantMessageEventStream {
-    let (mut producer, stream) = nous_ai::event_stream::create_assistant_message_event_stream();
+    let (mut producer, stream) = pi_ai::event_stream::create_assistant_message_event_stream();
     producer
-        .push(nous_ai::AssistantMessageEvent::Error {
-            reason: nous_ai::types::ErrorReason::Error,
-            error: nous_ai::types::AssistantMessage::terminal(
+        .push(pi_ai::AssistantMessageEvent::Error {
+            reason: pi_ai::types::ErrorReason::Error,
+            error: pi_ai::types::AssistantMessage::terminal(
                 model.api.clone(),
                 provider_id,
                 model.id.clone(),
-                nous_ai::types::StopReason::Error,
+                pi_ai::types::StopReason::Error,
                 message,
                 0,
             ),
@@ -345,7 +345,7 @@ impl Provider for ConfiguredProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nous_ai::{
+    use pi_ai::{
         types::{AssistantMessage, DoneReason, ErrorReason, StopReason},
         Api, AssistantMessageEvent,
     };
@@ -388,7 +388,7 @@ mod tests {
                 .unwrap()
                 .push((model.clone(), options.clone()));
             let (mut producer, stream) =
-                nous_ai::event_stream::create_assistant_message_event_stream();
+                pi_ai::event_stream::create_assistant_message_event_stream();
             producer
                 .push(AssistantMessageEvent::Done {
                     reason: DoneReason::Stop,

@@ -10,7 +10,7 @@ description = "combos 插件：终极模板里「触发器 + 会话模板」的�
 async-trait = { workspace = true }
 axum = { workspace = true }
 nous-dispatcher = { workspace = true }
-nous-durable = { workspace = true }
+pi-durable = { workspace = true }
 nous-repo = { workspace = true }
 nous-routes = { workspace = true }
 serde = { workspace = true }

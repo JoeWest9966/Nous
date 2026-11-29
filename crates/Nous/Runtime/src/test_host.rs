@@ -4,7 +4,7 @@ use crate::{
     ModelRequest, ProviderRegistry, ResolveError, ResolvedModel, RuntimeConfig, RuntimeSettings,
     ValueSource,
 };
-use nous_ai::{Model, ThinkingLevel};
+use pi_ai::{Model, ThinkingLevel};
 use serde::de::DeserializeOwned;
 use std::path::PathBuf;
 

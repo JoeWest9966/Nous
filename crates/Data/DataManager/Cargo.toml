@@ -8,8 +8,8 @@ description = "应用层 data-manager 模块：只读观测聚合（/v1/stats/us
 
 [dependencies]
 axum = { workspace = true }
-nous-chord = { workspace = true }
-nous-durable = { workspace = true }
+pi-chord = { workspace = true }
+pi-durable = { workspace = true }
 nous-routes = { workspace = true }
 nous-store = { workspace = true }
 serde = { workspace = true }

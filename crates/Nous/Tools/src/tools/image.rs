@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use nous_ai::tool::{AgentError, AgentTool};
-use nous_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
-use nous_ai::types::{ConstrainedSamplingConfig, ConstrainedStrictness, Schema, Tool};
+use pi_ai::tool::{AgentError, AgentTool};
+use pi_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use pi_ai::types::{ConstrainedSamplingConfig, ConstrainedStrictness, Schema, Tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;

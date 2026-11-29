@@ -28,8 +28,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use axum::Router;
-use nous_durable::storage::{adopt_legacy_copy, SqliteStore};
-use nous_durable::StorageError;
+use pi_durable::storage::{adopt_legacy_copy, SqliteStore};
+use pi_durable::StorageError;
 use nous_env::EXTEND;
 use nous_server::{auth, refusal, router, AppState, DurableCommands, SessionObserver};
 use nous_server::refusal::{decide_refusal, EXIT_ERROR, EXIT_REFUSED};
@@ -202,8 +202,8 @@ run_error_from!(
     nous_server::ServerError,
 );
 
-impl From<nous_durable::StorageError> for RunError {
-    fn from(error: nous_durable::StorageError) -> Self {
+impl From<pi_durable::StorageError> for RunError {
+    fn from(error: pi_durable::StorageError) -> Self {
         if error.is_schema_too_new() {
             return Self::Refused(
                 "schema-too-new",
@@ -236,12 +236,12 @@ async fn run() -> Result<(), RunError> {
         Some("--backup") => {
             let path = args.get(1).ok_or("--backup 需要 <path>")?;
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
-            nous_durable::ops::backup(&db, std::path::Path::new(path))?;
+            pi_durable::ops::backup(&db, std::path::Path::new(path))?;
             return Ok(());
         }
         Some("--check") => {
             let path = args.get(1).ok_or("--check 需要 <path>")?;
-            match nous_durable::ops::check(std::path::Path::new(path)) {
+            match pi_durable::ops::check(std::path::Path::new(path)) {
                 Ok(schema) => {
                     println!("quick_check=ok");
                     println!("schema={schema}");
@@ -255,7 +255,7 @@ async fn run() -> Result<(), RunError> {
         }
         Some("--active-tasks") => {
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
-            println!("{}", nous_durable::ops::active_tasks(&db)?);
+            println!("{}", pi_durable::ops::active_tasks(&db)?);
             return Ok(());
         }
         Some("--triggers") => {
@@ -290,11 +290,11 @@ async fn run() -> Result<(), RunError> {
         }
     }
 
-    let registry = nous_durable::session::ObserverRegistry::new();
+    let registry = pi_durable::session::ObserverRegistry::new();
     // 写者与观察者必须共用同一张 `ObserverRegistry`：`Session::open` 会另造一张，
     // 于是 `commands.attach(...)` 挂到的是一张空名单，真实提交永远播不出来（#51 合并时发现）。
-    let session = match nous_durable::Storage::open(&db) {
-        Ok(storage) => Arc::new(nous_durable::session::Session::with_observers(
+    let session = match pi_durable::Storage::open(&db) {
+        Ok(storage) => Arc::new(pi_durable::session::Session::with_observers(
             storage,
             registry.clone(),
         )),
@@ -392,7 +392,7 @@ async fn run() -> Result<(), RunError> {
         nous_env::PRESETS.resolve(),
         triggers_root(),
     );
-    let readonly = Arc::new(std::sync::Mutex::new(nous_durable::Storage::open_read_only(&db)?));
+    let readonly = Arc::new(std::sync::Mutex::new(pi_durable::Storage::open_read_only(&db)?));
     let lookup: trigger_core::TemplateLookup = Arc::new(move |name: &str| {
         let readonly = readonly.lock().unwrap_or_else(|p| p.into_inner());
         let address = serde_json::json!({
@@ -401,13 +401,13 @@ async fn run() -> Result<(), RunError> {
             "key": name,
         });
         let Ok(Some(record)) = readonly
-            .find_document(&address, nous_durable::DocumentPoint::Current)
+            .find_document(&address, pi_durable::DocumentPoint::Current)
         else {
             return None;
         };
         let id = record.get("id").and_then(serde_json::Value::as_i64)?;
         readonly
-            .materialize(id, nous_durable::DocumentPoint::Current)
+            .materialize(id, pi_durable::DocumentPoint::Current)
             .ok()
             .flatten()
             .and_then(|doc| doc.value.get("body").and_then(serde_json::Value::as_str).map(str::to_string))
@@ -438,7 +438,7 @@ async fn run() -> Result<(), RunError> {
     // 心跳推进 durable 的 sleeping 任务与 tick 记录；点火仍走 TriggerRuntime::fire。
     let dispatcher_cancel = tokio_util::sync::CancellationToken::new();
     let dispatcher_session = commands.session().clone();
-    let dispatcher_clock: Arc<dyn nous_durable::harness::clock::Clock> =
+    let dispatcher_clock: Arc<dyn pi_durable::harness::clock::Clock> =
         nous_server::clock::system_clock();
     let dispatcher_interval = nous_dispatcher::interval_from_env();
     let dispatcher_task = tokio::spawn(nous_dispatcher::run_dispatcher(

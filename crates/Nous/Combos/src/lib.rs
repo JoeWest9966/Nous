@@ -11,7 +11,7 @@
 //! ## 宿主能力只有三件事
 //!
 //! [`Host`]：两个盘面根（模板私库 / 触发器名册）、触发器定义快照、起会话 + 写血缘。
-//! 插件不认识 `AppState`，也不自己开库 —— 起会话那条命令在 `nous_durable` 的
+//! 插件不认识 `AppState`，也不自己开库 —— 起会话那条命令在 `pi_durable` 的
 //! `session::commands`（活库写锁与补偿方向都在那里）。
 //!
 //! ## 两条不越过的线
@@ -41,7 +41,7 @@ pub mod store;
 /// 时钟不在这里读：生产注入系统时钟、测试注入假时钟（`#82` 的既有口径）。
 #[derive(Clone)]
 pub struct Clock {
-    pub clock: Arc<dyn nous_durable::harness::clock::Clock>,
+    pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
     pub clock_allowed: bool,
 }
 

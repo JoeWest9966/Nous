@@ -10,8 +10,8 @@
 
 use axum::extract::{Path, Query, State};
 use axum::Json;
-use nous_durable::actor::Actor;
-use nous_durable::storage::sessions::ENTRIES_MAX_LIMIT;
+use pi_durable::actor::Actor;
+use pi_durable::storage::sessions::ENTRIES_MAX_LIMIT;
 use nous_routes::HttpRefusal;
 use serde::Deserialize;
 use serde_json::{json, Value};

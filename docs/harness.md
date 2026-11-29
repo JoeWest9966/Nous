@@ -42,9 +42,9 @@ harness 是本库最后一个大未知，先出形状能省掉两轮返工。
 
 ---
 
-## 0.5 `nous-ai` 里会有两个「streaming json」，别删错
+## 0.5 `pi-ai` 里会有两个「streaming json」，别删错
 
-提货之后 `nous-ai` 有两个名字里都带 streaming json 的东西，**分工不同、都有人用**：
+提货之后 `pi-ai` 有两个名字里都带 streaming json 的东西，**分工不同、都有人用**：
 
 | | `json_parse::parse_streaming_json(Option<&str>) -> Value`（已有，304 行文件） | `utils::streaming_json::StreamingJsonParser`（本次提货） |
 |---|---|---|
@@ -80,10 +80,10 @@ harness 是本库最后一个大未知，先出形状能省掉两轮返工。
 |---|---|
 | 上游 | `packages/durable/src/harness/partial-changes.ts:42-185`（类 `PartialChanges`）+ 依赖 `harness/json.ts`（62 行：`AssignPlan` / `assignJson`） |
 | 取什么 | 全文。它回答的是「一次 partial 提交要写多少」：text/thinking 只追加增量，tool-call 参数只写解析器报的 change，从而提交成本跟着新文本走，不跟着字符串总长走 |
-| 本库落点 | `crates/nous-durable/src/harness/partial.rs` + `crates/nous-durable/src/harness/json.rs` |
+| 本库落点 | `crates/pi-durable/src/harness/partial.rs` + `crates/pi-durable/src/harness/json.rs` |
 | 公开面 | `PartialChanges`：`new()` / `observe(&AssistantMessageEvent)` / `take(&mut PartialMessage) -> PartialCommit` / `commit(&mut LiveGeneration, &PartialMessage, PartialCommit)` / `restore(PartialCommit)`；类型 `PartialCommit { plan: AssignPlan, tool_calls: BTreeMap<u64, ToolCallTake> }`、`ToolCallTake { changes: Vec<JsonChange>, snapshot: Value }`；`json.rs`：`AssignPlan::{Append{text}, Keep, Fields(BTreeMap<Seg, AssignPlan>)}` + `assign_json(...)` |
-| 依赖 | `nous_chord::delta::{append_text, ...}`、`nous_ai::types::AssistantMessageEvent`（已存在）、`nous_ai::Content` |
-| 上游依赖 | `StreamingJsonParser` / `JsonChange` 住在 `packages/ai/src/utils/streaming-json.ts`（**559 行**）。**已提货**（用户 2026-11-17 拍板，`AGENTS.md` §一 随之加了这行，commit `223cf61`）→ `nous-ai/src/utils/streaming_json.rs`，只取四个导出。它与 `nous-ai` 里已有的 `parse_streaming_json` **不是一回事**，见 §0.5 |
+| 依赖 | `pi_chord::delta::{append_text, ...}`、`pi_ai::types::AssistantMessageEvent`（已存在）、`pi_ai::Content` |
+| 上游依赖 | `StreamingJsonParser` / `JsonChange` 住在 `packages/ai/src/utils/streaming-json.ts`（**559 行**）。**已提货**（用户 2026-11-17 拍板，`AGENTS.md` §一 随之加了这行，commit `223cf61`）→ `pi-ai/src/utils/streaming_json.rs`，只取四个导出。它与 `pi-ai` 里已有的 `parse_streaming_json` **不是一回事**，见 §0.5 |
 
 ### ② `harness/live.ts`（452 行，取 139-410，不取 411-452）
 
@@ -91,7 +91,7 @@ harness 是本库最后一个大未知，先出形状能省掉两轮返工。
 |---|---|
 | 上游 | `live.ts:139-236`（`LiveRun` / `LiveState` / `LiveDoc` / `PROGRESS_COMMIT`）+ `:250-410`（`cutOffTooOften` / `salvageable` / `cutOffCount` / `RunEnd` / `endRun` / `addCompactionStatus` / `compactionStatus` / `removeCompactionStatus` / `failCompactionStatus` / `toolSlot` / `finishSlot` / `removeNestedSlots` / `clearProgress`） |
 | 不取 | `:411-452` `settleSchedulerOutcome` —— 它的入参是 scheduler 的 `TaskOutcome`，搬它等于搬调度器 |
-| 本库落点 | `crates/nous-durable/src/harness/live.rs`（**进度 2026-11-17：已落**）—— 全部类型 + 九个 draft 变更函数（`end_run` / `add_compaction_status` / `compaction_status` / `remove_compaction_status` / `fail_compaction_status` / `tool_slot` / `finish_slot` / `remove_nested_slots` / `clear_progress`）+ `checkpoint_when`。三处转译：交叉类型 → `SlotProgress` + `flatten`；`Draft<ToolSlot \| NestedToolSlot>` → `SlotRef` 枚举；`tx.settleSubmission` → `end_run` 把结算清单返回给调用方。不落：`LiveDoc.version`/`migrate`（本库没有 per-document 版本号，也没写过 v1/v2）、`defineDoc` 地址盖章、任务类型判定那组 |
+| 本库落点 | `crates/pi-durable/src/harness/live.rs`（**进度 2026-11-17：已落**）—— 全部类型 + 九个 draft 变更函数（`end_run` / `add_compaction_status` / `compaction_status` / `remove_compaction_status` / `fail_compaction_status` / `tool_slot` / `finish_slot` / `remove_nested_slots` / `clear_progress`）+ `checkpoint_when`。三处转译：交叉类型 → `SlotProgress` + `flatten`；`Draft<ToolSlot \| NestedToolSlot>` → `SlotRef` 枚举；`tx.settleSubmission` → `end_run` 把结算清单返回给调用方。不落：`LiveDoc.version`/`migrate`（本库没有 per-document 版本号，也没写过 v1/v2）、`defineDoc` 地址盖章、任务类型判定那组 |
 | 公开面 | `LiveState { run, generation, tools, nested_tools, compactions, compaction_failure, run_failure }`；`LiveRun { task_id, inputs, turns, first, after_run }`；`LiveGeneration { attempt, message, retry, deferred }`；`ToolSlot` / `NestedToolSlot` / `CompactionStatus` / `CompactionFailure` / `RunFailure` / `RunFailureReason` / `RunEnd`；函数 7 个：`end_run` / `add_compaction_status` / `remove_compaction_status` / `fail_compaction_status` / `tool_slot` / `finish_slot` / `clear_progress`；常量 `LIVE_DOC`（`kind: "pi.live"`、`version: 3`、`scope: conversation`、`history: latest`、`fork: initial`）+ `checkpoint_when(&LiveState) -> bool` |
 | 注意 | `checkpoint_when` 是一条**真规则**（上游注释写死「不要加 delta 计数上限」，工具输出基准在测它）：空闲 / 交接 / 两个工具之间必须是完整 base。我们要照抄这条判据，别改成「每 N 条 delta 一个 base」 |
 
@@ -183,7 +183,7 @@ deferred 之后这个兜底没了，于是必须换一条规矩：**工具启动
 | 项 | 内容 |
 |---|---|
 | 上游事实 | `runtime.signal: AbortSignal` 在 `commit` / provider 流 / 工具里被读（`harness.ts:594`、`generation.ts:216`、`tool.ts:480`、`view.ts:191/211/243`）；`generation.ts:397` 是 `abort:` 任务钩子；`generation.ts:668` 是把在流 partial 落库 |
-| 本库落点 | `crates/nous-durable/src/harness/abort.rs`（**自写**） |
+| 本库落点 | `crates/pi-durable/src/harness/abort.rs`（**自写**） |
 | 公开面 | `pub async fn convert_partial(session: &Session, live: Id, conversation: Id, entry_id: Id) -> Result<Option<Id>, HarnessError>`（无 partial 时 `Ok(None)`；entry id 由调用方给 —— 上游 `tx.appendEntry` 自己 mint）。**`AbortMark` 还没落**：它要接 `Session` 的关停路径，属 `#19` 的观察者那一层，本票不开那个口子 |
 | 判据 | `convert_partial_writes_an_aborted_assistant_entry`（构造一条 partial → 关 → 读回 entry 的 `stopReason == "aborted"`） |
 
@@ -191,7 +191,7 @@ deferred 之后这个兜底没了，于是必须换一条规矩：**工具启动
 
 ## 2. 投影表（`#14` 与 `#22` 共用这一份）
 
-**输入**是 `CommitPublication`（`crates/nous-durable/src/session/publish.rs`，形状逐字段照抄上游
+**输入**是 `CommitPublication`（`crates/pi-durable/src/session/publish.rs`，形状逐字段照抄上游
 `types.ts:936-982`）：
 
 ```rust
@@ -219,9 +219,9 @@ DocumentCommitChange::{ Change{record, conversation_id, version, value, ops}, Re
 只有 `pi.live.generation.message` 那一路发。反过来，`#22` 也不能根据 `changes.is_empty()` 判断
 「安静」—— `Entry` 变化照样要发 `message_end` / `entry_appended`。
 
-### 2.2 op → `MessageChange`（实现在 `crates/nous-durable/src/harness/project.rs`）
+### 2.2 op → `MessageChange`（实现在 `crates/pi-durable/src/harness/project.rs`）
 
-`ops` 是**这次提交**的那批 `nous_chord::delta::Op`，`value` 是**批后**的完整文档值。表里的路径
+`ops` 是**这次提交**的那批 `pi_chord::delta::Op`，`value` 是**批后**的完整文档值。表里的路径
 都省略了 `generation.message` 前缀（`P = ["generation","message"]`）。
 
 | op（`Op` 变体 + 路径） | 产出 | 规则/理由 |
@@ -295,8 +295,8 @@ op 就发一帧" → 0 帧负向红。
 | 上游 | `pi-rust@v0.24.2` 的 `crates/rpi-harness/src/compaction/tokens.rs`（**479 行**） |
 | 取什么 | 纯函数那一半：`estimate_tokens` 按消息估算（text / thinking / toolCall / image 各自的系数）、`estimate_context_tokens`、以及「按字符数还是按 token 数」的常量表 |
 | 不取 | `compaction.rs`（1,003 行）、`branch_summary.rs`（470）、`cut_point.rs`（246）、`settings.rs`（82）—— 压缩整体属另一张票，本票只要 est 函数来判溢出 |
-| 落点 | `crates/nous-durable/src/harness/tokens.rs` |
-| 注意 | `nous-ai` 的 `anthropic::estimate_context_tokens` 已经有一份（`#5` 提货时带的）。**两份会漂移** —— 本票只保留 `nous-ai` 那份，`harness` 直接调它；`rpi-harness` 的 479 行里，只抄 `nous-ai` 那份**没有的**部分（如果有） |
+| 落点 | `crates/pi-durable/src/harness/tokens.rs` |
+| 注意 | `pi-ai` 的 `anthropic::estimate_context_tokens` 已经有一份（`#5` 提货时带的）。**两份会漂移** —— 本票只保留 `pi-ai` 那份，`harness` 直接调它；`rpi-harness` 的 479 行里，只抄 `pi-ai` 那份**没有的**部分（如果有） |
 
 ### 3.2 retry
 
@@ -305,7 +305,7 @@ op 就发一帧" → 0 帧负向红。
 | 上游 | `rpi-harness/src/types.rs:289-311`（`RetryPolicy`，23 行）+ `rpi-harness/src/settle.rs:148-158`（`will_retry`，11 行）+ `compaction::is_retryable_assistant_error` |
 | 取什么 | 这三段，逐字：`enabled && attempt < max_retries && stop_reason == Error && is_retryable(error)`；默认 `enabled: true`、`max_retries: 10`、`base_delay_ms: 2000`、`max_agent_delay_ms: 60000` |
 | 不取 | `agent_harness.rs`（**8,341 行**）的 `retry_pending` journal / `died_awaiting_retry` / 恢复扫描 —— 那是 rpi 的会话日志，本库的重试用 `pi.live.generation.retry` + 任务记录，语义不同 |
-| 落点 | `crates/nous-durable/src/harness/retry.rs` |
+| 落点 | `crates/pi-durable/src/harness/retry.rs` |
 
 **边界一句话**：`tokens` 只抄估算，`retry` 只抄判定与退避参数；**两边的「恢复」都不抄**
 （rpi 用 journal，本库用 `pi.live` + 任务记录）。
@@ -360,7 +360,7 @@ op 就发一帧" → 0 帧负向红。
    **我倾向 (b) 先落地，(a) 单开一张票**，因为 (a) 会把 `#14` 胀成两张票，而且 `#22` 等不起。
 2. ~~**`streaming-json.ts`（559 行）提不提？**~~ **已定 (a)：提**（用户 2026-11-17）。
    `AGENTS.md` §一 随之从「只有 `google-generative-ai.ts`」改成「+ `utils/streaming-json.ts`」（`223cf61`）。
-   落点 `nous-ai/src/utils/streaming_json.rs`，**只取四个导出** `JsonPath` / `JsonChange` /
+   落点 `pi-ai/src/utils/streaming_json.rs`，**只取四个导出** `JsonPath` / `JsonChange` /
    `StreamingJsonParser` / `ToolCallArgumentsStream`，其余不搬。
    两条更正（我自己写错过的）：
    - 「上游零命中」是错的措辞。真话是：**上游有实现、无测试**。`packages/ai` 里
@@ -388,29 +388,29 @@ op 就发一帧" → 0 帧负向红。
 
 | 包 | 允许的 `nous-*` 直接依赖 | 出处 |
 |---|---|---|
-| `nous-telemetry` `nous-chord` `nous-wire` `nous-store` | 无 | 契约 / 语义 / 第二个库，零内部依赖（#56） |
-| `nous-env` | `nous-chord` `nous-routes` | 路径与 shell 契约 + 自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有它，反向依赖成环） |
-| `nous-ai` | `nous-telemetry` `nous-ai-types` | provider trait 与纯类型 |
-| `nous-tools` | `nous-ai` `nous-env` | 第一方工具 |
-| `nous-runtime` | `nous-ai` | 执行绑定 |
-| `nous-durable` | `nous-chord` `nous-ai` `nous-wire` `nous-telemetry` `nous-env` `nous-ai-types` | 语义层；永久禁 HTTP（判据另有断言） |
-| `nous-dispatcher` | `nous-chord` `nous-durable` `nous-store` | #73 注入 Clock + durable sleeping 任务的节拍：chord 处理增量、durable 落 tick、store 读写账本 |
-| `nous-server` | `nous-durable` `nous-wire` `nous-telemetry` `nous-ai` `nous-runtime` `nous-sessions` `nous-tools` `nous-store` `nous-env` · **#65** `nous-device` · **#78** `nous-env-ssh` · **#81** `nous-extend` · **#57/#80** `trigger-core` · **#72/#71/#83** `nous-prompts` `nous-skills` · **#75/#76/#77** `nous-repo` · **#62** `data-data-manager` · **#67** `data-archive` · **#73** `nous-dispatcher` · **#60** `nous-presets-admin` · **element-models** `element-models` · **路由契约** `nous-routes` | 组装根：拼 HTTP 面就要摸到这些插件（#44/#47/#48/#49/#51/#57 原始边；#89 补齐 7 条实际边；#73 补 dispatcher 边） |
-| `nous-store` | 无 | 独立迁移链；多一条边（尤其 `nous-durable`）就是判据 1 破 |
+| `nous-telemetry` `pi-chord` `nous-wire` `nous-store` | 无 | 契约 / 语义 / 第二个库，零内部依赖（#56） |
+| `nous-env` | `pi-chord` `nous-routes` | 路径与 shell 契约 + 自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有它，反向依赖成环） |
+| `pi-ai` | `nous-telemetry` `nous-ai-types` | provider trait 与纯类型 |
+| `nous-tools` | `pi-ai` `nous-env` | 第一方工具 |
+| `nous-runtime` | `pi-ai` | 执行绑定 |
+| `pi-durable` | `pi-chord` `pi-ai` `nous-wire` `nous-telemetry` `nous-env` `nous-ai-types` | 语义层；永久禁 HTTP（判据另有断言） |
+| `nous-dispatcher` | `pi-chord` `pi-durable` `nous-store` | #73 注入 Clock + durable sleeping 任务的节拍：chord 处理增量、durable 落 tick、store 读写账本 |
+| `nous-server` | `pi-durable` `nous-wire` `nous-telemetry` `pi-ai` `nous-runtime` `nous-sessions` `nous-tools` `nous-store` `nous-env` · **#65** `nous-device` · **#78** `nous-env-ssh` · **#81** `nous-extend` · **#57/#80** `trigger-core` · **#72/#71/#83** `nous-prompts` `nous-skills` · **#75/#76/#77** `nous-repo` · **#62** `data-data-manager` · **#67** `data-archive` · **#73** `nous-dispatcher` · **#60** `nous-presets-admin` · **element-models** `element-models` · **路由契约** `nous-routes` | 组装根：拼 HTTP 面就要摸到这些插件（#44/#47/#48/#49/#51/#57 原始边；#89 补齐 7 条实际边；#73 补 dispatcher 边） |
+| `nous-store` | 无 | 独立迁移链；多一条边（尤其 `pi-durable`）就是判据 1 破 |
 | `nous-routes` | 无 | 端点契约层：一条声明同时是「装进 Router」和「注册表登记」。零 `nous-*` 依赖是硬要求 —— `nous-env` 依赖它，任何反向依赖都会成环（`env → routes → … → env`）。HTTP 回包壳 `HttpRefusal` 只认状态码数值 + JSON 体，不认领域错误类型 |
 | `element-models` | `element-core` `nous-runtime` `nous-env` `nous-repo` `nous-routes` | 模型编目插件：读元素库、投影成编目、自带 `GET /v1/models/elements` 与密钥写面 |
-| `data-archive` | `nous-durable` `nous-routes` | #67 会话归档插件：三条命令走 durable 的 session commands（活库写锁 + 补偿方向在那里），端点由 `routes()` 声明 |
+| `data-archive` | `pi-durable` `nous-routes` | #67 会话归档插件：三条命令走 durable 的 session commands（活库写锁 + 补偿方向在那里），端点由 `routes()` 声明 |
 | `element-core` | `nous-env` `nous-repo` `nous-routes` | 元素库插件：盘上真相与「写一次提交一次」在 repo，自带 8 条 `/v1/elements*`（读写 / 锁 / 补推） |
-| `nous-combos` | `nous-dispatcher` `nous-durable` `nous-repo` `nous-routes` | #61/#82 组合插件：名册扫盘 + 开关写穿 + 试跑 / launch；判定走 dispatcher 的纯函数，起会话与写血缘走 durable 的命令面，内容版本号复用 repo 的 sha256 |
+| `nous-combos` | `nous-dispatcher` `pi-durable` `nous-repo` `nous-routes` | #61/#82 组合插件：名册扫盘 + 开关写穿 + 试跑 / launch；判定走 dispatcher 的纯函数，起会话与写血缘走 durable 的命令面，内容版本号复用 repo 的 sha256 |
 | `library-skill` | `nous-env` `nous-repo` `nous-routes` | 技能插件：`SKILL.md` 解析层 + 自带 7 条 `/v1/skills*`；盘面规矩在 `nous_repo::entries`，与 `prompts` / `extend` 共用同一份 |
 | `nous-repo` | `nous-env` `nous-routes` | 私库层：六套私库的文件读写、git 发布，以及 `/v1/repos/*` 三十条端点（自带 handler + `Host` trait）。`Refusal`（`RepoError → 状态码` 的唯一翻译）也在这里 —— 它拥有 `RepoError`，翻译自己家的错误方向永远是对的 |
 | `nous-prompts` | `nous-env` `nous-repo` `nous-routes` | 模板插件：`PROMPT.md` + `nous.json` + `settings.json` 只读扫描与纯 `render()`，自带 7 条 `/v1/prompts*`（含 `GET /v1/prompts` 只读投影） |
-| `nous-extend` | `nous-durable` `nous-ext-sdk` `nous-repo` `nous-routes` | 扩展插件：一个扩展一个进程 + 帧协议 + 熔断 + 热重载，自带 15 条 `/v1/extensions*`（管理面 9 条 + 编辑页 4 条走 `nous_repo::entries`）；git 只在 `nous-repo` 里 spawn |
-| `trigger-core` | `nous-store` `nous-durable` `nous-sessions` `nous-ai` `nous-dispatcher` `nous-repo` `nous-tools` `nous-routes` | 触发器插件：定义面（点火六步 + 观测读口 + 调度健康，11 条）+ 工程面（盘上的 cargo 项目与发布 + 排序，15 条）；git 只在 `nous-repo`、起进程只走 `nous-tools` |
+| `nous-extend` | `pi-durable` `nous-ext-sdk` `nous-repo` `nous-routes` | 扩展插件：一个扩展一个进程 + 帧协议 + 熔断 + 热重载，自带 15 条 `/v1/extensions*`（管理面 9 条 + 编辑页 4 条走 `nous_repo::entries`）；git 只在 `nous-repo` 里 spawn |
+| `trigger-core` | `nous-store` `pi-durable` `nous-sessions` `pi-ai` `nous-dispatcher` `nous-repo` `nous-tools` `nous-routes` | 触发器插件：定义面（点火六步 + 观测读口 + 调度健康，11 条）+ 工程面（盘上的 cargo 项目与发布 + 排序，15 条）；git 只在 `nous-repo`、起进程只走 `nous-tools` |
 | `aboutme-module-relationship-network` | `nous-routes` | 模块关系网插件：`plugin.toml [requires]` / `version` 的只读投影（构建期静态表）+ `GET /v1/modules/graph` + `GET /v1/modules/updates`。不依赖任何插件，否则图会污染自己 |
 
 **这张表不是许可证**：它只回答「这条边有没有人签字」，不替代判据 2（内核层不许依赖应用层）
-或判据 §1.1（`nous-app` 的 normal 依赖里不许有 `rusqlite` / `nous-chord`）。扩边只在实现真的
+或判据 §1.1（`nous-app` 的 normal 依赖里不许有 `rusqlite` / `pi-chord`）。扩边只在实现真的
 需要该能力时做，并在上表标出票号；判据脚本里的阈值与断言不动。
 
 ### #89 为什么改读表方式

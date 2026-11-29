@@ -7,13 +7,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nous_ai::providers::anthropic::models::anthropic_models;
-use nous_ai::providers::anthropic::AnthropicProvider;
-use nous_ai::providers::google_generative_ai::GoogleGenerativeAiProvider;
-use nous_ai::providers::openai_completions::OpenAiCompletionsProvider;
-use nous_ai::providers::openai_responses::openai_responses_models;
-use nous_ai::providers::openai_responses::OpenAiResponsesProvider;
-use nous_ai::{
+use pi_ai::providers::anthropic::models::anthropic_models;
+use pi_ai::providers::anthropic::AnthropicProvider;
+use pi_ai::providers::google_generative_ai::GoogleGenerativeAiProvider;
+use pi_ai::providers::openai_completions::OpenAiCompletionsProvider;
+use pi_ai::providers::openai_responses::openai_responses_models;
+use pi_ai::providers::openai_responses::OpenAiResponsesProvider;
+use pi_ai::{
     AssistantMessageEventStream, Context, Model, Provider, SimpleStreamOptions, ThinkingLevel,
 };
 
@@ -190,7 +190,7 @@ fn provider_http_client(
             "http://proxy-validation.invalid",
             "https://proxy-validation.invalid",
         ] {
-            nous_ai::http::resolve_http_proxy_url_for_target(target, Some(&policy))
+            pi_ai::http::resolve_http_proxy_url_for_target(target, Some(&policy))
                 .map_err(|_| ResolveError::HttpConfiguration)?;
         }
     }
@@ -211,17 +211,17 @@ fn provider_http_client(
             .collect()
     };
     for target in targets {
-        nous_ai::http::resolve_http_proxy_url_for_target(target, Some(&env))
+        pi_ai::http::resolve_http_proxy_url_for_target(target, Some(&env))
             .map_err(|_| ResolveError::HttpConfiguration)?;
     }
     let mut builder = builder.proxy(reqwest::Proxy::custom(move |url| {
-        nous_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
+        pi_ai::http::resolve_http_proxy_url_for_target(url.as_str(), Some(&env))
             .ok()
             .flatten()
     }));
     let timeout = settings
         .http_idle_timeout_ms
-        .unwrap_or(nous_ai::http::DEFAULT_HTTP_IDLE_TIMEOUT_MS);
+        .unwrap_or(pi_ai::http::DEFAULT_HTTP_IDLE_TIMEOUT_MS);
     builder = builder.pool_idle_timeout(if timeout > 0 {
         Some(std::time::Duration::from_millis(timeout as u64))
     } else {
@@ -290,7 +290,7 @@ pub(crate) fn resolve_with_factories(
     // Apply the CLI override after selection so other providers keep their
     // own endpoints and credentials when switched to via `/model`.
     for model in &mut catalog {
-        if matches!(model.api, nous_ai::Api::AnthropicMessages)
+        if matches!(model.api, pi_ai::Api::AnthropicMessages)
             && model.provider == DEFAULT_PROVIDER_ID
         {
             if let Some(base) = &anthropic_base_url_override {
@@ -519,7 +519,7 @@ pub(crate) fn resolve_with_factories(
             }
         }
     }
-    let selected_anthropic_credential = if matches!(selected_api, nous_ai::Api::AnthropicMessages) {
+    let selected_anthropic_credential = if matches!(selected_api, pi_ai::Api::AnthropicMessages) {
         let auth_header = models_cfg
             .providers
             .get(&selected_provider)
@@ -534,7 +534,7 @@ pub(crate) fn resolve_with_factories(
     } else {
         None
     };
-    let selected_openai_key = if selected_api != nous_ai::Api::AnthropicMessages {
+    let selected_openai_key = if selected_api != pi_ai::Api::AnthropicMessages {
         cli_api_key
             .clone()
             .or_else(|| openai_credential_for(&openai_credentials, &selected_provider).cloned())
@@ -544,8 +544,8 @@ pub(crate) fn resolve_with_factories(
     let selected_is_authed = openai_credentials.contains_key(&selected_provider)
         || model_has_header_auth(&model)
         || match selected_api {
-            nous_ai::Api::AnthropicMessages => selected_anthropic_credential.is_some(),
-            nous_ai::Api::OpenaiCompletions | nous_ai::Api::OpenaiResponses => {
+            pi_ai::Api::AnthropicMessages => selected_anthropic_credential.is_some(),
+            pi_ai::Api::OpenaiCompletions | pi_ai::Api::OpenaiResponses => {
                 selected_openai_key.is_some()
             }
             _ => false,
@@ -575,7 +575,7 @@ pub(crate) fn resolve_with_factories(
     // id). The selected provider is already built above.
     let mut providers: Vec<Arc<dyn Provider>> = vec![provider.clone()];
     {
-        let mut seen: Vec<(String, nous_ai::Api)> =
+        let mut seen: Vec<(String, pi_ai::Api)> =
             vec![(selected_provider.clone(), selected_api.clone())];
         for candidate in &full_catalog {
             let key = (candidate.provider.clone(), candidate.api.clone());
@@ -584,7 +584,7 @@ pub(crate) fn resolve_with_factories(
             }
             seen.push(key.clone());
             let (anth, openai_key) = match &candidate.api {
-                nous_ai::Api::AnthropicMessages => {
+                pi_ai::Api::AnthropicMessages => {
                     let auth_header = models_cfg
                         .providers
                         .get(&candidate.provider)
@@ -600,7 +600,7 @@ pub(crate) fn resolve_with_factories(
                         None,
                     )
                 }
-                nous_ai::Api::OpenaiCompletions | nous_ai::Api::OpenaiResponses => (
+                pi_ai::Api::OpenaiCompletions | pi_ai::Api::OpenaiResponses => (
                     None,
                     openai_credential_for(&openai_credentials, &candidate.provider).cloned(),
                 ),
@@ -612,8 +612,8 @@ pub(crate) fn resolve_with_factories(
             let authed = openai_credentials.contains_key(&candidate.provider)
                 || model_has_header_auth(candidate)
                 || match candidate.api {
-                    nous_ai::Api::AnthropicMessages => anth.is_some(),
-                    nous_ai::Api::OpenaiCompletions | nous_ai::Api::OpenaiResponses => {
+                    pi_ai::Api::AnthropicMessages => anth.is_some(),
+                    pi_ai::Api::OpenaiCompletions | pi_ai::Api::OpenaiResponses => {
                         openai_key.is_some()
                     }
                     _ => false,
@@ -728,7 +728,7 @@ type BoundRuntime = (Arc<dyn Provider>, Arc<ExecutionBinding>, bool);
 #[allow(clippy::too_many_arguments)]
 fn build_runtime(
     provider_id: &str,
-    api: &nous_ai::Api,
+    api: &pi_ai::Api,
     catalog: &[Model],
     credentials: (Option<&AnthropicCredential>, Option<&str>),
     auth_store: Option<&config::AuthStore>,
@@ -1327,10 +1327,10 @@ fn provider_matches(model: &Model, requested: &str, cfg: &config::ModelsConfig) 
         return model.provider == "openai";
     }
     if requested.eq_ignore_ascii_case("openai-completions") {
-        return matches!(model.api, nous_ai::Api::OpenaiCompletions);
+        return matches!(model.api, pi_ai::Api::OpenaiCompletions);
     }
     if requested.eq_ignore_ascii_case("openai-responses") {
-        return matches!(model.api, nous_ai::Api::OpenaiResponses);
+        return matches!(model.api, pi_ai::Api::OpenaiResponses);
     }
     false
 }
@@ -1364,18 +1364,18 @@ fn model_is_authed_for_resolution(
         || model_has_header_auth(model)
         || has_cli_key
         || match model.api {
-            nous_ai::Api::AnthropicMessages => {
+            pi_ai::Api::AnthropicMessages => {
                 anthropic_credential_for(anthropic_credentials, &model.provider).is_some()
             }
-            nous_ai::Api::OpenaiCompletions | nous_ai::Api::OpenaiResponses => {
+            pi_ai::Api::OpenaiCompletions | pi_ai::Api::OpenaiResponses => {
                 openai_credential_for(openai_credentials, &model.provider).is_some()
             }
             _ => false,
         }
 }
 
-/// Same three-name check as nous-ai's `has_header_auth`, but called from the
-/// CLI layer (nous-ai's `has_header_auth` is private to the provider module, so
+/// Same three-name check as pi-ai's `has_header_auth`, but called from the
+/// CLI layer (pi-ai's `has_header_auth` is private to the provider module, so
 /// we mirror it here over the model's `headers` map).
 fn model_has_header_auth(m: &Model) -> bool {
     crate::credentials::has_header_auth(m.headers.as_ref())

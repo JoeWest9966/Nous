@@ -53,6 +53,6 @@ fn manifest_covers_every_user_facing_module_and_no_dev_module() {
                  "Extend", "Element_Core", "Models"] {
         assert!(names.contains(&name), "MANIFEST 缺 {name}");
     }
-    assert!(!names.contains(&"fixture"), "dev 层不是用户功能面");
-    assert!(!names.contains(&"ext-probe"), "dev 层不是用户功能面");
+    assert!(!names.contains(&"Fixture"), "dev 层不是用户功能面");
+    assert!(!names.contains(&"Extend-Probe"), "dev 层不是用户功能面");
 }

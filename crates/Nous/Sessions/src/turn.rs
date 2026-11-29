@@ -6,19 +6,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nous_ai::provider::{Provider, SimpleStreamOptions};
-use nous_ai::tool::AgentTool;
-use nous_ai::{AssistantMessage, Context, Message, Model, StopReason};
-use nous_durable::actor::Actor;
-use nous_durable::harness::clock::ManualClock;
-use nous_durable::harness::generation::{
+use pi_ai::provider::{Provider, SimpleStreamOptions};
+use pi_ai::tool::AgentTool;
+use pi_ai::{AssistantMessage, Context, Message, Model, StopReason};
+use pi_durable::actor::Actor;
+use pi_durable::harness::clock::ManualClock;
+use pi_durable::harness::generation::{
     self, assistant_entry, generation_change, live_record, ClassifyRequest, RetryPolicy,
     StreamRequest,
 };
-use nous_durable::session::{CommitOptions, Session};
-use nous_durable::types::TerminalReason;
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::types::TerminalReason;
 
-use nous_durable::{DocumentContent, Id, StorageWrite};
+use pi_durable::{DocumentContent, Id, StorageWrite};
 use tokio_util::sync::CancellationToken;
 
 /// 一轮的输入。
@@ -28,7 +28,7 @@ pub struct TurnRequest {
     /// 终态 assistant entry 的 id（调用方从 submission 的 user entry 派生）。
     pub entry_id: Id,
     /// 这一轮的受理 id，写进终态 entry 的 `submissionId`。
-    pub submission: nous_durable::Id,
+    pub submission: pi_durable::Id,
     pub live: i64,
     pub model: Model,
     pub context: Context,
@@ -38,7 +38,7 @@ pub struct TurnRequest {
 /// 一轮的结果：正文 + 终态 + 本轮实际调用的 tool call id。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TurnOutcome {
-    pub submission: nous_durable::Id,
+    pub submission: pi_durable::Id,
     pub assistant: AssistantMessage,
     pub terminal: TerminalReason,
     pub tool_calls: Vec<String>,
@@ -64,7 +64,7 @@ pub struct TurnRuntime {
 
 /// 客户端 abort 走同一个 token：cancellation 停 provider，落库终态仍由 `cancel` 做。
 pub fn abort_token(session: &Session) -> CancellationToken {
-    nous_durable::session::commands::cancel_token(&session)
+    pi_durable::session::commands::cancel_token(&session)
 }
 
 /// 扩展熔断监听：进程真的死后由它调 `commands::cancel(extension_crash)`。
@@ -73,16 +73,16 @@ pub fn abort_token(session: &Session) -> CancellationToken {
 /// 这一跳，不另造状态。
 pub async fn on_extension_process_death(
     session: &Session,
-    conversation: nous_durable::Id,
+    conversation: pi_durable::Id,
     extension: impl Into<String>,
 ) -> Result<
-    nous_durable::session::commands::CancelOutcome,
-    nous_durable::session::commands::CommandError,
+    pi_durable::session::commands::CancelOutcome,
+    pi_durable::session::commands::CommandError,
 > {
     let _extension = extension.into();
-    nous_durable::session::commands::cancel(
+    pi_durable::session::commands::cancel(
         session,
-        nous_durable::session::commands::CancelRequest {
+        pi_durable::session::commands::CancelRequest {
             conversation,
             reason: TerminalReason::ExtensionCrash,
         },
@@ -143,7 +143,7 @@ impl TurnDriver for HarnessTurnDriver {
 
         // 转录 → 上下文。**按会话查，不按 id 猜**：id 是全局单调的，从 1 往上扫第一个
         // 缺失就断（真机上那一断等于把整段对话丢了，供应商只收到工具清单）。
-        let transcript = nous_durable::session::transcript::entries_in(
+        let transcript = pi_durable::session::transcript::entries_in(
             &self.session,
             conversation,
             TRANSCRIPT_ENTRY_LIMIT,
@@ -159,7 +159,7 @@ impl TurnDriver for HarnessTurnDriver {
                 }
             }
         }
-        let tool_list: Vec<nous_ai::Tool> = self
+        let tool_list: Vec<pi_ai::Tool> = self
             .runtime
             .tools
             .values()
@@ -197,7 +197,7 @@ impl TurnDriver for HarnessTurnDriver {
             .content
             .iter()
             .filter_map(|block| match block {
-                nous_ai::Content::ToolCall(call) => Some(call.clone()),
+                pi_ai::Content::ToolCall(call) => Some(call.clone()),
                 _ => None,
             })
             .collect();
@@ -218,7 +218,7 @@ impl TurnDriver for HarnessTurnDriver {
                 .await
                 .map_err(|error| error.to_string())?;
             context.messages.push(Message::ToolResult(Box::new(
-                nous_ai::types::ToolResultMessage {
+                pi_ai::types::ToolResultMessage {
                     role: Default::default(),
                     tool_call_id: call.id.clone(),
                     tool_name: call.name.clone(),
@@ -252,7 +252,7 @@ impl TurnDriver for HarnessTurnDriver {
                 .clone()
                 .unwrap_or_else(|| "provider returned an error".to_string()));
         } else {
-            nous_durable::types::TerminalReason::Done
+            pi_durable::types::TerminalReason::Done
         };
         // 一轮的所有写一次提交：建 live、partial 若已有、终态 entry、清 live、submission done。
         let snapshot = self
@@ -273,7 +273,7 @@ impl TurnDriver for HarnessTurnDriver {
             });
         }
         let live_existed = snapshot.is_some();
-        let live_snapshot = snapshot.unwrap_or(nous_durable::StoredDocument {
+        let live_snapshot = snapshot.unwrap_or(pi_durable::StoredDocument {
             record: serde_json::to_value(live_record(live, conversation)).unwrap(),
             version: 0,
             value: serde_json::json!({}),
@@ -301,12 +301,12 @@ impl TurnDriver for HarnessTurnDriver {
             final_entry["data"] = serde_json::json!({
                 "toolCalls": tool_calls,
                 "toolResults": assistant.content.iter().filter_map(|block| match block {
-                    nous_ai::Content::Text(text) => Some(text.text.clone()),
+                    pi_ai::Content::Text(text) => Some(text.text.clone()),
                     _ => None,
                 }).collect::<Vec<_>>(),
             });
         }
-        writes.push(nous_durable::StorageWrite::Entry(final_entry.clone()));
+        writes.push(pi_durable::StorageWrite::Entry(final_entry.clone()));
         if live_existed {
             writes.push(
                 generation_change(live, &live_snapshot, None).map_err(|error| error.to_string())?,
@@ -325,7 +325,7 @@ impl TurnDriver for HarnessTurnDriver {
         if let Some(publication) = committed.publication {
             for change in publication.changes {
                 match change {
-                    nous_durable::session::CommitChange::Entry(entry) => {
+                    pi_durable::session::CommitChange::Entry(entry) => {
                         // 终态/工具 entry 都是定性事件：按 wire 的形状交给出口，
                         // 不让 SSE 投影长在会话层里（投影仍在 server）。
                         let value = serde_json::to_value(&entry).unwrap_or_default();
@@ -362,7 +362,7 @@ impl TurnDriver for HarnessTurnDriver {
 
         // #70：assistant entry 落库后把 submission 从 queued 推到 done。
         // 这是第二次提交（entry 与 submission 分表），但都在同一个 Session 写者里。
-        nous_durable::session::commands::settle_submission(
+        pi_durable::session::commands::settle_submission(
             &self.session,
             submission,
             entry_id,

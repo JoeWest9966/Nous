@@ -172,7 +172,7 @@ pub fn cost(durable_db: &Path) -> Result<Value> {
     let mut by_conv: BTreeMap<String, Bucket> = BTreeMap::new();
 
     for row in &rows {
-        let Some(text) = row.get("record").and_then(nous_chord::sqlite::SqliteValue::as_str) else {
+        let Some(text) = row.get("record").and_then(pi_chord::sqlite::SqliteValue::as_str) else {
             continue;
         };
         let Some(record) = util::parse_record(text) else { continue };

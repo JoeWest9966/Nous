@@ -8,12 +8,12 @@
 //!
 //! - 测试自己从 `/v1/sessions/:id/entries` 同形 JSON 手算 totals，再与 [`usage`] 对账；
 //! - 测试自己开同一个 sqlite 读 `tasks.status`，与 [`tasks`] 对账；
-//! - `db` 与 `nous-app --check` 共用 [`nous_durable::ops::check`] 的读口。
+//! - `db` 与 `nous-app --check` 共用 [`pi_durable::ops::check`] 的读口。
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nous_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
+use pi_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
 use serde_json::{json, Value};
 
 pub mod db;
@@ -40,8 +40,8 @@ impl std::fmt::Display for StatsError {
 
 impl std::error::Error for StatsError {}
 
-impl From<nous_durable::StorageError> for StatsError {
-    fn from(error: nous_durable::StorageError) -> Self {
+impl From<pi_durable::StorageError> for StatsError {
+    fn from(error: pi_durable::StorageError) -> Self {
         Self::Storage(error.to_string())
     }
 }

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nous_chord::sqlite::SqliteExecutor;
+use pi_chord::sqlite::SqliteExecutor;
 use serde_json::{json, Value};
 
 use crate::util;
@@ -112,7 +112,7 @@ fn integrity(db: &dyn SqliteExecutor, total_bytes: i64) -> Value {
     if total_bytes >= INTEGRITY_MAX_BYTES {
         return json!({ "checked": false, "ok": true, "messages": [] });
     }
-    let messages = nous_chord::sqlite::inspect::integrity_messages(db);
+    let messages = pi_chord::sqlite::inspect::integrity_messages(db);
     let ok = messages.len() == 1 && messages[0] == "ok";
     json!({ "checked": true, "ok": ok, "messages": messages.into_iter().take(4).collect::<Vec<_>>() })
 }
@@ -158,10 +158,10 @@ pub fn overview(durable_db: &Path) -> Result<Value> {
     }
 
     let db = util::open_read_only(durable_db)?;
-    let page_size = util::pragma_i64(&db, nous_chord::sqlite::inspect::Pragma::PageSize);
-    let page_count = util::pragma_i64(&db, nous_chord::sqlite::inspect::Pragma::PageCount);
-    let freelist = util::pragma_i64(&db, nous_chord::sqlite::inspect::Pragma::FreelistCount);
-    let journal_mode = util::pragma_text(&db, nous_chord::sqlite::inspect::Pragma::JournalMode);
+    let page_size = util::pragma_i64(&db, pi_chord::sqlite::inspect::Pragma::PageSize);
+    let page_count = util::pragma_i64(&db, pi_chord::sqlite::inspect::Pragma::PageCount);
+    let freelist = util::pragma_i64(&db, pi_chord::sqlite::inspect::Pragma::FreelistCount);
+    let journal_mode = util::pragma_text(&db, pi_chord::sqlite::inspect::Pragma::JournalMode);
     let version = util::get(&db, "SELECT version FROM durable_schema WHERE singleton = 1")
         .ok()
         .flatten()

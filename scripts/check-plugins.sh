@@ -4,7 +4,7 @@
 #   ./scripts/check-plugins.sh
 #
 # 数据源：crates/*/*/ 目录、各 Cargo.toml、docs/plugins.md、cargo metadata、
-# crates/Nous/Durable/README.md。任何不一致都指名并打印 `checked=N mismatched=M`，
+# crates/Pi/Durable/README.md。任何不一致都指名并打印 `checked=N mismatched=M`，
 # 退出码非 0 —— 不许只 exit 0。
 set -uo pipefail
 
@@ -42,7 +42,7 @@ def cell_text(value):
     return value.strip().strip('`').strip()
 
 
-NAME_OK = re.compile(r'^(?:[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z][A-Za-z0-9]*)?|[a-z][a-z0-9-]*)$')
+NAME_OK = re.compile(r'^(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*(?:_[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z][A-Za-z0-9]*)*)?|[a-z][a-z0-9-]*)$')
 
 
 def split_name(name):
@@ -62,14 +62,22 @@ def split_name(name):
 
 
 def _words(text):
-    """CamelCase / kebab / snake 都拆成词：`PresetsAdmin` / `presets-admin` → ['presets','admin']。"""
-    spaced = re.sub(r'(?<=[A-Za-z0-9])(?=[A-Z])', '-', text)
-    return [w for w in re.split(r'[-_]+', spaced) if w]
+    """CamelCase / kebab / snake 都拆成词，**连续大写缩写不拆**：
+
+    `PresetsAdmin` / `presets-admin` → ['presets','admin']；
+    `Extend-SDK` → ['Extend','SDK']（拆成 S/D/K 会让包名变成 `extend-s-d-k`）。
+    """
+    out = []
+    for part in re.split(r'[-_]+', text):
+        if not part:
+            continue
+        out.extend(re.findall(r'[A-Z]+(?![a-z])|[A-Z]?[a-z0-9]+|[A-Z]', part))
+    return out
 
 
 def _pascal(text):
-    """→ `PresetsAdmin`（目录名）。"""
-    return ''.join(w[:1].upper() + w[1:].lower() for w in _words(text))
+    """→ `PresetsAdmin`（目录名）；缩写整段保留：`Extend-SDK` → `ExtendSDK`。"""
+    return ''.join(w if w.isupper() else w[:1].upper() + w[1:].lower() for w in _words(text))
 
 
 def _kebab(text):
@@ -310,9 +318,11 @@ for directory in dirs:
         failures.append(f'Cargo.toml 解析失败：{exc}')
         package_name = None
     # 包名是 cargo 的世界：全小写 kebab（`nous-device`），与目录的 PascalCase 不同。
-    want_package = f'{vendor.lower()}-{_kebab(module)}'
+    # 判据跟清单 `crate` 列同源：#97 起 vendor 可重划而包名保留（`Dispatcher` 归 Trigger、
+    # `Extend-*` 归 Library，包名仍是 `nous-*`），现推 `<vendor>-<module>` 会把它们判红。
+    want_package = pm.get('crate')
     if package_name is not None and package_name != want_package:
-        failures.append(f'包名={package_name!r}（规则 10 要求 {want_package!r}）')
+        failures.append(f'包名={package_name!r}（清单 crate 列是 {want_package!r}）')
 
     want_deps = internal_deps(meta, os.path.abspath(cargo))
     if want_deps is not None:

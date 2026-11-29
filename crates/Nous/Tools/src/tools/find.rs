@@ -20,9 +20,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nous_ai::tool::{AgentError, AgentTool};
-use nous_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
-use nous_ai::types::Tool;
+use pi_ai::tool::{AgentError, AgentTool};
+use pi_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use pi_ai::types::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -83,7 +83,7 @@ impl FindTool {
                  results or {kb}KB (whichever is hit first).",
                 kb = DEFAULT_MAX_BYTES / 1024
             ),
-            parameters: nous_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
+            parameters: pi_ai::types::Schema::new(serde_json::to_value(params).unwrap_or_default()),
             constrained_sampling: None,
         }
     }

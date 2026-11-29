@@ -1,6 +1,6 @@
 //! `triggers` 表的**完整定义**：私有字段、`Trigger::new` 唯一构造入口、封闭 spec 与五段 cron。
 //!
-//! 这里不认识 `nous-durable`（判据 1）：火起来之后的会话语义由调用方注入。
+//! 这里不认识 `pi-durable`（判据 1）：火起来之后的会话语义由调用方注入。
 
 use std::fmt;
 

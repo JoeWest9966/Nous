@@ -15,8 +15,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use futures::StreamExt;
-use nous_durable::session::{CommitOptions, ObserverRegistry, Session};
-use nous_durable::{DocumentContent, StorageWrite};
+use pi_durable::session::{CommitOptions, ObserverRegistry, Session};
+use pi_durable::{DocumentContent, StorageWrite};
 use nous_server::runtime::AssembledRuntime;
 use nous_server::{router, AppState, DurableCommands, SessionObserver};
 use serde_json::{json, Value};
@@ -112,8 +112,8 @@ async fn wait_for(path: &PathBuf, table: &str, predicate: impl Fn(&Value) -> boo
 }
 
 /// 用 `assemble_with_provider` 装一套「真 provider」的运行时：kind=real 时路由必须照样跑。
-fn runtime(providers: Arc<dyn nous_ai::Provider>, session: Arc<Session>) -> Arc<AssembledRuntime> {
-    let tools: BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>> = BTreeMap::new();
+fn runtime(providers: Arc<dyn pi_ai::Provider>, session: Arc<Session>) -> Arc<AssembledRuntime> {
+    let tools: BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>> = BTreeMap::new();
     let mut assembled =
         nous_server::runtime::assemble_with_provider(providers, Arc::new(tools), session);
     // 真 provider 装配的语义：**provider_kind 是 real**，但 driver 照样在。
@@ -128,10 +128,10 @@ async fn a_real_provider_answer_is_persisted_and_finishes_the_submission() {
     seed(&path, Some("catalog/model-x")).await;
     let session = Arc::new(Session::open(&path).unwrap());
     let state = AppState::durable(&path).unwrap();
-    let provider = nous_ai::providers::faux::FauxProvider::new({
-        let script = nous_ai::providers::faux::FauxScript::new();
-        script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-            nous_ai::providers::faux::faux_assistant_message("from real provider", nous_ai::StopReason::Stop)
+    let provider = pi_ai::providers::faux::FauxProvider::new({
+        let script = pi_ai::providers::faux::FauxScript::new();
+        script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+            pi_ai::providers::faux::faux_assistant_message("from real provider", pi_ai::StopReason::Stop)
         })]);
         script
     });
@@ -165,10 +165,10 @@ async fn a_real_provider_answer_is_persisted_and_finishes_the_submission() {
 
 /// 假 provider 的回复文本固定；模型 id 由 FauxProvider 自动写进 assistant entry 的
 /// `model[0].model`，用它断言「这一轮用的是谁」。
-fn echo_model_provider() -> Arc<dyn nous_ai::Provider> {
-    nous_ai::providers::faux::FauxProvider::new({
-        let script = nous_ai::providers::faux::FauxScript::new();
-        script.append_responses(vec![nous_ai::providers::faux::FauxStep::text("pong")]);
+fn echo_model_provider() -> Arc<dyn pi_ai::Provider> {
+    pi_ai::providers::faux::FauxProvider::new({
+        let script = pi_ai::providers::faux::FauxScript::new();
+        script.append_responses(vec![pi_ai::providers::faux::FauxStep::text("pong")]);
         script
     })
 }
@@ -294,7 +294,7 @@ async fn answer_model(app: &Router, path: &PathBuf, body: Value) -> String {
     assistant["model"][0]["model"].as_str().expect("assistant 带 model id").to_string()
 }
 
-fn app_with_provider(path: &PathBuf, provider: Arc<dyn nous_ai::Provider>, default_id: &str) -> Router {
+fn app_with_provider(path: &PathBuf, provider: Arc<dyn pi_ai::Provider>, default_id: &str) -> Router {
     let session = Arc::new(Session::open(path).unwrap());
     let mut assembled = nous_server::runtime::assemble_with_provider(
         provider,
@@ -373,20 +373,20 @@ async fn model_resolution_sees_the_elements_group_when_no_catalog_is_injected() 
 /// 慢 provider：每 20 秒吐一段文本，给 abort 留窗口；同时记录取消信号有没有真的传到 provider。
 #[derive(Clone)]
 struct WatchingProvider {
-    inner: Arc<dyn nous_ai::Provider>,
+    inner: Arc<dyn pi_ai::Provider>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[async_trait::async_trait]
-impl nous_ai::provider::Provider for WatchingProvider {
+impl pi_ai::provider::Provider for WatchingProvider {
     fn id(&self) -> &str { self.inner.id() }
-    fn models(&self) -> &[nous_ai::Model] { self.inner.models() }
+    fn models(&self) -> &[pi_ai::Model] { self.inner.models() }
     async fn stream_simple(
         &self,
-        model: &nous_ai::Model,
-        ctx: &nous_ai::Context,
-        opts: &nous_ai::provider::SimpleStreamOptions,
-    ) -> nous_ai::event_stream::AssistantMessageEventStream {
+        model: &pi_ai::Model,
+        ctx: &pi_ai::Context,
+        opts: &pi_ai::provider::SimpleStreamOptions,
+    ) -> pi_ai::event_stream::AssistantMessageEventStream {
         let signal = opts.signal.clone();
         let flag = self.cancelled.clone();
         tokio::spawn(async move {
@@ -397,15 +397,15 @@ impl nous_ai::provider::Provider for WatchingProvider {
     }
 }
 
-fn slow_provider() -> Arc<dyn nous_ai::Provider> {
-    nous_ai::providers::faux::FauxProvider::new(
-        nous_ai::providers::faux::FauxScript::new()
+fn slow_provider() -> Arc<dyn pi_ai::Provider> {
+    pi_ai::providers::faux::FauxProvider::new(
+        pi_ai::providers::faux::FauxScript::new()
             .with_text("a slow answer that should be interrupted")
             .with_tokens_per_second(0.05),
     )
 }
 
-fn watched_slow_provider() -> (Arc<dyn nous_ai::Provider>, Arc<std::sync::atomic::AtomicBool>) {
+fn watched_slow_provider() -> (Arc<dyn pi_ai::Provider>, Arc<std::sync::atomic::AtomicBool>) {
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     (
         Arc::new(WatchingProvider {
@@ -425,7 +425,7 @@ async fn abort_settles_the_submission_with_user_cancel_and_an_aborted_entry() {
     // 生产形状：driver 与 commands 共用同一个 Session / 同一个取消 token。
     let commands = nous_server::DurableCommands::with_session(
         session.clone(),
-        nous_durable::session::ObserverRegistry::new(),
+        pi_durable::session::ObserverRegistry::new(),
     );
     let mut assembled = nous_server::runtime::assemble_with_provider(
         provider,
@@ -483,7 +483,7 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     // 生产里 driver 与 commands 共用同一个 Session（唯一写者 + 同一个 ObserverRegistry）。
     let registry = ObserverRegistry::new();
     let session = Arc::new(Session::with_observers(
-        nous_durable::Storage::open(&path).unwrap(),
+        pi_durable::Storage::open(&path).unwrap(),
         registry.clone(),
     ));
     let commands = DurableCommands::with_session(session.clone(), registry.clone());
@@ -625,7 +625,7 @@ async fn an_unknown_when_busy_value_is_400() {
 async fn a_provider_with_no_answer_leaves_the_submission_unanswered_not_queued() {
     let path = temp_db("empty-provider");
     seed(&path, Some("catalog/empty-model")).await;
-    let provider = nous_ai::providers::faux::FauxProvider::new(nous_ai::providers::faux::FauxScript::new());
+    let provider = pi_ai::providers::faux::FauxProvider::new(pi_ai::providers::faux::FauxScript::new());
     let app = app_with_provider(&path, provider, "empty-model");
 
     let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;

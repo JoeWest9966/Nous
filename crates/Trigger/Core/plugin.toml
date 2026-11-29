@@ -7,9 +7,9 @@ crate = "trigger-core"
 
 [requires]                 # cargo metadata 里的内部 workspace 依赖
 nous-store = "^0.1"
-nous-durable = "^0.1"
+pi-durable = "^0.1"
 nous-sessions = "^0.1"
-nous-ai = "^0.1"
+pi-ai = "^0.1"
 nous-dispatcher = "^0.1"
 nous-repo = "^0.1"
 nous-tools = "^0.1"

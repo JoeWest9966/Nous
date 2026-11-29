@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::session::{CommitOptions, Session};
-use nous_durable::{Storage, StorageWrite};
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::{Storage, StorageWrite};
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -361,7 +361,7 @@ async fn abort_twice_is_byte_identical_and_adds_one_entry() {
     let storage = Storage::open_read_only(&path).unwrap();
     let entries = storage
         .scan_entries(
-            &nous_durable::EntryQuery {
+            &pi_durable::EntryQuery {
                 conversation_id: 1,
                 min_entry_id: None,
                 max_entry_id: None,

@@ -1,7 +1,7 @@
 //! cargo run -p nous-runtime --example embedded --locked
 //! This host supplies in-memory configuration and a no-network provider. It
 //! does not depend on a CLI host, discover user files, or access environment keys.
-use nous_ai::{
+use pi_ai::{
     providers::faux::{FauxProvider, FauxScript},
     Api, Context, Model, SimpleStreamOptions,
 };
@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
     println!("{}", serde_json::to_string(&runtime.snapshot().selection)?);
     for content in response.content {
-        if let nous_ai::Content::Text(text) = content {
+        if let pi_ai::Content::Text(text) = content {
             println!("{}", text.text);
         }
     }

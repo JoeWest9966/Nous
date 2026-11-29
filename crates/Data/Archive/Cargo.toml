@@ -9,7 +9,7 @@ description = "应用层 archive 模块：会话归档三端点（/v1/sessions/:
 [dependencies]
 async-trait = { workspace = true }
 axum = { workspace = true }
-nous-durable = { workspace = true }
+pi-durable = { workspace = true }
 nous-routes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

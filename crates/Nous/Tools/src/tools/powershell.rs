@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use nous_ai::tool::{AgentError, AgentTool};
-use nous_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
-use nous_ai::types::Tool;
+use pi_ai::tool::{AgentError, AgentTool};
+use pi_ai::tool::{AgentToolResult, TextContentOrImage, ToolResultPartial};
+use pi_ai::types::Tool;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
@@ -37,7 +37,7 @@ impl PowerShellTool {
             name: "powershell".into(),
             description: "Execute a PowerShell command on Windows. Returns stdout and stderr. Prefer bash for file/text work; use this only for PowerShell object operations (registry, COM/WMI, scheduled tasks, .NET)."
                 .into(),
-            parameters: nous_ai::types::Schema::new(
+            parameters: pi_ai::types::Schema::new(
                 serde_json::to_value(schemars::schema_for!(PowerShellInput)).unwrap_or_default(),
             ),
             constrained_sampling: None,

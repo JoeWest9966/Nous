@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::actor::Actor;
-use nous_durable::session::{ObserverRegistry, Session};
-use nous_durable::Storage;
+use pi_durable::actor::Actor;
+use pi_durable::session::{ObserverRegistry, Session};
+use pi_durable::Storage;
 use trigger_core::{TemplateLookup, TriggerRuntime};
 use nous_server::{router, AppState, DurableCommands, ImportedSource};
 use nous_store::{NewTriggerDefinition as NewTrigger, Store as TriggerStore};

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use nous_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteRow, SqliteValue};
+use pi_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteRow, SqliteValue};
 use serde_json::Value;
 
 use crate::{Result, StatsError};
@@ -26,9 +26,9 @@ pub(crate) fn get(db: &dyn SqliteExecutor, sql: &str) -> Result<Option<SqliteRow
     db.get(sql, &[]).map_err(|error| StatsError::Storage(error.to_string()))
 }
 
-/// 巡检读数的入口全在 `nous_chord::sqlite::inspect`（数据面方言只写在内核层，
+/// 巡检读数的入口全在 `pi_chord::sqlite::inspect`（数据面方言只写在内核层，
 /// 见判据 5）：`Data_DataManager` 只做呈现，不自己拼 `PRAGMA`。
-pub(crate) use nous_chord::sqlite::inspect::{pragma_i64, pragma_text};
+pub(crate) use pi_chord::sqlite::inspect::{pragma_i64, pragma_text};
 
 /// 取整数列（缺席 / 非整数 → 0）。只用于读数聚合，缺值当零是故意的。
 pub(crate) fn col_i64(row: &SqliteRow, column: &str) -> i64 {

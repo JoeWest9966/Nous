@@ -66,7 +66,7 @@ impl element_core::routes::Host for AppState {
 ///
 /// 前两个是同一份私库的两种取法：管理面要 [`nous_repo::Repo`]（写锁与 git 提交在里面），
 /// 只读投影要路径（`library_skill::scan` 只吃路径）。第三个走 `SessionSource::usage` ——
-/// 会话记录归 `nous-durable`，插件不自己开库。
+/// 会话记录归 `pi-durable`，插件不自己开库。
 impl library_skill::routes::Host for AppState {
     fn skills_repo(&self) -> Option<Arc<nous_repo::Repo>> {
         self.repo(library_skill::routes::REPO_KEY)
@@ -113,7 +113,7 @@ impl library_extend::routes::Host for AppState {
         self.ext()
     }
 
-    /// 反查走 `SessionSource::usage`（会话记录归 `nous-durable`）。
+    /// 反查走 `SessionSource::usage`（会话记录归 `pi-durable`）。
     /// 这里返回 `Result` 而不是 `Option`：搬前是 `?` 直传状态码，折成 `None`
     /// 会把 500 变成「未装配」，那是一句假话。
     fn ext_usage(&self) -> std::result::Result<
@@ -174,7 +174,7 @@ impl data_archive::routes::Host for AppState {
         &self,
         session: i64,
         at: i64,
-    ) -> Result<nous_durable::session::commands::ArchiveResult, nous_routes::HttpRefusal> {
+    ) -> Result<pi_durable::session::commands::ArchiveResult, nous_routes::HttpRefusal> {
         self.commands()
             .archive(session, at, None)
             .await
@@ -183,7 +183,7 @@ impl data_archive::routes::Host for AppState {
 
     async fn archive_generations(
         &self,
-    ) -> Result<Vec<nous_durable::storage::archive::Generation>, nous_routes::HttpRefusal> {
+    ) -> Result<Vec<pi_durable::storage::archive::Generation>, nous_routes::HttpRefusal> {
         self.commands().archives().await.map_err(refusal)
     }
 
@@ -192,7 +192,7 @@ impl data_archive::routes::Host for AppState {
         session: i64,
         gen: String,
         at: i64,
-    ) -> Result<nous_durable::session::commands::RestoreResult, nous_routes::HttpRefusal> {
+    ) -> Result<pi_durable::session::commands::RestoreResult, nous_routes::HttpRefusal> {
         self.commands()
             .restore(session, gen, at)
             .await
@@ -234,7 +234,7 @@ impl nous_sessions::routes::Host for AppState {
         AppState::commands(self).clone()
     }
 
-    fn durable_session(&self) -> Option<Arc<nous_durable::session::Session>> {
+    fn durable_session(&self) -> Option<Arc<pi_durable::session::Session>> {
         AppState::durable_session(self)
     }
 
@@ -312,7 +312,7 @@ impl nous_env::routes::Host for AppState {
 
 /// `combos` 插件要的四件事：两个盘面根、触发器判定视图、注入时钟、起会话 + 写血缘。
 ///
-/// 起会话那条命令落在 `nous_durable::session::commands`（活库写锁与补偿方向都在那里），
+/// 起会话那条命令落在 `pi_durable::session::commands`（活库写锁与补偿方向都在那里），
 /// 插件不自己开库、不自己读时钟。血缘记录 `record_origin` 与搬家前同一条路径。
 #[async_trait::async_trait]
 impl nous_combos::Host for AppState {
@@ -354,7 +354,7 @@ impl nous_combos::Host for AppState {
         forced: bool,
         at: i64,
     ) -> Result<i64, nous_routes::HttpRefusal> {
-        use nous_durable::session::commands::{record_origin, OriginRecord};
+        use pi_durable::session::commands::{record_origin, OriginRecord};
         let durable = self.durable_session().ok_or_else(|| {
             nous_routes::HttpRefusal::conflict("combos actions need a durable session")
         })?;

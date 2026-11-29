@@ -82,8 +82,8 @@ async fn readme_serves_library_docs_too_not_only_manifest_modules() {
         }
         dir
     };
-    let manifest = std::fs::read_to_string(root.join("crates/Nous/Durable/plugin.toml"))
-        .expect("crates/Nous/Durable/plugin.toml 必须存在");
+    let manifest = std::fs::read_to_string(root.join("crates/Pi/Durable/plugin.toml"))
+        .expect("crates/Pi/Durable/plugin.toml 必须存在");
     let expected = manifest
         .lines()
         .find_map(|line| line.split('#').next().unwrap_or("").trim().strip_prefix("version"))

@@ -201,7 +201,7 @@ impl ExecutionBinding {
         if let Some(headers) = &options.headers {
             merge_auth_headers(&mut model, headers);
         }
-        if model.api != nous_ai::Api::AnthropicMessages {
+        if model.api != pi_ai::Api::AnthropicMessages {
             if let Some(key) = options.api_key {
                 merge_auth_headers(
                     &mut model,
@@ -245,7 +245,7 @@ mod tests {
         let model = Model::new(
             "model",
             "Model",
-            nous_ai::Api::OpenaiCompletions,
+            pi_ai::Api::OpenaiCompletions,
             "account",
             "https://example.com",
         );

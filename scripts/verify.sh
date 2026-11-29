@@ -51,10 +51,10 @@ else
 	fi
 	# dev 层正集哨兵：dev 为空会让所有"减 dev 层"的排除静默失效，所以这里钉死它的成员。
 	DEV_SORTED=$(printf '%s\n' $DEV_PATHS | sed '/^$/d' | sort | tr '\n' ' ' | sed 's/ *$//')
-	if [ "$DEV_SORTED" = "crates/Nous/ExtProbe crates/Nous/Fixture" ]; then
+	if [ "$DEV_SORTED" = "crates/Library/ExtendProbe crates/Nous/Fixture" ]; then
 		ok "dev 层正集哨兵：$DEV_SORTED（探针 + 夹具；空 dev 会让排除静默失效）"
 	else
-		bad "dev 层集合不是「fixture + ext-probe」（实得：${DEV_PATHS:-空}）—— 减 dev 层的排除会跟着失效"
+		bad "dev 层集合不是「fixture + Extend-Probe」（实得：${DEV_PATHS:-空}）—— 减 dev 层的排除会跟着失效"
 	fi
 	LAYER_BAD=$(K="$KERNEL_PATHS" P="$PLATFORM_PATHS" A="$APP_PATHS" python3 - <<'PYLAYER'
 import json, os, subprocess
@@ -159,20 +159,20 @@ if [ "$WHAT" = all ] || [ "$WHAT" = unit ]; then
 	if cargo test --workspace --quiet; then ok "全绿"; else bad "有失败"; fi
 
 	step "1b. conformance 套件确实跑到了（不是被 --exclude 掉）"
-	if cargo test -p nous-durable --test conformance --quiet 2>/dev/null; then
-		ok "nous-durable 一致性套件存在且通过"
+	if cargo test -p pi-durable --test conformance --quiet 2>/dev/null; then
+		ok "pi-durable 一致性套件存在且通过"
 	else
-		bad "找不到 nous-durable 的 conformance 测试 —— 验收的核心缺了"
+		bad "找不到 pi-durable 的 conformance 测试 —— 验收的核心缺了"
 	fi
 
 	step "1c. conformance 用例数下限（防止套件被瘦成三行）"
-	FLOOR=crates/Nous/Durable/conformance/FLOOR.tsv
+	FLOOR=crates/Pi/Durable/conformance/FLOOR.tsv
 	if [ -f "$FLOOR" ]; then
 		THIN=0; FILES=0
 		while IFS=$'\t' read -r file min; do
 			case "$file" in ''|'#'*) continue ;; esac
 			FILES=$((FILES+1))
-			N=$(grep -cE '^[[:space:]]*#\[(tokio::)?test' "crates/Nous/Durable/conformance/$file" 2>/dev/null || true)
+			N=$(grep -cE '^[[:space:]]*#\[(tokio::)?test' "crates/Pi/Durable/conformance/$file" 2>/dev/null || true)
 			N=${N:-0}
 			if [ "$N" -ge "$min" ] 2>/dev/null; then
 				ok "$file：$N ≥ $min"
@@ -188,8 +188,8 @@ fi
 
 # 1d. providers 门后那半：默认构建不带网络，测试不能跟着一起不跑
 if [ "$WHAT" = all ] || [ "$WHAT" = test ]; then
-	step "1d. nous-ai 在 --features providers 下重跑（不发真网络，全 mock）"
-	PROV=$(cargo test -p nous-ai --features providers 2>&1) || {
+	step "1d. pi-ai 在 --features providers 下重跑（不发真网络，全 mock）"
+	PROV=$(cargo test -p pi-ai --features providers 2>&1) || {
 		printf '%s\n' "$PROV" | tail -20; bad "providers 门后的测试挂了（默认构建看不见的那半）"
 	}
 	if [ -n "${PROV:-}" ]; then
@@ -642,8 +642,8 @@ print('\n'.join(bad))
 PYEOF
 )
 	# durable 是语义层，永久不许绑传输
-	if cargo tree -p nous-durable -e normal 2>/dev/null | grep -qE '\b(axum|hyper|tower-http|actix\w*|warp)\b'; then
-		bad "nous-durable 依赖了 HTTP 框架 —— 语义层不绑传输，端点住 nous-server"
+	if cargo tree -p pi-durable -e normal 2>/dev/null | grep -qE '\b(axum|hyper|tower-http|actix\w*|warp)\b'; then
+		bad "pi-durable 依赖了 HTTP 框架 —— 语义层不绑传输，端点住 nous-server"
 	fi
 	if [ -z "$ALLOWED" ]; then ok "依赖边全在契约图表里（durable 无 HTTP 依赖）"; else
 		while read -r e; do [ -n "$e" ] && bad "依赖边不在契约图表里：$e"; done <<< "$ALLOWED"
@@ -768,11 +768,12 @@ if [ "$WHAT" = all ] || [ "$WHAT" = boundary ]; then
 		tree=$(cargo tree -p nous-server --depth 1 -e normal 2>/dev/null) || {
 			echo "cargo tree -p nous-server 失败（nous-app 的包不在了？）"; return 1; }
 		local miss=""
-		for need in durable wire tools runtime; do
-			printf '%s\n' "$tree" | grep -q "nous-$need" || miss="$miss 缺:nous-$need"
+		# #97：durable 换 vendor 后包名是 `pi-durable`；其余三件仍是 `nous-*`。
+		for need in pi-durable nous-wire nous-tools nous-runtime; do
+			printf '%s\n' "$tree" | grep -q "$need" || miss="$miss 缺:$need"
 		done
-		for ban in chord rusqlite; do
-			printf '%s\n' "$tree" | grep -qE "(nous-)?$ban" && miss="$miss 多:$ban"
+		for ban in pi-chord nous-chord rusqlite; do
+			printf '%s\n' "$tree" | grep -qE "(^|[^a-z-])$ban" && miss="$miss 多:$ban"
 		done
 		if [ -n "$miss" ]; then
 			echo "正向依赖:$miss"; printf '%s\n' "$tree" | head -12; return 1
@@ -965,10 +966,10 @@ for pkg in meta["packages"]:
 		echo "spawn 文件集合逐行相等（$(printf '%s\n' "$NOW" | grep -c .) 个 == baseline 的 spawn_files=$N_VAL）：$(printf '%s' "$NOW" | tr '\n' ' ')"
 	}
 
-	# 6b. 依赖方向：真相层不许依赖会 sleep 的那个 crate —— `cargo tree -p nous-durable --depth 2 | grep providers` 为空。
+	# 6b. 依赖方向：真相层不许依赖会 sleep 的那个 crate —— `cargo tree -p pi-durable --depth 2 | grep providers` 为空。
 	c6b() {
 		local F
-		F=$(cargo tree -p nous-durable --depth 2 2>/dev/null | grep providers || true)
+		F=$(cargo tree -p pi-durable --depth 2 2>/dev/null | grep providers || true)
 		[ -z "$F" ] || { echo "$F"; return 1; }
 	}
 
@@ -1080,9 +1081,9 @@ for p in m['packages']:
 		DROPPED=$(comm -23 <(printf '%s\n' "$RAW" | sed '/^$/d' | sort) <(printf '%s\n' "$KEPT" | sed '/^$/d' | sort) || true)
 		report_dropped "11." "$DROPPED" || return 1
 		# 哨兵：dev 层里那条"测试用配置"必须被命中（排除活着，且排的正是测试用途）
-		printf '%s\n' "$DROPPED" | grep -q '^crates/Nous/ExtProbe/src/server.rs:36:' \
-			|| { echo "哨兵丢了：dev 层的 ext-probe/src/server.rs:36 没命中（减 dev 层的规则失效，或探针被挪走）"; return 1; }
-		echo "       哨兵：$(printf '%s\n' "$DROPPED" | grep '^crates/Nous/ExtProbe/src/server.rs:36:' | sed 's/^ *//')"
+		printf '%s\n' "$DROPPED" | grep -q '^crates/Library/ExtendProbe/src/server.rs:36:' \
+			|| { echo "哨兵丢了：dev 层的 Extend-Probe/src/server.rs:36 没命中（减 dev 层的规则失效，或探针被挪走）"; return 1; }
+		echo "       哨兵：$(printf '%s\n' "$DROPPED" | grep '^crates/Library/ExtendProbe/src/server.rs:36:' | sed 's/^ *//')"
 		[ -z "$KEPT" ] || { echo "$KEPT"; return 1; }
 	}
 
@@ -1121,13 +1122,13 @@ for p in m['packages']:
 		[ -z "$KEPT" ] || { echo "$KEPT"; return 1; }
 	}
 
-	judge "1. 正向依赖（nous-app 的包 --depth 1 含 durable/wire/tools/runtime，无 chord/rusqlite）" c1
+	judge "1. 正向依赖（nous-app 的包 --depth 1 含 pi-durable/nous-wire/nous-tools/nous-runtime，无 chord/rusqlite）" c1
 	judge "2. 反向依赖（内核层 --depth 1 不依赖应用层）" c2
 	judge "3. 词表基线（S8：只减不增）" c3
 	judge "4. 路由归属（内核层无 .route(/axum::/tower::）" c4
 	judge "5. 数据面入口可数（$K ∪ sqlite-entry 的 crate 之外无 rusqlite/Connection::open/.sqlite/PRAGMA/BEGIN IMMEDIATE）" c5
 	judge "6. 进程归应用层（内核层零进程 + spawn 文件集合 == baseline）" c6
-	judge "6b. 依赖方向（nous-durable --depth 2 无 providers）" c6b
+	judge "6b. 依赖方向（pi-durable --depth 2 无 providers）" c6b
 	judge "7. 端点索引唯一（^### GET /v1/ 恰好 wire.md）" c7
 	judge "7b. 索引不抄字段（wire.md 无 \"type\": / camelCase 字段清单段落）" c7b
 	judge "8. 代码不引文档（内核 .rs 里 wire.md 只在注释里）" c8

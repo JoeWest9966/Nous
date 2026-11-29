@@ -11,7 +11,7 @@ use crate::{
     InMemoryExecutionEnv,
 };
 use async_trait::async_trait;
-use nous_ai::tool::AgentTool;
+use pi_ai::tool::AgentTool;
 use crate::compat::LegacyExecutionEnv as ExecutionEnv;
 use crate::compat::{FileInfo, LegacyFileSystem as FileSystem, LegacyShell as Shell, LegacyShellExecOptions as ShellExecOptions, FileContent};
 use nous_env::{ExecutionError, FileError};
@@ -276,14 +276,14 @@ async fn client_context(backend: Arc<Backend>) -> (Arc<FileIORouter>, ExecutionT
 async fn run(
     tool: Arc<dyn AgentTool>,
     input: serde_json::Value,
-) -> Result<nous_ai::tool::AgentToolResult, nous_ai::tool::AgentError> {
+) -> Result<pi_ai::tool::AgentToolResult, pi_ai::tool::AgentError> {
     tool.execute("fixture", input, CancellationToken::new(), Arc::new(|_| {}))
         .await
 }
-fn output(result: nous_ai::tool::AgentToolResult) -> String {
+fn output(result: pi_ai::tool::AgentToolResult) -> String {
     match result.content.into_iter().next().expect("text result") {
-        nous_ai::tool::TextContentOrImage::Text(text) => text.text,
-        nous_ai::tool::TextContentOrImage::Image(_) => panic!("expected text, not image"),
+        pi_ai::tool::TextContentOrImage::Text(text) => text.text,
+        pi_ai::tool::TextContentOrImage::Image(_) => panic!("expected text, not image"),
     }
 }
 fn edit(path: &str, old: &str, new: &str) -> serde_json::Value {

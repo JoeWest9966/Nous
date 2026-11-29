@@ -10,7 +10,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ModelIdentity {
     pub provider: String,
-    pub api: nous_ai::Api,
+    pub api: pi_ai::Api,
     pub model: String,
 }
 
@@ -18,10 +18,10 @@ pub struct ModelIdentity {
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
     pub identity: ModelIdentity,
-    pub requested_thinking: nous_ai::ThinkingLevel,
+    pub requested_thinking: pi_ai::ThinkingLevel,
     /// Model-supported preference. Hosts pass this level into stream options;
     /// the provider maps it to its protocol's controls. Non-reasoning models use Off.
-    pub effective_thinking: nous_ai::ThinkingLevel,
+    pub effective_thinking: pi_ai::ThinkingLevel,
 }
 
 impl ResolvedModel {
@@ -36,7 +36,7 @@ impl ResolvedModel {
             effective_thinking: if self.model.reasoning {
                 self.model.clamp_thinking_level(self.thinking_level)
             } else {
-                nous_ai::ThinkingLevel::Off
+                pi_ai::ThinkingLevel::Off
             },
         }
     }
@@ -47,7 +47,7 @@ impl ResolvedModel {
 pub struct RuntimeSnapshot {
     pub revision: u64,
     pub selection: ModelSelection,
-    pub models: Vec<nous_ai::Model>,
+    pub models: Vec<pi_ai::Model>,
     pub auth: BTreeMap<String, AuthState>,
     pub warnings: Vec<String>,
 }

@@ -1,7 +1,7 @@
 //! Nous 自己的库（`nous.db`）：**触发器**与**触发账**，外加一条自己的迁移链（#56）。
 //!
 //! 触发器是**我们自己开发的插件**造出来的实体，跟 pi 无关 —— 就像 Magento 2 里「商品」是
-//! Magento 的实体、存在 Magento 的库。`nous-durable` 的语义（session / entry / document /
+//! Magento 的实体、存在 Magento 的库。`pi-durable` 的语义（session / entry / document /
 //! submission / task）里**不该存在触发器这个概念**，所以这里是第二个库，不是一个新表。
 //!
 //! ## 为什么是两个文件
@@ -13,8 +13,8 @@
 //!
 //! ## 三条硬规矩（都能红）
 //!
-//! 1. **不依赖 `nous-durable`**：`Cargo.toml` 的依赖节里只有 `rusqlite`（判据 1）。
-//!    反方向同理：`nous-durable/src` 里 `grep trigger_code|triggers|fires|plugin_snapshot|nous_store` == 0。
+//! 1. **不依赖 `pi-durable`**：`Cargo.toml` 的依赖节里只有 `rusqlite`（判据 1）。
+//!    反方向同理：`pi-durable/src` 里 `grep trigger_code|triggers|fires|plugin_snapshot|nous_store` == 0。
 //! 2. **零直接时钟**：`src/` 里没有直接取 now（`std::time` 的两种 `::now()`）——
 //!    时间一律由调用方传（`now_ms: i64`），为了能穷举测（判据 6）。
 //! 3. **没有 `ATTACH`**（判据 7，理由见上）。

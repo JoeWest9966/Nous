@@ -9,10 +9,10 @@ description = "触发器：定义面（点火六步 / 观测读口 / 调度健�
 [dependencies]
 # 定义与账本在 store；会话写入只走 durable 的 commands（不开第二条写通道）。
 nous-store = { workspace = true }
-nous-durable = { workspace = true }
+pi-durable = { workspace = true }
 # faux 轮次驱动器（点火成功时顺手跑一轮 assistant）。
 nous-sessions = { workspace = true }
-nous-ai = { workspace = true }
+pi-ai = { workspace = true }
 # 调度健康的真相：durable 里的 tick 记录。
 nous-dispatcher = { workspace = true }
 # 工程面：私库（唯一 git 进程面）+ 唯一的执行面（publish 要跑 cargo）。

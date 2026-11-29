@@ -105,7 +105,7 @@ fn wait_for_at_least(dir: &std::path::Path, want: i64, timeout: Duration) -> i64
 fn production_process_runs_a_real_dispatcher_tick_loop() {
     let dir = tempfile::tempdir().unwrap();
     // 先建库，让进程启动前 lastTickAt 诚实地是 null。
-    let _storage = nous_durable::Storage::open(dir.path().join("nous.db")).unwrap();
+    let _storage = pi_durable::Storage::open(dir.path().join("nous.db")).unwrap();
     let _store = nous_store::Store::open(dir.path().join("nous-plugins.db")).unwrap();
     assert_eq!(tick_count(dir.path()), 0);
 

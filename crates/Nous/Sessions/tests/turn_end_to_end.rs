@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nous_ai::providers::faux::{FauxProvider, FauxScript};
-use nous_ai::tool::AgentTool;
-use nous_ai::Context;
-use nous_durable::actor::Actor;
-use nous_durable::session::{CommitOptions, Session};
-use nous_durable::{Storage, StorageWrite};
+use pi_ai::providers::faux::{FauxProvider, FauxScript};
+use pi_ai::tool::AgentTool;
+use pi_ai::Context;
+use pi_durable::actor::Actor;
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::{Storage, StorageWrite};
 use nous_sessions::turn::{HarnessTurnDriver, TurnDriver, TurnRequest, TurnRuntime};
 use serde_json::{json, Value};
 
@@ -59,9 +59,9 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
         )
         .await
         .unwrap();
-    let submitted = nous_durable::session::commands::submit_message(
+    let submitted = pi_durable::session::commands::submit_message(
         &session,
-        nous_durable::session::commands::SubmitRequest {
+        pi_durable::session::commands::SubmitRequest {
             conversation: 1,
             content: json!("hello"),
             request_id: Some("req-1".into()),
@@ -97,7 +97,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
         .await
         .expect("一轮跑完");
 
-    assert_eq!(outcome.terminal, nous_durable::types::TerminalReason::Done);
+    assert_eq!(outcome.terminal, pi_durable::types::TerminalReason::Done);
     assert_eq!(outcome.submission, submitted.submission_id);
 
     // 观察面：轮次投影出的帧序列（snapshot 由订阅端首帧替代）。
@@ -114,7 +114,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
     let storage = Storage::open_read_only(&path).unwrap();
     let entries = storage
         .scan_entries(
-            &nous_durable::EntryQuery {
+            &pi_durable::EntryQuery {
                 conversation_id: 1,
                 min_entry_id: None,
                 max_entry_id: None,
@@ -145,9 +145,9 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
         )
         .await
         .unwrap();
-    let submitted = nous_durable::session::commands::submit_message(
+    let submitted = pi_durable::session::commands::submit_message(
         &session,
-        nous_durable::session::commands::SubmitRequest {
+        pi_durable::session::commands::SubmitRequest {
             conversation: 1,
             content: json!("read the file"),
             request_id: Some("tool-req".into()),
@@ -191,13 +191,13 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
         .expect("工具轮跑完");
 
     assert_eq!(outcome.tool_calls.len(), 1, "工具真的调用了一次");
-    assert_eq!(outcome.terminal, nous_durable::types::TerminalReason::Done);
+    assert_eq!(outcome.terminal, pi_durable::types::TerminalReason::Done);
 
     drop(session);
     let storage = Storage::open_read_only(&path).unwrap();
     let entries = storage
         .scan_entries(
-            &nous_durable::EntryQuery {
+            &pi_durable::EntryQuery {
                 conversation_id: 1,
                 min_entry_id: None,
                 max_entry_id: None,
@@ -252,10 +252,10 @@ async fn abort_twice_is_idempotent_and_terminal_is_a_new_commit_after_the_body()
         .await
         .unwrap();
 
-    let first = nous_durable::session::commands::abort(&session, 1)
+    let first = pi_durable::session::commands::abort(&session, 1)
         .await
         .unwrap();
-    let second = nous_durable::session::commands::abort(&session, 1)
+    let second = pi_durable::session::commands::abort(&session, 1)
         .await
         .unwrap();
     assert_eq!(first, second, "两次 abort 逐字节相等");
@@ -329,9 +329,9 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
     }) as Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>;
 
     let actor = Actor::agent("test-agent");
-    let submitted = nous_durable::session::commands::submit_message(
+    let submitted = pi_durable::session::commands::submit_message(
         &session,
-        nous_durable::session::commands::SubmitRequest {
+        pi_durable::session::commands::SubmitRequest {
             conversation: 1,
             content: json!("hello from the agent"),
             request_id: Some("actor-req".into()),
@@ -367,7 +367,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
     let storage = Storage::open_read_only(&path).unwrap();
     let entries = storage
         .scan_entries(
-            &nous_durable::EntryQuery {
+            &pi_durable::EntryQuery {
                 conversation_id: 1,
                 min_entry_id: None,
                 max_entry_id: None,

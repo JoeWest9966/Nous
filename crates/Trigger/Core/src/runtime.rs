@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use nous_durable::actor::{Actor, ActorKind};
-use nous_durable::session::commands::{record_origin, submit_message, OriginRecord, SubmitRequest};
-use nous_durable::session::Session;
+use pi_durable::actor::{Actor, ActorKind};
+use pi_durable::session::commands::{record_origin, submit_message, OriginRecord, SubmitRequest};
+use pi_durable::session::Session;
 use nous_routes::HttpRefusal;
 use nous_store::{
     scheduler_lag, FireActor, FireCounts, FireState, Inserted, Store as TriggerStore,
@@ -172,8 +172,8 @@ fn task_busy(path: &std::path::Path, conversation: i64) -> Result<bool> {
 }
 
 /// 只读窥看 durable 的 task 状态：不需要第二个写者，调用点在 fire 的③里同步用完就放。
-fn durable_storage(path: &std::path::Path) -> std::result::Result<nous_durable::Storage, HttpRefusal> {
-    nous_durable::Storage::open_read_only(path)
+fn durable_storage(path: &std::path::Path) -> std::result::Result<pi_durable::Storage, HttpRefusal> {
+    pi_durable::Storage::open_read_only(path)
         .map_err(|error| internal(format!("read durable: {error}")))
 }
 
@@ -393,7 +393,7 @@ async fn submission_to_turn(
     submission: i64,
     entry_id: i64,
 ) -> Result<nous_sessions::turn::TurnRequest> {
-    let storage = nous_durable::Storage::open_read_only(path)
+    let storage = pi_durable::Storage::open_read_only(path)
         .map_err(|error| internal(format!("read durable: {error}")))?;
     let _record = storage
         .submissions(conversation)
@@ -408,14 +408,14 @@ async fn submission_to_turn(
         submission,
         entry_id: entry_id + 2,
         live: entry_id + 3,
-        model: nous_ai::Model::new(
-            nous_ai::FAUX_MODEL_ID,
+        model: pi_ai::Model::new(
+            pi_ai::FAUX_MODEL_ID,
             "Faux Echo",
-            nous_ai::Api::Faux,
+            pi_ai::Api::Faux,
             "faux",
             "http://localhost:0",
         ),
-        context: nous_ai::Context::new(Vec::new()),
+        context: pi_ai::Context::new(Vec::new()),
         attempt: 1,
     })
 }

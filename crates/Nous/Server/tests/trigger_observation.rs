@@ -11,9 +11,9 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::actor::{Actor, ActorKind};
-use nous_durable::session::{ObserverRegistry, Session};
-use nous_durable::Storage;
+use pi_durable::actor::{Actor, ActorKind};
+use pi_durable::session::{ObserverRegistry, Session};
+use pi_durable::Storage;
 use trigger_core::{FireOutcome, TemplateLookup, TriggerRuntime};
 use nous_server::{router, AppState, DurableCommands, ImportedSource};
 use nous_store::{FireState, NewTriggerDefinition as NewTrigger, Store as TriggerStore};
@@ -67,14 +67,14 @@ fn fixture(tag: &str) -> Fixture {
         templates.iter().find(|(key, _)| key == name).map(|(_, body)| body.clone())
     });
     // faux driver：点火成功的判据要 user + assistant 两条 entry（#51 的确定性轮次）。
-    let provider = nous_ai::providers::faux::FauxProvider::new({
-        let script = nous_ai::providers::faux::FauxScript::new();
-        script.append_responses(vec![nous_ai::providers::faux::FauxStep::factory(|_| {
-            nous_ai::providers::faux::faux_assistant_message("hello from faux", nous_ai::StopReason::Stop)
+    let provider = pi_ai::providers::faux::FauxProvider::new({
+        let script = pi_ai::providers::faux::FauxScript::new();
+        script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
+            pi_ai::providers::faux::faux_assistant_message("hello from faux", pi_ai::StopReason::Stop)
         })]);
         script
     });
-    let tools: std::collections::BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>> = Default::default();
+    let tools: std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>> = Default::default();
     let assembled = nous_server::runtime::assemble_with_provider(provider, Arc::new(tools), durable.clone());
     let runtime = TriggerRuntime::new(store, durable.clone(), lookup, Some(assembled.driver.clone()), None, durable_db.clone()).unwrap();
     Fixture { runtime, state, trigger_db, durable_db }
@@ -327,9 +327,9 @@ async fn http_last_tick_at_comes_only_from_the_durable_ledger() {
     assert_eq!(body["scheduler"]["lagMs"], json!(0));
 
     // 现在把一拍真写进 durable 的 sleeping tick 行，HTTP 必须报库里的 wakeAt。
-    let session = nous_durable::session::Session::open(&fixture.durable_db).unwrap();
-    nous_dispatcher::arm_next_tick(&session, &(Arc::new(nous_durable::harness::clock::ManualClock::new(1_760_000_000_000))
-        as Arc<dyn nous_durable::harness::clock::Clock>), 1, 1_000).await.unwrap();
+    let session = pi_durable::session::Session::open(&fixture.durable_db).unwrap();
+    nous_dispatcher::arm_next_tick(&session, &(Arc::new(pi_durable::harness::clock::ManualClock::new(1_760_000_000_000))
+        as Arc<dyn pi_durable::harness::clock::Clock>), 1, 1_000).await.unwrap();
     let expected = runtime.load_last_tick_at().expect("库里已有 tick 行");
     let (_, body) = get_json(&app, "/v1/triggers").await;
     assert_eq!(body["scheduler"]["lastTickAt"], json!(expected),

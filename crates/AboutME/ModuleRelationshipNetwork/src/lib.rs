@@ -20,7 +20,7 @@
 //!   "nodes": ["Device", "…"],
 //!   "nodeInfo": [ { "name": "Device", "layer": "app", "version": "0.11.0",
 //!                   "crate": "nous-device", "vendor": "Nous" } ],
-//!   "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
+//!   "edges": [ { "from": "Device", "to": "Routes", "via": "nous-routes" } ],
 //!   "unmapped": ["nous-fixture"] }
 //! ```
 //!
@@ -161,7 +161,7 @@ mod tests {
     /// 册页的每一格都在清单里写着：已知模块的 layer / version / crate / vendor 不许空。
     ///
     /// 空串的含义只有一种 ——「这份 `plugin.toml` 里确实没写」。所以只要挑几个
-    /// 确定写了的模块来钉：`Device` 写全了四格，`routes` 是依赖层库也写全了。
+    /// 确定写了的模块来钉：`Device` 写全了四格，`Routes` 是依赖层库也写全了；`durable` 是 #97 换了 vendor 的 Pi 三件之一。
     #[test]
     fn node_info_carries_the_manifest_fields() {
         let value = graph();
@@ -181,9 +181,14 @@ mod tests {
             "Device 的 plugin.toml 写了 version，册页不该是空串"
         );
         // 依赖层库：`/v1/capabilities` 里没有它的条目，这几格只有图能给。
-        let routes = find("routes");
+        let routes = find("Routes");
         assert_eq!(routes["layer"], "platform");
         assert_eq!(routes["crate"], "nous-routes");
+        // #97：vendor 换 Pi 的三件，包名也跟着换 —— 册页是清单原文，不是现推的。
+        let durable = find("durable");
+        assert_eq!(durable["vendor"], "Pi");
+        assert_eq!(durable["crate"], "pi-durable");
+        assert_eq!(durable["layer"], "kernel");
     }
 
     /// 每条边的两端都得是图里有的模块；不许自环；不许重复。

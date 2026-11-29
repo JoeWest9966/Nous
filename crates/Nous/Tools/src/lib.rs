@@ -1,9 +1,9 @@
 //! Built-in agent tools (read/write/edit/bash/grep/find/ls) — frozen copy of
 //! `bigfish1913/pi-rust@v0.24.2` `crates/rpi-tools/src/**`, with the dependency
-//! surface narrowed to `nous-ai` + `nous-env` (票 #7 / AGENTS.md §二 规则 1).
+//! surface narrowed to `pi-ai` + `nous-env` (票 #7 / AGENTS.md §二 规则 1).
 //!
 //! 改动只有三类（逐文件见 `SOURCES.md`）：
-//! 1. 上游 agent crate 的 use 行 → `nous_ai::{tool,types}`（符号在 #5 已搬过去）；
+//! 1. 上游 agent crate 的 use 行 → `pi_ai::{tool,types}`（符号在 #5 已搬过去）；
 //! 2. 上游 plugin SDK 的两个环境变量名内联成 `&str`（见 `os_env.rs`）；
 //! 3. `os_env.rs` 的 `process::resume_child`（Windows 子进程控制）未提货 ——
 //!    需要子进程控制，超出本库契约面；其余部分照抄。

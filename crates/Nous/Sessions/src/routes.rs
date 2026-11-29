@@ -6,7 +6,7 @@
 //! 这 17 条分四种接缝，全部落在本 crate 已经拥有（或已下沉）的三层上：
 //!
 //! - **读投影**（`sessions` / `unread` / `selection` / `search` / `origins` / `entries`）：
-//!   走 [`Host::source`]；`entries` 的游标编解码在 `nous-durable`，这里只做参数校验。
+//!   走 [`Host::source`]；`entries` 的游标编解码在 `pi-durable`，这里只做参数校验。
 //! - **写命令**（`create` / `rename` / `pin` / `config` / `purge` / `abort` / `fork` /
 //!   `messages` / `read` / `write_selection`）：走 [`Host::commands`]；`messages` 是唯一
 //!   会 `wait` 的一条，`waitMs` 的语义在 `CommandSource::submit` 里。
@@ -33,9 +33,9 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::Json;
 use futures::{Stream, StreamExt};
-use nous_durable::session::Session;
-use nous_durable::storage::cursor::{Cursor, ScanOrder};
-use nous_durable::storage::sessions::ENTRIES_MAX_LIMIT;
+use pi_durable::session::Session;
+use pi_durable::storage::cursor::{Cursor, ScanOrder};
+use pi_durable::storage::sessions::ENTRIES_MAX_LIMIT;
 use nous_wire::{Generation, RemoteEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -125,7 +125,7 @@ async fn origins<H: Host>(State(host): State<H>, Query(query): Query<OriginsQuer
     let Some(session) = host.durable_session() else {
         return Ok(Json(json!({ "items": [] })));
     };
-    Ok(Json(nous_durable::session::commands::origins_map(
+    Ok(Json(pi_durable::session::commands::origins_map(
         &session,
         query.trigger.as_deref(),
     ).await.map_err(|error| SessionError::Internal(error.to_string()))?))

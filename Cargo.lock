@@ -290,8 +290,8 @@ version = "0.1.44"
 dependencies = [
  "async-trait",
  "axum",
- "nous-durable",
  "nous-routes",
+ "pi-durable",
  "serde",
  "serde_json",
  "tokio",
@@ -302,10 +302,10 @@ name = "data-data-manager"
 version = "0.1.44"
 dependencies = [
  "axum",
- "nous-chord",
- "nous-durable",
  "nous-routes",
  "nous-store",
+ "pi-chord",
+ "pi-durable",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1149,10 +1149,10 @@ version = "0.1.44"
 dependencies = [
  "axum",
  "libc",
- "nous-durable",
  "nous-ext-sdk",
  "nous-repo",
  "nous-routes",
+ "pi-durable",
  "serde",
  "serde_json",
  "tempfile",
@@ -1357,45 +1357,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "nous-ai"
-version = "0.1.44"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "eventsource-stream",
- "futures",
- "jsonschema",
- "nous-ai-types",
- "nous-telemetry",
- "regex",
- "reqwest",
- "schemars",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
- "tokio",
- "tokio-util",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "nous-ai-types"
 version = "0.1.44"
 dependencies = [
  "futures",
  "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "nous-chord"
-version = "0.1.44"
-dependencies = [
- "rusqlite",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -1408,9 +1374,9 @@ dependencies = [
  "async-trait",
  "axum",
  "nous-dispatcher",
- "nous-durable",
  "nous-repo",
  "nous-routes",
+ "pi-durable",
  "serde",
  "serde_json",
  "tokio",
@@ -1433,24 +1399,9 @@ name = "nous-dispatcher"
 version = "0.1.44"
 dependencies = [
  "async-trait",
- "nous-chord",
- "nous-durable",
  "nous-store",
- "serde",
- "serde_json",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "nous-durable"
-version = "0.1.44"
-dependencies = [
- "async-trait",
- "nous-ai",
- "nous-ai-types",
- "nous-chord",
- "nous-wire",
+ "pi-chord",
+ "pi-durable",
  "serde",
  "serde_json",
  "tokio",
@@ -1463,8 +1414,8 @@ version = "0.1.44"
 dependencies = [
  "async-trait",
  "axum",
- "nous-chord",
  "nous-routes",
+ "pi-chord",
  "serde",
  "serde_json",
  "tokio",
@@ -1491,10 +1442,10 @@ dependencies = [
  "axum",
  "libc",
  "library-extend",
- "nous-durable",
  "nous-ext-sdk",
  "nous-server",
  "nous-wire",
+ "pi-durable",
  "serde",
  "serde_json",
  "tempfile",
@@ -1513,7 +1464,7 @@ dependencies = [
 name = "nous-fixture"
 version = "0.1.44"
 dependencies = [
- "nous-durable",
+ "pi-durable",
  "serde_json",
 ]
 
@@ -1576,7 +1527,7 @@ version = "0.1.44"
 dependencies = [
  "async-trait",
  "indexmap 2.14.2",
- "nous-ai",
+ "pi-ai",
  "reqwest",
  "serde",
  "serde_json",
@@ -1601,11 +1552,9 @@ dependencies = [
  "libc",
  "library-extend",
  "library-skill",
- "nous-ai",
  "nous-combos",
  "nous-device",
  "nous-dispatcher",
- "nous-durable",
  "nous-env",
  "nous-env-ssh",
  "nous-presets-admin",
@@ -1618,6 +1567,8 @@ dependencies = [
  "nous-telemetry",
  "nous-tools",
  "nous-wire",
+ "pi-ai",
+ "pi-durable",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1635,13 +1586,13 @@ dependencies = [
  "async-trait",
  "axum",
  "futures",
- "nous-ai",
  "nous-device",
- "nous-durable",
  "nous-routes",
  "nous-runtime",
  "nous-tools",
  "nous-wire",
+ "pi-ai",
+ "pi-durable",
  "serde",
  "serde_json",
  "tokio",
@@ -1684,8 +1635,8 @@ dependencies = [
  "image",
  "jsonschema",
  "nix",
- "nous-ai",
  "nous-env",
+ "pi-ai",
  "regex",
  "schemars",
  "serde",
@@ -1832,6 +1783,55 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pi-ai"
+version = "0.1.44"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "eventsource-stream",
+ "futures",
+ "jsonschema",
+ "nous-ai-types",
+ "nous-telemetry",
+ "regex",
+ "reqwest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "pi-chord"
+version = "0.1.44"
+dependencies = [
+ "rusqlite",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "pi-durable"
+version = "0.1.44"
+dependencies = [
+ "async-trait",
+ "nous-ai-types",
+ "nous-wire",
+ "pi-ai",
+ "pi-chord",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "pin-project-lite"
@@ -2663,14 +2663,14 @@ name = "trigger-core"
 version = "0.1.44"
 dependencies = [
  "axum",
- "nous-ai",
  "nous-dispatcher",
- "nous-durable",
  "nous-repo",
  "nous-routes",
  "nous-sessions",
  "nous-store",
  "nous-tools",
+ "pi-ai",
+ "pi-durable",
  "serde",
  "serde_json",
  "tempfile",

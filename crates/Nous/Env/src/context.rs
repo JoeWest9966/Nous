@@ -1,4 +1,4 @@
-//! 调用作用域的值 —— **只有一份**，住在 `nous-chord`。
+//! 调用作用域的值 —— **只有一份**，住在 `pi-chord`。
 //!
 //! ## 为什么这里不自己定义 `Context`
 //!
@@ -7,7 +7,7 @@
 //! 本库早先为了「`nous-env` 无内部依赖」自造过一个 `Context{cancel, progress}` —— 那是**两套**。
 //! `#12` 一开工就会炸：durable 的每个函数同时拿到 env 与 chord，两套 `Context` 参数要一路转。
 //!
-//! 所以 `AGENTS.md` §二 的依赖图改成 `nous-env → nous-chord`：取消与进度用 chord 那份，
+//! 所以 `AGENTS.md` §二 的依赖图改成 `nous-env → pi-chord`：取消与进度用 chord 那份，
 //! 本模块只做三件事 ——
 //!
 //! 1. **重导出** chord 的 [`Context`]（`pub use`，不是新类型）；
@@ -31,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::{ExecutionError, FileError, FileErrorCode};
 
-pub use nous_chord::context::{
+pub use pi_chord::context::{
     await_with_context, create_context_key, with_abort_signal, with_cancel, with_context_value,
     without_abort_signal, CancelHandle, Canceled, Context, ContextKey, BACKGROUND_CONTEXT,
     TODO_CONTEXT,
@@ -68,7 +68,7 @@ pub fn report_progress(context: &Context, progress: Progress) {
 
 /// 把 `nous-env` 的错误与便捷方法挂到共享的 [`Context`] 上。
 ///
-/// 为什么是 trait 而不是结构体上的方法：`Context` 定义在 `nous-chord`，Rust 不许给外部类型
+/// 为什么是 trait 而不是结构体上的方法：`Context` 定义在 `pi-chord`，Rust 不许给外部类型
 /// 写固有方法；而 `check()` 要返回 `FileError`，那是本 crate 的类型 —— chord 不认识。
 /// **trait 面（`FileSystem` / `Shell` 的 26 + 2 个方法）一个都没动**，改的只是这三种
 /// 便捷方法的存在形式。
@@ -195,11 +195,11 @@ mod tests {
 
     #[test]
     fn one_context_type_for_the_whole_library() {
-        // 这里的关键判据：`nous_env::Context` 就是 `nous_chord::context::Context`
+        // 这里的关键判据：`nous_env::Context` 就是 `pi_chord::context::Context`
         // （同一个 TypeId —— 不是两个长得像的类型）。
         assert_eq!(
             std::any::TypeId::of::<Context>(),
-            std::any::TypeId::of::<nous_chord::context::Context>()
+            std::any::TypeId::of::<pi_chord::context::Context>()
         );
     }
 

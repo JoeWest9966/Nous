@@ -1,13 +1,13 @@
 //! `GET /v1/stats/db` 的读口：两库各一份 `{bytes, rows, quickCheck, schema}`。
 //!
-//! durable 那份直接调 [`nous_durable::ops::check`] —— 与 `nous-app --check` 同一函数；
+//! durable 那份直接调 [`pi_durable::ops::check`] —— 与 `nous-app --check` 同一函数；
 //! plugins 那份用 `nous_store::Store::conn()` 跑同一条 `PRAGMA quick_check`，不另开写连接。
 //! 库不存在时按空库报告（空库判据：三条端点都 200），不把「没建」伪装成「坏了」。
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nous_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
+use pi_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
 use serde_json::{json, Value};
 
 use crate::{Result, StatsError};
@@ -49,7 +49,7 @@ fn durable_report(path: &Path) -> Result<Value> {
         }));
     }
     // 与 `nous-app --check` 同一个读口（票面约束 3/契约第 3 条）。
-    let schema = nous_durable::ops::check(path)?;
+    let schema = pi_durable::ops::check(path)?;
     let db = LocalDatabase::open_read_only(path).map_err(|error| {
         StatsError::Storage(format!("open {}: {error}", path.display()))
     })?;

@@ -5,8 +5,8 @@ layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "data-data-manager"
 
 [requires]                 # cargo metadata 里的内部 workspace 依赖
-nous-chord = "^0.1"
-nous-durable = "^0.1"
+pi-chord = "^0.1"
+pi-durable = "^0.1"
 nous-routes = "^0.1"
 nous-store = "^0.1"
 

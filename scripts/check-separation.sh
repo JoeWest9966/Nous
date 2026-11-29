@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 存储分离判据（issue #56）：Nous 自己的库（`nous-store` / `nous.db`）跟 pi 的语义层
-# （`nous-durable` / `durable.db`）互不相干。
+# （`pi-durable` / `durable.db`）互不相干。
 #
 #   ./scripts/check-separation.sh
 #
@@ -27,17 +27,17 @@ meta = json.loads(
     ).stdout
 )
 for pkg in meta['packages']:
-    if pkg['name'] in ('nous-durable', 'nous-store'):
+    if pkg['name'] in ('pi-durable', 'nous-store'):
         print(pkg['name'] + '\t' + os.path.relpath(os.path.dirname(pkg['manifest_path'])))
 PY
 )
-DURABLE=$(printf '%s\n' "$PATHS" | awk -F'\t' '$1 == "nous-durable" { print $2 }')
+DURABLE=$(printf '%s\n' "$PATHS" | awk -F'\t' '$1 == "pi-durable" { print $2 }')
 STORE=$(printf '%s\n' "$PATHS" | awk -F'\t' '$1 == "nous-store" { print $2 }')
 DURABLE_SRC="$DURABLE/src"
 STORE_SRC="$STORE/src"
 
 if [ -z "$DURABLE" ] || [ -z "$STORE" ] || [ ! -d "$DURABLE_SRC" ] || [ ! -d "$STORE_SRC" ]; then
-	printf '  \033[31m✗\033[0m 判据载体不在（cargo metadata 里找不到 nous-durable / nous-store 的 src）—— 判据不是 SKIP，是红\n'
+	printf '  \033[31m✗\033[0m 判据载体不在（cargo metadata 里找不到 pi-durable / nous-store 的 src）—— 判据不是 SKIP，是红\n'
 	printf '\nchecked=4 mismatched=4\n'
 	exit 1
 fi
@@ -79,20 +79,20 @@ else
 	printf '%s\n' "$HITS" | sed 's/^/       /'
 fi
 
-# ── 判据 1b：store 的依赖里没有 nous-durable ─────────────────────────────────
-# 只看**非注释行**：Cargo.toml 的注释里明写「不许出现 nous-durable」是说明，不是依赖。
+# ── 判据 1b：store 的依赖里没有 pi-durable ─────────────────────────────────
+# 只看**非注释行**：Cargo.toml 的注释里明写「不许出现 pi-durable」是说明，不是依赖。
 STORE_MANIFEST="$STORE/Cargo.toml"
 if [ ! -f "$STORE_MANIFEST" ]; then
 	bad "判据 1b：$STORE_MANIFEST 缺失"
 elif ! grep -q '^rusqlite' "$STORE_MANIFEST"; then
 	bad "判据 1b 的对照是死的：$STORE_MANIFEST 里找不到 rusqlite 依赖行"
 else
-	DEPENDS=$(grep -n 'nous-durable' "$STORE_MANIFEST" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
+	DEPENDS=$(grep -n 'pi-durable' "$STORE_MANIFEST" | grep -vE '^[0-9]+:[[:space:]]*#' || true)
 	if [ -n "$DEPENDS" ]; then
-		bad "判据 1b：$STORE_MANIFEST 依赖了 nous-durable（触发器是 Nous 的实体，pi 的语义层里不该有它）："
+		bad "判据 1b：$STORE_MANIFEST 依赖了 pi-durable（触发器是 Nous 的实体，pi 的语义层里不该有它）："
 		printf '%s\n' "$DEPENDS" | sed 's/^/       /'
 	else
-		ok "判据 1b：$STORE_MANIFEST 的依赖里没有 nous-durable（只有 rusqlite）"
+		ok "判据 1b：$STORE_MANIFEST 的依赖里没有 pi-durable（只有 rusqlite）"
 	fi
 fi
 

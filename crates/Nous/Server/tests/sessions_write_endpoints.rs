@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use nous_durable::session::{CommitOptions, Session};
-use nous_durable::{DocumentContent, StorageWrite};
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::{DocumentContent, StorageWrite};
 use nous_device::{CatalogDiagnostics, ModelItem, ModelsResponse};
 use nous_server::{router, AppState, DurableCommands, ImportedSource};
 use serde_json::{json, Value};
@@ -272,7 +272,7 @@ async fn purge_removes_every_view_and_the_second_attempt_is_409() {
     assert!(unread.get("1").is_none(), "unread 里也没有该 id");
 
     // 公共 durable 读口：真删必须连 entry 行一起没，不能只藏会话。
-    let storage = nous_durable::Storage::open(&path).unwrap();
+    let storage = pi_durable::Storage::open(&path).unwrap();
     assert!(storage.entry(11).unwrap().is_none(), "entries 表不能残留被 purge 的行");
     assert!(storage.entry(21).unwrap().is_some(), "别的会话的 entry 还在");
 

@@ -1,4 +1,4 @@
-//! 一个 `StoreError`，手写 `Display`（和 `nous-durable` / `nous-env` 同一个取舍：不引 `thiserror`）。
+//! 一个 `StoreError`，手写 `Display`（和 `pi-durable` / `nous-env` 同一个取舍：不引 `thiserror`）。
 //!
 //! 调用方按**变体**分流，不靠读消息 —— 消息是给人看的。
 

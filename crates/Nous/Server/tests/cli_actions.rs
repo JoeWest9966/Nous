@@ -12,7 +12,7 @@ fn app() -> Command {
 
 fn source_db(dir: &Path) -> std::path::PathBuf {
     let path = dir.join("source.db");
-    let _storage = nous_durable::Storage::open(&path).unwrap();
+    let _storage = pi_durable::Storage::open(&path).unwrap();
     path
 }
 
@@ -118,9 +118,9 @@ fn active_tasks_uses_terminal_gate() {
 fn active_tasks_ignores_sleeping_and_terminal() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("gated.db");
-    let session = nous_durable::session::Session::open(&path).unwrap();
+    let session = pi_durable::session::Session::open(&path).unwrap();
     let task = |id: i64, status: &str| {
-        nous_durable::StorageWrite::Task(json!({
+        pi_durable::StorageWrite::Task(json!({
             "id": id,
             "conversationId": 1,
             "kind": "pi.generation",
@@ -133,7 +133,7 @@ fn active_tasks_ignores_sleeping_and_terminal() {
     };
     // 六个状态各一条：只有 pending / running / waiting / completing 在飞。
     let writes = vec![
-        nous_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+        pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
         task(10, "pending"),
         task(11, "running"),
         task(12, "waiting"),
@@ -143,7 +143,7 @@ fn active_tasks_ignores_sleeping_and_terminal() {
     ];
     futures::executor::block_on(session.commit(
         writes,
-        nous_durable::session::CommitOptions::default(),
+        pi_durable::session::CommitOptions::default(),
     ))
     .expect("种子提交失败");
 
@@ -161,14 +161,14 @@ fn active_tasks_ignores_sleeping_and_terminal() {
 
     // 只剩 sleeping 时必须是 0 —— 这正是 j1900 升级被拒的那一库。
     let only_sleeping = dir.path().join("only-sleeping.db");
-    let session = nous_durable::session::Session::open(&only_sleeping).unwrap();
+    let session = pi_durable::session::Session::open(&only_sleeping).unwrap();
     futures::executor::block_on(session.commit(
         vec![
-            nous_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+            pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
             task(10, "sleeping"),
             task(11, "sleeping"),
         ],
-        nous_durable::session::CommitOptions::default(),
+        pi_durable::session::CommitOptions::default(),
     ))
     .unwrap();
     let output = app()
@@ -193,7 +193,7 @@ fn active_tasks_ignores_sleeping_and_terminal() {
 fn triggers_cli_prints_the_same_json_as_the_endpoint_reader() {
     let dir = tempfile::tempdir().unwrap();
     let durable_db = dir.path().join("nous.db");
-    let _storage = nous_durable::Storage::open(&durable_db).unwrap();
+    let _storage = pi_durable::Storage::open(&durable_db).unwrap();
     let trigger_db = dir.path().join("nous-plugins.db");
     let store = nous_store::Store::open(&trigger_db).unwrap();
 

@@ -11,7 +11,7 @@
 //! `Api` value added upstream turns the audit red instead of being skipped
 //! silently.
 
-use nous_ai::{
+use pi_ai::{
     AssistantMessage, AssistantMessageEvent, Context, DoneReason, Model, Provider,
     SimpleStreamOptions,
 };
@@ -21,53 +21,53 @@ use nous_runtime::{
 use std::sync::Arc;
 
 /// The four protocols `RuntimeFactories::default()` routes natively.
-const ROUTED: &[nous_ai::Api] = &[
-    nous_ai::Api::AnthropicMessages,
-    nous_ai::Api::OpenaiCompletions,
-    nous_ai::Api::OpenaiResponses,
-    nous_ai::Api::GoogleGenerativeAi,
+const ROUTED: &[pi_ai::Api] = &[
+    pi_ai::Api::AnthropicMessages,
+    pi_ai::Api::OpenaiCompletions,
+    pi_ai::Api::OpenaiResponses,
+    pi_ai::Api::GoogleGenerativeAi,
 ];
 
 /// Every other `Api` variant, with the reason it has no native runtime route.
-/// Adding a variant to `nous_ai::Api` without touching this table is a compile
+/// Adding a variant to `pi_ai::Api` without touching this table is a compile
 /// error (the exhaustive `match` in the audit test).
-fn skip_reason(api: &nous_ai::Api) -> &'static str {
+fn skip_reason(api: &pi_ai::Api) -> &'static str {
     match api {
-        nous_ai::Api::MistralConversations | nous_ai::Api::BedrockConverseStream => {
-            "openai-compatible / bedrock gateway: no built-in SDK in the frozen nous-ai; hosts register their own Provider through register()"
+        pi_ai::Api::MistralConversations | pi_ai::Api::BedrockConverseStream => {
+            "openai-compatible / bedrock gateway: no built-in SDK in the frozen pi-ai; hosts register their own Provider through register()"
         }
-        nous_ai::Api::AzureOpenaiResponses | nous_ai::Api::OpenaiCodexResponses => {
+        pi_ai::Api::AzureOpenaiResponses | pi_ai::Api::OpenaiCodexResponses => {
             "response-wire variants: served by the openai-responses route via base_url/headers; no separate SDK"
         }
-        nous_ai::Api::GoogleVertex => {
+        pi_ai::Api::GoogleVertex => {
             "vertex auth is host-specific (service account); no built-in credential resolver in this crate"
         }
-        nous_ai::Api::PiMessages => "native pi wire protocol: no provider implementation in the frozen nous-ai",
-        nous_ai::Api::Faux => "in-process test provider: hosts register it explicitly, never resolved from a model catalogue",
-        nous_ai::Api::Other(_) => "host-defined extension: registered through ProviderRegistry::register() with its own Api value",
+        pi_ai::Api::PiMessages => "native pi wire protocol: no provider implementation in the frozen pi-ai",
+        pi_ai::Api::Faux => "in-process test provider: hosts register it explicitly, never resolved from a model catalogue",
+        pi_ai::Api::Other(_) => "host-defined extension: registered through ProviderRegistry::register() with its own Api value",
         // Keep the routed arm here rather than `_` so adding a variant is loud.
-        nous_ai::Api::AnthropicMessages
-        | nous_ai::Api::OpenaiCompletions
-        | nous_ai::Api::OpenaiResponses
-        | nous_ai::Api::GoogleGenerativeAi => "routed natively (listed in ROUTED)",
+        pi_ai::Api::AnthropicMessages
+        | pi_ai::Api::OpenaiCompletions
+        | pi_ai::Api::OpenaiResponses
+        | pi_ai::Api::GoogleGenerativeAi => "routed natively (listed in ROUTED)",
     }
 }
 
 #[test]
 fn api_catalogue_every_variant_is_routed_or_explicitly_skipped() {
     for api in [
-        nous_ai::Api::OpenaiCompletions,
-        nous_ai::Api::MistralConversations,
-        nous_ai::Api::OpenaiResponses,
-        nous_ai::Api::AzureOpenaiResponses,
-        nous_ai::Api::OpenaiCodexResponses,
-        nous_ai::Api::AnthropicMessages,
-        nous_ai::Api::BedrockConverseStream,
-        nous_ai::Api::GoogleGenerativeAi,
-        nous_ai::Api::GoogleVertex,
-        nous_ai::Api::PiMessages,
-        nous_ai::Api::Faux,
-        nous_ai::Api::Other("custom".into()),
+        pi_ai::Api::OpenaiCompletions,
+        pi_ai::Api::MistralConversations,
+        pi_ai::Api::OpenaiResponses,
+        pi_ai::Api::AzureOpenaiResponses,
+        pi_ai::Api::OpenaiCodexResponses,
+        pi_ai::Api::AnthropicMessages,
+        pi_ai::Api::BedrockConverseStream,
+        pi_ai::Api::GoogleGenerativeAi,
+        pi_ai::Api::GoogleVertex,
+        pi_ai::Api::PiMessages,
+        pi_ai::Api::Faux,
+        pi_ai::Api::Other("custom".into()),
     ] {
         let routed = ROUTED.contains(&api);
         assert!(
@@ -106,16 +106,16 @@ impl Provider for MockProvider {
         model: &Model,
         _ctx: &Context,
         _options: &SimpleStreamOptions,
-    ) -> nous_ai::AssistantMessageEventStream {
-        let (mut producer, stream) = nous_ai::event_stream::create_assistant_message_event_stream();
+    ) -> pi_ai::AssistantMessageEventStream {
+        let (mut producer, stream) = pi_ai::event_stream::create_assistant_message_event_stream();
         let mut message = AssistantMessage::empty(
             model.api.clone(),
             model.provider.clone(),
             model.id.clone(),
             0,
         );
-        message.content = vec![nous_ai::Content::text("one-message-from-the-mock-transport")];
-        message.stop_reason = nous_ai::StopReason::Stop;
+        message.content = vec![pi_ai::Content::text("one-message-from-the-mock-transport")];
+        message.stop_reason = pi_ai::StopReason::Stop;
         producer
             .push(AssistantMessageEvent::Done {
                 reason: DoneReason::Stop,
@@ -140,7 +140,7 @@ impl ValueSource for Env {
     }
 }
 
-fn providers_for(api: &nous_ai::Api) -> (ProviderRegistry, String) {
+fn providers_for(api: &pi_ai::Api) -> (ProviderRegistry, String) {
     let id = format!("wire-{}", api.as_str());
     let model = Model::new(
         "wire-model",
@@ -248,9 +248,9 @@ async fn every_routed_protocol_delivers_one_complete_assistant_message() {
             .unwrap_or_else(|error| panic!("route {} failed: {error:?}", api.as_str()));
         assert_eq!(message.api, *api);
         assert_eq!(
-            nous_ai::Content::text_only(&message.content, ""),
+            pi_ai::Content::text_only(&message.content, ""),
             "one-message-from-the-mock-transport"
         );
-        assert_eq!(message.stop_reason, nous_ai::StopReason::Stop);
+        assert_eq!(message.stop_reason, pi_ai::StopReason::Stop);
     }
 }

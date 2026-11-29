@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use nous_durable::session::Session;
+use pi_durable::session::Session;
 use nous_server::{router, AppState};
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -52,14 +52,14 @@ async fn fixture(tag: &str, skills: &[&str]) -> (axum::Router, std::path::PathBu
     std::env::set_var("NOUS_PROMPTS", root.join("no-prompts"));
 
     let session = Arc::new(Session::open(&db).unwrap());
-    let provider = nous_ai::providers::faux::FauxProvider::new(
-        nous_ai::providers::faux::FauxScript::new().with_text("ok"),
+    let provider = pi_ai::providers::faux::FauxProvider::new(
+        pi_ai::providers::faux::FauxScript::new().with_text("ok"),
     );
-    let tools: Arc<BTreeMap<String, Arc<dyn nous_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
     let runtime = nous_server::runtime::assemble_with_provider(provider, tools, session.clone());
     let state = AppState::durable_with_commands(
         nous_server::ImportedSource::open(&db).unwrap(),
-        nous_server::DurableCommands::with_session(session, nous_durable::session::ObserverRegistry::new()),
+        nous_server::DurableCommands::with_session(session, pi_durable::session::ObserverRegistry::new()),
     // #70：messages 现在要求模型来源。给 #83 的旧夹具注入最小 faux catalog，
     // 让这些判据继续只验「技能注入」，不被模型解析挡掉。
     ).with_models(nous_server::runtime::faux_catalog()).with_runtime(Arc::new(runtime));
