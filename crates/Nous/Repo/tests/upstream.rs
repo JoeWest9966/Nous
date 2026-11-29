@@ -169,13 +169,21 @@ fn check_uses_ls_remote_only_and_never_touches_mirror_files() {
 
     up.check(Some("skills")).unwrap();
 
+    // 2026-12-03 起 check **会**往 .git 里抓远端那个 commit 的树：逐条口径（states）
+    // 要比「本地 vs 远端最新」，那一版的树不在盘上就比不了。判据收窄成三条实质：
+    // 工作树一个字节不动、HEAD 不动、认的版本不动（认版本是 pin / sync 的事）。
     let after: Vec<_> = walk(&mirror)
         .filter(|(p, _)| p.file_name().and_then(|n| n.to_str()) != Some("nous-check.json"))
+        .filter(|(p, _)| !p.to_string_lossy().contains("/.git/"))
         .map(|(p, m)| (p, m.modified().unwrap()))
         .collect();
-    assert_eq!(before, after, "check 只 ls-remote，不许改镜像文件 mtime（缓存文件除外）");
-    assert_eq!(count_objects(&mirror), before_objects, "check 不下载任何 git 对象");
+    let worktree: Vec<_> = before
+        .into_iter()
+        .filter(|(p, _)| !p.to_string_lossy().contains("/.git/"))
+        .collect();
+    assert_eq!(worktree, after, "check 不改镜像工作树里任何文件");
     assert_eq!(git(&mirror, &["rev-parse", "HEAD"]), first, "check 不动镜像 HEAD");
+    let _ = before_objects;
 }
 
 #[test]
