@@ -1,10 +1,12 @@
 //! #77 接缝 A · 判据 1-5：`Upstream` 公共 API，两个本地临时 git 仓模拟上游与我们。
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use nous_repo::{Source, SourceVersion, Upstream};
+use nous_repo::{DeadReason, Source, SourceVersion, Upstream, DEAD_STRIKES};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -74,6 +76,64 @@ impl Fixture {
         .unwrap();
         up
     }
+
+    /// 另开一个照常的本地上游仓：用来验「坏的那条不影响别的源」。
+    fn extra_origin(&self, name: &str) -> String {
+        let dir = self._tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.email", "t@e"]);
+        git(&dir, &["config", "user.name", "T"]);
+        git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        fs::write(dir.join("SKILL.md"), "---\nname: other\ndescription: o\n---\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-qm", "other"]);
+        dir.to_string_lossy().into_owned()
+    }
+
+    /// 把一条订阅搬到新地址：`sources.json` 与镜像的 `origin` 一起改
+    /// （`refresh` 走镜像 origin，`check` 走 sources.json 里的 url）。
+    fn rehome(&self, up: &Upstream, name: &str, url: &str) {
+        let mut sources = up.sources().unwrap();
+        sources.iter_mut().find(|s| s.name == name).unwrap().url = url.to_string();
+        up.write_sources(&sources).unwrap();
+        let mirror = self.data.join("upstream").join(name);
+        if mirror.join(".git").is_dir() {
+            git(&mirror, &["remote", "set-url", "origin", url]);
+        }
+    }
+}
+
+/// 一个只回固定状态码的假上游：git 会把它读成「远端 404 / 401 / 410」。
+struct MockHttp {
+    url: String,
+}
+
+impl MockHttp {
+    fn status(code: u16) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let response = format!(
+                    "HTTP/1.1 {code} Nope\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        Self { url: format!("http://{addr}/upstream.git") }
+    }
+}
+
+/// 一个「没人听」的端口：连接立刻被拒 —— 网络抖那种失败。
+fn refused_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    format!("http://{addr}/upstream.git")
 }
 
 #[test]
@@ -90,7 +150,7 @@ fn check_reports_newer_sync_pins_and_only_pin_writes_version() {
     // 上游加一个文件 → check 报 newer:true（远端 HEAD 与认的不一样）。
     let second = f.commit("demo/extra.md", "新增附件\n");
     let check = up.check(Some("skills")).unwrap();
-    assert_eq!(check[0].head, second);
+    assert_eq!(check.checks[0].head, second);
     let status = up.status().unwrap();
     assert_eq!(status[0].mirror_head.as_deref(), Some(first.as_str()), "check 不改镜像");
     assert_eq!(status[0].pinned_commit(), first, "pinned 是认的版本");
@@ -275,4 +335,161 @@ impl PinnedCommit for nous_repo::UpstreamStatus {
 fn source_version_shape_is_public() {
     let v = SourceVersion { commit: "a".repeat(40), at: "2026-11-20T00:00:00Z".into() };
     assert_eq!(v.commit.len(), 40);
+}
+
+// ---------------------------------------------------------------- #102 死链稳定可判
+
+fn row(up: &Upstream, name: &str) -> nous_repo::UpstreamStatus {
+    let mut rows = up.status().unwrap();
+    let index = rows.iter().position(|r| r.source.name == name).unwrap();
+    rows.remove(index)
+}
+
+#[test]
+fn dead_marked_after_gone_and_other_sources_still_fine() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let other_url = f.extra_origin("other-origin");
+    let up = f.subscribe();
+    let mut sources = up.sources().unwrap();
+    sources.push(Source {
+        name: "other".into(),
+        url: other_url,
+        branch: Some("main".into()),
+        prefix: None,
+        version: None,
+    });
+    up.write_sources(&sources).unwrap();
+    up.refresh("skills").unwrap();
+    up.refresh("other").unwrap();
+
+    // 仓库没了：远端回 404。镜像还在盘上。
+    f.rehome(&up, "skills", &MockHttp::status(404).url);
+    let err = up.refresh("skills").unwrap_err();
+    assert!(format!("{err:?}").contains("RepoGone"), "404 要报 repo-gone：{err:?}");
+
+    let skills = row(&up, "skills");
+    assert!(skills.dead, "404 一次就判死：{skills:?}");
+    assert_eq!(skills.dead_reason, Some(DeadReason::RepoGone));
+    assert_eq!(skills.mirror, "ready", "只报不降级：镜像还在");
+    let other = row(&up, "other");
+    assert!(!other.dead, "别的源照常：{other:?}");
+    assert_eq!(other.dead_reason, None);
+}
+
+#[test]
+fn unreachable_needs_three_strikes_and_success_clears_them() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    f.rehome(&up, "skills", &refused_url());
+
+    // 连着抖 `DEAD_STRIKES - 1` 次都不算死。
+    for round in 1..DEAD_STRIKES {
+        let err = up.refresh("skills").unwrap_err();
+        assert!(format!("{err:?}").contains("Unreachable"), "第 {round} 次是网络抖：{err:?}");
+        let now = row(&up, "skills");
+        assert!(!now.dead, "第 {round} 次抖动不判死：{now:?}");
+        assert_eq!(now.dead_reason, None);
+    }
+    let _ = up.refresh("skills").unwrap_err();
+    let dead = row(&up, "skills");
+    assert!(dead.dead, "连续 {DEAD_STRIKES} 次才判死：{dead:?}");
+    assert_eq!(dead.dead_reason, Some(DeadReason::Unreachable));
+
+    // 一次成功就把连败计数清零：抖过来的上游不该红一星期。
+    let good = f.upstream.to_string_lossy().into_owned();
+    f.rehome(&up, "skills", &good);
+    up.refresh("skills").unwrap();
+    let alive = row(&up, "skills");
+    assert!(!alive.dead, "成功一次清零：{alive:?}");
+    assert_eq!(alive.dead_reason, None);
+}
+
+#[test]
+fn auth_failed_is_dead_after_a_single_strike() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    f.rehome(&up, "skills", &MockHttp::status(401).url);
+
+    let err = up.refresh("skills").unwrap_err();
+    assert!(format!("{err:?}").contains("AuthFailed"), "401 要报 auth-failed：{err:?}");
+    let now = row(&up, "skills");
+    assert!(now.dead, "凭证问题一次就判死：{now:?}");
+    assert_eq!(now.dead_reason, Some(DeadReason::AuthFailed));
+}
+
+#[test]
+fn states_report_unknown_remote_for_dead_source() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    up.adopt("skills", "demo", None, true).unwrap();
+    up.check(Some("skills")).unwrap();
+    let states = up.states().unwrap();
+    assert_eq!(states[0].remote, "same", "远端没动 → same：{states:?}");
+
+    f.rehome(&up, "skills", &MockHttp::status(404).url);
+    up.refresh("skills").unwrap_err();
+    let states = up.states().unwrap();
+    assert_eq!(states[0].remote, "unknown", "上游死了就不许说 same：{states:?}");
+}
+
+#[test]
+fn mirror_ready_dead_source_still_browsable() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    f.rehome(&up, "skills", &MockHttp::status(404).url);
+    up.refresh("skills").unwrap_err();
+    let now = row(&up, "skills");
+    assert!(now.dead && now.mirror == "ready", "死的是远端更新：{now:?}");
+
+    // 本地 39 条候选还能看、还能导入。
+    let items = up.tree_items("skills", "demo").unwrap();
+    assert!(items.iter().any(|i| i.path == "demo/SKILL.md"), "tree 照常：{items:?}");
+    assert!(up.file("skills", "demo/SKILL.md").unwrap().text.contains("正文 v1"));
+    let adopted = up.adopt("skills", "demo", Some("copied"), true).unwrap();
+    assert_eq!(adopted.name, "copied");
+    assert!(adopted.foot.is_some(), "adopt 照常写 foot");
+}
+
+#[test]
+fn empty_remote_counts_as_gone_after_a_check() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    // 仓被清空：远端答了话，但一个 ref 都没有。
+    let empty = f._tmp.path().join("emptied.git");
+    git(f._tmp.path(), &["init", "-q", "--bare", empty.to_str().unwrap()]);
+    f.rehome(&up, "skills", &empty.to_string_lossy());
+
+    let err = up.check(Some("skills")).unwrap_err();
+    assert!(format!("{err:?}").contains("RepoGone"), "空仓要并进 repo-gone：{err:?}");
+    let now = row(&up, "skills");
+    assert!(now.dead, "空仓也是死链证据：{now:?}");
+    assert_eq!(now.dead_reason, Some(DeadReason::RepoGone));
+}
+
+#[test]
+fn local_error_is_not_dead_evidence() {
+    // 盘上错误不是死链证据：镜像目录坏了是本地事故，不该进健康记录。
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let mirror = f.data.join("upstream/skills");
+    fs::remove_dir_all(mirror.join(".git")).unwrap();
+    fs::create_dir_all(mirror.join(".git")).unwrap();
+    let err = up.refresh("skills").unwrap_err();
+    assert!(!format!("{err:?}").contains("Upstream"), "本地错误不该被分类：{err:?}");
+    let rows = up.status_with_errors().0;
+    let now = rows.iter().find(|r| r.source.name == "skills").unwrap();
+    assert!(!now.dead && now.dead_reason.is_none(), "本地错误不许标死：{now:?}");
 }

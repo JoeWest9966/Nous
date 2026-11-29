@@ -954,14 +954,32 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 `version` 只由 `pin` / `sync` 与首拉基线写，其余动作一律不改。
 
 - `GET/POST /v1/repos/:repo/sources` → `{v, sources:[...]}`；GET 只读盘上正文，POST 整份替换（写盘不提交）。
-- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries}], errors}`。
+- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
   `pinned` 是认的 commit；`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
   `drift` = 镜像 HEAD ≠ `pinned`，或镜像工作区有手改（认的版本与看到的不是一版）。
   没有 check 过就 `newer:false`，打开面板不联网。
+
+  `dead` / `dead_reason`（#102）：远端**确定**死了才标，`dead_reason` 是封闭枚举
+  `repo-gone`（404 / not found、或远端答话但一个 ref 都没有 = 仓被清空 / 重定向到空仓）/ `auth-failed`（401/403、ssh 拒认）/ `unreachable`
+  （超时 / DNS / 连不上）/ `moved`（410）。判据只有一份：`refresh` / `check` 实际出网后
+  git 吐出来的错误分类，本地错误（盘满、镜像目录坏了）**不标**；`unreachable` 要连续
+  `DEAD_STRIKES`（=3）次才升级，成功一次（refresh 或 check）就把计数清零。证据落在
+  `data/upstream/.health/<name>.json`（镜像目录之外 —— 首拉就失败时镜像根本不存在）。
+  镜像还在（`mirror:ready`）的源标 dead **只报不降级**：`tree` / `file` / `adopt` 照常。
 - `POST /v1/repos/:repo/upstream/{refresh,pin,check,sync}`：
   `refresh` 只拉不改 `pinned`；`pin {name,commit?,requestId}` 是日常唯一写 `version` 的入口；
   `check {name?}` 只 `ls-remote` 问 refs，写 `.git/nous-check.json` 缓存，不下载对象；
   `sync {name}` = refresh + pin 到远端 HEAD。首拉自动记基线是唯一一次非 pin 写入。
+
+  `refresh` / `sync` 出网失败 → **502**，回包 `{error, source, kind}`（`error` 是人话，
+  `kind` 同上封闭枚举 —— 老客户端只读 `error` 也还能用）。
+  `check {name?}` 回 `{ok, checks, errors}`：批量（`name` 空）时坏的那条进
+  `errors:[{source,error,kind}]`，其余照常进 `checks`；单条失败则直接回 502。
+- `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
+  列表行挂 chip 的唯一依据。`local ∈ same|drift|unknown`（本地 vs 镜像）；
+  `remote ∈ changed|same|unknown`（本地 vs 远端最新，读最近一次 check 的缓存）。
+  #102 起**死链源下已导入技能的 `remote` 一律 `unknown`** —— 上游死了就没有「远端最新」
+  可言，不许拿上次缓存冒充 `same`。
 - `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}]}`（只读上游 tree）。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；

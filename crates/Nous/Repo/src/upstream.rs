@@ -14,6 +14,73 @@ use crate::git;
 
 const CHECK_FILE: &str = ".git/nous-check.json";
 const SOURCES_FILE: &str = "sources.json";
+/// #102：连续失败证据的落点。放在镜像目录**之外**（`data/upstream/.health/`），
+/// 因为首拉就失败时镜像目录根本不存在 —— 那口气也得记住。
+const HEALTH_DIR: &str = "upstream/.health";
+/// `unreachable` 连续几次才升级成 `dead`：一次抖动不该让左栏红一星期。
+pub const DEAD_STRIKES: u32 = 3;
+
+/// 上游死链的**封闭**四种证据（wire 上就是 `repo-gone` / `auth-failed` /
+/// `unreachable` / `moved`）。
+///
+/// 判死只认 `refresh` / `check` 实际出网后 git 吐出来的错误分类：
+/// 纯本地错误（镜像目录坏了、盘满）不进这个枚举，也就不会标 dead。
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeadReason {
+    /// 404 / not found：仓库被删、改名、或改成了私有仓（https 下两者分不开）。
+    RepoGone,
+    /// 401 / 403 / ssh 拒认：没凭证 —— 凭证问题不会自愈，一次就判死。
+    AuthFailed,
+    /// 超时 / DNS / 连不上：可能只是网络抖，要连着 `DEAD_STRIKES` 次才算。
+    Unreachable,
+    /// 410 或重定向到空仓；分不出来就并进 `RepoGone`。
+    Moved,
+}
+
+impl DeadReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepoGone => "repo-gone",
+            Self::AuthFailed => "auth-failed",
+            Self::Unreachable => "unreachable",
+            Self::Moved => "moved",
+        }
+    }
+
+    /// 一次失败之后算不算「死了」。
+    fn deadly(self, strikes: u32) -> bool {
+        match self {
+            Self::Unreachable => strikes >= DEAD_STRIKES,
+            _ => true,
+        }
+    }
+}
+
+/// 一次检查 / 刷新失败留下的证据（成功一次就整份删掉）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct Health {
+    kind: DeadReason,
+    #[serde(default)]
+    strikes: u32,
+    at: String,
+}
+
+/// 一批源里某一条出网失败的回执：`error` 是人话（老字段），`kind` 是能判的那一类
+/// 证据（#102）。判不出来的本地错误不进这张表 —— 它走普通 5xx。
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamFailure {
+    pub source: String,
+    pub error: String,
+    pub kind: DeadReason,
+}
+
+/// `check` 的批量回执：能问到的进 `checks`，坏的那条进 `errors` 并带上 `kind`。
+#[derive(Debug, Clone, Default)]
+pub struct CheckReport {
+    pub checks: Vec<CheckCache>,
+    pub errors: Vec<UpstreamFailure>,
+}
 
 /// 一条订阅。`version` 是「认的 commit」，只由 pin / sync（及首拉基线）写。
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -55,6 +122,10 @@ pub struct UpstreamStatus {
     pub bytes: u64,
     pub entries: usize,
     pub check: Option<CheckCache>,
+    /// #102：这条订阅的远端是不是已经死了。镜像还在也照常报 `dead:true` ——
+    /// 死的是「远端更新」，不是本地库存（`tree` / `adopt` 照旧能走）。
+    pub dead: bool,
+    pub dead_reason: Option<DeadReason>,
 }
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
@@ -313,7 +384,20 @@ impl Upstream {
     }
 
     /// 只拉已有镜像；没有就 clone 一份带 sparse checkout 的工作树。不改 `version`。
+    ///
+    /// #102：出网失败会被分类记进健康记录（`data/upstream/.health/<name>.json`），
+    /// 并在错误里带上 `kind`；成功一次就把连败计数清零。
     pub fn refresh(&self, name: &str) -> Result<String> {
+        match self.refresh_inner(name) {
+            Ok(head) => {
+                self.clear_health(name);
+                Ok(head)
+            }
+            Err(error) => Err(self.note_failure(name, error)),
+        }
+    }
+
+    fn refresh_inner(&self, name: &str) -> Result<String> {
         let source = self.source(name)?;
         let dir = self.data.join("upstream").join(&source.name);
         if !dir.join(".git").is_dir() {
@@ -420,25 +504,108 @@ impl Upstream {
     }
 
     /// `check` 只问 refs 并写缓存，不下载任何对象、不改镜像文件。
-    pub fn check(&self, name: Option<&str>) -> Result<Vec<CheckCache>> {
+    ///
+    /// #102：单条查询失败 → 带 `kind` 的错误；批量查询里坏的那条进 `errors`，
+    /// 其余照常回 `checks`（一条死链不该让整个面板问不了）。
+    pub fn check(&self, name: Option<&str>) -> Result<CheckReport> {
+        let single = name.is_some();
         let sources = match name {
             Some(name) => vec![self.source(name)?],
             None => self.sources()?,
         };
-        let mut out = Vec::new();
+        let mut report = CheckReport::default();
         for source in sources {
-            let dir = self.mirror(&source.name)?;
-            let raw = git::git_ok(&self.root, &["ls-remote", &source.url])?;
-            let head = remote_head(&raw, source.branch.as_deref()).ok_or_else(|| {
-                RepoError::BadRequest(format!("{}: 远端一个 ref 都没读出来", source.name))
-            })?;
-            let cache = CheckCache { head: head.clone(), at: chrono_like_now(), skills: self.states_against(&source.name, &dir, &head) };
-            let path = dir.join(CHECK_FILE);
-            fs::write(&path, serde_json::to_string_pretty(&cache).unwrap_or_default())
-                .map_err(|e| RepoError::Io(e.to_string()))?;
-            out.push(cache);
+            match self.check_one(&source) {
+                Ok(cache) => {
+                    // 一次成功的出网就是「远端还活着」的证据：连抖三次的计数到此为止。
+                    self.clear_health(&source.name);
+                    report.checks.push(cache);
+                }
+                Err(error) => {
+                    let error = self.note_failure(&source.name, error);
+                    if single {
+                        return Err(error);
+                    }
+                    match error {
+                        RepoError::Upstream { source, kind, message } => {
+                            report.errors.push(UpstreamFailure { source, error: message, kind });
+                        }
+                        other => return Err(other),
+                    }
+                }
+            }
         }
-        Ok(out)
+        Ok(report)
+    }
+
+    fn check_one(&self, source: &Source) -> Result<CheckCache> {
+        let dir = self.mirror(&source.name)?;
+        let raw = git::git_ok(&self.root, &["ls-remote", &source.url])?;
+        let Some(head) = remote_head(&raw, source.branch.as_deref()) else {
+            // 远端答了话却一个 ref 都没有：仓被清空 / 被重定向到空仓。
+            // 分不出是哪种（git 会自己跟重定向），按票面并进 `repo-gone`；
+            // 这同样是出网之后拿到的证据，不是猜的。先记证据再回错，别让调用方
+            // 再判一次（`note_failure` 认不出这句话，不会重复计数）。
+            let message = format!("{}: 远端一个 ref 都没读出来（仓被清空或重定向到空仓）", source.name);
+            self.record_failure(&source.name, DeadReason::RepoGone);
+            return Err(RepoError::Upstream { source: source.name.clone(), kind: DeadReason::RepoGone, message });
+        };
+        let cache = CheckCache {
+            head: head.clone(),
+            at: chrono_like_now(),
+            skills: self.states_against(&source.name, &dir, &head),
+        };
+        let path = dir.join(CHECK_FILE);
+        fs::write(&path, serde_json::to_string_pretty(&cache).unwrap_or_default())
+            .map_err(|e| RepoError::Io(e.to_string()))?;
+        Ok(cache)
+    }
+
+    // ------------------------------------------------------------ #102 死链证据
+
+    fn health_path(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.data.join(HEALTH_DIR).join(format!("{}.json", clean_name(name)?)))
+    }
+
+    fn health(&self, name: &str) -> Option<Health> {
+        let path = self.health_path(name).ok()?;
+        fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    /// 记一次失败：同一种错误累加，换了种类从 1 重数。
+    fn record_failure(&self, name: &str, kind: DeadReason) -> Option<Health> {
+        let strikes = match self.health(name) {
+            Some(prev) if prev.kind == kind => prev.strikes.saturating_add(1),
+            _ => 1,
+        };
+        let health = Health { kind, strikes, at: chrono_like_now() };
+        let path = self.health_path(name).ok()?;
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).ok()?;
+        }
+        let body = serde_json::to_string_pretty(&health).ok()?;
+        fs::write(path, body).ok()?;
+        Some(health)
+    }
+
+    fn clear_health(&self, name: &str) {
+        if let Ok(path) = self.health_path(name) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// 现在判死吗？`unreachable` 要连着 `DEAD_STRIKES` 次；其余一次就够。
+    fn dead_reason(&self, name: &str) -> Option<DeadReason> {
+        let health = self.health(name)?;
+        health.kind.deadly(health.strikes).then_some(health.kind)
+    }
+
+    /// 把一次失败翻成带 `kind` 的错误，并把证据记下来。
+    /// 认得出的只有出网那几种；本地错误（盘满、镜像目录坏了）原样返回，不判死。
+    fn note_failure(&self, name: &str, error: RepoError) -> RepoError {
+        let Some(kind) = classify_failure(&error.to_string()) else { return error };
+        self.record_failure(name, kind);
+        RepoError::Upstream { source: name.to_string(), kind, message: error.to_string() }
     }
 
     /// 技能仓根下**导入过**的那些技能：`(本地目录名, 源名, 上游路径)`。
@@ -539,20 +706,27 @@ impl Upstream {
             // 远端最新 == 镜像 HEAD 时，不必查缓存里那条：此时「本地 vs 远端」就是
             // 「本地 vs 镜像」，答案现成（sync / 刚 refresh 完都是这一档）。
             // 只有远端领先（check.head != 镜像 HEAD）才需要 check 记下的逐条结论。
-            let remote = match self.check_cache(&source) {
-                Some(cache) => match self.mirror_head(&source) {
-                    // 远端 HEAD == 镜像 HEAD：上游自从我们抓到这一版就没动过，
-                    // 所以 `remote` 必然是 same —— 本地改没改是 `local` 那一列的事，
-                    // 别把「本地改过」说成「上游有新提交」（真机上是这么发现写反的）。
-                    Some(head) if head == cache.head => "same".to_string(),
-                    _ => cache
-                        .skills
-                        .into_iter()
-                        .find(|s| s.name == name)
-                        .map(|s| s.state)
-                        .unwrap_or_else(|| "unknown".to_string()),
-                },
-                None => "unknown".to_string(),
+            // 上游死了就**不知道**远端是哪一版了：不许拿上次 check 的缓存冒充 same
+            //（#102：死链源下已导入技能的 remote 一律 unknown）。
+            let dead = self.dead_reason(&source).is_some();
+            let remote = if dead {
+                "unknown".to_string()
+            } else {
+                match self.check_cache(&source) {
+                    Some(cache) => match self.mirror_head(&source) {
+                        // 远端 HEAD == 镜像 HEAD：上游自从我们抓到这一版就没动过，
+                        // 所以 `remote` 必然是 same —— 本地改没改是 `local` 那一列的事，
+                        // 别把「本地改过」说成「上游有新提交」（真机上是这么发现写反的）。
+                        Some(head) if head == cache.head => "same".to_string(),
+                        _ => cache
+                            .skills
+                            .into_iter()
+                            .find(|s| s.name == name)
+                            .map(|s| s.state)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    },
+                    None => "unknown".to_string(),
+                }
             };
             out.push(SkillState { name, source, path, local: local.to_string(), remote });
         }
@@ -644,6 +818,8 @@ impl Upstream {
             let head = if ready { self.head(&dir, &source).ok() } else { None };
             let pinned = source.version.as_ref().map(|v| v.commit.as_str());
             let check = if ready { self.check_cache(&source.name) } else { None };
+            // 死的是「远端更新」，不是库存：镜像还在就照常报 ready / bytes / entries。
+            let dead_reason = self.dead_reason(&source.name);
             let (bytes, entries) = if ready {
                 (
                     dir_size(&dir),
@@ -675,6 +851,8 @@ impl Upstream {
                 bytes,
                 entries,
                 check,
+                dead: dead_reason.is_some(),
+                dead_reason,
                 source,
             });
         }
@@ -1002,6 +1180,83 @@ impl Upstream {
     }
 }
 
+/// 出网失败的分类：**只按 git 自己吐出来的那行文本判** —— 那是我们拿得到的唯一证据，
+/// 不猜、不按地址猜。认不出来的一律 `None`（本地错误：盘满、镜像目录不可写、分支不存在）。
+///
+/// 顺序要紧：`gone` 在 `auth` 前面 —— 私有仓在 https 下就是回 404，而
+/// `Could not read from remote repository` 在「仓没了」和「ssh 拒认」里都会出现。
+fn classify_failure(text: &str) -> Option<DeadReason> {
+    let text = unquote(&text.to_ascii_lowercase());
+    // 只用 `returned error: 404` 这种整句匹配：地址里带 :4040 的端口号不能算了。
+    const GONE: &[&str] = &[
+        "returned error: 404",
+        "404 not found",
+        // git 对 404 的经典说法：`fatal: repository '<url>' not found`。
+        "not found",
+        "repository not found",
+        "does not appear to be a git repository",
+        "does not exist",
+    ];
+    const AUTH: &[&str] = &[
+        "returned error: 401",
+        "returned error: 403",
+        "authentication failed",
+        "permission denied",
+        "could not read username",
+        "could not read password",
+        "terminal prompts disabled",
+        "invalid username or password",
+        "access denied",
+        "could not read from remote repository",
+    ];
+    const MOVED: &[&str] = &["returned error: 410", "moved permanently", "has been moved"];
+    const UNREACHABLE: &[&str] = &[
+        "could not resolve host",
+        "temporary failure in name resolution",
+        "connection refused",
+        "connection timed out",
+        "operation timed out",
+        "timed out",
+        "network is unreachable",
+        "no route to host",
+        "failed to connect",
+        "connection reset",
+        "early eof",
+        "remote end hung up unexpectedly",
+        "could not resolve hostname",
+    ];
+    let hit = |patterns: &[&str]| patterns.iter().any(|p| text.contains(p));
+    if hit(GONE) {
+        return Some(DeadReason::RepoGone);
+    }
+    if hit(AUTH) {
+        return Some(DeadReason::AuthFailed);
+    }
+    if hit(MOVED) {
+        return Some(DeadReason::Moved);
+    }
+    if hit(UNREACHABLE) {
+        return Some(DeadReason::Unreachable);
+    }
+    None
+}
+
+/// 把 `'…'` / `"…"` 里的内容剔掉：那是用户给的地址，里面可以有 `not-found` / `404`
+/// 之类的字样。证据只能来自 git 自己的话，不能来自我们传进去的参数。
+fn unquote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None => out.push(ch),
+        }
+    }
+    out
+}
+
 fn remote_head(raw: &str, branch: Option<&str>) -> Option<String> {
     let mut fallback = None;
     let mut symbolic_head = None;
@@ -1071,4 +1326,55 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (y + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_failure, DeadReason};
+
+    /// 分类只认 git 吐出来的原文：这些串是实测敲出来的（见 坑.md）。
+    #[test]
+    fn failure_text_maps_to_the_closed_enum() {
+        let cases = [
+            ("fatal: repository 'https://x/y.git/' not found", DeadReason::RepoGone),
+            ("The requested URL returned error: 404", DeadReason::RepoGone),
+            ("git@github.com: Permission denied (publickey).", DeadReason::AuthFailed),
+            ("fatal: could not read Username for 'https://x': terminal prompts disabled", DeadReason::AuthFailed),
+            ("fatal: unable to access 'https://x/': The requested URL returned error: 403", DeadReason::AuthFailed),
+            ("fatal: unable to access 'https://x/': The requested URL returned error: 410", DeadReason::Moved),
+            ("fatal: unable to access 'https://x/': Could not resolve host: x", DeadReason::Unreachable),
+            ("fatal: unable to access 'https://x/': Failed to connect to 127.0.0.1 port 1: Connection refused", DeadReason::Unreachable),
+        ];
+        for (text, want) in cases {
+            assert_eq!(classify_failure(text), Some(want), "{text}");
+        }
+    }
+
+    /// 地址里的字样不算证据：`https://x/not-found` 回 403 时要报 auth-failed。
+    #[test]
+    fn quoted_urls_do_not_leak_into_the_classification() {
+        assert_eq!(
+            classify_failure("fatal: unable to access 'https://x/not-found': The requested URL returned error: 403"),
+            Some(DeadReason::AuthFailed)
+        );
+        assert_eq!(
+            classify_failure("fatal: unable to access 'https://x/does-not-exist': The requested URL returned error: 401"),
+            Some(DeadReason::AuthFailed)
+        );
+    }
+
+    /// 本地错误不是死链证据：盘满、镜像目录坏了都不许标 dead。
+    #[test]
+    fn local_failures_are_not_evidence() {
+        let cases = [
+            "git clone 失败：fatal: could not create work tree dir 'x': No space left on device",
+            "镜像里没有可用分支",
+            "git fetch 失败：error: unable to write new index file",
+            // 端口号里的 404 / 401 不能当状态码（只认 `returned error: NNN`）。
+            "fatal: unable to access 'http://127.0.0.1:4040/x/': The requested URL returned error: 500",
+        ];
+        for text in cases {
+            assert_eq!(classify_failure(text), None, "{text}");
+        }
+    }
 }

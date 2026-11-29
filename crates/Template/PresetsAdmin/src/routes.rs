@@ -665,6 +665,8 @@ fn repo_error(error: nous_repo::RepoError) -> Refusal {
         E::Conflict { message, .. } => Refusal::Conflict(message),
         E::Busy(message) => Refusal::Conflict(message),
         E::Locked(message) => Refusal::Locked(message),
+        // #102：上游死链证据（`kind`）只在上游端点上有意义，这里退化成一句人话。
+        E::Upstream { message, .. } => Refusal::Internal(message),
         E::LockPoisoned | E::Io(_) => Refusal::Internal(error.to_string()),
     }
 }

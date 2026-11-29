@@ -19,6 +19,10 @@ pub enum RepoError {
     /// 同一仓已有写在进行，且调用方选择不等待 → 429。
     Busy(String),
     LockPoisoned,
+    /// #102：上游出网失败，且**判得出是哪一类**（仓库没了 / 没凭证 / 连不上 / 搬走了）。
+    /// `kind` 是封闭枚举的证据，Desk 拿它区分「仓库没了」和「这次网络抖了」。
+    /// 判不出来的失败（盘满、镜像目录坏了）仍是 `Io` —— 本地错误不许标死。
+    Upstream { source: String, kind: crate::upstream::DeadReason, message: String },
     /// git / IO 失败 → 500；push 失败不在这里冒 500，见 `CommitResult.pushed`。
     Io(String),
 }
@@ -33,6 +37,7 @@ impl std::fmt::Display for RepoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BadRequest(m) | Self::NotFound(m) | Self::Busy(m) | Self::Io(m) | Self::InvalidPath(m) => f.write_str(m),
+            Self::Upstream { message, .. } => f.write_str(message),
             Self::Validation { field, problem } => write!(f, "内容闸未过：{field} / {problem}"),
             Self::Conflict { message, .. } => f.write_str(message),
             Self::Locked(m) => f.write_str(m),
@@ -80,6 +85,10 @@ pub struct Refusal {
     pub content: Option<String>,
     /// `RepoError::Conflict` 的回包富化：磁盘当前 etag。
     pub etag: Option<String>,
+    /// #102：上游出网失败的证据类别（`repo-gone` / `auth-failed` / `unreachable` / `moved`）。
+    pub kind: Option<String>,
+    /// #102：失败的是哪条订阅（`upstream` 类错误的回包要能定位）。
+    pub source: Option<String>,
 }
 
 impl Refusal {
@@ -90,6 +99,8 @@ impl Refusal {
             validation: None,
             content: None,
             etag: None,
+            kind: None,
+            source: None,
         }
     }
 
@@ -129,6 +140,8 @@ impl Refusal {
                 validation: Some((field, problem)),
                 content: None,
                 etag: None,
+                kind: None,
+                source: None,
             },
             RepoError::NotFound(m) => Self::not_found(m),
             // 409 的三格照搬：`{error}` 之外还带磁盘当前正文与 etag（#75 票面）。
@@ -138,6 +151,19 @@ impl Refusal {
                 validation: None,
                 content: current.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
                 etag,
+                kind: None,
+                source: None,
+            },
+            // #102：上游出网失败是 **502**（网关那边的事，不是我们算错了），
+            // 回包带 `kind` + `source`，老客户端只看 `error` 也还能用。
+            RepoError::Upstream { source, kind, message } => Self {
+                status: 502,
+                message,
+                validation: None,
+                content: None,
+                etag: None,
+                kind: Some(kind.as_str().to_string()),
+                source: Some(source),
             },
             RepoError::Busy(m) => Self::conflict(m),
             RepoError::Locked(m) => Self::locked(m),
@@ -158,6 +184,12 @@ impl Refusal {
         }
         if let Some(etag) = &self.etag {
             body["etag"] = serde_json::json!(etag);
+        }
+        if let Some(kind) = &self.kind {
+            body["kind"] = serde_json::json!(kind);
+        }
+        if let Some(source) = &self.source {
+            body["source"] = serde_json::json!(source);
         }
         body
     }
