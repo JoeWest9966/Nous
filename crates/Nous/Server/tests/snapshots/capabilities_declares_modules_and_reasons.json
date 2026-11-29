@@ -2,7 +2,7 @@
   "contract": 1,
   "server": {
     "name": "nous",
-    "version": "0.1.43"
+    "version": "0.1.44"
   },
   "modules": [
     {
@@ -97,7 +97,7 @@
     },
     {
       "name": "presets",
-      "version": "0.1.43",
+      "version": "0.1.44",
       "kind": "编译期",
       "layer": "app",
       "required": false,
