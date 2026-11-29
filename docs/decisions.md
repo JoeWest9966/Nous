@@ -1930,3 +1930,16 @@ dispatcher 的节拍与在途轮次照旧；已经在跑的 SSE 不硬断，自�
 **反悔点**：若真要让非 Pi 模块也换包名（或 `ai-providers` 拆出来），那是一次全仓
 `cargo rename`，得单独一票、单独判据（`cargo metadata` 全量 + `Cargo.lock` 重建），
 不在 #97 里顺手做。
+
+## 2026-11-29 · #98 presets 补身体：版本从 0.2.1 起，不按新目录从 0.1.0
+
+**决定**：新建 `crates/Nous/Presets`（包 `nous-presets`），但 `plugin.toml` 的 `version`
+填 **0.2.1**，不是 0.1.0。
+
+**为什么**：规则 8 的版本按仓库痕迹机械推（`scripts/plugin-versions.py`），端点先于目录：
+#60 搬家时 `presets` 那 13 条已在 `meta.rs` 的 ROUTES 里登记（`9e109e3a` 与 `31116532` 两轮
+minor），加目录的这次算 patch。考古推出 0.2.1、`--check` 要求不低于它；填 0.1.0 会被判
+「版本倒退」。文档表的起点因此是 `9e109e3a`（不是本票的提交）。
+
+**反悔点**：若将来规定「模块出生前不计端点经历」，先改 `plugin-versions.py` 与
+`docs/plugin-versions.md` 的口径，再回头统一降版；单独降 `presets` 会让 `--check` 红。

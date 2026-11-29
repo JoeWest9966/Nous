@@ -1,6 +1,6 @@
 {
  "release": "0.1.44",
- "generatedAt": "2026-11-29T08:00:59Z",
+ "generatedAt": "2026-11-29T08:50:42Z",
  "modules": [
   {
    "name": "AboutME_ModuleRelationshipNetwork",
@@ -141,6 +141,11 @@
    "name": "env-ssh",
    "crate": "nous-env-ssh",
    "version": "0.2.0"
+  },
+  {
+   "name": "presets",
+   "crate": "nous-presets",
+   "version": "0.2.1"
   },
   {
    "name": "presets-admin",

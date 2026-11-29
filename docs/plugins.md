@@ -157,7 +157,7 @@
 | `Data_Archive` | Data | `data-archive` | app | 编译期 | 会话归档：`POST /v1/sessions/:id/archive` · `GET /v1/archive` · `POST /v1/archive/:id/restore`（#67：闭包复印进 `archives/gen-YYYYMMDD.db`，墓碑住 `qrd3wh.sessions`；purge 走 sessions） | 否 | 三条端点自带 handler（`crates/Data/Archive/src/routes.rs`）；供应商 `data`，包名 `data-archive` |
 | `Data_DataManager` | Data | `data-data-manager` | app | 编译期 | `GET /v1/stats/usage` + `GET /v1/stats/tasks` + `GET /v1/stats/db`（#62：只读聚合，不建表、不写库）+ 六屏明细 `overview` / `conversations` / `conversation/:id` / `cost` / `health`（数据监控室复原：dbstat 真页数 / prompt 重建 / usage 分项 + byHour / 健康明细） | 否 | 归口监控六屏；与 `--check` 共读口，tasks 现算 |
 | `build-worker` | Nous | — | app | 运行时外挂 | 待定（编译派发） | 否 | 将来 |
-| `presets` | Nous | — | app | 编译期 | 模板 / 终极模板名册 + `/v1/presets`（#60：端点面 + 修订表；判定归 `presets-admin`） | 否 | 数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`） |
+| `presets` | Nous | `nous-presets` | app | 编译期 | 模板 / 终极模板名册 + `/v1/presets`（13 条归本模块、19 条归 `presets-admin`；#60 搬家静态表原样。判定归 `presets-admin`） | 否 | 数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `presets-admin` |
 | `combos` | Nous | `nous-combos` | app | 编译期 | `GET /v1/combos/:section` + `PATCH /v1/combos/:section/:name`（#61：名册扫 `NOUS_PRESETS` 目录，enabled 由引擎算，写穿 `spec.enabled`，If-Match + requestId 幂等） + `POST /v1/combos/:section/:name/fire` + `POST /v1/presets/Ultimate-Template/launch`（#82：试跑复用 #73 的 evaluate，写 #74 血缘）；**四条端点自带 handler**（`routes.rs`） | 否 | 数据根 `NOUS_PRESETS`（与 `presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘 |
 | `Skill` | Library | `library-skill` | app | 编译期 | 7 条端点自带 handler（`crates/Library/Skill/src/routes.rs`）：`GET /v1/skills`（只读投影，`?usage=1` 反查谁在用）+ `/v1/skills/{files,file,create,publish}`（编辑页） | 否 | 默认根 `NOUS_SKILLS=/opt/Nous-skills`（#63，路径解析归 `env`）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`） |
 | `AboutME_ModuleRelationshipNetwork` | AboutME | `aboutme-module-relationship-network` | app | 编译期 | 2 条端点自带 handler（`crates/AboutME/ModuleRelationshipNetwork/src/routes.rs`）：`GET /v1/modules/graph`（整张依赖图一次给全）、`GET /v1/modules/updates`（当前版本 vs 仓库最新版本，一次取全 + 3s 外网超时 + 6h 缓存 + `?refresh=1`） | 否 | 原料是各插件 `plugin.toml` 的 `[requires]`（`scripts/check-plugins.sh` 与 `cargo metadata` 双向逐条比对），构建期由 `build.rs` 抄成静态表内嵌 —— 图与产物同一份、启动零 IO；只表达 crate 边：「A 干活得靠 B」这种语义依赖内核里没有机器可读来源，缺的就不在图上，被依赖却没有对应模块的包名进 `unmapped`（不静默丢弃） |
@@ -193,11 +193,11 @@
 
 ## 注：与 `ls -d crates/*/*/` 的一一对应
 
-今天 `crates/*/*` 下 31 个目录（`crates/Nous/` 24 个 + `crates/Library/` 2 个 + `crates/Data/` 2 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/AboutME/` 1 个），
-本表里 `crate` 列不是 `(待建)`、也不是 `—` 的正好 31 行：
+今天 `crates/*/*` 下 32 个目录（`crates/Nous/` 25 个 + `crates/Library/` 2 个 + `crates/Data/` 2 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/AboutME/` 1 个），
+本表里 `crate` 列不是 `(待建)`、也不是 `—` 的正好 32 行：
 `Wire` `chord` `durable` `env` `ai` `ai-types` `Tools` `Runtime` `Telemetry`
 `Store` `Extend` `Extend-Probe` `Extend-SDK` `sessions` `Server` `Fixture` `Element_Core` `env-ssh` `repo`
-`Routes` `Nous_Prompts` `presets-admin` `Dispatcher` `Device` `Skill` `Models` `combos`
+`Routes` `Nous_Prompts` `presets` `presets-admin` `Dispatcher` `Device` `Skill` `Models` `combos`
 `Data_DataManager` `Data_Archive` `Trigger_Core` `AboutME_ModuleRelationshipNetwork`。
 新增模块 → 先加一行；删模块 → 先删一行。
 
