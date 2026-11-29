@@ -1,6 +1,6 @@
 {
- "release": "0.1.43",
- "generatedAt": "2026-11-28T10:33:58Z",
+ "release": "0.1.44",
+ "generatedAt": "2026-11-29T02:51:55Z",
  "modules": [
   {
    "name": "AboutME_ModuleRelationshipNetwork",
@@ -20,7 +20,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.11.0"
+   "version": "0.12.0"
   },
   {
    "name": "Element_Core",
