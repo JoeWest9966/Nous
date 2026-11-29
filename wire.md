@@ -1113,8 +1113,12 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 逐个查会多 30 次往返，还会拿到「查了 A 之后 B 变了」的半个视图。
 
 ```json
-{ "generatedFor": "0.1.41",
+{ "generatedFor": "0.1.43",
   "nodes": ["Device", "sessions", "…"],
+  "nodeInfo": [
+    { "name": "Device", "layer": "app", "version": "0.11.0",
+      "crate": "nous-device", "vendor": "Nous" }
+  ],
   "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
   "unmapped": ["nous-fixture"] }
 ```
@@ -1129,6 +1133,14 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   当依赖补上 —— 缺的就显示缺，别编。
 - **`unmapped`** 是「被依赖、但没有对应模块」的包名（夹具 / 只给测试用的 crate）。它不参与
   `nodes`，但**必须显示或至少不要假装不存在**：丢一条边又不说话，图会在没人察觉的地方不完整。
+- **`nodeInfo`（0.1.43 起）是节点的册页**，与 `nodes` 同序同长：`name` / `layer` / `version` /
+  `crate` / `vendor`，四格全部照抄各自 `plugin.toml`。**为什么它必须在图上**：
+  `/v1/capabilities` 只收录**自带端点**的模块，图里的依赖层库（`routes` / `durable` / `wire` …）
+  在那里没有条目 —— 客户端想知道「这个库是哪一层、什么版本、哪个 crate」只有图这一处来源。
+  缺清单的字段给**空串**（不是省略、也不拿发行版号顶）：空串就一个含义「清单里确实没写」。
+  老引擎没有这个键 → 客户端按「没有册页」降级成 `—`，不报错。
+  **反悔点**：如果以后往册页里加字段（例如 `required`），旧客户端会忽略未知键 —— 这条能加；
+  但如果哪天要把 `nodes` 改成对象数组，那是**断合约**，得走一次带版本的迁移，别顺手改。
 - **`generatedFor`** 是生成这张图的发行版号（workspace 版本），不是本插件的版本。
   客户端拿它与 `/v1/capabilities` 的 `server.version` 比：不一致只是「图比引擎旧」，降级显示，
   别当错误 —— 两条发布线本来就会错开。

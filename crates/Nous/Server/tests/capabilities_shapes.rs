@@ -372,7 +372,13 @@ async fn triggers_response_is_an_empty_list_even_without_a_store() {
     let app = router(AppState::with_source(common::FakeSource::two_sessions()));
     let (status, body) = get_json(&app, "/v1/triggers").await;
     assert_eq!(status, StatusCode::OK, "GET /v1/triggers 应 200，不是 404");
-    fields(&body, "triggers", &[("triggers", is_array), ("root", |v| v.is_null())]);
+    // `root` 已删（2026-11-28）：它写死 `null`、`wire.md` 从来没定义过它、也没有任何客户端
+    // 读它 —— 一个假字段只会让下一个人以为「null 就是没装配」，那正是它害人之处。
+    fields(&body, "triggers", &[("triggers", is_array)]);
+    assert!(
+        body.get("root").is_none(),
+        "root 是死字段，删了就不许再出现：{body}"
+    );
     assert!(body["triggers"].as_array().unwrap().is_empty());
 }
 
