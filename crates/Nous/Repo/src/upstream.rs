@@ -88,8 +88,22 @@ pub struct SkillState {
     pub path: String,
     /// 本地 vs 镜像里那一版：`same` / `drift` / `unknown`（没镜像、路径对不上）。
     pub local: String,
-    /// 本地 vs **远端最新**：`changed` / `same` / `unknown`（还没检查过，或拉不到那个 commit）。
+    /// 本地 vs **远端最新**：`changed` / `same` / `unknown`（还没检查过，或拉不到那个 commit）/
+    /// `orphan`（脚标指向的源已经不在订阅表里）。
+    ///
+    /// `orphan` 不是错误，是**这一条还躺在技能库里、但没人给它比了**。它必须照常出现在
+    /// `skills[]` 里：静默蒸发 = 界面没 chip、治理页看不见，手改过 `nous.json` 的孤儿永远不修。
     pub remote: String,
+}
+
+/// `POST …/upstream/purge` 的回执：删掉镜像目录，**订阅表与已导入技能都不动**。
+#[derive(Debug, Clone, Serialize)]
+pub struct PurgeResult {
+    pub name: String,
+    /// `false` = 本来就没有镜像（第二次 purge、或从来没 refresh 过）。也是成功。
+    pub removed: bool,
+    /// 这次真的删掉的字节数；`removed:false` 时是 0。
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -384,8 +398,7 @@ impl Upstream {
         }
         for reference in refs {
             if let Ok(out) = git::git_ok(dir, &["rev-parse", &format!("{reference}^{{commit}}")]) {
-                let head = out.trim().to_string();
-                if head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Some(head) = as_commit(&out) {
                     return Ok(head);
                 }
             }
@@ -515,44 +528,61 @@ impl Upstream {
     /// 两个维度分开返回，界面对应两颗 chip：`drift` → 「本地改过」，
     /// `remote=changed` → 「上游有新提交」。**不合成一个布尔** —— 那会丢掉「本地也改过」。
     pub fn states(&self) -> Result<Vec<SkillState>> {
+        // 订阅表只读一次：源名不在表里的技能就是孤儿（`nous.json` 的脚标还在，源被删了）。
+        // 读坏 `sources.json` 也不让整张表消失 —— 全当孤儿列出来，比静默蒸发诚实。
+        let sources = self.sources().unwrap_or_default();
         let adopted = self.adopted_skills();
         let mut out = Vec::new();
         for (name, source, path) in adopted {
-            let has_mirror = self.mirror(&source).map(|d| d.join(".git").is_dir()).unwrap_or(false);
-            let local = if has_mirror {
-                match self.compare(&source, &path) {
-                    Ok(files) if files.is_empty() => "unknown",
+            let pinned_source = sources.iter().find(|s| s.name == source);
+            let mirror = self.mirror(&source).ok();
+            // 孤儿没有 `Source` 可用（订阅行没了），镜像 HEAD 就退回 `HEAD` ——
+            // 早先 sync/refresh 留下的工作树还指着它，`local` 那一列照旧有意义。
+            let head = match (&mirror, pinned_source) {
+                (Some(dir), Some(pinned)) => self.head(dir, pinned).ok(),
+                (Some(dir), None) => self.head_any(dir),
+                _ => None,
+            };
+            let local = match (&mirror, &head) {
+                (Some(dir), Some(head)) => match self.tree_at(dir, head, &path) {
+                    Ok(items) if items.is_empty() => "unknown",
                     // `compare` 只走「上游有、本地怎样」；本地**多出来**的文件它看不见。
                     // 只看它会把「本地加了一份笔记」报成 same —— 那也是本地改过。
-                    Ok(files)
-                        if files.iter().all(|f| f.state == "same")
-                            && !self.has_local_extras(&name, &source, &path) =>
-                    {
-                        "same"
-                    }
-                    Ok(_) => "drift",
+                    Ok(items) => match self.compare_at(&source, &path, dir, head, &items) {
+                        Ok(files)
+                            if files.iter().all(|f| f.state == "same")
+                                && !self.has_local_extras(&name, dir, head, &path) =>
+                        {
+                            "same"
+                        }
+                        Ok(_) => "drift",
+                        Err(_) => "unknown",
+                    },
                     Err(_) => "unknown",
-                }
-            } else {
-                "unknown"
+                },
+                _ => "unknown",
             };
             // 远端最新 == 镜像 HEAD 时，不必查缓存里那条：此时「本地 vs 远端」就是
             // 「本地 vs 镜像」，答案现成（sync / 刚 refresh 完都是这一档）。
             // 只有远端领先（check.head != 镜像 HEAD）才需要 check 记下的逐条结论。
-            let remote = match self.check_cache(&source) {
-                Some(cache) => match self.mirror_head(&source) {
-                    // 远端 HEAD == 镜像 HEAD：上游自从我们抓到这一版就没动过，
-                    // 所以 `remote` 必然是 same —— 本地改没改是 `local` 那一列的事，
-                    // 别把「本地改过」说成「上游有新提交」（真机上是这么发现写反的）。
-                    Some(head) if head == cache.head => "same".to_string(),
-                    _ => cache
-                        .skills
-                        .into_iter()
-                        .find(|s| s.name == name)
-                        .map(|s| s.state)
-                        .unwrap_or_else(|| "unknown".to_string()),
-                },
-                None => "unknown".to_string(),
+            let remote = if pinned_source.is_none() {
+                "orphan".to_string()
+            } else {
+                match self.check_cache(&source) {
+                    Some(cache) => match self.mirror_head(&source) {
+                        // 远端 HEAD == 镜像 HEAD：上游自从我们抓到这一版就没动过，
+                        // 所以 `remote` 必然是 same —— 本地改没改是 `local` 那一列的事，
+                        // 别把「本地改过」说成「上游有新提交」（真机上是这么发现写反的）。
+                        Some(head) if head == cache.head => "same".to_string(),
+                        _ => cache
+                            .skills
+                            .into_iter()
+                            .find(|s| s.name == name)
+                            .map(|s| s.state)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    },
+                    None => "unknown".to_string(),
+                }
             };
             out.push(SkillState { name, source, path, local: local.to_string(), remote });
         }
@@ -563,8 +593,8 @@ impl Upstream {
     ///
     /// 为什么必须问这一句：`compare()` 的循环走的是上游的树，本地多出来的文件它一条都看不见，
     /// 于是「加了一篇笔记」会被判成 `same`（真机验收里撞出来的）。
-    fn has_local_extras(&self, dir_name: &str, source: &str, home: &str) -> bool {
-        let Ok(items) = self.tree(source, home) else { return false };
+    fn has_local_extras(&self, dir_name: &str, dir: &Path, head: &str, home: &str) -> bool {
+        let Ok(items) = self.tree_at(dir, head, home) else { return false };
         let prefix = format!("{home}/");
         let upstream: std::collections::BTreeSet<String> = items
             .iter()
@@ -591,6 +621,11 @@ impl Upstream {
         false
     }
 
+    /// 镜像当前 HEAD，**不看订阅表**（孤儿也能问）。只读盘，不联网。
+    fn head_any(&self, dir: &Path) -> Option<String> {
+        as_commit(&git::git_ok(dir, &["rev-parse", "HEAD^{commit}"]).ok()?)
+    }
+
     /// 镜像当前 HEAD（没镜像 = `None`）。只读盘，不联网。
     fn mirror_head(&self, name: &str) -> Option<String> {
         let source = self.source(name).ok()?;
@@ -604,6 +639,24 @@ impl Upstream {
     fn check_cache(&self, name: &str) -> Option<CheckCache> {
         let dir = self.data.join("upstream").join(name).join(CHECK_FILE);
         fs::read_to_string(dir).ok().and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    /// `purge`：删 `data/upstream/<name>` 整个目录，**`sources.json` 与已导入技能一律不动**。
+    ///
+    /// 源不在订阅表里 → `NotFound`(404)，不是 200 —— 和 pin 同款：宁可响得明显。
+    /// 幂等：第二次调用回同一个回执（`removed:false`），不写任何东西。
+    pub fn purge(&self, name: &str) -> Result<PurgeResult> {
+        let name = clean_name(name)?.to_string();
+        if !self.sources()?.iter().any(|s| s.name == name) {
+            return Err(RepoError::NotFound(format!("没有订阅「{name}」这个上游")));
+        }
+        let dir = self.data.join("upstream").join(&name);
+        if !dir.exists() {
+            return Ok(PurgeResult { name, removed: false, bytes: 0 });
+        }
+        let bytes = dir_size(&dir);
+        fs::remove_dir_all(&dir).map_err(|e| RepoError::Io(e.to_string()))?;
+        Ok(PurgeResult { name, removed: true, bytes })
     }
 
     /// `sync` = refresh + pin 到远端 HEAD（一步；唯一与 pin 同样写 version 的入口）。
@@ -1028,6 +1081,12 @@ fn remote_head(raw: &str, branch: Option<&str>) -> Option<String> {
 
 fn local_to_str(path: &Path) -> &str {
     path.to_str().unwrap_or_default()
+}
+
+/// 一行 git 输出里取出一个 40 位 commit sha；不是就 `None`（不拿 `HEAD` 这种字面当 sha）。
+fn as_commit(raw: &str) -> Option<String> {
+    let head = raw.trim().to_string();
+    (head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())).then_some(head)
 }
 
 fn dir_size(dir: &Path) -> u64 {

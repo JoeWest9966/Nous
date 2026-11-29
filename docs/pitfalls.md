@@ -550,3 +550,15 @@ rsync 把源目录**名字**也带过去：内容成了 `/tmp/nous-docs/docs/plu
 
 **解**：`line_enabled` 的判据只跑一次，但要用「假设这个模块是目标状态」的覆盖集
 （`with_hypothesis`）跑；重放则直接回第一次的整份回执，连 routes 两格也不重算。
+
+## 2026-11-29 · 全量 `cargo test --workspace` 偶发赤，单跑那个文件却全绿
+
+**症状**：`extension_runtime_endpoints` 在 32 核共享编译机上一次红一次绿（`curl … /v1/device`
+连不上、`nous-app` 60 秒没起来、父进程死后留扩展进程），`cargo test -p nous-server --test
+extension_runtime_endpoints` 单独跑却 3 passed。
+
+**根因**：这批判据要拉真 `nous-app` + 真扩展子进程，全 workspace 默认按核数并发时机器内存
+被别的会话吃到只剩几 G，进程起不来 / 启窗口被挤掉；跟本分支的改动无关。
+
+**解**：全量用 `cargo test --workspace -- --test-threads=8`；红了先单跑那个文件复核，再判是不是
+自己的锅（别改测试去迁就机器）。

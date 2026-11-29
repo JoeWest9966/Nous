@@ -970,6 +970,17 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，
   源不存在 → 400；写盘不提交，发布走 `/commit`。
+- `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`，
+  只列**导入过**的技能（`nous.json` 里有 `upstream` 脚标），逐条两个维度：
+  `local ∈ same|drift|unknown`（本地 vs 镜像那一版，`same` 还要求本地没有上游之外的文件）、
+  `remote ∈ same|changed|unknown|orphan`（本地 vs 远端最新；`unknown` = 还没 check 过 /
+  拉不到那个 commit；**`orphan` = 脚标指向的源已经不在 `sources.json` 里**）。
+  孤儿这条**照常出现在 `skills[]` 里**，不许静默蒸发 —— 界面没 chip、治理页看不见就永远修不掉。
+- `POST /v1/repos/:repo/upstream/purge` `{name}` → `{ok,name,removed,bytes}`：删
+  `data/upstream/<name>` 整个目录。**`sources.json` 不动、已导入技能不动**（摘脚标是 Desk 的事）。
+  名字过 `clean_name`（不合法 400）；源不在订阅表 → 404（和 pin 同款：宁可响得明显）；
+  幂等：重复 purge 同名源回同一形状（`removed:false, bytes:0`），不写任何东西。
+  `removed:false` 表示本来就没有镜像，也是成功。
 
 - `:repo` 不在六值里 → 400；`If-Match` 不符 → 409（回包带磁盘当前正文）；内容闸失败 → 400
   且 `{field, problem}`，不 commit 不 push。推送失败不改盘上文件。
