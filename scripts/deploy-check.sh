@@ -102,8 +102,8 @@ if [ -z "$README_JSON" ]; then
 else
 	READ_MODULE=$(printf '%s' "$README_JSON" | jq -r '.module // ""')
 	READ_BYTES=$(printf '%s' "$README_JSON" | jq -r '.bytes // 0')
-	if [ "$READ_MODULE" = sessions ] && [ "${READ_BYTES:-0}" -gt 0 ]; then
-		ok "sessions README 可读（bytes=$READ_BYTES）"
+	if [ "$READ_MODULE" = Sessions ] && [ "${READ_BYTES:-0}" -gt 0 ]; then
+		ok "Sessions README 可读（bytes=$READ_BYTES）"
 	else
 		bad "readme 形状不对：module=$READ_MODULE bytes=$READ_BYTES"
 	fi
