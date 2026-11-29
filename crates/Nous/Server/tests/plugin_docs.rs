@@ -62,7 +62,42 @@ async fn readme_serves_the_doc_from_the_published_directory() {
 }
 
 #[tokio::test]
-async fn readme_rejects_names_outside_the_manifest() {
+async fn readme_serves_library_docs_too_not_only_manifest_modules() {
+    // #97 任务 A：白名单从 MANIFEST 那 16 个端点模块扩到盘上 `plugin.toml` 全集。
+    // `durable` 是依赖层的库，不在 MANIFEST 里 —— 以前这里 404 `unknown_module`。
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("durable.md"), "# durable\n\n存储与事务边界。\n").unwrap();
+    std::env::set_var("NOUS_DOCS_DIR", dir.path());
+
+    let (status, body) = get("/v1/plugins/durable/readme").await;
+    assert_eq!(status, StatusCode::OK, "库的文档也应当 200：{body}");
+    assert_eq!(body["module"], "durable");
+    assert_eq!(body["markdown"], "# durable\n\n存储与事务边界。\n");
+    // 版本来自这个插件自己的 `plugin.toml`（规则 8），不是发行版号；两边不同源比较。
+    let root = {
+        let mut dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        while !dir.join("docs/plugins.md").is_file() {
+            assert!(dir.pop(), "从 CARGO_MANIFEST_DIR 往上找不到仓根（docs/plugins.md）");
+        }
+        dir
+    };
+    let manifest = std::fs::read_to_string(root.join("crates/Nous/Durable/plugin.toml"))
+        .expect("crates/Nous/Durable/plugin.toml 必须存在");
+    let expected = manifest
+        .lines()
+        .find_map(|line| line.split('#').next().unwrap_or("").trim().strip_prefix("version"))
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
+        .map(|value| value.trim().trim_matches('"').to_string())
+        .expect("plugin.toml 里要有 version");
+    assert_eq!(body["version"], expected.as_str());
+    assert!(body.get("versionSource").is_none(), "插件自己的版本不是回退值");
+
+    std::env::remove_var("NOUS_DOCS_DIR");
+}
+
+#[tokio::test]
+async fn readme_rejects_names_outside_the_plugin_directory() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("NOUS_DOCS_DIR", dir.path());

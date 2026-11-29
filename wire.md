@@ -371,13 +371,17 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 - 正文**不进二进制**：源文件在 `crates/<vendor>/<module>/README.md`，`scripts/deploy.sh`
   随产物发布到 `<产物目录>/docs/plugins/<module>.md`。改文档跑 `deploy.sh --docs-only`
   即可生效，不重编译、不发版（目录跟着版本走，回退旧产物时文档也一起回退）。
-- `name` 只认 `capabilities.modules[].name`：不在清单里 → **404**
+- `name` 只认**盘上 `plugin.toml` 全集**（`#97` 任务 A：端点模块与依赖层的库一视同仁；
+  白名单来自 `server/build.rs` 生成的静态表，不是手抄的 `MANIFEST`）：不在全集里 → **404**
   `{ error: "unknown_module", module, hint }`（`..` 之类的路径穿越也落在这里）。
+  所以 `durable` / `wire` / `routes` 这类库的 README 也能读 —— `scripts/deploy.sh` 本来
+  就遍历所有 `plugin.toml` 发布文档。
 - 清单里有、产物里没带这份文档 → **404**
   `{ error: "readme_not_installed", module, hint }`。客户端按「暂无文档」展示，不当错误弹窗。
 - 引擎读盘带 mtime + 长度缓存：文件没动不重读，改了立刻生效（不用重启）。
 - `version` 与 `capabilities.modules[].version` 同源（`#93`）：都是这个插件自己的版本，
-  不是发行版号。客户端不拿它做判定，只用来显示「这份文档属于哪一版」。
+  不是发行版号。**库不在 capabilities 里，但这一格照样给**（同一张生成表）。
+  客户端不拿它做判定，只用来显示「这份文档属于哪一版」。
 
 ### GET /v1/selection · POST /v1/selection
 

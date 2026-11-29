@@ -428,6 +428,12 @@ impl nous_device::routes::Host for AppState {
         crate::meta::manifest_lines()
     }
 
+    /// 盘上 `plugin.toml` 全集（`#[97]`）：`/v1/plugins/{name}/readme` 的白名单。
+    /// 生成物 `PLUGIN_VERSIONS` 就是 `build.rs` 扫 `crates/*/*/plugin.toml` 抄出来的那份。
+    fn plugin_directory(&self) -> &'static [(&'static str, &'static str)] {
+        crate::plugin_versions::PLUGIN_VERSIONS
+    }
+
     fn registered(&self) -> Vec<nous_routes::Declaration> {
         crate::meta::registered()
     }
