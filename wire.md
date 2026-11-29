@@ -1113,7 +1113,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 逐个查会多 30 次往返，还会拿到「查了 A 之后 B 变了」的半个视图。
 
 ```json
-{ "generatedFor": "0.1.43",
+{ "generatedFor": "0.1.44",
   "nodes": ["Device", "sessions", "…"],
   "edges": [ { "from": "Device", "to": "routes", "via": "nous-routes" } ],
   "unmapped": ["nous-fixture"] }
