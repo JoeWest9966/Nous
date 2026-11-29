@@ -8,7 +8,7 @@
 #   - 成员**只从 `docs/plugins.md` 读**，本脚本里不写死任何模块名，也不写死 vendor 名；
 #   - 跳过 `crate` 列为 `(待建) …` 或 `—` 的行（目录不存在，不是判据载体）；
 #   - 清单缺失 / 不可解析 → 退出码 1（= 判据 RED，不是 SKIP）；参数缺失 → 退出码 2（用法错误）；
-#   - 目录名由**模块全名**推出（`docs/plugins.md` 规则 12）：`Nous_PresetsAdmin` → `crates/Nous/PresetsAdmin`，
+#   - 目录名由**模块全名**推出（`docs/plugins.md` 规则 12）：`Presets-Admin` → `crates/Template/PresetsAdmin`，
 #     老的小写连字符名 `data-manager` → 目录名就是它自己。
 set -uo pipefail
 
