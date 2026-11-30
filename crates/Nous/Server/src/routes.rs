@@ -230,6 +230,8 @@ pub(crate) struct TurnStart {
     pub live: i64,
     pub model: pi_ai::Model,
     pub attempt: u64,
+    /// #113：续写时库里的半截回答（assistant prefill）。首轮是 `None`。
+    pub prefill: Option<Value>,
 }
 
 /// 起一轮：注入系统段（可选）→ 建 context → `spawn(driver.run)` →
@@ -269,6 +271,7 @@ pub(crate) async fn start_turn(
         live,
         model,
         attempt,
+        prefill,
     } = start;
     tokio::spawn(async move {
         let outcome = driver
@@ -280,6 +283,7 @@ pub(crate) async fn start_turn(
                 model,
                 context: turn_context,
                 attempt,
+                prefill,
             })
             .await;
         match outcome {
@@ -372,6 +376,7 @@ async fn messages(
             live: result.live_id,
             model,
             attempt: 1,
+            prefill: None,
         },
         Some(&result),
     )

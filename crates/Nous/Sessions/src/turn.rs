@@ -32,6 +32,10 @@ pub struct TurnRequest {
     pub model: Model,
     pub context: Context,
     pub attempt: u64,
+    /// #113：接管续写时库里的半截回答（`pi.live.generation.message` 的原文）。
+    /// `None` = 普通首轮。非 `None` 时它既作为 assistant prefill 交给 provider，
+    /// 也在终态里与这次续写的正文拼成一条完整消息（`merge_prefill`）。
+    pub prefill: Option<serde_json::Value>,
 }
 
 /// 一轮的结果：正文 + 终态 + 本轮实际调用的 tool call id。
@@ -226,6 +230,7 @@ impl TurnDriver for HarnessTurnDriver {
             model,
             mut context,
             attempt,
+            prefill,
         } = request;
 
         // 转录 → 上下文。**按会话查，不按 id 猜**：id 是全局单调的，从 1 往上扫第一个
@@ -244,6 +249,14 @@ impl TurnDriver for HarnessTurnDriver {
                         context.messages.push(message);
                     }
                 }
+            }
+        }
+        // #113：半截回答作为 **assistant prefill** 交给 provider —— 让它「接着写」，
+        // 而不是从头重生成（那会让客户端看到字被清空重来）。转录里没有它（partial 不落
+        // entry），所以它天然是最后一条消息。
+        if let Some(partial) = &prefill {
+            if let Ok(message) = serde_json::from_value::<Message>(partial.clone()) {
+                context.messages.push(message);
             }
         }
         let tool_list: Vec<pi_ai::Tool> = self
@@ -335,6 +348,12 @@ impl TurnDriver for HarnessTurnDriver {
                     .await
                     .map_err(|error| error.to_string())?;
         }
+
+        // #113：续写的终态是「半截 + 续写」一条消息（历史里仍只有一个 assistant 气泡）。
+        let assistant = match &prefill {
+            Some(partial) => merge_prefill(partial, assistant),
+            None => assistant,
+        };
 
         let terminal = if assistant.stop_reason == StopReason::Aborted {
             return Err("aborted turn must be settled through cancel(), not a normal commit".into());
@@ -475,6 +494,70 @@ impl TurnDriver for HarnessTurnDriver {
             entry: final_entry,
         })
     }
+}
+
+/// 把「库里的半截回答」与「这次续写的正文」拼成一条完整消息。
+///
+/// 两个分支，都不许「静默拼两段」（`docs/decisions.md` 2026-11-28 的 R1）：
+///
+/// - provider 从**头**重写（新正文以半截开头，说明它没吃 prefill 或自己重写了）→
+///   用它的全文，不叠两遍；
+/// - provider 接着写（新正文是后半段）→ 半截的文本块在前，这一轮的块在后。
+///
+/// **只搬文本块**：thinking / toolCall 属于「哪一次生成」，把上一辈子的工具调用抄进这一轮
+/// 的终态，会在历史里留一张永远没有结果的工具卡片。
+fn merge_prefill(partial: &serde_json::Value, message: AssistantMessage) -> AssistantMessage {
+    let prefix_blocks = text_blocks(partial);
+    if prefix_blocks.is_empty() {
+        return message;
+    }
+    let Ok(mut value) = serde_json::to_value(&message) else {
+        return message;
+    };
+    let prefix = blocks_text(&prefix_blocks);
+    let continuation = blocks_text(&text_blocks(&value));
+    if continuation.trim_start().starts_with(prefix.trim()) {
+        // provider 从头写了：它已经包含半截，别叠。
+        return message;
+    }
+    let mut merged = prefix_blocks;
+    if let Some(rest) = value.get("content").and_then(serde_json::Value::as_array) {
+        merged.extend(rest.iter().cloned());
+    }
+    value["content"] = serde_json::Value::Array(merged);
+    match serde_json::from_value(value) {
+        Ok(merged) => merged,
+        // 拼出来的形状不合法（不该发生）：宁可用这一轮的正文，也不发一条坏消息。
+        Err(_) => message,
+    }
+}
+
+/// 一条消息 JSON 里的文本块（`{type:"text", text}` 且文本非空）。
+fn text_blocks(value: &serde_json::Value) -> Vec<serde_json::Value> {
+    value
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                        && block
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn blocks_text(blocks: &[serde_json::Value]) -> String {
+    blocks
+        .iter()
+        .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+        .collect()
 }
 
 fn chrono_millis() -> u64 {

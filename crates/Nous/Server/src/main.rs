@@ -376,6 +376,11 @@ async fn run() -> Result<(), RunError> {
     } else {
         state
     };
+    // #113：把上一辈子断在半轮的生成接着写完。
+    // 位置是被逼的：续写要 driver / provider / 工具表（`assemble` 之后才有），
+    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁，先接管、后点火才不会交错。
+    nous_server::resume::resume_orphans(&state, orphan_scan.takeover).await;
+
     // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.
     let state = assemble_extensions(state);
 

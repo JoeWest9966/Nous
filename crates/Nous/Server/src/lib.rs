@@ -32,6 +32,7 @@ pub mod providers;
 pub mod routes;
 pub mod module_toggles;
 pub mod repos;
+pub mod resume;
 pub mod runtime;
 
 pub use app::AppState;
