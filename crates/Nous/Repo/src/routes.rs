@@ -403,8 +403,12 @@ async fn history_diff<H: Host>(
 /// **checkout 到工作区就停**：不 commit、不 push、HEAD 不变。想让它生效得再点
 /// `POST /v1/extensions/publish` —— 同「保存 ≠ 发布」。
 ///
-/// 只接受 `repo = extend`（技能 / 提示词没有这条需求）：其它仓回 404 `该仓不支持回滚`，
-/// 而不是 400 —— 客户端拼错了仓名与「这个仓就是不支持」不是同一件事。
+/// 只接受 `repo = extend`（技能 / 提示词没有这条需求）：其它仓（含未知仓名）回 404
+/// `该仓不支持回滚`，而不是 400 —— 客户端拼错了仓名与「这个仓就是不支持」不是同一件事。
+///
+/// 409 只有一种含义：**这个私库的写锁被占**（有发布在飞）。锁是整仓粒度、不分名字 ——
+/// 扩展的发布一次提交所有 pending unit，回滚改的盘正是那次提交要扫的面，
+/// 理由写在 `docs/decisions.md` 2026-12-06「#116 回滚的 409 是整仓写锁」那条。
 async fn rollback<H: Host>(
     State(host): State<H>,
     AxumPath(kind): AxumPath<String>,

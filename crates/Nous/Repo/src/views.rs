@@ -81,11 +81,10 @@ pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
     let ahead = ahead_count(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
     for line in porcelain.lines() {
-        let path = line.get(3..).unwrap_or("");
-        let path = path.split(" -> ").last().unwrap_or(path);
-        if path.is_empty() { continue; }
+        // 行解析只留一份（`git::porcelain_entry`）：重命名取新路径、空路径跳过。
+        let Some((code, path)) = git::porcelain_entry(line) else { continue };
         let name = unit_of(path);
-        let state = if line.starts_with("??") { "untracked" } else { "tracked" };
+        let state = if code.starts_with("??") { "untracked" } else { "tracked" };
         let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
             name: name.clone(), state: state.to_string(), ahead_commits: 0, paths: Vec::new(),
         });

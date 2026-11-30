@@ -12,4 +12,5 @@ https 走临时 `GIT_ASKPASS`（值只进 env，不进 argv、不进日志），
 **不负责**：不解析配置路径（env 给），也不决定内容长什么样（各插件自己判定）。
 
 扩展的回滚（`POST /v1/repos/extend/rollback`）只把目录 checkout 回某一版就停：不 commit、
-不 push、HEAD 不变，等用户再点发布（同「保存 ≠ 发布」）。
+不 push、HEAD 不变，等用户再点发布（同「保存 ≠ 发布」）。盘上要真的回到旧快照，
+所以 HEAD 里多出来的已跟踪文件会被删掉，`filesChanged` 报的是这次回滚实际动到的路径。

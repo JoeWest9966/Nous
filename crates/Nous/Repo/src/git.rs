@@ -73,6 +73,21 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// `git status --porcelain` 的一行 → `(两位状态码, 相对仓根的路径)`。
+///
+/// 格式是 `XY <path>`（第 3 个字节起是路径）；重命名 / 复制是 `XY old -> new`，取**新**
+/// 路径（盘上现在叫这个）。空路径 / 太短的行 → `None`。
+///
+/// 这个解析**只许有一份**：`views::pending`（按单元分组）用它，#116 的回滚以前也各写一遍。
+/// 两处各写一遍时一处取 `split(" -> ")` 首段、另一处取 `rsplit` 末段，遇到路径里带
+/// ` -> ` 就是两个答案 —— 那种绿比红更难查。
+pub(crate) fn porcelain_entry(line: &str) -> Option<(&str, &str)> {
+    let code = line.get(..2)?;
+    let rest = line.get(3..)?;
+    let path = rest.rsplit(" -> ").next().unwrap_or(rest).trim();
+    (!path.is_empty()).then_some((code, path))
+}
+
 /// 把某个目录落回某个提交（#107 回滚的第一步）。只认完整/短 hex 与相对路径，
 /// 不认 `..` / 绝对路径 —— 目录边界由调用方先过 `check_name`，这里再守一道。
 pub fn checkout_path(root: &Path, hash: &str, path: &str) -> Result<()> {
@@ -198,4 +213,30 @@ pub fn materialize_head_dir(root: &Path, name: &str) -> Result<()> {
             .map_err(|e| RepoError::Io(format!("write {}: {e}", target.display())))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod porcelain_tests {
+    use super::*;
+
+    #[test]
+    fn 普通行取第3字节起的路径() {
+        assert_eq!(porcelain_entry("?? alpha/nous.json"), Some(("??", "alpha/nous.json")));
+        assert_eq!(porcelain_entry(" M alpha/index.js"), Some((" M", "alpha/index.js")));
+    }
+
+    #[test]
+    fn 重命名取新路径() {
+        assert_eq!(porcelain_entry("R  alpha/a.js -> alpha/b.js"), Some(("R ", "alpha/b.js")));
+        // 路径里本身带 ` -> `（git 不会转义）：取**末段**，这是 `views::pending` 一直以来的口径，
+        // 两处共用同一个函数就不会一边取首段一边取末段。
+        assert_eq!(porcelain_entry("R  alpha/a.js -> alpha/a -> b.js"), Some(("R ", "b.js")));
+    }
+
+    #[test]
+    fn 空路径与太短的行是_none() {
+        assert_eq!(porcelain_entry(""), None);
+        assert_eq!(porcelain_entry("??"), None);
+        assert_eq!(porcelain_entry("?? "), None);
+    }
 }
