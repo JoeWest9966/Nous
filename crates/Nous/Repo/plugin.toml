@@ -1,6 +1,6 @@
 name = "Repo"
 vendor = "Nous"
-version = "0.10.0"  # #101 新增 GET …/upstream/avatar（新公开面，minor）+ sources 行多一个可选 avatar 键；前两档：0.9.0 = #100 上游 purge（新端点）+ states 的 remote 多一档 orphan；0.8.0 = #99 模块全名 repo → Repo（身份变更）+ /v1/repos/* 端点搬进本插件
+version = "0.11.0"  # #106 adopt 多 neighbors 字段 + 新端点 GET …/upstream/history（新公开面，minor）；前几档：0.10.0 = #101 头像端点 + sources 可选 avatar 键；0.9.0 = #100 上游 purge + states.remote 的 orphan；0.8.0 = #99 模块改名 Repo + /v1/repos/* 搬进本插件
 layer = "platform"
 crate = "nous-repo"
 

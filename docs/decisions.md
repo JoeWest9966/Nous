@@ -2053,3 +2053,27 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 （`POST …/upstream/avatar/refresh?owner=`），不要把取图重新塞回整份替换；若要客户端自己做缓存
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
+
+## 2026-11-30 · #106 导入历史与依赖邻居：账本在 data、历史单独一条读端点、删除只认 purge
+
+**决定**：① 导入历史落在**内核 data**（`data/adopt_history.json`），不进用户技能仓：它是账本，
+不是用户内容；追加式只记 `{skill,source,sha,adopted_at,removed_at}`，不记原因、不自动清理。
+② 历史并进 `GET …/upstream/tree` 的回包（多一个 `history` 字段，最近在前，空数组 = 没导过），
+不新开端点、也不塞进 `adopt` 回包（那时已经导完了，确认层要的是**导之前**能看见）。
+确认层本来就问 tree 拿文件清单，顺手带上历史 = 零额外往返；根目录不是一条技能，history 恒空。③ `removed_at` 只在 **purge**
+（真删除）时补：archive/restore 是归档往返，不是「删了又导」。④ 邻居在内核按镜像 HEAD 的
+已知技能名做**词边界**匹配（`grill` 不命中 `grilling`/`grill-based`），只报
+`{skill,present}`，不代做批量；扫不动就当没有，绝不让一次 adopt 失败。
+
+**为什么**：账本属于内核，放用户仓会让「历史」跟着技能目录一起被删、被提交、被 Desk 误当内容；
+在 data 根下则随 NOUS_DATA 一起备份/清理，语义清楚。历史必须在确认层出现，因此不能只在
+adopt 回包里给。归档可恢复，补 `removed_at` 会制造假事实；purge 不可恢复才是事实上的删除。
+邻居是提示，false negative 可以接受，false positive 会吓用户，所以宁可只在边界明确时命中。
+
+**破的是谁**：`adopt` 回包多一个 `neighbors` 字段（老客户端按未知字段透传，不破）；
+`tree` 回包多一个 `history` 字段（老客户端按未知字段透传，不破）；没有新端点。
+`Repo` 插件 0.10.0 → 0.11.0（回包新增公开字段，minor）。
+老仓没有历史文件 → 空历史、删除腿零变化。
+
+**反悔点**：若客户端需要「一键恢复」或「跨源按技能名聚合历史」，就单独开一条读端点，
+不要让 tree 越来越胖；若要记录订阅级操作史，另开账本，别把 adopt 的账本撑成审计日志。

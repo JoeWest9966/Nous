@@ -495,3 +495,169 @@ fn local_error_is_not_dead_evidence() {
     let now = rows.iter().find(|r| r.source.name == "skills").unwrap();
     assert!(!now.dead && now.dead_reason.is_none(), "本地错误不许标死：{now:?}");
 }
+
+// ---------------------------------------------------------------- #106 导入历史 + 邻居
+
+fn adopt_demo(f: &Fixture, up: &Upstream) -> String {
+    let adopted = up.adopt("skills", "demo", None, true).unwrap();
+    adopted.foot.expect("adopt 必须回 foot 标记")
+}
+
+#[test]
+fn adopt_records_history() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let foot = adopt_demo(&f, &up);
+
+    let history = up.history("skills", "demo").unwrap();
+    assert_eq!(history.len(), 1, "adopt 一次记一条：{history:?}");
+    assert_eq!(history[0].source, "skills");
+    assert_eq!(history[0].skill, "demo");
+    assert!(foot.ends_with(&history[0].sha), "sha 就是脚标里那一版：{foot} / {history:?}");
+    assert!(history[0].adopted_at.contains('T'), "ISO-8601 时刻：{}", history[0].adopted_at);
+    assert!(history[0].removed_at.is_none(), "还在仓里就没有 removed_at");
+}
+
+#[test]
+fn remove_updates_removed_at() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let foot = adopt_demo(&f, &up);
+
+    assert!(up.record_removal(&foot).unwrap(), "删掉导入过的技能要能补上记录");
+    let history = up.history("skills", "demo").unwrap();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].removed_at.is_some(), "删除腿补 removed_at：{history:?}");
+
+    // 老仓没有历史时，删除腿零变化（不新建、不报错）。
+    assert!(!up.record_removal("skills/unheard@0000000000000000000000000000000000000000").unwrap());
+}
+
+#[test]
+fn readopt_shows_history() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let first = adopt_demo(&f, &up);
+    up.record_removal(&first).unwrap();
+    fs::remove_dir_all(f.root.join("demo")).unwrap();
+
+    let second = adopt_demo(&f, &up);
+    let history = up.history("skills", "demo").unwrap();
+    assert_eq!(history.len(), 2, "重导要在历史里看见两条：{history:?}");
+    assert_eq!(history[0].sha, second.rsplit_once('@').unwrap().1, "最近在前");
+    assert!(history[0].removed_at.is_none(), "这次还在仓里");
+    assert!(history[1].removed_at.is_some(), "上一次已经删了");
+}
+
+#[test]
+fn history_file_not_in_user_repo() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    adopt_demo(&f, &up);
+
+    assert!(f.data.join("adopt_history.json").is_file(), "账本在 data 根");
+    assert!(!f.root.join("adopt_history.json").exists(), "用户技能仓里不许出现账本");
+    let names: Vec<String> = fs::read_dir(&f.root)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert!(names.iter().all(|n| n != "adopt_history.json"), "元素仓无痕：{names:?}");
+}
+
+#[test]
+fn no_history_file_is_empty_not_an_error() {
+    let f = Fixture::new();
+    f.seed_skill("demo");
+    let up = f.subscribe();
+    // 还没 adopt、也没有 history 文件：空数组，且读一次不落盘。
+    assert!(up.history("skills", "demo").unwrap().is_empty());
+    assert!(!f.data.join("adopt_history.json").exists(), "只读不建文件");
+    // 老 sources / 没这个源也照样空，而不是 400。
+    assert!(up.history("skills", "never-adopted").unwrap().is_empty());
+}
+
+#[test]
+fn adopt_detects_missing_neighbor() {
+    let f = Fixture::new();
+    f.commit(
+        "demo/SKILL.md",
+        "---\nname: demo\ndescription: d\n---\n先看 grill 的流程，再回来。\n",
+    );
+    f.seed_skill("grill");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    let adopted = up.adopt("skills", "demo", None, true).unwrap();
+    let grill = adopted
+        .neighbors
+        .iter()
+        .find(|n| n.skill == "grill")
+        .unwrap_or_else(|| panic!("demo 引用了 grill：{:?}", adopted.neighbors));
+    assert!(!grill.present, "用户仓里没有 grill → present:false");
+    assert!(
+        !adopted.neighbors.iter().any(|n| n.skill == "demo"),
+        "不把自己算成邻居：{:?}",
+        adopted.neighbors
+    );
+}
+
+#[test]
+fn all_present_no_hint() {
+    let f = Fixture::new();
+    f.commit(
+        "demo/SKILL.md",
+        "---\nname: demo\ndescription: d\n---\n先看 grill 的流程，再回来。\n",
+    );
+    f.seed_skill("grill");
+    fs::create_dir_all(f.root.join("grill")).unwrap();
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    let adopted = up.adopt("skills", "demo", None, true).unwrap();
+    let grill = adopted.neighbors.iter().find(|n| n.skill == "grill").unwrap();
+    assert!(grill.present, "仓里已有 grill → present:true（确认层无感）");
+}
+
+#[test]
+fn neighbor_match_word_boundary() {
+    let f = Fixture::new();
+    f.commit(
+        "demo/SKILL.md",
+        "---\nname: demo\ndescription: d\n---\ngrilling 和 grill-based 都不是整词。\n",
+    );
+    f.seed_skill("grill");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    let adopted = up.adopt("skills", "demo", None, true).unwrap();
+    assert!(
+        !adopted.neighbors.iter().any(|n| n.skill == "grill"),
+        "grill 不命中 grilling / grill-based：{:?}",
+        adopted.neighbors
+    );
+
+    // 整词 / 被中文或标点包着才算。
+    let f = Fixture::new();
+    f.commit(
+        "demo/SKILL.md",
+        "---\nname: demo\ndescription: d\n---\n用 `grill` 时先问。\n",
+    );
+    f.seed_skill("grill");
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let adopted = up.adopt("skills", "demo", None, true).unwrap();
+    assert!(
+        adopted.neighbors.iter().any(|n| n.skill == "grill"),
+        "整词要命中：{:?}",
+        adopted.neighbors
+    );
+}

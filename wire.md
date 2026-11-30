@@ -978,7 +978,11 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `kind` 同上封闭枚举 —— 老客户端只读 `error` 也还能用）。
   `check {name?}` 回 `{ok, checks, errors}`：批量（`name` 空）时坏的那条进
   `errors:[{source,error,kind}]`，其余照常进 `checks`；单条失败则直接回 502。
-- `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}]}`（只读上游 tree）。
+- `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}], history}`（只读上游 tree）。
+  #106：`history` 是这条技能（`path`）的导入历史，最近在前，空数组 = 没导过；`path` 为空（根目录）
+  时恒为空数组。账本是内核 `data/adopt_history.json`（**不进用户技能仓**），追加式只记事实；
+  `adopt` 时记一条，`purge`（真删除，不是 archive）时给对应那条补 `removed_at`。
+  不要求这个源还在 `sources.json` 里；老仓没有账本 / 老版本 adopt 过的 → 空历史，零变化。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
   `state ∈ same|diff|missing`，按 git blob sha 比本地正文。
@@ -986,6 +990,9 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，
   源不存在 → 400；写盘不提交，发布走 `/commit`。
+  #106：`adopt` 回包多 `neighbors:[{skill,present}]` —— 正文里按词边界提到的同仓其它技能
+  （`grill` 不命中 `grilling` / `grill-based`），`present` = 用户技能仓里已有一条同名目录。
+  只报不代做，批量导入由客户端逐条走这条腿；`copy` 不扫邻居（`neighbors:[]`）。
 - `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
   列表行挂 chip 的唯一依据；只列**导入过**的技能（`nous.json` 里有 `upstream` 脚标）。
   `local ∈ same|drift|unknown`（本地 vs 镜像那一版；`same` 还要求本地没有上游之外的文件）。
