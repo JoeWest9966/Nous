@@ -43,6 +43,7 @@ usage() {
   scripts/deploy.sh --docs-only              只同步插件 README（不重编译、不发版、不重启）
   scripts/deploy.sh --selftest-prune         prune 选择逻辑自测（本地临时目录，不碰远端）
   scripts/deploy.sh --selftest-gate          闸门用哪个产物自测（同上）
+  scripts/deploy.sh --selftest-docs          文档铺到历史版本目录自测（同上）
 EOF
 }
 
@@ -323,6 +324,77 @@ selftest_prune() {
 	return $rc
 }
 
+# #119：把 staging 里那份 `plugins/` 铺到 `$root` 下**每个**版本目录的 `docs/plugins/`。
+# 三条边界（票面写死）：
+#   ① 只铺盘上已有的版本目录（`ls -1d nous-app-*/`）—— 不建新目录、不靠版本表。
+#   ② overlay 而非替换：不先 `rm -rf docs/plugins`，老 build 认的旧名文件留着
+#      （回滚场景宁多勿缺）。只救旧 build 认识的模块，新名字在旧 build 上仍 404 是预期。
+#   ③ 不碰 `current`：它是个链接，铺完照样指着原来那个目录。
+# 只铺不清理（多出来的不删），重复跑幂等。与 `prune_command` 同一路数：
+# 远端跑的和 `--selftest-docs` 跑的是同一个字符串，只差两个变量。
+# 逐目录容错（`|| printf docs-warn` 而非整条 set -e 死掉）：历史目录只读/异常时
+# 不能让一次 `--docs-only` 把 current 拖红，但必须出声 —— 静默跳过 = 判据空转。
+docs_fanout_command() {
+	local root=$1 src=$2
+	printf 'for d in %s/nous-app-*/; do [ -d "$d" ] || continue; { install -d "${d}docs/plugins" && cp -a %s/. "${d}docs/plugins/"; } || printf "docs-warn: %%s\\n" "$d" >&2; done' \
+		"$root" "$src"
+}
+
+# #119：文档要铺到盘上**每个**版本目录，不只是 current —— 否则回滚到上一版，
+# `GET /v1/plugins/{name}/readme` 就是 404（上一版的 docs 是它部署时的旧版，或者干脆没有）。
+# 判据：三个版本目录各拿到一份、旧名文件不被删（overlay 而非替换）、
+# 版本目录里的别的东西与 `current` 链接一个字节不动、非版本目录不碰、跑两次幂等。
+selftest_docs() {
+	local tmp rc=0 root src d f
+	tmp=$(mktemp -d) || return 1
+	root=$tmp/opt-nous-app
+	src=$tmp/nous-docs/plugins
+	mkdir -p "$root/nous-app-aaaa1111/docs/plugins" "$root/nous-app-bbbb2222" \
+		"$root/nous-app-cccc3333" "$root/other-dir" "$src"
+	# 上一版部署时留下的旧文档：其中 `Legacy_Name.md` 是**改名前的旧名**，新文档集里没有。
+	: >"$root/nous-app-aaaa1111/docs/plugins/Legacy_Name.md"
+	: >"$root/nous-app-aaaa1111/docs/plugins/Env.md"
+	: >"$root/nous-app-aaaa1111/README.stale"
+	: >"$root/nous-app-cccc3333/nous-app"
+	ln -sfn "$root/nous-app-cccc3333" "$root/current"
+	: >"$src/Env.md"
+	: >"$src/Presets.md"
+
+	# 跑两次：第二次必须同样成功且不改结论（幂等，不重编译也能反复 --docs-only）。
+	sh -c "$(docs_fanout_command "$root" "$src")" || rc=1
+	sh -c "$(docs_fanout_command "$root" "$src")" || rc=1
+	[ $rc -eq 0 ] || printf '\n✗ 铺文档命令执行失败（连跑两次，第二次必须也成功）\n' >&2
+	# 容错不能变成静默：上面三目录都应该铺成功，一个 docs-warn 都不该出现。
+	local warns
+	warns=$(sh -c "$(docs_fanout_command "$root" "$src")" 2>&1 | grep -c 'docs-warn:' || true)
+	[ "$warns" -eq 0 ] || { printf '\n✗ 铺文档报了 %s 条 docs-warn（应全部成功）\n' "$warns" >&2; rc=1; }
+
+	for d in "$root"/nous-app-aaaa1111 "$root"/nous-app-bbbb2222 "$root"/nous-app-cccc3333; do
+		for f in Env.md Presets.md; do
+			[ -f "$d/docs/plugins/$f" ] || { printf '\n✗ %s 缺 docs/plugins/%s\n' "${d##*/}" "$f" >&2; rc=1; }
+		done
+	done
+
+	# overlay：旧名文件不能被删 —— 回滚到老 build 时它的白名单里还是这个名字。
+	[ -f "$root/nous-app-aaaa1111/docs/plugins/Legacy_Name.md" ] \
+		|| { printf '\n✗ 铺文档删掉了旧名 Legacy_Name.md（应是 overlay，不是替换）\n' >&2; rc=1; }
+	# 只铺不清理：版本目录里的别的东西一个字节不动。
+	[ -f "$root/nous-app-aaaa1111/README.stale" ] && [ -f "$root/nous-app-cccc3333/nous-app" ] \
+		|| { printf '\n✗ 铺文档动了版本目录里的非文档文件\n' >&2; rc=1; }
+	# 不影响 current：链接还是原来那个。
+	[ "$(readlink "$root/current")" = "$root/nous-app-cccc3333" ] \
+		|| { printf '\n✗ current 链接被改了（→ %s）\n' "$(readlink "$root/current")" >&2; rc=1; }
+	# 非版本目录不碰。
+	[ ! -e "$root/other-dir/docs" ] \
+		|| { printf '\n✗ 给非版本目录 other-dir 也铺了文档\n' >&2; rc=1; }
+
+	rm -rf "$tmp"
+	if [ $rc -eq 0 ]; then
+		printf 'docs: 3 个版本目录各一份 docs/plugins/（overlay，旧名保留，current 未动）\n'
+	fi
+	return $rc
+}
+
 install_unit_and_link() {
 	local ts=$1 out rc=0
 	out=$(rs sh -c "set -e
@@ -445,7 +517,7 @@ upload_artifacts() {
 	# unit 的 ExecStart 是 `/opt/nous-app/current/nous-app`，回退逻辑也是按
 	# `nous-app-*/nous-app` 找上一版。把产物落成裸文件，`current` 就成了指向文件的链接，
 	# 起服务必然 203/EXEC（Not a directory）。
-	rs sh -c "set -e; install -d -m 0755 '$REMOTE_ROOT'; install -d -m 0755 '$REMOTE_ROOT/$BIN_NAME'; install -m 0755 '/tmp/$BIN_NAME' '$REMOTE_ROOT/$BIN_NAME/nous-app'; install -d -m 0755 '$REMOTE_ROOT/$BIN_NAME/docs'; rm -rf '$REMOTE_ROOT/$BIN_NAME/docs/plugins'; cp -a '/tmp/nous-docs/plugins' '$REMOTE_ROOT/$BIN_NAME/docs/plugins'; rm -rf '/tmp/nous-docs'; rm -f '/tmp/$BIN_NAME'" || die "落产物失败"
+	rs sh -c "set -e; install -d -m 0755 '$REMOTE_ROOT'; install -d -m 0755 '$REMOTE_ROOT/$BIN_NAME'; install -m 0755 '/tmp/$BIN_NAME' '$REMOTE_ROOT/$BIN_NAME/nous-app'; install -d -m 0755 '$REMOTE_ROOT/$BIN_NAME/docs'; rm -rf '$REMOTE_ROOT/$BIN_NAME/docs/plugins'; cp -a '/tmp/nous-docs/plugins' '$REMOTE_ROOT/$BIN_NAME/docs/plugins'; $(docs_fanout_command "$REMOTE_ROOT" /tmp/nous-docs/plugins); rm -rf '/tmp/nous-docs'; rm -f '/tmp/$BIN_NAME'" || die "落产物失败"
 }
 
 # 只同步插件 README 到当前版本目录：改文档不用重编译、不发版、不重启。
@@ -468,9 +540,10 @@ do_docs_only() {
 	rs sh -c "rm -rf '/tmp/nous-docs'" || { rm -rf "$stage"; die "清理远端临时文档目录失败"; }
 	rsync -a -e "ssh -o BatchMode=yes" "$stage/docs/" "$HOST:/tmp/nous-docs/" || { rm -rf "$stage"; die "rsync 文档失败"; }
 	rm -rf "$stage"
-	out=$(rs sh -c "set -e; install -d -m 0755 '$target/docs'; rm -rf '$target/docs/plugins'; cp -a '/tmp/nous-docs/plugins' '$target/docs/plugins'; rm -rf '/tmp/nous-docs'" 2>&1) || rc=$?
+	# #119：不只 current —— 盘上每个版本目录都铺一份，回滚任意历史 build 都不用重跑本命令。
+	out=$(rs sh -c "set -e; install -d -m 0755 '$target/docs'; rm -rf '$target/docs/plugins'; cp -a '/tmp/nous-docs/plugins' '$target/docs/plugins'; $(docs_fanout_command "$REMOTE_ROOT" /tmp/nous-docs/plugins); rm -rf '/tmp/nous-docs'" 2>&1) || rc=$?
 	[ $rc -eq 0 ] || die "同步文档失败：$out"
-	info "文档已同步到 $target/docs/plugins（无需重编译）"
+	info "文档已同步到 $target/docs/plugins 与盘上全部历史版本目录（无需重编译）"
 }
 
 do_deploy() {
@@ -587,6 +660,7 @@ while [ $# -gt 0 ]; do
 	--docs-only) MODE=docs-only ;;
 	--selftest-prune) MODE=selftest-prune ;;
 	--selftest-gate) MODE=selftest-gate ;;
+	--selftest-docs) MODE=selftest-docs ;;
 	-h|--help) usage; exit 0 ;;
 	*) die "未知参数：$1（--help 看用法）" ;;
 	esac
@@ -596,6 +670,7 @@ done
 case "$MODE" in
 selftest-prune) selftest_prune; exit $? ;;
 selftest-gate) selftest_gate; exit $? ;;
+selftest-docs) selftest_docs; exit $? ;;
 deploy) do_deploy ;;
 uninstall) do_uninstall ;;
 purge) do_purge ;;

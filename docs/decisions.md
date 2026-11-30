@@ -2342,3 +2342,20 @@ dev 的 `nous-ext-probe` 是**场景判据**（每个 EX-nn 一个 case），它
 
 **破的是谁**：`GET /v1/extensions/refs` 在「触发器只有 on 同名」时不再误报（少一条引用）；
 其余形状不变。
+
+## 2026-12-07 · #119 文档随版本目录走：铺历史版本，不只 current
+
+**决定**：完整部署与 `--docs-only` 都把 `docs/plugins/` 铺到盘上**每个** `nous-app-*`
+版本目录（不只 `current`），overlay 而非替换（旧名 README 留着，不反向清理），
+`current` 链接不动。回滚任意历史 build 无需重跑 `--docs-only`，文档随版本目录走。
+
+**为什么**：产物目录按 build 命名，`--docs-only` 原先只铺 `current`；回滚后上一版的
+`docs/` 还是它部署时的旧版（或者干脆没有），`GET /v1/plugins/{name}/readme` 就 404
+`readme_not_installed`（2026-11-29 j1900 同款）。盘上只有 current + 上一版，成本忽略不计。
+
+**只救旧 build 认识的模块**：旧 build 的 readme 白名单来自它自己内嵌的版本表（#97 之前的
+build 只认 MANIFEST 16 条），回滚到老 build 时新名字（`Presets`、`About_Modules`）会 404
+`unknown_module` —— 预期、无解也不该解，改名本来就该随 build 走。
+
+**反悔点**：若版本目录数量以后不再由 `prune` 收敛到 2，改成「只铺 current + 上一版」；
+若铺文档开始需要清理（旧名文件造成误命中），先回到票面确认 overlay 这条边界。
