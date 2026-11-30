@@ -613,14 +613,27 @@ impl Upstream {
 
     /// 从 origin 抓 tag（#104）。**唯一一份参数**：显式 refspec + `--prune` 才会删掉
     /// 上游已经删了的本地 tag（`--prune-tags` 配默认 refspec 在实测里不生效）。
+    ///
+    /// **无 tag 的仓在 `--depth=1` 下会静默退 1**（本地/部分 git 版本，无 stderr）——
+    /// 那一支退回非深度再补一次；两条都失败才算真失败。depth 只在有 tag 时才需要限流，
+    /// 没有 tag 时非深度 fetch 本来就不拉历史。
     fn fetch_tags(&self, dir: &Path, prune: bool) -> Result<()> {
-        let mut args = vec!["fetch", "--quiet", "--depth=1", "--force"];
-        if prune {
-            args.push("--prune");
+        let run = |depth: bool| -> Result<()> {
+            let mut args = vec!["fetch", "--quiet"];
+            if depth {
+                args.push("--depth=1");
+            }
+            args.push("--force");
+            if prune {
+                args.push("--prune");
+            }
+            args.extend(["origin", "+refs/tags/*:refs/tags/*"]);
+            git::git_ok(dir, &args).map(|_| ())
+        };
+        match run(true) {
+            Ok(()) => Ok(()),
+            Err(_) => run(false),
         }
-        args.extend(["origin", "+refs/tags/*:refs/tags/*"]);
-        git::git_ok(dir, &args)?;
-        Ok(())
     }
 
     fn sparse(&self, dir: &Path, source: &Source) -> Result<()> {

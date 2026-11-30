@@ -1242,7 +1242,10 @@ async fn pin_to_missing_tag_400_with_list() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "tag 指向别的 commit → 400：{body}");
-    assert!(body["problem"].as_str().is_some_and(|p| p.contains("不是这一版")), "{body}");
+    assert!(
+        body["error"].as_str().is_some_and(|p| p.contains("不是这一版")),
+        "错误要说清是「指向别的 commit」：{body}"
+    );
     assert!(body["tags"].as_array().is_some_and(|a| !a.is_empty()), "{body}");
 }
 

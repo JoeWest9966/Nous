@@ -360,6 +360,8 @@ fn dead_marked_after_gone_and_other_sources_still_fine() {
         url: other_url,
         branch: Some("main".into()),
         prefix: None,
+        tag: None,
+        pin: None,
         version: None,
         avatar: None,
     });
