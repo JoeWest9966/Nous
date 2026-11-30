@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{RepoError, Result};
 use crate::files::safe_path;
@@ -14,6 +14,8 @@ use crate::git;
 
 const CHECK_FILE: &str = ".git/nous-check.json";
 const SOURCES_FILE: &str = "sources.json";
+/// #106：导入历史是**内核账本**，不进用户的元素仓（`data/adopt_history.json`）。
+const HISTORY_FILE: &str = "adopt_history.json";
 /// #102：连续失败证据的落点。放在镜像目录**之外**（`data/upstream/.health/`），
 /// 因为首拉就失败时镜像目录根本不存在 —— 那口气也得记住。
 const HEALTH_DIR: &str = "upstream/.health";
@@ -236,11 +238,47 @@ pub struct PreviewHome {
     pub bytes: u64,
 }
 
+/// #106：一条导入历史。只记事实（谁、哪一版、什么时候进来 / 删掉），
+/// 不记「为什么删」，也不自动清理 —— 它是提示，不是门禁。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdoptRecord {
+    /// 上游仓内路径（含 prefix），如 `skills/research`。
+    pub skill: String,
+    /// 订阅名。
+    pub source: String,
+    /// adopt 那一刻钉住的技能树 sha。
+    pub sha: String,
+    pub adopted_at: String,
+    /// 删除（purge）时补；还在仓里就是 `None`。
+    #[serde(default)]
+    pub removed_at: Option<String>,
+}
+
+/// `data/adopt_history.json` 的形状：追加式、只记事实。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AdoptHistoryFile {
+    #[serde(default)]
+    v: u32,
+    #[serde(default)]
+    records: Vec<AdoptRecord>,
+}
+
+/// #106：adopt 回包里的邻居。`present=false` = 用户技能仓里还没有这条。
+///
+/// 只报不代做：批量导入由客户端逐条走既有 adopt 腿，内核不提供批量端点。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AdoptNeighbor {
+    pub skill: String,
+    pub present: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AdoptResult {
     pub name: String,
     pub files: Vec<String>,
     pub foot: Option<String>,
+    /// #106：正文里引用的同仓邻居；只报不代做。
+    pub neighbors: Vec<AdoptNeighbor>,
 }
 
 pub struct Upstream {
@@ -1457,10 +1495,17 @@ impl Upstream {
             });
         }
         let items = self.tree(&source.name, &home)?;
-        let commit = self.head(&self.mirror(&source.name)?, &source)?;
-        let skill_sha = git::git_ok(&self.mirror(name)?, &["rev-parse", &format!("{commit}:{home}")])
+        let mirror = self.mirror(&source.name)?;
+        let commit = self.head(&mirror, &source)?;
+        let skill_sha = git::git_ok(&mirror, &["rev-parse", &format!("{commit}:{home}")])
             .unwrap_or_else(|_| commit.clone());
         let skill_sha = skill_sha.trim().to_string();
+        // 邻居是**提示性质**：扫不动就当没有，绝不能因为它让一次 adopt 失败。
+        let neighbors = if foot {
+            self.neighbors_for(&mirror, &commit, &home, &items).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         fs::create_dir_all(&target).map_err(|e| RepoError::Io(e.to_string()))?;
         let mut written = Vec::new();
         for item in items {
@@ -1469,8 +1514,7 @@ impl Upstream {
             if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
                 return Err(RepoError::BadRequest(format!("上游路径不合法：{rel}")));
             }
-            let dir = self.mirror(name)?;
-            let content = git::git_bytes(&dir, &["cat-file", "blob", &item.sha])?;
+            let content = git::git_bytes(&mirror, &["cat-file", "blob", &item.sha])?;
             let out = target.join(rel);
             fs::create_dir_all(out.parent().unwrap()).map_err(|e| RepoError::Io(e.to_string()))?;
             fs::write(&out, content).map_err(|e| RepoError::Io(e.to_string()))?;
@@ -1489,12 +1533,169 @@ impl Upstream {
             format!("{}\n", serde_json::to_string_pretty(&serde_json::Value::Object(manifest)).unwrap_or_default()),
         )
         .map_err(|e| RepoError::Io(e.to_string()))?;
+        if foot {
+            // 历史是账本，不是 adopt 的前置条件：落盘失败不回滚已经导入的技能
+            // （回错会让客户端重试，撞上「目标已存在」的 409）。
+            let _ = self.record_adopt(&source.name, &home, &skill_sha);
+        }
         Ok(AdoptResult {
             name: target_name,
             files: written,
             foot: foot.then_some(mark),
+            neighbors,
         })
     }
+
+    // ------------------------------------------------------------ #106 导入历史
+
+    fn history_path(&self) -> PathBuf {
+        self.data.join(HISTORY_FILE)
+    }
+
+    fn read_history(&self) -> Result<AdoptHistoryFile> {
+        match fs::read_to_string(self.history_path()) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| RepoError::BadRequest(format!("{HISTORY_FILE} 不是合法 JSON：{e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AdoptHistoryFile::default()),
+            Err(e) => Err(RepoError::Io(e.to_string())),
+        }
+    }
+
+    fn write_history(&self, doc: &AdoptHistoryFile) -> Result<()> {
+        let path = self.history_path();
+        let body = serde_json::to_string_pretty(doc).map_err(|e| RepoError::Io(e.to_string()))?;
+        let tmp = self.data.join(format!(".{HISTORY_FILE}-tmp-{}", std::process::id()));
+        fs::write(&tmp, format!("{body}\n")).map_err(|e| RepoError::Io(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| RepoError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 该技能（`source` + 上游路径）的导入历史，最近在前；没导过 = 空数组。
+    ///
+    /// **不要求这个源现在还在 `sources.json` 里**：删了订阅又回来时，账本仍要看得见。
+    pub fn history(&self, source: &str, skill: &str) -> Result<Vec<AdoptRecord>> {
+        let source = clean_name(source)?;
+        let skill = clean_rel("path", skill)?;
+        if skill.is_empty() {
+            return Err(RepoError::BadRequest("path 不能空".into()));
+        }
+        Ok(self
+            .read_history()?
+            .records
+            .into_iter()
+            .rev()
+            .filter(|r| r.source == source && r.skill == skill)
+            .collect())
+    }
+
+    fn record_adopt(&self, source: &str, skill: &str, sha: &str) -> Result<()> {
+        let mut doc = self.read_history()?;
+        doc.v = 1;
+        doc.records.push(AdoptRecord {
+            skill: skill.to_string(),
+            source: source.to_string(),
+            sha: sha.to_string(),
+            adopted_at: chrono_like_now(),
+            removed_at: None,
+        });
+        self.write_history(&doc)
+    }
+
+    /// 删除腿的收尾：把最近一条还没补 `removed_at` 的同技能记录补上。
+    ///
+    /// `foot` 是 `nous.json` 的 `upstream` 脚标（`<source>/<path>@<sha>`）。没有对应历史
+    /// （老版本 adopt 过）就什么都不做 —— 老仓零变化。
+    pub fn record_removal(&self, foot: &str) -> Result<bool> {
+        let Some((left, sha)) = foot.rsplit_once('@') else { return Ok(false) };
+        let Some((source, skill)) = left.split_once('/') else { return Ok(false) };
+        let source = clean_name(source)?;
+        let skill = clean_rel("path", skill)?;
+        if skill.is_empty() {
+            return Ok(false);
+        }
+        let mut doc = self.read_history()?;
+        // 同一条技能可以用不同 `to` 导入多份；删哪份认脚标里的 sha。老账本里没有
+        // 能对上的 sha（比如同一 sha 重导过）就退回最近一条还在仓里的记录。
+        let live = |r: &AdoptRecord| {
+            r.source == source && r.skill == skill && r.removed_at.is_none()
+        };
+        let found = doc
+            .records
+            .iter()
+            .rposition(|r| live(r) && r.sha == sha)
+            .or_else(|| doc.records.iter().rposition(live));
+        let Some(at) = found else { return Ok(false) };
+        doc.records[at].removed_at = Some(chrono_like_now());
+        self.write_history(&doc)?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------ #106 依赖邻居
+
+    /// 扫目标技能正文里提到的**同仓已知技能名**，按词边界匹配。
+    ///
+    /// 只报不代做；认不准宁可漏报（宁缺勿滥），`present` = 用户技能仓里有没有这个目录。
+    fn neighbors_for(
+        &self,
+        dir: &Path,
+        head: &str,
+        home: &str,
+        items: &[TreeItem],
+    ) -> Result<Vec<AdoptNeighbor>> {
+        let all = self.tree_at(dir, head, "")?;
+        let mut known = std::collections::BTreeSet::new();
+        for item in all {
+            let Some(home) = item.path.strip_suffix("SKILL.md") else { continue };
+            let Some(name) = Path::new(home.trim_end_matches('/')).file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.is_empty() && !name.starts_with('.') {
+                known.insert(name.to_string());
+            }
+        }
+        let mut text = String::new();
+        for item in items {
+            // 只扫正文；图片 / 压缩包这类二进制跳过（宁可漏报，别让字节串撞出邻居）。
+            if item.size > 2 * 1024 * 1024 || is_binary_path(&item.path) {
+                continue;
+            }
+            let Ok(bytes) = git::git_bytes(dir, &["cat-file", "blob", &item.sha]) else { continue };
+            text.push_str(&String::from_utf8_lossy(&bytes));
+            text.push('\n');
+        }
+        let self_name = Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        Ok(known
+            .into_iter()
+            .filter(|name| name != self_name && mentions_word(&text, name))
+            .map(|skill| AdoptNeighbor { present: self.root.join(&skill).is_dir(), skill })
+            .collect())
+    }
+}
+
+/// 附件类扩展名不算正文。未知扩展名按文本处理 —— 宁可多扫，也不漏掉不带后缀的正文。
+fn is_binary_path(path: &str) -> bool {
+    const BINARY: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "pdf", "zip", "gz", "tgz", "bz2",
+        "xz", "7z", "rar", "woff", "woff2", "ttf", "otf", "wasm", "so", "dll", "dylib",
+        "mp3", "mp4", "mov", "webm", "wav", "ogg", "class", "jar", "bin",
+    ];
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else { return false };
+    BINARY.iter().any(|b| ext.eq_ignore_ascii_case(b))
+}
+
+/// #106：词边界匹配 —— `grill` 不能命中 `grilling` / `grill-based`。
+///
+/// 边界字符是 ASCII 字母数字、下划线、连字符：技能名本身可以带连字符，
+/// 所以 `code-review` 只在整词出现时才算。中文包着英文名时按边界算（`用 grill 时`）。
+fn mentions_word(text: &str, word: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let word = word.to_ascii_lowercase();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(&word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
 }
 
 /// #103：一次出网 git 的凭证上下文。临时文件都在 `data/.auth/` 下，最后一份引用消失即删。

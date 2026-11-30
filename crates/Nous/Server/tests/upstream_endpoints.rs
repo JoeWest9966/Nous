@@ -1336,3 +1336,46 @@ async fn old_sources_without_credential_round_trip_unchanged() {
         serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
     assert!(after["sources"][0].get("credential").is_none(), "匿名源不写 credential：{after}");
 }
+
+// ---------------------------------------------------------------- #106 导入历史 / 邻居
+
+#[tokio::test]
+async fn adopt_history_and_purge_removal_over_http() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\n先看 grill。\n");
+    f.commit("grill/SKILL.md", "---\nname: grill\ndescription: g\n---\ngrill\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources", Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+
+    // 空历史 = 空数组，不是 404 / null。
+    let (status, empty) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_eq!(status, StatusCode::OK, "history 200：{empty}");
+    assert_eq!(empty["history"], json!([]), "没导过就是空数组：{empty}");
+
+    let (status, adopted) = call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "adopt 200：{adopted}");
+    let neighbors = adopted["neighbors"].as_array().expect("adopt 回包带 neighbors");
+    assert!(neighbors.iter().any(|n| n["skill"] == "grill" && n["present"] == json!(false)), "缺邻居要报：{adopted}");
+
+    let (_, history) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_eq!(history["history"].as_array().unwrap().len(), 1, "adopt 记一条：{history}");
+    assert!(history["history"][0]["removed_at"].is_null(), "还在仓里：{history}");
+
+    // 归档不是删除：verifying lifecycle 能在非 git 仓起步（先 init 一个本地私库）。
+    git(&f.root, &["init", "-q"]);
+    git(&f.root, &["config", "user.email", "t@e"]);
+    git(&f.root, &["config", "user.name", "T"]);
+    let (status, archived) = call(&app, "POST", "/v1/repos/skills/archive", Some(json!({ "name": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "archive 200：{archived}");
+    let (_, still) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert!(still["history"][0]["removed_at"].is_null(), "归档不算删除：{still}");
+
+    let (status, purged) = call(&app, "POST", "/v1/repos/skills/purge", Some(json!({ "name": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "purge 200：{purged}");
+    let (_, removed) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert!(!removed["history"][0]["removed_at"].is_null(), "删除腿补 removed_at：{removed}");
+    assert!(!f.root.join("adopt_history.json").exists(), "账本不在用户仓");
+    assert!(f.data.join("adopt_history.json").is_file(), "账本在 data 根");
+}

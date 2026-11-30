@@ -31,9 +31,9 @@ pub use publish::{
     ProjectHistoryItem, Pushed, WriteCommit, WriteCommitResult,
 };
 pub use upstream::{
-    AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile, DeadReason, Preview, PreviewHome,
-    SkillState, Source, SourceVersion, TreeItem, Upstream, UpstreamFailure, UpstreamFile, UpstreamStatus,
-    DEAD_STRIKES,
+    AdoptNeighbor, AdoptRecord, AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile,
+    DeadReason, Preview, PreviewHome, SkillState, Source, SourceVersion, TreeItem, Upstream,
+    UpstreamFailure, UpstreamFile, UpstreamStatus, DEAD_STRIKES,
 };
 pub use variants::{
     variants, BindVariant, BoundVariant, PruneVariant, PrunedVariant, PublishedVariant, VariantFamily,
