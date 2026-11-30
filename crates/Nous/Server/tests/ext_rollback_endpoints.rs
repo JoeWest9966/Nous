@@ -199,6 +199,33 @@ async fn history_omits_the_keys_when_the_manifest_has_none() {
     );
 }
 
+/// 键**存在**且是字符串 → 原样带（空串也带）；**键不存在** → 整个省略。
+///
+/// wire 的判据是「清单里有这两个键才出现」：「有键、值是空串」与「没写这个键」是两件事。
+#[tokio::test]
+async fn history_carries_empty_strings_but_omits_missing_keys() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+
+    std::fs::create_dir_all(root.join("blank")).unwrap();
+    std::fs::write(
+        root.join("blank/nous.json"),
+        "{\"name\":\"blank\",\"version\":\"0.1.0\",\"summary\":\"\",\"entry\":\"index.js\"}\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("blank/index.js"), "export default () => 1;\n").unwrap();
+    publish(&root, "blank", "发布 blank");
+
+    let items = history(&app, "extend", "blank").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["version"], json!("0.1.0"), "{items:?}");
+    assert_eq!(
+        items[0].get("summary"),
+        Some(&json!("")),
+        "有键、值是空串就原样带（不是省略）：{items:?}"
+    );
+}
+
 // ── rollback ────────────────────────────────────────────────────────────────
 
 /// 验收第 2 条：回滚到上一条只动该扩展的提交 → 盘上回到旧快照、HEAD 未变、
@@ -224,10 +251,12 @@ async fn rollback_restores_the_working_tree_and_leaves_head_alone() {
     assert_eq!(status, StatusCode::OK, "rollback 要 200：{body}");
     assert_eq!(body["name"], json!("tool-journal"), "{body}");
     assert_eq!(body["hash"], json!(first), "回执要原样给回目标 hash：{body}");
+    // `head` 与 `GET /v1/repos/:repo/status` 同口径：**全 sha**，不截短。
+    assert_eq!(body["head"], json!(head_before), "HEAD 没动，且给全 sha：{body}");
+    let (_, status_body) = call(&app, "GET", "/v1/repos/extend/status", None).await;
     assert_eq!(
-        body["head"],
-        json!(head_before.chars().take(7).collect::<String>()),
-        "HEAD 没动：{body}"
+        body["head"], status_body["head"],
+        "回执的 head 与 status 的 head 必须逐字相同（同一个口径，不是两种写法）：{body} / {status_body}"
     );
 
     let manifest_on_disk =
@@ -279,6 +308,235 @@ async fn rollback_restores_the_working_tree_and_leaves_head_alone() {
         2,
         "回滚不许制造历史条目"
     );
+}
+
+/// 目标提交里**没有**、但 HEAD 里有的已跟踪文件 → 从盘上删掉（否则盘上不是旧快照），
+/// 并且出现在 `filesChanged` 里。
+///
+/// `git checkout <hash> -- <name>/` 只写目标提交里有的路径，**不会**删 HEAD 里多出来的那些；
+/// 不删的话「回滚到旧版」之后盘上还留着新版独有的文件 —— 发布时它们会跟着一起被提交。
+#[tokio::test]
+async fn rollback_deletes_tracked_files_the_target_commit_lacks() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+
+    extension(&root, "tool-journal", "0.1.0", "记日志");
+    let first = publish(&root, "tool-journal", "发布 0.1.0");
+    // 0.2.0 新增了一个文件（已跟踪），目标提交里没有它。
+    extension(&root, "tool-journal", "0.2.0", "记更好的日志");
+    std::fs::write(root.join("tool-journal/helper.js"), "export const helper = 1;\n").unwrap();
+    publish(&root, "tool-journal", "发布 0.2.0");
+    let head_before = git(&root, &["rev-parse", "HEAD"]);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/extend/rollback",
+        Some(json!({ "name": "tool-journal", "hash": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(
+        !root.join("tool-journal/helper.js").exists(),
+        "目标提交里没有的已跟踪文件要从盘上消失：{body}"
+    );
+    let changed: Vec<&str> = body["filesChanged"]
+        .as_array()
+        .expect("filesChanged 是数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        changed.contains(&"tool-journal/helper.js"),
+        "被删掉的路径也要在 filesChanged 里（回执不能漏报）：{body}"
+    );
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head_before, "HEAD 不许动");
+    // 盘上真的回到了旧快照：工作树 vs 目标提交的差异为空（`status` 会显示
+    // 「相对 HEAD 的改动」—— 那正是「等用户点发布」的证据，不是没回滚）。
+    assert_eq!(
+        git(&root, &["diff", "--name-only", &first, "--", "tool-journal/"]),
+        "",
+        "回滚后工作树要逐字等于目标提交：{body}"
+    );
+    // 删除也要能被发布收走：`status` 里看得到它。
+    let porcelain = git(&root, &["status", "--porcelain", "--", "tool-journal/"]);
+    assert!(
+        porcelain.contains("tool-journal/helper.js"),
+        "删掉的路径要留在 status 里（否则发布不会提交这次删除）：{porcelain}"
+    );
+
+    // 点一次发布：删除真的进了提交，盘上干净，HEAD 里也不再有多出来的文件。
+    let (status, published) = call(
+        &app,
+        "POST",
+        "/v1/extensions/publish",
+        Some(json!({ "message": "回滚到 0.1.0" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish 要 200：{published}");
+    assert_eq!(
+        git(&root, &["status", "--porcelain", "--", "tool-journal/"]),
+        "",
+        "发布之后这个扩展不再脏"
+    );
+    assert_eq!(
+        git(&root, &["ls-tree", "-r", "--name-only", "HEAD", "--", "tool-journal/"]),
+        "tool-journal/index.js\ntool-journal/nous.json",
+        "发布之后 HEAD 里也不该留着新版独有的文件"
+    );
+}
+
+/// 未跟踪文件是用户的草稿：回滚**不**碰它们，也不进 `filesChanged`。
+#[tokio::test]
+async fn rollback_never_touches_untracked_drafts() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+
+    extension(&root, "tool-journal", "0.1.0", "记日志");
+    let first = publish(&root, "tool-journal", "发布 0.1.0");
+    extension(&root, "tool-journal", "0.2.0", "记更好的日志");
+    publish(&root, "tool-journal", "发布 0.2.0");
+
+    // 两份草稿：扩展目录里的（确认层已经点名它），和仓根的一个。
+    std::fs::write(root.join("tool-journal/draft.md"), "还没决定发不发\n").unwrap();
+    std::fs::write(root.join("notes.txt"), "仓根草稿\n").unwrap();
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/extend/rollback",
+        Some(json!({ "name": "tool-journal", "hash": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(
+        std::fs::read_to_string(root.join("tool-journal/draft.md")).unwrap(),
+        "还没决定发不发\n",
+        "未跟踪的草稿一个字节都不许动：{body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+        "仓根草稿\n",
+        "仓根的草稿同样不碰"
+    );
+    let changed: Vec<&str> = body["filesChanged"]
+        .as_array()
+        .expect("filesChanged 是数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        !changed.iter().any(|path| path.ends_with("draft.md") || *path == "notes.txt"),
+        "草稿不是这次回滚动到的路径，不该出现在 filesChanged 里：{body}"
+    );
+}
+
+/// 回滚前就脏、并且被 checkout 覆盖掉的路径 → **必须**出现在 `filesChanged` 里。
+///
+/// 事后 `git status` 看不到它们（已经被覆盖成目标提交的样子），只看事后状态的实现会漏报。
+/// 判据要挑到「事后状态看不见」那个形状：一个在 0.1.0 与 0.2.0 **内容相同**的文件
+/// （`notes.md`），回滚前手改它 —— checkout 会把旧版的字节写回去，手改消失；
+/// 事后 `status` 一片空白（工作树 == HEAD == 目标提交），但那两个字节确实被覆盖了。
+#[tokio::test]
+async fn rollback_reports_files_that_were_dirty_before_and_got_overwritten() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+
+    extension(&root, "tool-journal", "0.1.0", "记日志");
+    std::fs::write(root.join("tool-journal/notes.md"), "两版都一样的备注\n").unwrap();
+    let first = publish(&root, "tool-journal", "发布 0.1.0");
+    let committed = std::fs::read(root.join("tool-journal/notes.md")).unwrap();
+    // 0.2.0 只改 index.js / nous.json，`notes.md` 一字未动。
+    extension(&root, "tool-journal", "0.2.0", "记更好的日志");
+    publish(&root, "tool-journal", "发布 0.2.0");
+
+    // 回滚前的手改：内容既不是 HEAD 也不是目标提交（旧版）的那一份。
+    std::fs::write(root.join("tool-journal/notes.md"), "手改但没发\n").unwrap();
+    assert!(
+        git(&root, &["status", "--porcelain", "--", "tool-journal/"]).contains("tool-journal/notes.md"),
+        "先确认回滚前确实是脏的（否则这条判据空转）"
+    );
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/extend/rollback",
+        Some(json!({ "name": "tool-journal", "hash": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert_eq!(
+        std::fs::read(root.join("tool-journal/notes.md")).unwrap(),
+        committed,
+        "手改被旧版的字节覆盖掉：{body}"
+    );
+    assert_eq!(
+        git(&root, &["status", "--porcelain", "--", "tool-journal/"]),
+        "M  tool-journal/index.js\nM  tool-journal/nous.json",
+        "事后 status 只剩「跟 HEAD 差在哪」（index.js / nous.json），被覆盖的 notes.md 看不见了"
+    );
+    let porcelain = git(&root, &["status", "--porcelain", "--", "tool-journal/"]);
+    assert!(
+        !porcelain.contains("notes.md"),
+        "事后 status 里没有 notes.md —— 所以只靠事后 status 的实现会漏报：{porcelain}"
+    );
+    let changed: Vec<&str> = body["filesChanged"]
+        .as_array()
+        .expect("filesChanged 是数组")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        changed.contains(&"tool-journal/notes.md"),
+        "被覆盖掉的手改也要在回执里（事后 status 已经看不见它）：{body}"
+    );
+}
+
+/// 回滚只动 `<name>/`：别的扩展（连它自己的脏草稿 / 新版独有文件）一个字节都不受影响。
+#[tokio::test]
+async fn rollback_leaves_other_directories_untouched() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+
+    extension(&root, "tool-journal", "0.1.0", "记日志");
+    extension(&root, "other-ext", "0.1.0", "另一个扩展");
+    let first = publish(&root, "tool-journal", "发布两条");
+    extension(&root, "tool-journal", "0.2.0", "记更好的日志");
+    publish(&root, "tool-journal", "发布 0.2.0");
+    // 别的扩展在新版里多了一个文件 + 一份未跟踪草稿。
+    std::fs::write(root.join("other-ext/helper.js"), "export const h = 1;\n").unwrap();
+    git(&root, &["add", "--", "other-ext/"]);
+    git(&root, &["commit", "-qm", "other-ext 加文件"]);
+    std::fs::write(root.join("other-ext/draft.md"), "别人的草稿\n").unwrap();
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/extend/rollback",
+        Some(json!({ "name": "tool-journal", "hash": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(
+        root.join("other-ext/helper.js").is_file(),
+        "别的目录里「目标提交没有」的文件也不许删（pathspec 只到 <name>/）：{body}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("other-ext/draft.md")).unwrap(),
+        "别人的草稿\n",
+        "别的目录的草稿同样不碰"
+    );
+    for path in body["filesChanged"].as_array().unwrap() {
+        let path = path.as_str().unwrap_or_default();
+        assert!(
+            path.starts_with("tool-journal/"),
+            "filesChanged 只许出现本扩展的路径：{path}"
+        );
+    }
 }
 
 /// 验收第 3 条：目标 hash 属于**别的目录**的提交 → 只动 `<name>/`，别的目录原样。
@@ -338,7 +596,9 @@ async fn a_hash_that_is_not_hex_is_a_400() {
     extension(&root, "tool-journal", "0.1.0", "记日志");
     publish(&root, "tool-journal", "发布 0.1.0");
 
-    for bad in ["", "zzzz", "HEAD", "0.1.0", "abc/../def"] {
+    // `ABC` 是「大写十六进制」：`is_ascii_hexdigit()` 会放行它，但 wire 写的是
+    // `[0-9a-f]+`（小写）。多认一个形状就是多一处会漂的口径 —— 这里判它 400。
+    for bad in ["", "zzzz", "HEAD", "0.1.0", "abc/../def", "ABC", "DEADBEE"] {
         let (status, body) = call(
             &app,
             "POST",
@@ -369,11 +629,11 @@ async fn an_unknown_commit_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "版本不存在要 404：{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .is_some_and(|text| text.contains("该版本不存在")),
-        "回包要人话：{body}"
+    // 文案逐字：`该版本不存在`，**不带** hash（客户端原样显示，不拼第二句）。
+    assert_eq!(
+        body["error"],
+        json!("该版本不存在"),
+        "404 文案要逐字等于 wire 那一句：{body}"
     );
 }
 
@@ -396,11 +656,10 @@ async fn a_repo_other_than_extend_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "非 extend 要 404：{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .is_some_and(|text| text.contains("该仓不支持回滚")),
-        "回包要人话：{body}"
+    assert_eq!(
+        body["error"],
+        json!("该仓不支持回滚"),
+        "回包要逐字等于 wire 那一句：{body}"
     );
     // 而且一个字节都没动：仓不支持就是什么都不做。
     assert_eq!(
