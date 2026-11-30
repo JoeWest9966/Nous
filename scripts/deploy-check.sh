@@ -309,7 +309,7 @@ PROBE
 			# 重启要落在「正文已经开始跳」之后：模型先 thinking / toolcall 几十秒，
 			# 这个窗口里重启，库里一个 text 块都没有 —— 半截锚取不到，内容判据只能 SKIP
 			# （2026-12-01 j1900 连跑三次都是这个形状）。所以先等正文出现再掐。
-			for _ in $(seq 1 60); do
+			for _ in $(seq 1 150); do
 				HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
 				[ "${#HALF_BEFORE}" -ge 40 ] && break
 				sleep 2
@@ -366,7 +366,7 @@ PROBE
 				curl -sS -N --max-time 150 "${CURL_AUTH[@]}" \
 					"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE0" 2>/dev/null &
 				SSE0_PID=$!
-				for _ in $(seq 1 60); do
+				for _ in $(seq 1 150); do
 					HALF_BEFORE=$(grep '^data: ' "$SSE0" 2>/dev/null \
 						| sed 's/^data: //' \
 						| jq -r 'select(.type=="message_update") | .changes[]? | select(.type=="text_delta") | .delta' 2>/dev/null \
