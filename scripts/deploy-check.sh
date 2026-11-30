@@ -270,7 +270,12 @@ else
 		else
 			# 先让它真的吐出几个 partial（#113 之后 partial 是 100ms 一个 delta）。
 			sleep 3
-			DELTAS=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'PROBE'
+			# 两样一起取：delta 条数（前提）与**重启那一刻的半截正文**（内容判据的锚）。
+			# 半截正文**从库里取**而不是从重连快照取 —— 快照里只有「连上那一刻」的 generation，
+			# 续写若从 thinking 起头，那一刻一个 text 块都没有，内容判据就永远判不了
+			# （2026-12-01 j1900 实测：快照 0 字 → 这条 SKIP）。库里的半截是重启前最后落下的，
+			# 与续写后的终态正文同源，能直接判「接着写」还是「整轮重跑」。
+			PRE=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'PROBE'
 import json, sqlite3, sys
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
 want = int(sys.argv[2])
@@ -279,10 +284,30 @@ for (rec,) in c.execute("select record from documents"):
     d = json.loads(rec)
     if d.get("kind") == "pi.live" and (d.get("scope") or {}).get("conversationId") == want:
         live.add(d.get("id"))
-print(sum(1 for (doc, kind) in c.execute("select document_id, kind from document_revisions")
-          if doc in live and kind == "delta"))
+deltas = sum(1 for (doc, kind) in c.execute("select document_id, kind from document_revisions")
+             if doc in live and kind == "delta")
+# 半截正文：把 pi.live 的 base + delta 里出现的 text 块拼起来（只读、只认 text 类型）。
+texts = []
+for (doc, content) in c.execute("select document_id, content from document_revisions"):
+    if doc not in live:
+        continue
+    for line in content.splitlines():
+        line = line.strip()
+        if not line.startswith('{') and not line.startswith('['):
+            continue
+        try:
+            blob = json.loads(line)
+        except Exception:
+            continue
+        blob = blob if isinstance(blob, list) else [blob]
+        for op in blob:
+            if isinstance(op, dict) and op.get('type') == 'text_delta' and op.get('delta'):
+                texts.append(op['delta'])
+print(json.dumps({'deltas': deltas, 'half': ''.join(texts)}))
 PROBE
 )
+			DELTAS=$(printf '%s' "$PRE" | jq -r '.deltas // 0' 2>/dev/null || echo 0)
+			HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
 			printf '  重启前 pi.live 的 delta 数：%s（>0 = 中途真的有断点）\n' "${DELTAS:-0}"
 			# DELTAS 是这一条的**前提**，不是装饰：0 说明 partial 一个都没落（或探针根本没在
 			# 生成），后面的「续写」就无从谈起 —— 那时候再绿就是空转。
@@ -368,7 +393,8 @@ RSM
 
 				# 落库判据：没有 abandoned、只有一个气泡、submission 收口到 done。
 				for _ in $(seq 1 15); do
-					VERDICT=$(python3 - "$DATA_DIR/nous.db" "$PROBE" "$SUBMISSION" "$SNAP_TEXT" <<'VERDICT'
+					ANCHOR=${SNAP_TEXT:-$HALF_BEFORE}
+				VERDICT=$(python3 - "$DATA_DIR/nous.db" "$PROBE" "$SUBMISSION" "$ANCHOR" <<'VERDICT'
 import json, sqlite3, sys
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
 conv = int(sys.argv[2]); submission = int(sys.argv[3])
@@ -426,10 +452,10 @@ VERDICT
 					ok "续写后的正文以半截开头（接着写，不是从头重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')"
 					;;
 				false)
-					bad "续写后的正文不以半截开头（像整轮重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')／半截：$(printf '%s' "$SNAP_TEXT" | head -c 40)"
+					bad "续写后的正文不以半截开头（像整轮重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')／半截：$(printf '%s' "$ANCHOR" | head -c 40)"
 					;;
 				*)
-					skip '重连快照里没有半截正文（连得太晚 / 快照已无 generation.message），内容判据这次判不了'
+					skip '快照和库里都取不到半截正文（探针没吐出文本就被重启），内容判据这次判不了'
 					;;
 				esac
 			else
