@@ -128,7 +128,7 @@ const TRANSCRIPT_ENTRY_LIMIT: usize = 1000;
 /// #113 之前这里是 `u64::MAX`（= 这一轮不落 partial），于是「重启发生在生成中途」时库里
 /// 连半截文本都没有，续写没有断点可用。现在它是**策略默认值**：harness 判据可以经
 /// [`HarnessTurnDriver::with_partial_interval_ms`] 调短，**但它不是产品旋钮** ——
-/// 没有对应的 env（`docs/decisions.md` 2026-11-28）。
+/// 没有对应的 env（`docs/decisions.md` 2026-11-30）。
 pub const PARTIAL_INTERVAL_MS: u64 = 100;
 
 pub struct HarnessTurnDriver {
@@ -502,7 +502,7 @@ impl TurnDriver for HarnessTurnDriver {
 
 /// 把「库里的半截回答」与「这次续写的正文」拼成一条完整消息。
 ///
-/// 两个分支，都不许「静默拼两段」（`docs/decisions.md` 2026-11-28 的 R1）：
+/// 两个分支，都不许「静默拼两段」（`docs/decisions.md` 2026-11-30 的 R1）：
 ///
 /// - provider 从**头**重写（新正文以半截开头，说明它没吃 prefill 或自己重写了）→
 ///   用它的全文，不叠两遍；

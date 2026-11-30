@@ -520,7 +520,7 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
 - 半截回答留在 `pi.live.generation.message`（不落 entry），续写时作为 assistant prefill 交给
   provider，终态 entry 里是「半截 + 续写」拼起来的全文 —— 历史里仍只有一个 assistant 气泡。
 - 重启点落在「一个字都没生成」（`pi.live` 还不存在）时，接管等于**重跑整轮**：用户会看到
-  等一会儿之后从头吐字（`docs/decisions.md` 2026-11-28 那条的 R9）。
+  等一会儿之后从头吐字（`docs/decisions.md` 2026-11-30 那条的 R9）。
 - 客户端不该把它当开关，也不该据 `resumeOrphans:false` 做降级 —— 它只是自述。
 
 #### POST /v1/sessions/:id/archive

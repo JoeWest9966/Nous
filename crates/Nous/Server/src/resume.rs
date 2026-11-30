@@ -12,7 +12,7 @@
 //! ## 为什么在 `main` 里放在 dispatcher 之前
 //!
 //! provider 是**同一个** `Arc<dyn Provider>`，dispatcher 点火也抢同一把 `Session` 写锁。
-//! 先接管、后起 dispatcher，两条写路径就不会交错（`docs/decisions.md` 2026-11-28 R7）。
+//! 先接管、后起 dispatcher，两条写路径就不会交错（`docs/decisions.md` 2026-11-30 R7）。
 //!
 //! ## 半截文本走哪条路
 //!

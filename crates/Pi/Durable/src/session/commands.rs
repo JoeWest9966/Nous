@@ -401,7 +401,7 @@ fn live_task_ids(storage: &Storage, conversation: Id) -> Result<Vec<Id>, Command
 pub const TAKEOVER_WINDOW_MS: u64 = 10 * 60 * 1000;
 
 /// 每次启动最多接管几条。超出的仍走 `abandoned`：启动时同时轰 N 个 provider 请求
-/// 会把「开机」变成「开机 + 并发跑满」的雪崩（`docs/decisions.md` 2026-11-28 的 R7）。
+/// 会把「开机」变成「开机 + 并发跑满」的雪崩（`docs/decisions.md` 2026-11-30 的 R7）。
 pub const TAKEOVER_LIMIT: usize = 3;
 
 /// 同一个会话最多接管几次（`generation.attempt` 就是那个计数器：接管时写回 `attempt + 1`）。
@@ -561,7 +561,7 @@ pub async fn scan_orphans(
                         partial: Some(message.clone()),
                         attempt,
                     });
-                    if let Some(write) = attempt_bump(&doc, attempt)? {
+                    if let Some(write) = attempt_bump(document_id, &doc, attempt)? {
                         writes.push(write);
                     }
                     continue;
@@ -679,6 +679,7 @@ fn window_allows(latest_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
 
 /// 接管前把 `generation.attempt + 1` 写回 live —— 防抖计数器（不动 `message`）。
 fn attempt_bump(
+    document_id: Id,
     doc: &crate::StoredDocument,
     attempt: u64,
 ) -> Result<Option<StorageWrite>, CommandError> {
@@ -689,11 +690,7 @@ fn attempt_bump(
         serde_json::from_value(generation.clone())
             .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
     next.attempt = attempt.saturating_add(1);
-    let write = crate::harness::generation::generation_change(
-        doc.record.get("id").and_then(Value::as_i64).unwrap_or_default(),
-        doc,
-        Some(&next),
-    )
+    let write = crate::harness::generation::generation_change(document_id, doc, Some(&next))
     .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
     Ok(Some(write))
 }
