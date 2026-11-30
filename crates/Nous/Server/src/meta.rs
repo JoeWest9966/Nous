@@ -221,7 +221,7 @@ pub const MANIFEST: &[ManifestEntry] = &[
     ManifestEntry { name: "Data_Archive", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`data-archive`", description: "三条端点自带 handler（`crates/Data/Archive/src/routes.rs`）；供应商 `data`，包名 `data-archive`" },
     // #61：两条 combos 端点已落地；六列逐格取 docs/plugins.md 的 combos 行。
     ManifestEntry { name: "Combos", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-combos`", description: "数据根 `NOUS_PRESETS`（与 `Presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘" },
-    ManifestEntry { name: "Trigger_Core", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`trigger-core`", description: "#57/#58/#73/#80/#107/#108/#115 落地；插件出生即全名（规则 12）；旧的 `triggers` / `trigger-catalog` 两行并入本行" },
+    ManifestEntry { name: "Trigger_Core", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`trigger-core`", description: "#57/#58/#73/#80/#107/#108/#114/#115 落地；插件出生即全名（规则 12）；旧的 `triggers` / `trigger-catalog` 两行并入本行" },
     ManifestEntry { name: "Data_DataManager", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`data-data-manager`", description: "归口监控六屏；与 `--check` 共读口，tasks 现算" },
     // 关系网：`docs/plugins.md` 那一行写的是「编译期」；端点是 `routes()` 自带的 2 条
     // （`/v1/modules/graph` + `/v1/modules/updates`）。**这一行以前漏了** —— 插件合进 main 时

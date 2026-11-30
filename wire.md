@@ -111,6 +111,39 @@
 - 类别词表是字符串数组，**没有 id**。`POST category` 给一个触发器挂单值类别；类别不在词表里
   时自动登记（与 skills 的「词表 ∪ 在用」同规矩），`null` 只清该行的挂值、不删词表条目。
 
+### GET /v1/triggers/{code}/fires（#58 出生，#114 补排障三样）
+
+一个触发器的点火账，**时间倒序**（`fire_at` 降序）。路径没新增，形状只做扩展。
+
+查询参数：`limit`（默认 50，上限 1000）与 `since`（#114）。`since` 是 `fire_at` 的**严格上界**
+（只回比它更早的账）—— 翻更早的账靠它，不靠 offset：翻页期间账本还在长，offset 会让第二页
+漏行或重复。两页因此不可能重叠。缺省 `since` == 老端点的 `limit` 语义。
+
+回包三件：
+
+- `code`：原样回路径里的 slug。
+- `counts`：#114 并进来的四格统计（成 / 跳过 / 坏 / 跑着），与 `GET /v1/triggers` 的
+  `counts` **同一份 `GROUP BY state`**。它永远是**整个账本**的，不随 `limit` / `since` 缩水 ——
+  否则「共 N 条」会跟着翻页变，读的人没法判断翻到头了没有。
+- `fires`：一页账行，时间倒序。
+
+每条账行在 #58 的 `fireAt` / `state` / `requestId` / `note` 之外多四个键（#114）：
+
+- `firedBy` —— **谁敲的**，actor 的 id 原样（`webhook:github` / `tick:09:00` / 用户 id）。
+  不拼 `kind:id`：kind 的三值语义记在 durable 的 entry 上，账本再拼一份就是第二份真相。
+- `event` —— 点火事件的**短标签**（`git.push`，或 `{"kind":"event","ref":"git.push"}` 这种
+  一行 JSON）。它是「哪一类事件」，不是 payload —— 大的东西走 `params`，这样 4KB 上限
+  才有明确的适用对象。定时点火是 `null`。
+- `params` —— 收到的参数 JSON 原文。**落库前截到 4KB**（超了砍尾巴、不改写正文）——
+  一条大 webhook 的 body 能有几百 KB，账本是排障用的索引，不是请求体存档。
+- `paramsTruncated` —— 恒在的布尔：`true` = 落库时被砍过。**`false` 不等于「没参数」**，
+  那看 `params` 是不是 `null`。
+
+**老账**（补列之前写下的行）：`firedBy` / `event` / `params` 都是 `null`，`paramsTruncated` 是
+`false`。不回填、不报错 —— 老账就当没记，从 #114 起记全。
+
+不存在的 `code` → **404**（不许空 200），错误形状还是 `{error}`。
+
 ### 触发器工程面（#95：trigger-projects）
 
 > 语义备忘（j1900 真机验过）：`repo.dirty` 只说**工作树**脏（含未跟踪）；`ahead` 是

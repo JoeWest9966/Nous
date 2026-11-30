@@ -225,7 +225,7 @@
       "required": false,
       "crate": "`trigger-core`",
       "vendor": "Trigger",
-      "description": "#57/#58/#73/#80/#107/#108/#115 落地；插件出生即全名（规则 12）；旧的 `triggers` / `trigger-catalog` 两行并入本行",
+      "description": "#57/#58/#73/#80/#107/#108/#114/#115 落地；插件出生即全名（规则 12）；旧的 `triggers` / `trigger-catalog` 两行并入本行",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [

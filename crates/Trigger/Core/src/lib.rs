@@ -23,4 +23,4 @@ pub mod runtime;
 
 /// 搬出去的读口也要能直接调：CLI `nous-app --triggers` 与 `GET /v1/triggers`
 /// 是**同一个函数、同一份序列化**（#58 判据 4），所以它在 crate 根上必须是公开的。
-pub use runtime::{observation_report, FireOutcome, TemplateLookup, TriggerRuntime};
+pub use runtime::{observation_report, FireInput, FireOutcome, TemplateLookup, TriggerRuntime};
