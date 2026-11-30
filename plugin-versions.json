@@ -120,7 +120,7 @@
   {
    "name": "Tools",
    "crate": "nous-tools",
-   "version": "0.3.1"
+   "version": "0.3.2"
   },
   {
    "name": "Trigger_Core",
