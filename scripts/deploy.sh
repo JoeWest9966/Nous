@@ -188,6 +188,7 @@ getent group nous >/dev/null || groupadd --system nous
 getent passwd nous >/dev/null || useradd --system --gid nous --home /srv/nous/work --shell /usr/sbin/nologin nous
 install -d -m 0750 -o nous -g nous /srv/nous/work
 install -d -m 0750 -o nous -g nous /var/lib/nous
+install -d -m 0750 -o nous -g nous /var/lib/nous/data
 install -d -m 0755 /etc/nous
 if [ ! -e /etc/nous/token ]; then
   umask 0027

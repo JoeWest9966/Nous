@@ -25,12 +25,62 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
-
 use nous_repo::{CommitResult, Pushed, Repo, RepoError, Result, WriteCommit};
 use serde_json::{json, Map, Value};
 
 pub mod routes;
+
+/// #103：凭证包在元素库里的 `kind` 字面量。值与元数据的分界线就靠它。
+pub const CREDENTIAL_KIND: &str = "credential";
+
+/// 元素包里**永不落盘**的那个键：值是 `data/credentials.json` 的事。
+pub const VALUE_FIELD: &str = "value";
+
+/// 这一份元素是不是凭证包。
+pub fn is_credential(fields: &Value) -> bool {
+    fields.get("kind").and_then(Value::as_str) == Some(CREDENTIAL_KIND)
+}
+
+/// 把用户提交的 `value` 从元数据里摘掉：返回（可落盘的元数据, 要进值文件的那份）。
+///
+/// 两层都可能需要它：routes 拿它决定「要不要试探 / 写值文件」，`put` 拿它守住
+/// 「元素库永远不含 value」这条线。
+pub fn split_value(fields: Value) -> (Value, Option<Value>) {
+    match fields {
+        Value::Object(mut map) => {
+            let value = map.remove(VALUE_FIELD);
+            (Value::Object(map), value)
+        }
+        other => (other, None),
+    }
+}
+
+/// 凭证包的 `host` / `ckind` / `insecure_tls`（写前试探、上游注入都用这一份）。
+pub fn credential_spec(fields: &Value) -> Result<nous_repo::credentials::Spec> {
+    let host = fields
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RepoError::Validation {
+            field: "host".into(),
+            problem: "凭证包必须写 host（组名即 host，如 github.com）".into(),
+        })
+        .and_then(|host| {
+            nous_repo::credentials::clean_host(host).map_err(|problem| RepoError::Validation {
+                field: "host".into(),
+                problem,
+            })
+        })?;
+    let kind = fields
+        .get("ckind")
+        .and_then(Value::as_str)
+        .and_then(nous_repo::credentials::CredentialKind::parse)
+        .ok_or_else(|| RepoError::Validation {
+            field: "ckind".into(),
+            problem: "凭证包必须写 ckind（token / ssh-key / userpass / api-key）".into(),
+        })?;
+    let insecure_tls = fields.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
+    Ok(nous_repo::credentials::Spec { host, kind, insecure_tls })
+}
 
 /// id 最长 64（与旧面板 `ID_RE` 同一个数）。
 pub const ID_MAX: usize = 64;
@@ -381,31 +431,69 @@ pub fn push(repo: &Repo) -> Result<Pushed> {
     repo.sync()
 }
 
-/// 组 → 包的引用解析：`{ "groups": { <组 id>: { <包 id>: { state } } }, "missing": [...] }`。
+/// 组 → 包的引用解析：`{ "groups": { <组 id>: { <包 id>: { state } } }, "missing": [...] ,
+/// "mismatched": [...] }`。
 ///
-/// 只判「包在不在盘上」：`ok` / `missing`。不替调用方补空包、不改数据。
+/// 三种 state：
+/// - `ok`：包在盘上；
+/// - `missing`：包不在盘上（同一个机制也从这里报「断链」）；
+/// - `mismatch`（#103）：凭证包被引用在一个**组名 ≠ 包 host** 的组里。组名即域，
+///   挂错了组下次 refresh 就会用错钥匙 —— 标红让用户自己搬，不替他搬。
+///
+/// 只看盘上的事实，不补空包、不改数据。
 pub fn resolve(groups: &[ElementItem], packages: &[ElementItem]) -> Value {
-    let known: BTreeSet<&str> = packages.iter().map(|item| item.id.as_str()).collect();
+    let known: std::collections::BTreeMap<&str, &ElementItem> =
+        packages.iter().map(|item| (item.id.as_str(), item)).collect();
     let mut listed = Map::new();
     let mut missing = Vec::new();
+    let mut mismatched = Vec::new();
     for group in groups {
+        let group_host = group.fields.get("name").and_then(Value::as_str).unwrap_or_default();
         let mut references = Map::new();
         if let Some(items) = group.fields.get("packages").and_then(Value::as_array) {
             for item in items {
                 let Some(id) = item.as_str() else { continue };
-                let ok = known.contains(id);
-                references.insert(
-                    id.to_string(),
-                    json!({ "state": if ok { "ok" } else { "missing" } }),
-                );
-                if !ok {
-                    missing.push(format!("{}/{}", group.id, id));
-                }
+                let state = match known.get(id) {
+                    None => {
+                        missing.push(format!("{}/{}", group.id, id));
+                        json!({ "state": "missing" })
+                    }
+                    Some(package) => {
+                        let package_host =
+                            package.fields.get("host").and_then(Value::as_str).unwrap_or_default();
+                        if is_credential(&package.fields)
+                            && !package_host.is_empty()
+                            && !same_host(group_host, package_host)
+                        {
+                            mismatched.push(format!("{}/{}", group.id, id));
+                            json!({
+                                "state": "mismatch",
+                                "groupHost": group_host,
+                                "packageHost": package_host,
+                            })
+                        } else {
+                            json!({ "state": "ok" })
+                        }
+                    }
+                };
+                references.insert(id.to_string(), state);
             }
         }
         listed.insert(group.id.clone(), Value::Object(references));
     }
-    json!({ "groups": listed, "missing": missing })
+    json!({ "groups": listed, "missing": missing, "mismatched": mismatched })
+}
+
+/// 组名与包 host 同一域（大小写 / 尾部斜线不算差）。`http://` 前缀也只算在 host 那一侧。
+fn same_host(group: &str, package: &str) -> bool {
+    let clean = |raw: &str| -> String {
+        let raw = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+        raw.strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or(&raw)
+            .to_string()
+    };
+    clean(group) == clean(package)
 }
 
 /// 规范落盘格式：两空格缩进，末尾一个换行（旧面板约定的一部分）。
@@ -496,6 +584,17 @@ fn validate_fields(kind: Kind, id: &str, fields: &Value) -> Result<()> {
                     return Err(RepoError::Validation {
                         field: "body".into(),
                         problem: "body 字段必须是字符串（正文内联）".into(),
+                    });
+                }
+            }
+            // #103：凭证包的元数据形状 + **值不进元素库**。
+            if is_credential(fields) {
+                credential_spec(fields)?;
+                if object.contains_key(VALUE_FIELD) {
+                    return Err(RepoError::Validation {
+                        field: VALUE_FIELD.into(),
+                        problem: "值不能进元素库：走 /v1/elements 的凭证入口（值落 data/credentials.json）"
+                            .into(),
                     });
                 }
             }

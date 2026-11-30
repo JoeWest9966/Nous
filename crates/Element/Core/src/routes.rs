@@ -45,12 +45,32 @@ pub const REPO_KEY: &str = "elements";
 /// （`repos::from_env`），插件不读环境变量，也就不会读到第二份根。
 pub trait Host {
     fn elements_repo(&self) -> Option<Arc<Repo>>;
+
+    /// #103：data 根（`data/credentials.json` 的家）。`None` = 没装配 ——
+    /// 写凭证包回 409，读旧元素一切照旧。
+    fn elements_data(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// #103：技能私库根 —— 删凭证包时读它的 `sources.json` 数「哪些源会跟着 401」。
+    /// `None` = 不回引用清单（删除本身不受影响）。
+    fn skills_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
 impl<T: Host + ?Sized> Host for Arc<T> {
     fn elements_repo(&self) -> Option<Arc<Repo>> {
         (**self).elements_repo()
+    }
+
+    fn elements_data(&self) -> Option<std::path::PathBuf> {
+        (**self).elements_data()
+    }
+
+    fn skills_root(&self) -> Option<std::path::PathBuf> {
+        (**self).skills_root()
     }
 }
 
@@ -122,6 +142,90 @@ fn scan_items(kind: Kind, scan: Scan) -> Vec<Value> {
     out
 }
 
+/// #103：回包里的凭证视图 —— 值永远打码，状态**内核现算**（不进元素 JSON）。
+///
+/// `credential.state`：`ready`（盘上有值）/ `missing`（包在、值不在）。
+/// 非 credential 包原样返回，一个键都不多。
+///
+/// `present` 是一屏一次读出来的值文件键集（不是每个包读一遍盘：31 个包不该 31 次读盘，
+/// 也不该把「权限不是 0600」的警告刷 31 遍）。
+fn decorate(mut item: Value, present: Option<&std::collections::BTreeSet<String>>) -> Value {
+    let credential = item.get("fields").is_some_and(crate::is_credential);
+    if !credential {
+        return item;
+    }
+    let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+    let ready = present.is_some_and(|ids| ids.contains(&id));
+    if ready {
+        if let Some(object) = item.get_mut("fields").and_then(Value::as_object_mut) {
+            object.insert(
+                crate::VALUE_FIELD.to_string(),
+                Value::String(nous_repo::credentials::MASK.into()),
+            );
+        }
+    }
+    let fields = item.get("fields").cloned().unwrap_or(Value::Null);
+    item["credential"] = json!({
+        "state": if ready { "ready" } else { "missing" },
+        "ckind": fields.get("ckind").cloned().unwrap_or(Value::Null),
+        "host": fields.get("host").cloned().unwrap_or(Value::Null),
+    });
+    item
+}
+
+/// 值文件。没装配 data 根 = 409（写凭证包必须说得清「值放哪」）。
+fn credential_store<H: Host>(host: &H) -> std::result::Result<nous_repo::credentials::Store, HttpRefusal> {
+    let data = host.elements_data().ok_or_else(|| {
+        http_conflict("没有 data 根：凭证值无处落盘（设 NOUS_DATA）")
+    })?;
+    Ok(nous_repo::credentials::Store::at(data))
+}
+
+fn maybe_store<H: Host>(host: &H) -> Option<nous_repo::credentials::Store> {
+    host.elements_data().map(nous_repo::credentials::Store::at)
+}
+
+/// 一屏读一次值文件：哪些包有值。读坏了当「都没有值」（打码那一侧宁可不画 `***`，
+/// 也不把整页 500 掉）；写路径不用这个洞，它走 [`credential_store`] + `set`。
+fn credential_ids(store: Option<&nous_repo::credentials::Store>) -> Option<std::collections::BTreeSet<String>> {
+    let store = store?;
+    Some(store.read_all().ok()?.into_keys().collect())
+}
+
+/// #103：一个元素的写入口。凭证包在这里分岔 —— 值摘出去（试探 → 落值文件），
+/// 元数据照旧进 git。探不过 = 400 且两份都不写。
+async fn put_element<H: Host + Clone + Send + Sync + 'static>(
+    host: &H,
+    repo: &Arc<Repo>,
+    kind: Kind,
+    id: &str,
+    fields: Value,
+    base: Option<&str>,
+    request_id: Option<&str>,
+) -> std::result::Result<crate::PutOutcome, HttpRefusal> {
+    let (fields, value) = crate::split_value(fields);
+    if kind != Kind::Packages || !crate::is_credential(&fields) {
+        return crate::put(repo, kind, id, fields, base, request_id).map_err(http);
+    }
+    let Some(value) = value else {
+        // 只改元数据：值留在盘上，不动它（没配 data 根也能改）。
+        return crate::put(repo, kind, id, fields, base, request_id).map_err(http);
+    };
+    let store = credential_store(host)?;
+    let spec = crate::credential_spec(&fields).map_err(http)?;
+    let secret = nous_repo::credentials::clean_secret(spec.kind, &value).map_err(http_bad_request)?;
+    // 探不过就不落盘：存一颗「以为能用」的钥匙比不存更坏。
+    nous_repo::credentials::probe(&spec, &secret).await.map_err(|failure| {
+        http_bad_request(format!("凭证探不通（{}）：{}", failure.reason(), failure.message()))
+    })?;
+    let outcome = crate::put(repo, kind, id, fields, base, request_id).map_err(http)?;
+    // 重放 = 同一个 requestId 之前已经提交过：值也不动（不然一次重试能换掉钥匙）。
+    if !outcome.replay {
+        store.set(id, secret).map_err(http)?;
+    }
+    Ok(outcome)
+}
+
 /// 仓库那一块：根路径 + 在不在 + git 三态。未装配时 `present:false` 并指路。
 fn repo_block(repo: Option<&Repo>) -> Value {
     let root = nous_env::ELEMENTS.resolve();
@@ -176,11 +280,16 @@ async fn state<H: Host + Clone + Send + Sync + 'static>(
     let groups = crate::scan(&repo, Kind::Groups).map_err(http)?;
     let packages = crate::scan(&repo, Kind::Packages).map_err(http)?;
     let resolved = crate::resolve(&groups.items, &packages.items);
+    let store = maybe_store(&host);
+    let present = credential_ids(store.as_ref());
+    let decorate_all = |items: Vec<Value>| -> Vec<Value> {
+        items.into_iter().map(|item| decorate(item, present.as_ref())).collect()
+    };
     Ok(Json(json!({
         "kind": "elements",
         "repo": block,
-        "groups": scan_items(Kind::Groups, groups),
-        "packages": scan_items(Kind::Packages, packages),
+        "groups": decorate_all(scan_items(Kind::Groups, groups)),
+        "packages": decorate_all(scan_items(Kind::Packages, packages)),
         "resolved": resolved,
     })))
 }
@@ -193,7 +302,13 @@ async fn list<H: Host + Clone + Send + Sync + 'static>(
     let kind = parse_kind(&kind)?;
     let repo = repo(&host)?;
     let scan = crate::scan(&repo, kind).map_err(http)?;
-    Ok(Json(json!({ "kind": kind.dir(), "items": scan_items(kind, scan) })))
+    let store = maybe_store(&host);
+    let present = credential_ids(store.as_ref());
+    let items: Vec<Value> = scan_items(kind, scan)
+        .into_iter()
+        .map(|item| decorate(item, present.as_ref()))
+        .collect();
+    Ok(Json(json!({ "kind": kind.dir(), "items": items })))
 }
 
 /// `GET /v1/elements/{kind}/{id}`：整份字段 + 内容指纹（写回时当 `base`）。
@@ -204,12 +319,17 @@ async fn read<H: Host + Clone + Send + Sync + 'static>(
     let kind = parse_kind(&kind)?;
     let repo = repo(&host)?;
     let item = crate::get(&repo, kind, &id).map_err(http)?;
-    Ok(Json(json!({
-        "kind": kind.dir(),
-        "id": item.id,
-        "fields": item.fields,
-        "etag": item.etag,
-    })))
+    let store = maybe_store(&host);
+    let present = credential_ids(store.as_ref());
+    Ok(Json(decorate(
+        json!({
+            "kind": kind.dir(),
+            "id": item.id,
+            "fields": item.fields,
+            "etag": item.etag,
+        }),
+        present.as_ref(),
+    )))
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,7 +399,8 @@ async fn write<H: Host + Clone + Send + Sync + 'static>(
 ) -> EndpointResult {
     let kind = parse_kind(&kind)?;
     let repo = repo(&host)?;
-    let outcome = crate::put(
+    let outcome = put_element(
+        &host,
         &repo,
         kind,
         &id,
@@ -287,7 +408,7 @@ async fn write<H: Host + Clone + Send + Sync + 'static>(
         body.base.as_deref(),
         request_id(body.request_id).as_deref(),
     )
-    .map_err(http)?;
+    .await?;
     let created = outcome.created;
     let id = outcome.id.clone();
     Ok(Json(write_receipt(kind, &id, created, outcome)))
@@ -304,7 +425,8 @@ async fn create<H: Host + Clone + Send + Sync + 'static>(
     let Some(id) = body.fields.get("id").and_then(Value::as_str).map(str::to_string) else {
         return Err(http_bad_request("缺 id（放在 body.fields.id 里）"));
     };
-    let outcome = crate::put(
+    let outcome = put_element(
+        &host,
         &repo,
         kind,
         &id,
@@ -312,7 +434,7 @@ async fn create<H: Host + Clone + Send + Sync + 'static>(
         None,
         request_id(body.request_id).as_deref(),
     )
-    .map_err(http)?;
+    .await?;
     let created = outcome.created;
     let written_id = outcome.id.clone();
     Ok((
@@ -329,6 +451,11 @@ async fn remove<H: Host + Clone + Send + Sync + 'static>(
 ) -> EndpointResult {
     let kind = parse_kind(&kind)?;
     let repo = repo(&host)?;
+    // 删之前先看一眼：只有 credential 包才联动删值文件（普通包没有值）。
+    let was_credential = kind == Kind::Packages
+        && crate::get(&repo, kind, &id)
+            .ok()
+            .is_some_and(|item| crate::is_credential(&item.fields));
     let outcome = crate::remove(
         &repo,
         kind,
@@ -337,6 +464,19 @@ async fn remove<H: Host + Clone + Send + Sync + 'static>(
         request_id(query.request_id).as_deref(),
     )
     .map_err(http)?;
+    let value_removed = if was_credential {
+        match maybe_store(&host) {
+            Some(store) => store.remove(&id).map_err(http)?,
+            None => false,
+        }
+    } else {
+        false
+    };
+    // 被订阅源引用时不拦：把清单交给客户端，让用户看见代价（下次 refresh 401）。
+    let references = host
+        .skills_root()
+        .map(|root| nous_repo::credentials::sources_referencing(&root, &id))
+        .unwrap_or_default();
     let commit = outcome.commit.as_ref();
     Ok(Json(json!({
         "kind": kind.dir(),
@@ -345,6 +485,8 @@ async fn remove<H: Host + Clone + Send + Sync + 'static>(
         "pushed": commit.map(|c| c.pushed).unwrap_or(Pushed::Unknown),
         "refs": commit.map(|c| c.refs.clone()).unwrap_or_default(),
         "replay": outcome.replay,
+        "valueRemoved": value_removed,
+        "references": references,
     })))
 }
 

@@ -467,7 +467,13 @@ impl AppState {
     }
 
     /// #75：测试注入指定私库根（只用于进程内 Router 测试）。
+    ///
+    /// 可链式调用：同名私库被替换、别的照留（#103 的判据要同时挂 `skills` 与 `elements`）。
     pub fn with_repos_for_test(self: Arc<Self>, kind: &str, root: impl AsRef<std::path::Path>) -> Arc<Self> {
+        let mut repos = self.repos.clone();
+        for (name, repo) in crate::repos::from_path(kind, root.as_ref()) {
+            repos.insert(name, repo);
+        }
         Arc::new(Self {
             source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
             models: self.models.clone(), catalog_env: self.catalog_env.clone(),
@@ -475,7 +481,7 @@ impl AppState {
             injected_models: self.injected_models,
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: crate::repos::from_path(kind, root.as_ref()),
+            repos,
             upstream_data: self.upstream_data.clone(),
             avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),

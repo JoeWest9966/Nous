@@ -485,3 +485,263 @@ async fn unlocking_honours_if_match_but_is_not_blocked_by_the_lock() {
     assert_eq!(body["locked"], false);
     assert_eq!(body["changed"], true);
 }
+
+// ─────────────────────────────── #103 凭证包 ───────────────────────────────
+
+/// 一个只回固定状态码的假 host（保存前试探打它）。
+fn probe_server(status: u16) -> String {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let response =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// 元素库 + data 根（`credentials.json` 的家）+ 技能仓（`sources.json` 的引用清单）。
+struct CredFixture {
+    _tmp: tempfile::TempDir,
+    root: std::path::PathBuf,
+    data: std::path::PathBuf,
+    skills: std::path::PathBuf,
+}
+
+impl CredFixture {
+    fn new() -> Self {
+        let (tmp, root) = fixture();
+        let data = tmp.path().join("data");
+        let skills = data.join("skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        Self { _tmp: tmp, root, data, skills }
+    }
+
+    fn app(&self) -> Router {
+        let state = AppState::with_source(common::FakeSource::two_sessions())
+            .with_repos_for_test("elements", &self.root)
+            .with_repos_for_test("skills", &self.skills)
+            .with_upstream_data_for_test(&self.data);
+        router(state)
+    }
+
+    fn credentials(&self) -> Value {
+        std::fs::read_to_string(self.data.join("credentials.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Null)
+    }
+}
+
+/// 元素仓里每一份文件的正文（判「元素库永远搜不到真值」用）。
+fn repo_texts(root: &Path) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                    stack.push(path);
+                }
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                out.push_str(&text);
+            }
+        }
+    }
+    out
+}
+
+fn credential_body(id: &str, host: &str, ckind: &str, value: Value) -> Value {
+    json!({
+        "fields": {
+            "id": id, "name": "只读 PAT", "kind": "credential", "host": host,
+            "ckind": ckind, "scope": "contents:read", "tags": ["team"], "value": value,
+        }
+    })
+}
+
+#[tokio::test]
+async fn credential_value_is_masked_and_never_lands_in_the_elements_repo() {
+    let f = CredFixture::new();
+    let root = f.root.clone();
+    let app = f.app();
+    let host = probe_server(200);
+    let (status, receipt) =
+        call(&app, "POST", "/v1/elements/packages", Some(credential_body("gh-pat", &host, "token", json!("ghp_supersecret")))).await;
+    assert_eq!(status, StatusCode::CREATED, "存凭证包 201：{receipt}");
+
+    // 盘上两份文件：元素 JSON 只有元数据，值在 credentials.json。
+    let on_disk = std::fs::read_to_string(root.join("packages/gh-pat.json")).unwrap();
+    assert!(!on_disk.contains("ghp_supersecret"), "元素库不许有真值：{on_disk}");
+    assert!(!on_disk.contains("\"value\""), "元素库不许有 value 键：{on_disk}");
+    assert!(on_disk.contains("\"credential\""), "kind 要落盘：{on_disk}");
+    assert_eq!(f.credentials()["gh-pat"], json!("ghp_supersecret"));
+    assert!(
+        !repo_texts(&root).contains("ghp_supersecret"),
+        "整个元素仓（含 .git 以外的文件）都搜不到真值"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(f.data.join("credentials.json")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "值文件必须 0600");
+    }
+
+    // 回读打码 + 状态灯由内核现算（不进 JSON）。
+    let (status, got) = call(&app, "GET", "/v1/elements/packages/gh-pat", None).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["fields"]["value"], json!("***"), "回读一律 ***：{got}");
+    assert_eq!(got["credential"]["state"], json!("ready"), "{got}");
+    assert_eq!(got["credential"]["ckind"], json!("token"), "{got}");
+
+    // 全量列表同样打码（Desk 一屏拉的就是这一条）。
+    let (_, state) = call(&app, "GET", "/v1/elements", None).await;
+    let package = state["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == json!("gh-pat"))
+        .unwrap();
+    assert_eq!(package["fields"]["value"], json!("***"), "{package}");
+    assert_eq!(package["credential"]["state"], json!("ready"), "{package}");
+}
+
+#[tokio::test]
+async fn credential_probe_before_save_refuses_on_401_and_writes_nothing() {
+    let f = CredFixture::new();
+    let root = f.root.clone();
+    let app = f.app();
+    let host = probe_server(401);
+    let (status, refused) =
+        call(&app, "POST", "/v1/elements/packages", Some(credential_body("gh-bad", &host, "token", json!("ghp_wrong")))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "探不过 400：{refused}");
+    let message = refused["error"].as_str().unwrap();
+    assert!(message.contains("401"), "原因要说得出来：{message}");
+    assert!(message.contains("auth"), "原因分类在回包里：{message}");
+    assert!(!root.join("packages/gh-bad.json").exists(), "探不过不许落元数据");
+    assert!(f.credentials().is_null(), "探不过不许写值文件");
+}
+
+#[tokio::test]
+async fn credential_delete_removes_the_value_and_reports_references() {
+    let f = CredFixture::new();
+    let root = f.root.clone();
+    let app = f.app();
+    let host = probe_server(200);
+    let (status, _) =
+        call(&app, "POST", "/v1/elements/packages", Some(credential_body("gh-pat", &host, "token", json!("ghp_supersecret")))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    // 订阅源引用它（引用清单由引擎回，客户端不自己数）。
+    std::fs::write(
+        f.skills.join("sources.json"),
+        serde_json::to_string_pretty(&json!({
+            "v": 1,
+            "sources": [
+                { "name": "genui", "url": "https://github.com/a/b", "credential": "gh-pat" },
+                { "name": "other", "url": "https://github.com/a/c" },
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (status, receipt) = call(&app, "DELETE", "/v1/elements/packages/gh-pat", None).await;
+    assert_eq!(status, StatusCode::OK, "删除 200：{receipt}");
+    assert_eq!(receipt["valueRemoved"], json!(true), "值要跟着删：{receipt}");
+    assert_eq!(receipt["references"], json!(["genui"]), "引用清单：{receipt}");
+    assert_eq!(f.credentials().get("gh-pat"), None, "值文件里那条没了：{:?}", f.credentials());
+    assert!(!root.join("packages/gh-pat.json").exists());
+    let (status, _) = call(&app, "GET", "/v1/elements/packages/gh-pat", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_credential_without_a_value_is_missing_and_can_be_filled_later() {
+    let f = CredFixture::new();
+    let app = f.app();
+    // 先只存元数据（没有 value 键）：允许，状态是 missing。
+    let (status, receipt) = call(&app, "POST", "/v1/elements/packages", Some(json!({
+        "fields": { "id": "later", "name": "稍后填", "kind": "credential", "host": "github.com", "ckind": "token" }
+    })))
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{receipt}");
+    let (_, got) = call(&app, "GET", "/v1/elements/packages/later", None).await;
+    assert_eq!(got["credential"]["state"], json!("missing"), "{got}");
+    assert!(got["fields"].get("value").is_none(), "没值就别画 ***：{got}");
+
+    // 补值（PUT 带 value）：探通就落值文件，元数据更新。
+    let host = probe_server(200);
+    let (status, updated) = call(&app, "PUT", "/v1/elements/packages/later", Some(json!({
+        "fields": { "id": "later", "name": "稍后填", "kind": "credential", "host": host, "ckind": "token", "value": "ghp_later" }
+    })))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(f.credentials()["later"], json!("ghp_later"));
+    let (_, got) = call(&app, "GET", "/v1/elements/packages/later", None).await;
+    assert_eq!(got["fields"]["value"], json!("***"));
+    assert_eq!(got["credential"]["state"], json!("ready"));
+
+    // 只改元数据（不带 value）：值不能被抹掉。
+    let (status, _) = call(&app, "PUT", "/v1/elements/packages/later", Some(json!({
+        "fields": { "id": "later", "name": "改个名字", "kind": "credential", "host": host, "ckind": "token" }
+    })))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.credentials()["later"], json!("ghp_later"), "不带 value 的保存不动值");
+}
+
+#[tokio::test]
+async fn a_group_whose_name_is_not_the_package_host_is_marked() {
+    let f = CredFixture::new();
+    let root = f.root.clone();
+    std::fs::write(
+        root.join("packages/gh-pat.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "gh-pat", "name": "只读 PAT", "kind": "credential",
+            "host": "github.com", "ckind": "token",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("groups/github-com.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "github-com", "name": "github.com", "packages": ["gh-pat", "gone"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("groups/gitlab-com.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "gitlab-com", "name": "gitlab.com", "packages": ["gh-pat"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = f.app();
+    let (status, body) = call(&app, "GET", "/v1/elements", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 组名 = 包 host → ok；不一样 → mismatch（断链同款机制，客户端只消费）。
+    assert_eq!(body["resolved"]["groups"]["github-com"]["gh-pat"]["state"], json!("ok"), "{body}");
+    assert_eq!(body["resolved"]["groups"]["github-com"]["gone"]["state"], json!("missing"));
+    assert_eq!(body["resolved"]["groups"]["gitlab-com"]["gh-pat"]["state"], json!("mismatch"), "{body}");
+    assert_eq!(body["resolved"]["mismatched"], json!(["gitlab-com/gh-pat"]), "{body}");
+    assert!(
+        body["resolved"]["missing"]
+            .as_array()
+            .is_some_and(|list| list.contains(&json!("github-com/gone"))),
+        "{body}"
+    );
+}
