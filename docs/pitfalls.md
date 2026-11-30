@@ -667,3 +667,26 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：要「某个提交里那一版」走 `history_diff(name, <hash>, path)`（`cat-file -p <hash>:<path>`）；
 `preflight` 的 HEAD 基线就是 `status().head` + `history_diff`。修 `pending_diff` 会动文件面
 `base` 的语义，得另开票。
+
+## 2026-12-04 · 试跑「不落盘」被 `Cargo.lock` 打破
+
+**症状**：`POST /v1/trigger-projects/test` 之后 `git status` 多出 `?? <name>/Cargo.lock`，
+票面第 3 条（不落盘）判据红。
+
+**根因**：`cargo run --manifest-path <工作区>/Cargo.toml` 会把锁文件写在 `Cargo.toml` 旁边，
+`build.rs` 也可能往项目目录落东西 —— 「只读地跑一遍」在 cargo 这里不成立。
+
+**解**：把项目目录**复制**到一次性临时目录再跑（跳过 `target` / `.git` / 隐藏项），
+`--target-dir` 仍指共享的 `${TMPDIR}/nous-trigger-build/<name>` 复用依赖产物；
+判据钉死 `git status --porcelain` 只留「我自己改的那一处」。
+
+## 2026-12-04 · `run_capture_async` 加 stdin 时 `child.wait_with_output()` 拿走所有权
+
+**症状**：`tokio::time::timeout(t, child.wait_with_output())` 之后想 `child.start_kill()`
+—— 编译报 E0382「borrow of moved value」。
+
+**根因**：`wait_with_output(self)` 吃掉 `Child`，超时分支里拿不回句柄，进程就杀不掉。
+
+**解**：两条管道各起一个读任务（`AsyncReadExt::read_to_end`），`child` 留在手里 `wait()`；
+超时才 `start_kill()` + `wait()`。顺带解决「产物读 stdin 到 EOF 而父进程等它退出」的死锁
+—— 写完 stdin 立刻 `drop`。

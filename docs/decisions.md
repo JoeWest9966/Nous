@@ -2386,3 +2386,39 @@ string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 
 **反悔点**：若组合侧要「按 `problem` 也报一条」（组合自己就坏着），那是 combos 回包的 `problem`
 在客户端渲染，不要塞进 `affected`（那会让「这次发布弄坏了谁」说不清）；若要按字段给修复动作，
 那是 `affected[].fix`，不是客户端猜。
+
+## 2026-12-04 · #108 沙箱试跑：复制工作区到临时目录再 `cargo run`
+
+**背景**：`POST /v1/trigger-projects/test` 要「改完不用发布后才知道坏了」——喂一段假事件 +
+参数取值，引擎把**工作区版**跑一遍，回 stdout / stderr / 退出码。
+
+**决定**：
+① **跑法 = 复制 → `cargo run`**：把项目目录（跳过 `target` / `.git` / 隐藏项）复制到
+`${TMPDIR}/nous-trigger-test-<pid>-<nanos>/<name>`，在那份拷贝上 `cargo run --manifest-path
+… --target-dir ${TMPDIR}/nous-trigger-build/<name>`。复制出来的就是**当前工作区**的内容
+（不是 HEAD），所以「跑工作区版」成立；而 `cargo` 写的 `Cargo.lock`、`build.rs` 落的东西
+全落在拷贝里，工作区一个字节不被碰（票面第 3 条「不落盘」）。
+② **不做「上次 publish 的产物 + 覆盖源码重跑」**：那条路要复刻 cargo 的增量指纹，
+源码路径一变就得重编，反而更慢、更脆；`cargo run` 自己就只重编本地 crate，依赖产物靠
+共享 `--target-dir` 复用（几秒）。工作区版编译的**唯一**保证来自「拷贝里就是工作区源码」。
+③ **stdin = 一行 JSON `{event, params}`**：事件形状以引擎事件总线（`nous_wire::RemoteEvent`，
+`{"type": …}`）为 schema，不另造「测试事件格式」；`params` 形状与触发器 `spec.params`
+同一道闸（标量），值不是标量 → **400**（不编译）。
+④ **沙箱标记**：`NOUS_TRIGGER_SANDBOX=1`、`NOUS_DB` / `NOUS_PLUGINS_DB` 指到一次性临时目录
+（跑完连目录删）、`NOUS_TRIGGER_SCRATCH` 指同一目录。产物据此知道「我在试跑」，不开真会话、
+不写 inbox。**这不是安全沙箱**（没有 uid / 命名空间）：真隔离归 `ext`（#81），这条只保证
+「默认别碰真库、别碰工作区」。
+⑤ **回包 200 + `ok:false`**：产物失败（退出码非零 / 起不来 / 超时）都是**试跑结果**，不是
+协议错；`exitCode` / `stderr` 原样透出，`result` = stdout 最后一行的 JSON（没有则 `null`）。
+超时上限 **60s**（票面），超了 kill 并按失败回。
+⑥ **与发布共用那把锁**：`publish_gate` 同名 `try_lock`，进行中 → **409 + `stage:"lock"`**
+（`conflict_at`，与 publish / rollback 同一套词）。理由：两件事碰的是同一份源码与
+`target/`，同时跑只会互相踩；不新造第二把锁。
+
+**破的是谁**：只增不改。新端点 = `Trigger_Core` 0.6.0 → **0.9.0**（本票与 #114 / #115 的
+端点契约变更合流，按规则 8 取最大跨度一次涨）；`Tools` 0.3.2 → **0.3.4**（执行面多一个
+`run_capture_async_with`：喂 stdin + 逐条 env，进程创建点仍在 `os_env.rs` 一处，patch 档）。
+
+**反悔点**：① 若试跑开始被用来跑「带网络 / 带凭据」的产物，那就得换成真隔离（uid + 命名
+空间），不是再加环境变量；② 若 60s 不够（大依赖首次编译），应该让调用方先 `publish` 一次
+把依赖烘进 `target/`，而不是把上限抬到和 `BUILD_TIMEOUT` 一样 —— 试跑的语义是「快反馈」。

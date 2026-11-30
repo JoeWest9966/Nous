@@ -1,7 +1,8 @@
 name = "Trigger_Core"
 vendor = "Trigger"
-version = "0.8.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；
-                      # 0.8.0：两票的端点契约变更合流 —— 定义面 `GET /v1/triggers/{code}/fires`
+version = "0.9.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；
+                      # 0.9.0：工程面新增 POST /v1/trigger-projects/test（沙箱试跑，端点契约 = minor，#108）
+                      # 0.8.0：两票的端点契约变更合流 —— 定义面 GET /v1/triggers/{code}/fires
                       #        回包扩展（firedBy/event/params/paramsTruncated + counts 并进回包 +
                       #        since 游标，#114）+ 工程面新增 `POST /v1/trigger-projects/validate`
                       #        （草稿清单校验，#115）+ `GET /v1/trigger-projects/{name}/preflight`

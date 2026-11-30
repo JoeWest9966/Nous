@@ -457,20 +457,80 @@ pub async fn run_capture_async(
     dir: Option<&std::path::Path>,
     timeout: std::time::Duration,
 ) -> Result<Captured, String> {
+    run_capture_async_with(cmd, args, dir, timeout, None, &[]).await
+}
+
+/// 喂 stdin 的那一版：`input` 写进子进程的 stdin 之后**关掉**（见 [`run_capture_async`]
+/// 同一条理由 —— 任何等输入的东西必须看到 EOF），`env` 是逐条覆盖的环境变量。
+///
+/// 沙箱试跑（#108）要的就是这两件事：假事件走 stdin 进去，库路径 / 沙箱标记走 env 进去。
+/// 进程创建点仍然只有本文件一处。
+pub async fn run_capture_async_with(
+    cmd: &str,
+    args: &[&str],
+    dir: Option<&std::path::Path>,
+    timeout: std::time::Duration,
+    input: Option<&str>,
+    env: &[(&str, &str)],
+) -> Result<Captured, String> {
+    use tokio::io::AsyncWriteExt;
+
     let mut command = tokio::process::Command::new(cmd);
     command
         .args(args)
-        .stdin(std::process::Stdio::null())
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     if let Some(dir) = dir {
         command.current_dir(dir);
     }
-    let output = match tokio::time::timeout(timeout, command.output()).await {
-        Err(_) => return Err(format!("命令 {cmd} 超时（{} 秒）", timeout.as_secs())),
-        Ok(Err(error)) => return Err(format!("命令 {cmd} 起不来：{error}")),
-        Ok(Ok(output)) => output,
+    for (key, value) in env {
+        command.env(key, value);
+    }
+
+    // 手写「写 stdin → 关掉 → 收管道 → 等」而不是 `command.output()`：后者要等子进程
+    // 退出才交还 stdin，读 stdin 到 EOF 的产物会互相等到超时。两条管道各起一个
+    // **读任务**（它们拥有管道句柄），`child` 留在手里 —— 超时才能 kill 掉它。
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("命令 {cmd} 起不来：{error}")),
     };
+    if let Some(input) = input {
+        let mut stdin = child.stdin.take();
+        if let Some(stdin) = stdin.as_mut() {
+            let _ = stdin.write_all(input.as_bytes()).await;
+            let _ = stdin.flush().await;
+        }
+        drop(stdin);
+    }
+    async fn drain<R>(mut pipe: Option<R>) -> Vec<u8>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        let mut buffer = Vec::new();
+        if let Some(pipe) = pipe.as_mut() {
+            let _ = tokio::io::AsyncReadExt::read_to_end(pipe, &mut buffer).await;
+        }
+        buffer
+    }
+    let stdout_task = tokio::spawn(drain(child.stdout.take()));
+    let stderr_task = tokio::spawn(drain(child.stderr.take()));
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(format!("命令 {cmd} 超时（{} 秒）", timeout.as_secs()));
+        }
+        Ok(Err(error)) => return Err(format!("命令 {cmd} 等不到：{error}")),
+        Ok(Ok(status)) => status,
+    };
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+    let output = std::process::Output { status, stdout, stderr };
     Ok(Captured {
         success: output.status.success(),
         code: output.status.code(),

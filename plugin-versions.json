@@ -120,12 +120,12 @@
   {
    "name": "Tools",
    "crate": "nous-tools",
-   "version": "0.3.0"
+   "version": "0.3.4"
   },
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.8.0"
+   "version": "0.9.0"
   },
   {
    "name": "Wire",

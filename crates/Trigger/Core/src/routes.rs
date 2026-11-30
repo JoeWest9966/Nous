@@ -1,13 +1,13 @@
-//! 本插件自己的 30 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（19）。
+//! 本插件自己的 31 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（20）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
 //!
-//! 二十八条端点分两个接缝 —— 这是搬家时最要紧的一条判断：
+//! 三十一条端点分两个接缝 —— 这是搬家时最要紧的一条判断：
 //!
 //! - **定义面 11 条**（`/v1/triggers*`）：库里的**一行定义** + 点火账 + 调度健康。
 //!   要的是 [`Host::triggers_runtime`]（`nous-store` 的账本 + 同一个 durable 会话）。
-//! - **工程面 18 条**（`/v1/trigger-projects*`）：盘上的**一个 cargo 项目目录**，
+//! - **工程面 20 条**（`/v1/trigger-projects*`）：盘上的**一个 cargo 项目目录**，
 //!   有源码、能编译、能发布。要的是 [`Host::triggers_repo`]（`nous-repo` 是唯一的
 //!   git 进程面，插件不自己 `git add`）。
 //!
@@ -63,7 +63,7 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
 }
 
-/// 这 30 条端点的声明（`server` 只做遍历 → mount → 收集）。
+/// 这 31 条端点的声明（`server` 只做遍历 → mount → 收集）。
 ///
 /// 两个面各有一个同名 handler：`catalog::list` 是库里的行，`projects::list` 是盘上的
 /// 目录。路径不同、语义不同，只是英文撞名 —— 靠模块前缀分开，不靠改名。
@@ -134,6 +134,10 @@ where
         nous_routes::Route::new("GET", "/v1/trigger-projects/{name}/preflight", MODULE, || {
             get(projects::preflight::<H>)
         }),
+        // #108：沙箱试跑 —— 跑工作区版，不落盘不提交，与 publish / rollback 共用那把锁。
+        nous_routes::Route::new("POST", "/v1/trigger-projects/test", MODULE, || {
+            post(projects::test::<H>)
+        }),
         nous_routes::Route::new("POST", "/v1/trigger-projects/archive", MODULE, || {
             post(projects::archive::<H>)
         }),
@@ -190,11 +194,11 @@ mod tests {
         routes::<Arc<NoHost>>()
     }
 
-    /// 30 条不多不少：11 条定义面 + 19 条工程面（含 `/order` / `history` / `rollback` /
-    /// `/validate` / `{name}/preflight`），少一条 = 有条端点凭空消失。
+    /// 31 条不多不少：11 条定义面 + 20 条工程面（含 `/order` / `history` / `rollback` /
+    /// `/validate` / `{name}/preflight` / `test`），少一条 = 有条端点凭空消失。
     #[test]
-    fn declares_exactly_thirty_endpoints() {
-        assert_eq!(table().len(), 30);
+    fn declares_exactly_thirty_one_endpoints() {
+        assert_eq!(table().len(), 31);
     }
 
     /// #117：发布前的引用面与发布平级，但它是**只读**的 `GET`（发布前先问，不动盘）。
@@ -219,6 +223,17 @@ mod tests {
         assert_eq!(paths, vec!["POST /v1/trigger-projects/validate"], "{paths:?}");
     }
 
+    /// #108：沙箱试跑与发布 / 回滚平级 —— 名字走 body，不做 `:name` 路径段。
+    #[test]
+    fn test_sits_next_to_publish_and_rollback() {
+        let paths: Vec<String> = table()
+            .iter()
+            .map(|route| route.declared())
+            .filter(|declared| declared.contains("/trigger-projects/test"))
+            .collect();
+        assert_eq!(paths, vec!["POST /v1/trigger-projects/test"], "{paths:?}");
+    }
+
     /// 归属只有一个模块名（规则 12），且是 URL 之外的另一套写法。
     #[test]
     fn every_route_belongs_to_the_full_module_name() {
@@ -229,7 +244,7 @@ mod tests {
     }
 
     /// 同 path + 同 method 声明两次会让 axum 在 mount 时 panic（`pitfalls.md`）：
-    /// 30 条声明必须两两不同。这条判据不看代码，只看表。
+    /// 31 条声明必须两两不同。这条判据不看代码，只看表。
     #[test]
     fn no_duplicate_method_and_path() {
         let mut seen = std::collections::BTreeSet::new();
