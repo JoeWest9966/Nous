@@ -84,6 +84,31 @@ fn row_to_trigger(row: &Row<'_>) -> rusqlite::Result<Trigger> {
 const COLUMNS: &str =
     "id, code, name, spec, enabled, next_fire_at, version, created_at, deleted_at, archived_at, purged_at, category, pre_archive_enabled";
 
+/// 规则 JSON 里有没有恰好等于 `name` 的字符串（递归到底，数组 / 对象都扫）。
+fn json_contains_name(value: &serde_json::Value, name: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => text == name,
+        serde_json::Value::Array(items) => items.iter().any(|item| json_contains_name(item, name)),
+        serde_json::Value::Object(map) => {
+            map.values().any(|item| json_contains_name(item, name))
+        }
+        _ => false,
+    }
+}
+
+/// `detail` 的人话：优先周期，其次条件，都没有就说「手动触发」。
+fn spec_detail(value: &serde_json::Value) -> String {
+    let spec = value.get("spec").unwrap_or(value);
+    let schedule = spec.get("schedule").and_then(serde_json::Value::as_str);
+    let on = spec.get("on").and_then(serde_json::Value::as_str);
+    match (schedule, on) {
+        (Some(cron), Some(event)) => format!("周期 {cron} · 条件 {event}"),
+        (Some(cron), None) => format!("周期 {cron}"),
+        (None, Some(event)) => format!("条件 {event}"),
+        _ => "手动触发".to_string(),
+    }
+}
+
 impl Store {
     /// 兼容 #56 的薄入口：`Trigger::new` 会先校验准则，再走这里落行。
     pub fn create_trigger(&self, new: NewTrigger<'_>, now_ms: i64) -> Result<Trigger> {
@@ -129,6 +154,36 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!("SELECT {COLUMNS} FROM triggers ORDER BY id"))?;
         let rows = stmt.query_map([], row_to_trigger)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// #110：只读扫规则列，找还在引用这个扩展名的触发器。
+    ///
+    /// 只扫 `triggers.spec`（含 `params` / `on` 里的任意 JSON 字符串），不碰点火账本；
+    /// 删除 / 归档 / 真删的触发器是墓碑，不算引用。匹配按字符串精确相等，
+    /// `foo-bar` 不是 `bar` 的引用。`detail` 只给人看，取周期或条件摘要。
+    pub fn trigger_ext_refs(&self, name: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT code, name, spec FROM triggers
+              WHERE deleted_at IS NULL AND archived_at IS NULL AND purged_at IS NULL
+              ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut refs = Vec::new();
+        for row in rows {
+            let (code, trigger_name, spec) = row?;
+            let value: serde_json::Value = match serde_json::from_str(&spec) {
+                Ok(value) => value,
+                Err(_) => continue, // 坏规则不是「引用」，也不让整个端点 500
+            };
+            if !json_contains_name(&value, name) {
+                continue;
+            }
+            let detail = spec_detail(&value);
+            refs.push((trigger_name, format!("触发器 {code} · {detail}")));
+        }
+        Ok(refs)
     }
 
     /// #57：把完整定义 JSON 写进 `triggers.spec`（建完即定型，这里只是持久化）。

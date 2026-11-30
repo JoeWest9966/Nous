@@ -817,6 +817,28 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 - `?usage=1`（#85）回 `{ <扩展名>: [<会话 id>, ...] }` —— 扫会话记录里的 `extensions` 字段；
   没人用回 `{}`，不因为一个可选参数把端点判死。
 
+### GET /v1/extensions/refs（#110）
+
+卸载 / 归档前问一句「谁还在用这个扩展」。`?name=<name>` 必填，名字按注册表里的
+条目名判断（含内置 `nous` / `skills` / `prompts` 与已卸载或归档的条目）；不存在 → 404。
+
+```
+{ refs: [
+  { kind: "trigger" | "session", name: string, detail: string },
+  ...
+] }
+```
+
+- `kind` 只有 `trigger` / `session` 两值；`name` 是触发器或会话自己的名字（可空串）。
+  `detail` 是给人看的一句话：触发器给周期 / 条件摘要，会话给日期 / 标题，只作展示。
+- **只读**：不写任何库、不 spawn。触发器扫 `triggers.spec` 的规则列（含 `params` / `on`
+  里的扩展名字符串），不读点火账本；删除 / 归档 / 真删的触发器不算引用。
+  会话扫 durable 里 **active**（非 archived、非 purged）会话的 `settings.extensions`
+  生效值 —— `extensions` 只能加不能减，空数组不是清空；请求里勾没勾不算，只看库里生下来的值。
+- 没人用回 `{refs: []}`（干净，**不是 404**）。未被装配的 store / 会话源按空处理，
+  不把「没装配」伪装成「没有引用」以外的状态码。
+- 未知字段一律 `serde_json::Value` 透传，不加 `deny_unknown_fields`。
+
 ### POST /v1/extensions/reload
 
 按盘上现状重装所有已装载扩展（真起新进程，pid 会变），回 `{ reloaded: [name, ...] }`。

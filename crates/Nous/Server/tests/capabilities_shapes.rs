@@ -566,12 +566,13 @@ async fn capabilities_declares_modules_and_reasons() {
     // #60：presets 不再是 not_implemented，Desk「模板」页的 gate 才能打开。
     assert_eq!(by_name["Presets"]["enabled"], json!(true));
     assert!(by_name["Presets"].get("reason").is_none(), "enabled:true 不该带 reason");
-    // #81：扩展运行时解冻；15 条端点已归 `Extend` 插件自带（搬家票）。
+    // #81：扩展运行时解冻；16 条端点已归 `Extend` 插件自带（#110 加 refs）。
     assert_eq!(by_name["Extend"]["enabled"], json!(true));
     let ext_endpoints = by_name["Extend"]["endpoints"]
         .as_array()
         .expect("Extend 解冻后有 endpoints");
-    assert_eq!(ext_endpoints.len(), 15, "扩展 15 条端点（编辑 4 + 管理 9 + 清单/重载 2）");
+    assert_eq!(ext_endpoints.len(), 16, "扩展 16 条端点（编辑 4 + 管理 9 + 清单/重载 2 + refs 1）");
+    assert!(ext_endpoints.iter().any(|e| e == "GET /v1/extensions/refs"));
     assert!(ext_endpoints.iter().any(|e| e == "GET /v1/extensions"));
     assert!(ext_endpoints.iter().any(|e| e == "POST /v1/extensions/reload"));
     assert!(ext_endpoints.iter().any(|e| e == "PUT /v1/extensions/file"));

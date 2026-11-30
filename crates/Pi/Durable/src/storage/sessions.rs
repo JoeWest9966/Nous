@@ -259,7 +259,7 @@ pub fn render_live_message(store: &ImportedStore, conversation_id: i64) -> Resul
 }
 
 /// 旧引擎的 `names` 表：会话 id → 名字，外加同一份文档里的置顶 id 顺序、归档墓碑与 #72 模板。
-fn legacy_session_state(
+pub(crate) fn legacy_session_state(
     store: &ImportedStore,
 ) -> Result<(BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>)> {
     let mut names = BTreeMap::new();
