@@ -634,6 +634,17 @@ Repo 提交没进 git log。
 进行中回 409 `stage:"lock"`；释放走 `try_lock` 的 guard —— 这个函数有十来条早退，
 手写释放必然漏一条（漏的那条会把触发器永久锁死）。
 
+## 2026-12-04 · 给 `fires` 加列，`scripts/verify.sh` 里那条手写 `INSERT INTO fires VALUES (...)` 当场红
+
+**症状**：`3d. #58 触发器观测` 段造库失败，`--triggers` 拿到空库；或者补上值以后
+`length(params)` 与迁移里的列顺序对不上。
+
+**根因**：`verify.sh` 用无列名的 `INSERT INTO fires VALUES (...)` 塞老五列。`ALTER TABLE
+ADD COLUMN` 之后列数变了，无列名插入必须**按新列数**给全值，而脚本是手写的第二份形状。
+
+**解**：判据脚本造数据时**一律写列名**（`INSERT INTO fires (trigger_code, fire_at, ...)`），
+只写自己关心的列，其余靠 `DEFAULT`；迁移只加列、不回填，老行因此天然读成 `null`。
+
 ## 2026-12-04 · 给草稿 JSON 算行号：`skip_ws` 只跳空白不记账，所有行号都退回 1
 
 **症状**：`manifest_issues` 的 `line` 全等于 1（或只等于第一个键的行），判据看着绿、

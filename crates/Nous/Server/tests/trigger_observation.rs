@@ -41,7 +41,8 @@ fn definition(code: &str, template: &str) -> NewTrigger<'static> {
         name: "夜报",
         spec: spec(None),
         template_ref: Box::leak(format!(r#"{{"kind":"preset","ref":"{template}"}}"#).into_boxed_str()),
-        fires_allowed_by: Box::leak(r#"[{"kind":"system","id":"cron"},{"kind":"system","id":"local"}]"#.to_string().into_boxed_str()),
+        // #114：`webhook:github` 也在名单里 —— 记账判据要真点一次火（拒绝分支不写账）。
+        fires_allowed_by: Box::leak(r#"[{"kind":"system","id":"cron"},{"kind":"system","id":"local"},{"kind":"system","id":"webhook:github"}]"#.to_string().into_boxed_str()),
         target: Box::leak(r#"{"kind":"new"}"#.to_string().into_boxed_str()),
         policy: Box::leak("serial".to_string().into_boxed_str()),
     }
@@ -122,7 +123,7 @@ async fn counts_match_the_ledger_and_last_fire_reflects_the_state() {
     // 一条 orphaned（#56 的 reclaim 产物；这里直接按同一套 store API 制造）。
     {
         let store = fixture.runtime.store.lock().await;
-        store.record_fire("nightly_digest", 8_000, None).unwrap();
+        store.record_fire("nightly_digest", 8_000, &nous_store::FireRecord::default()).unwrap();
         store.mark_orphaned("nightly_digest", 8_000).unwrap();
     }
 
@@ -198,7 +199,7 @@ async fn http_handler_and_reader_function_serialize_the_same_bytes() {
     fixture.runtime.fire("nightly_digest", &actor(), 7_000).await.unwrap();
     {
         let store = fixture.runtime.store.lock().await;
-        store.record_fire("nightly_digest", 8_000, None).unwrap();
+        store.record_fire("nightly_digest", 8_000, &nous_store::FireRecord::default()).unwrap();
         store.mark_skipped("nightly_digest", 8_000).unwrap();
     }
 
@@ -353,7 +354,7 @@ async fn pending_fire_is_never_reported_as_last_fire() {
     fixture.runtime.fire("nightly_digest", &actor(), 7_000).await.unwrap();
     {
         let store = fixture.runtime.store.lock().await;
-        store.record_fire("nightly_digest", 8_000, None).unwrap(); // 留在 pending
+        store.record_fire("nightly_digest", 8_000, &nous_store::FireRecord::default()).unwrap(); // 留在 pending
         assert_eq!(store.fire("nightly_digest", 8_000).unwrap().unwrap().state, FireState::Pending);
     }
     let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
@@ -361,4 +362,154 @@ async fn pending_fire_is_never_reported_as_last_fire() {
     let item = &body["triggers"].as_array().unwrap()[0];
     assert_eq!(item["lastFire"]["at"], json!(7_000), "lastFire 是 done 的 7000，不是 pending 的 8000");
     assert_eq!(item["counts"]["pending"], json!(1), "pending 照样进 counts");
+}
+
+// ── #114：fires 回包补 firedBy / event / params + since 游标 + counts 下放 ──────
+
+#[tokio::test]
+async fn fires_endpoint_returns_who_and_params_for_a_webhook_fire() {
+    // 判据 1：一次 webhook 触发后，fires 回包里这条带 firedBy / event / params。
+    let fixture = fixture("ledger-who");
+    create(&fixture, definition("nightly_digest", "nightly")).await;
+
+    let outcome = fixture
+        .runtime
+        .fire_with(
+            "nightly_digest",
+            &Actor::system("webhook:github"),
+            7_000,
+            &trigger_core::FireInput {
+                event: Some(r#"{"kind":"event","ref":"git.push"}"#),
+                params: Some(r#"{"repo":"nous","commits":2}"#),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
+
+    let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
+    let (status, body) = get_json(&app, "/v1/triggers/nightly_digest/fires").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fires = body["fires"].as_array().unwrap();
+    assert_eq!(fires.len(), 1, "{body}");
+    let row = &fires[0];
+    assert_eq!(row["firedBy"], json!("webhook:github"), "谁敲的：{row}");
+    assert_eq!(row["event"], json!(r#"{"kind":"event","ref":"git.push"}"#));
+    assert_eq!(row["params"], json!(r#"{"repo":"nous","commits":2}"#));
+    assert_eq!(row["paramsTruncated"], json!(false), "没超 4KB 就不许标截断");
+}
+
+#[tokio::test]
+async fn fires_endpoint_carries_counts_so_the_client_needs_one_round_trip() {
+    // counts 并进同一个回包：与 GET /v1/triggers 的 counts 逐项相等（同一份 GROUP BY）。
+    let fixture = fixture("ledger-counts");
+    create(&fixture, definition("nightly_digest", "nightly")).await;
+    for at in [5_000, 6_000] {
+        fixture.runtime.fire("nightly_digest", &actor(), at).await.unwrap();
+    }
+    {
+        let store = fixture.runtime.store.lock().await;
+        store.record_fire("nightly_digest", 8_000, &nous_store::FireRecord::default()).unwrap();
+        store.mark_orphaned("nightly_digest", 8_000).unwrap();
+    }
+
+    let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
+    let (status, body) = get_json(&app, "/v1/triggers/nightly_digest/fires").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["counts"], json!({ "done": 2, "skipped": 0, "orphaned": 1, "pending": 0 }), "{body}");
+
+    // 与观测清单同一份口径：两边逐项相等，不是两套计数器。
+    let (_, list) = get_json(&app, "/v1/triggers").await;
+    assert_eq!(body["counts"], list["triggers"][0]["counts"], "同一份 GROUP BY");
+}
+
+#[tokio::test]
+async fn fires_endpoint_pages_with_the_since_cursor_without_overlap() {
+    // 判据 2：`since=` 翻页，第二页不与第一页重叠。
+    let fixture = fixture("ledger-since");
+    create(&fixture, definition("nightly_digest", "nightly")).await;
+    for at in [5_000, 6_000, 7_000, 8_000] {
+        fixture.runtime.fire("nightly_digest", &actor(), at).await.unwrap();
+    }
+    let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
+
+    let (status, page1) = get_json(&app, "/v1/triggers/nightly_digest/fires?limit=2").await;
+    assert_eq!(status, StatusCode::OK, "{page1}");
+    let ats: Vec<i64> = page1["fires"].as_array().unwrap().iter().map(|f| f["fireAt"].as_i64().unwrap()).collect();
+    assert_eq!(ats, vec![8_000, 7_000], "第一页时间倒序");
+
+    let (status, page2) = get_json(&app, "/v1/triggers/nightly_digest/fires?limit=2&since=7000").await;
+    assert_eq!(status, StatusCode::OK, "{page2}");
+    let ats2: Vec<i64> = page2["fires"].as_array().unwrap().iter().map(|f| f["fireAt"].as_i64().unwrap()).collect();
+    assert_eq!(ats2, vec![6_000, 5_000], "第二页往前翻，不含游标那一行");
+    assert!(ats.iter().all(|at| !ats2.contains(at)), "两页不许重叠");
+
+    // counts 是**整个账本**的，不随游标缩水（否则「共 N 条」会跟着翻页变）。
+    assert_eq!(page2["counts"]["done"], json!(4), "{page2}");
+
+    let (status, page3) = get_json(&app, "/v1/triggers/nightly_digest/fires?limit=2&since=5000").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page3["fires"].as_array().unwrap().is_empty(), "翻到头是空页：{page3}");
+}
+
+#[tokio::test]
+async fn fires_endpoint_marks_truncated_params_and_keeps_the_row_small() {
+    // 判据 3：4KB 以上事件 → 落库截断 + 回包带截断标记。
+    let fixture = fixture("ledger-truncated");
+    create(&fixture, definition("nightly_digest", "nightly")).await;
+    let huge = format!("{{\"body\":\"{}\"}}", "x".repeat(8 * 1024));
+    let outcome = fixture
+        .runtime
+        .fire_with(
+            "nightly_digest",
+            &Actor::system("webhook:github"),
+            7_000,
+            &trigger_core::FireInput { event: Some("git.push"), params: Some(&huge) },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
+
+    let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
+    let (status, body) = get_json(&app, "/v1/triggers/nightly_digest/fires").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let row = &body["fires"][0];
+    assert_eq!(row["paramsTruncated"], json!(true), "截了就要说：{row}");
+    let stored = row["params"].as_str().expect("params 是字符串");
+    assert!(
+        stored.len() <= nous_store::fires::PARAMS_MAX_BYTES,
+        "回包里的 params 也不许超上限（{} 字节）",
+        stored.len()
+    );
+}
+
+#[tokio::test]
+async fn fires_endpoint_returns_old_ledger_rows_with_null_fields() {
+    // 判据 4：补列前的老行照常回（null 字段），GET 不炸。
+    let fixture = fixture("ledger-old-rows");
+    create(&fixture, definition("nightly_digest", "nightly")).await;
+    {
+        let store = fixture.runtime.store.lock().await;
+        // 老形状：只有老五列。
+        store
+            .conn()
+            .execute(
+                "INSERT INTO fires (trigger_code, fire_at, state, request_id, note)
+                 VALUES ('nightly_digest', 7000, 'done', 'trigger:nightly_digest:7000', NULL)",
+                [],
+            )
+            .unwrap();
+    }
+
+    let app = router(fixture.state.clone().with_triggers(clone_runtime(&fixture)));
+    let (status, body) = get_json(&app, "/v1/triggers/nightly_digest/fires").await;
+    assert_eq!(status, StatusCode::OK, "老账不许把 GET 弄炸：{body}");
+    let row = &body["fires"][0];
+    assert_eq!(row["fireAt"], json!(7_000));
+    assert_eq!(row["state"], json!("done"));
+    assert_eq!(row["firedBy"], Value::Null, "老账就当没记谁敲的");
+    assert_eq!(row["event"], Value::Null);
+    assert_eq!(row["params"], Value::Null);
+    assert_eq!(row["paramsTruncated"], json!(false), "没截过是 false，不是 null");
+    assert_eq!(body["counts"]["done"], json!(1), "老账照样进 counts");
 }

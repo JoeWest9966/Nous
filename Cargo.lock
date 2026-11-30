@@ -2672,6 +2672,7 @@ name = "trigger-core"
 version = "0.1.45"
 dependencies = [
  "axum",
+ "nous-combos",
  "nous-dispatcher",
  "nous-repo",
  "nous-routes",
