@@ -644,3 +644,15 @@ Repo 提交没进 git log。
 
 **解**：`skip_ws(chars, &mut line)` 把换行记账写进同一个签名，凡是跳过空白都走它；
 判据里钉死手数的行号（`params[0].type` = 8、`params[1].default` = 13），不拿实现自证。
+
+## 2026-12-04 · `pending_diff` 的 `before` 永远是空串
+
+**症状**：拿 `repo.pending_diff("<name>/nous.json").before` 当「HEAD 里那一版」用，永远读到空串，
+于是「已发布 vs 草稿」的对比静默退化成「没有基线」——判据看着绿，其实一条都没比。
+
+**根因**：`views.rs::pending_diff` 里写的是 `git_ok(root, &["HEAD:{path}"])`，少一个 `show`；
+git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_default()` 吞成空串。
+
+**解**：要「某个提交里那一版」走 `history_diff(name, <hash>, path)`（`cat-file -p <hash>:<path>`）；
+`preflight` 的 HEAD 基线就是 `status().head` + `history_diff`。修 `pending_diff` 会动文件面
+`base` 的语义，得另开票。
