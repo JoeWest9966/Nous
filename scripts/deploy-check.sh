@@ -306,8 +306,47 @@ for (doc, content) in c.execute("select document_id, content from document_revis
 print(json.dumps({'deltas': deltas, 'half': ''.join(texts)}))
 PROBE
 )
+			# 重启要落在「正文已经开始跳」之后：模型先 thinking / toolcall 几十秒，
+			# 这个窗口里重启，库里一个 text 块都没有 —— 半截锚取不到，内容判据只能 SKIP
+			# （2026-12-01 j1900 连跑三次都是这个形状）。所以先等正文出现再掐。
+			for _ in $(seq 1 60); do
+				HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
+				[ "${#HALF_BEFORE}" -ge 40 ] && break
+				sleep 2
+				PRE=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'PROBE'
+import json, sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+want = int(sys.argv[2])
+live = set()
+for (rec,) in c.execute("select record from documents"):
+    d = json.loads(rec)
+    if d.get("kind") == "pi.live" and (d.get("scope") or {}).get("conversationId") == want:
+        live.add(d.get("id"))
+deltas = sum(1 for (doc, kind) in c.execute("select document_id, kind from document_revisions")
+             if doc in live and kind == "delta")
+texts = []
+for (doc, content) in c.execute("select document_id, content from document_revisions"):
+    if doc not in live:
+        continue
+    for line in content.splitlines():
+        line = line.strip()
+        if not line.startswith('{') and not line.startswith('['):
+            continue
+        try:
+            blob = json.loads(line)
+        except Exception:
+            continue
+        blob = blob if isinstance(blob, list) else [blob]
+        for op in blob:
+            if isinstance(op, dict) and op.get('type') == 'text_delta' and op.get('delta'):
+                texts.append(op['delta'])
+print(json.dumps({'deltas': deltas, 'half': ''.join(texts)}))
+PROBE
+)
+			done
 			DELTAS=$(printf '%s' "$PRE" | jq -r '.deltas // 0' 2>/dev/null || echo 0)
 			HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
+			printf '  重启前的半截正文：%s 字\n' "${#HALF_BEFORE}"
 			printf '  重启前 pi.live 的 delta 数：%s（>0 = 中途真的有断点）\n' "${DELTAS:-0}"
 			# DELTAS 是这一条的**前提**，不是装饰：0 说明 partial 一个都没落（或探针根本没在
 			# 生成），后面的「续写」就无从谈起 —— 那时候再绿就是空转。
