@@ -3,11 +3,11 @@
 //!
 //! 接缝（都是 HTTP 面，不打内部函数）：
 //! - `GET /v1/trigger-projects` 的 `triggers[].templateRef` / `firesAllowedBy`；
-//! - `GET /v1/trigger-projects/{name}/preflight` 的 `affected`（发布前）；
-//! - `POST /v1/trigger-projects/rollback` 回包的 `affected`（回滚前）。
+//! - `GET /v1/trigger-projects/{name}/preflight` 的 `affected`（发布前：HEAD 的声明 vs 盘上）；
+//! - `POST /v1/trigger-projects/rollback` 回包的 `affected`（回滚前：盘上的声明 vs 目标版本）。
 //!
-//! 判据的独立真相：`affected` 的期望值是**手写的**（哪个组合、哪个参数、为什么），
-//! 不是拿被测函数再算一遍；盘上的 `preset.json` 与库里的触发器定义是两处不同的源。
+//! 判据的独立真相：`affected` 的期望值是**手写的**（哪个组合、为什么），不是拿被测函数
+//! 再算一遍；盘上的 `preset.json`（组合）与 `nous.json`（参数声明）是两处不同的源。
 
 mod common;
 
@@ -73,8 +73,8 @@ fn combo(fixture: &Fixture, name: &str, trigger: &str, params: Value) {
     std::fs::write(dir.join("preset.json"), serde_json::to_vec_pretty(&body).unwrap()).unwrap();
 }
 
-/// 触发器工程：`nous.json` 的 `params[]` 就是参数声明。
-fn project(fixture: &Fixture, name: &str, params: Value) {
+/// 触发器工程：`nous.json` 的 `params[]` 就是参数声明（**只写盘，不提交**）。
+fn write_project(fixture: &Fixture, name: &str, params: Value) {
     let dir = fixture.root.join(name);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let manifest = json!({
@@ -144,6 +144,22 @@ async fn publish(app: &axum::Router, name: &str) -> Value {
     body
 }
 
+async fn preflight(app: &axum::Router, name: &str) -> (StatusCode, Value) {
+    call(
+        app,
+        "GET",
+        &format!("/v1/trigger-projects/{name}/preflight"),
+        None,
+    )
+    .await
+}
+
+fn affected_of(body: &Value) -> &Vec<Value> {
+    body["affected"]
+        .as_array()
+        .unwrap_or_else(|| panic!("affected 不是数组：{body}"))
+}
+
 fn find_item<'a>(list: &'a Value, name: &str) -> &'a Value {
     list["triggers"]
         .as_array()
@@ -153,16 +169,17 @@ fn find_item<'a>(list: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("清单里没有 {name}：{list}"))
 }
 
+/// `at` 是必填的 epoch 秒 —— 大多数判据的 v1 声明。
+fn schema_at() -> Value {
+    json!([{ "name": "at", "type": "epoch", "required": true }])
+}
+
 // ── 正向：清单回包带上 templateRef / firesAllowedBy ────────────────────────
 
 #[tokio::test]
 async fn list_reports_template_ref_and_fires_allowed_by_from_the_database() {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "daily-digest", schema_at());
     let app = app(&fixture);
 
     // 清单是盘上的目录；两个新字段来自**库里的定义行**（同一 code），不是盘上猜的。
@@ -180,11 +197,14 @@ async fn list_reports_template_ref_and_fires_allowed_by_from_the_database() {
         "POST",
         "/v1/triggers",
         Some(json!({
-            "code": "daily_digest",
+            "code": "daily-digest",
             "name": "每日摘要",
             "spec": { "spec_version": 1, "schedule": "0 8 * * *", "on": null },
             "templateRef": { "kind": "preset", "ref": "nightly" },
-            "firesAllowedBy": [{ "kind": "system", "id": "cron" }],
+            "firesAllowedBy": [
+                { "kind": "system", "id": "cron" },
+                { "kind": "human", "id": "joe" }
+            ],
         })),
     )
     .await;
@@ -200,9 +220,21 @@ async fn list_reports_template_ref_and_fires_allowed_by_from_the_database() {
     );
     assert_eq!(
         item["firesAllowedBy"],
-        json!([{ "kind": "system", "id": "cron" }]),
-        "点火许可名单原样透出（顺序不变）：{item}"
+        json!(["system:cron", "human:joe"]),
+        "点火许可名单按 `<kind>:<id>` 透出（顺序不变）：{item}"
     );
+
+    // `/v1/triggers` 的观测条目也是定义回包：同两个字段、同一个来源。
+    let (status, body) = call(&app, "GET", "/v1/triggers", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let item = body["triggers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["code"] == json!("daily-digest"))
+        .unwrap_or_else(|| panic!("观测清单里没有 daily-digest：{body}"));
+    assert_eq!(item["templateRef"], json!({ "kind": "preset", "ref": "nightly" }), "{item}");
+    assert_eq!(item["firesAllowedBy"], json!(["system:cron", "human:joe"]), "{item}");
 }
 
 // ── 发布前：preflight 说谁会坏 ─────────────────────────────────────────────
@@ -210,177 +242,115 @@ async fn list_reports_template_ref_and_fires_allowed_by_from_the_database() {
 #[tokio::test]
 async fn preflight_lists_the_combos_a_new_schema_would_break() {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "daily-digest", schema_at());
     let app = app(&fixture);
     publish(&app, "daily-digest").await;
 
-    // 两个组合钉着它：一个传了 `tone`（新版没有这个参数了），一个干净。
+    // 两个组合钉着它：一个传了 `tone`，一个只传 `at`。
     combo(&fixture, "morning", "daily-digest", json!({ "at": 1_800_000_000, "tone": "简洁" }));
     combo(&fixture, "evening", "daily-digest", json!({ "at": 1_800_000_000 }));
 
-    // 盘上草稿：删掉 `at`，加上 `mode`（必填）。发出去就是制造坏参数的时刻。
-    let draft = json!([
-        { "name": "mode", "type": "string", "required": true }
-    ]);
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest", "params": draft })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "preflight 要 200：{body}");
-
-    let affected = body["affected"]
-        .as_array()
-        .unwrap_or_else(|| panic!("affected 不是数组：{body}"));
-    assert_eq!(affected.len(), 2, "两个组合都会坏：{body}");
-    let morning = affected
-        .iter()
-        .find(|item| item["combo"] == json!("morning"))
-        .unwrap_or_else(|| panic!("affected 里没有 morning：{body}"));
-    assert_eq!(morning["params"], json!({ "at": 1_800_000_000, "tone": "简洁" }), "原样回传组合的参数：{body}");
-    let reason = morning["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("mode"), "要说清缺哪个必填参数：{reason}");
-    assert!(reason.contains("tone"), "要说清哪个参数没了：{reason}");
-
-    let evening = affected
-        .iter()
-        .find(|item| item["combo"] == json!("evening"))
-        .unwrap_or_else(|| panic!("affected 里没有 evening：{body}"));
-    assert_eq!(evening["params"], json!({ "at": 1_800_000_000 }), "{body}");
-    assert!(
-        evening["reason"].as_str().unwrap_or_default().contains("mode"),
-        "缺必填参数也算坏：{body}"
+    // 盘上草稿（还没发布）：删掉 `at`，换成必填的 `mode`。发布就是制造坏参数的时刻。
+    write_project(
+        &fixture,
+        "daily-digest",
+        json!([{ "name": "mode", "type": "string", "required": true }]),
     );
+
+    let (status, body) = preflight(&app, "daily-digest").await;
+    assert_eq!(status, StatusCode::OK, "preflight 要 200：{body}");
+    assert_eq!(body["name"], json!("daily-digest"), "{body}");
+
+    let affected = affected_of(&body);
+    assert_eq!(affected.len(), 2, "两个组合都会坏：{body}");
+    // 顺序是组合名，不是盘面扫描顺序：判据不靠目录顺序。
+    assert_eq!(affected[0]["combo"], json!("evening"), "{body}");
+    assert_eq!(affected[1]["combo"], json!("morning"), "{body}");
+
+    let evening = &affected[0];
+    assert_eq!(evening["params"], json!({ "at": 1_800_000_000 }), "组合的参数原样回传：{body}");
+    let reason = evening["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("mode"), "要说清缺哪个必填参数：{reason}");
+    assert!(reason.contains("at"), "要说清哪个参数没了：{reason}");
+
+    let morning = &affected[1];
+    assert_eq!(
+        morning["params"],
+        json!({ "at": 1_800_000_000, "tone": "简洁" }),
+        "原样回传，不裁剪：{body}"
+    );
+    let reason = morning["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("mode"), "{reason}");
+    assert!(reason.contains("tone"), "{reason}");
 }
 
 #[tokio::test]
-async fn preflight_is_empty_when_the_schema_only_grows_compatible_params() {
+async fn preflight_is_empty_when_the_schema_only_grows_an_optional_param() {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "daily-digest", schema_at());
     let app = app(&fixture);
     publish(&app, "daily-digest").await;
     combo(&fixture, "morning", "daily-digest", json!({ "at": 1_800_000_000 }));
 
     // 只加一个**有默认值**的参数：老组合照跑，没人坏。
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({
-            "name": "daily-digest",
-            "params": [
-                { "name": "at", "type": "epoch", "required": true },
-                { "name": "tone", "type": "string", "default": "简洁" }
-            ],
-        })),
-    )
-    .await;
+    write_project(
+        &fixture,
+        "daily-digest",
+        json!([
+            { "name": "at", "type": "epoch", "required": true },
+            { "name": "tone", "type": "string", "default": "简洁" }
+        ]),
+    );
+    let (status, body) = preflight(&app, "daily-digest").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["affected"], json!([]), "没人的参数会坏：{body}");
 
-    // 对照：把 `at` 改成必填以外的类型（epoch → string），值对不上也算坏。
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({
-            "name": "daily-digest",
-            "params": [{ "name": "at", "type": "string", "required": true }],
-        })),
-    )
-    .await;
+    // 对照（负向哨兵）：同一份组合，只把 `at` 的类型从 epoch 换成 string —— 传着的值就不合格。
+    let other = fixture();
+    write_project(&other, "daily-digest", schema_at());
+    let app = app(&other);
+    publish(&app, "daily-digest").await;
+    combo(&other, "morning", "daily-digest", json!({ "at": 1_800_000_000 }));
+    write_project(
+        &other,
+        "daily-digest",
+        json!([{ "name": "at", "type": "string", "required": true }]),
+    );
+    let (status, body) = preflight(&app, "daily-digest").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let affected = body["affected"].as_array().unwrap();
+    let affected = affected_of(&body);
     assert_eq!(affected.len(), 1, "类型换了，传着的值就不合格：{body}");
     assert_eq!(affected[0]["combo"], json!("morning"), "{body}");
+    assert!(
+        affected[0]["reason"].as_str().unwrap_or_default().contains("at"),
+        "{body}"
+    );
 }
 
 #[tokio::test]
-async fn preflight_without_a_draft_compares_against_the_disk() {
+async fn preflight_reports_an_empty_list_when_nobody_pins_the_trigger() {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "lonely", schema_at());
     let app = app(&fixture);
-    publish(&app, "daily-digest").await;
-    combo(&fixture, "morning", "daily-digest", json!({ "at": 1_800_000_000, "tone": "简洁" }));
-
-    // 不给草稿 = 拿盘上的 nous.json 跟 HEAD 那一版比（发布前的「这次发布会不会弄坏谁」）。
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["affected"], json!([]), "盘上与 HEAD 一致 → 没人坏：{body}");
-
-    // 真改了盘：删掉 `at` 换成 `mode`。
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "mode", "type": "string", "required": true }]),
-    );
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let affected = body["affected"].as_array().unwrap();
-    assert_eq!(affected.len(), 1, "morning 传的 tone 没了、mode 没给：{body}");
-    assert_eq!(affected[0]["combo"], json!("morning"), "{body}");
-
-    // 没有组合钉着它 → 空数组，不是 404 / null。
-    let empty = fixture();
-    project(
-        &empty,
-        "lonely",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
-    let app = app(&empty);
     publish(&app, "lonely").await;
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "lonely" })),
-    )
-    .await;
+    write_project(&fixture, "lonely", json!([]));
+
+    let (status, body) = preflight(&app, "lonely").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["affected"], json!([]), "没人钉着它：{body}");
+    assert_eq!(body["affected"], json!([]), "没人钉着它，不许 404 / null：{body}");
 }
 
-// ── 回滚前：同一个函数，同一个形状 ────────────────────────────────────────
+// ── 回滚：同一个函数，同一个形状 ──────────────────────────────────────────
 
-#[tokio::test]
-async fn rollback_reports_the_same_affected_shape_before_it_commits() {
+/// 一版 v1（要 `at`）+ 一版 v2（要 `mode`），组合跟着 v2 传 `mode`。
+/// 返回「v2 → v1」这个转变的两种问法各自看到的 `affected`。
+async fn transition_both_ways() -> (Value, Value) {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "daily-digest", schema_at());
     let app = app(&fixture);
     publish(&app, "daily-digest").await;
 
-    // 组合跟着新版参数走：v2 要 `mode`。
-    project(
+    write_project(
         &fixture,
         "daily-digest",
         json!([{ "name": "mode", "type": "string", "required": true }]),
@@ -388,68 +358,32 @@ async fn rollback_reports_the_same_affected_shape_before_it_commits() {
     publish(&app, "daily-digest").await;
     combo(&fixture, "morning", "daily-digest", json!({ "mode": "详细" }));
 
-    // 回滚到 0.1.0（要 `at`）→ morning 传的 `mode` 会没了、`at` 也没给。
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/rollback",
-        Some(json!({
-            "name": "daily-digest",
-            "toVersion": "0.1.0",
-            "requestId": "rb-affected",
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "rollback 要 200：{body}");
-    let affected = body["affected"]
-        .as_array()
-        .unwrap_or_else(|| panic!("rollback 回包要带 affected：{body}"));
-    assert_eq!(affected.len(), 1, "morning 会坏：{body}");
-    assert_eq!(affected[0]["combo"], json!("morning"), "{body}");
-    assert_eq!(affected[0]["params"], json!({ "mode": "详细" }), "组合的参数原样回传：{body}");
-    let reason = affected[0]["reason"].as_str().unwrap_or_default();
-    assert!(reason.contains("at"), "要说清回滚后缺哪个必填参数：{reason}");
-
-    // 回滚是「制造坏参数」的那一刻：盘上已经回到 v1，组合仍旧坏着。
-    let restored: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture.root.join("daily-digest/nous.json")).unwrap(),
+    // ① 发布前：盘上摆回 v1（HEAD 还是 v2），preflight 说的就是「v2 → v1」。
+    let v1: Value = serde_json::from_str(
+        &git(&fixture.root, &["show", "HEAD~1:daily-digest/nous.json"]),
     )
     .unwrap();
-    assert_eq!(restored["params"][0]["name"], json!("at"), "盘上真的回去了：{restored}");
-}
-
-#[tokio::test]
-async fn preflight_and_rollback_agree_on_the_same_affected_list() {
-    let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
-    let app = app(&fixture);
-    publish(&app, "daily-digest").await;
-    let old: Value = serde_json::from_str(
-        &std::fs::read_to_string(fixture.root.join("daily-digest/nous.json")).unwrap(),
+    let dir = fixture.root.join("daily-digest");
+    std::fs::write(
+        dir.join("nous.json"),
+        serde_json::to_string_pretty(&v1).unwrap() + "\n",
     )
     .unwrap();
-
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "mode", "type": "string", "required": true }]),
-    );
-    publish(&app, "daily-digest").await;
-    combo(&fixture, "morning", "daily-digest", json!({ "mode": "详细", "extra": 1 }));
-
-    // 发布前（拿旧版清单当草稿）与回滚（真的回到旧版）必须是**同一份**判定。
-    let (status, preview) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest", "params": old["params"].clone() })),
-    )
-    .await;
+    let (status, preview) = preflight(&app, "daily-digest").await;
     assert_eq!(status, StatusCode::OK, "{preview}");
+    assert!(
+        !affected_of(&preview).is_empty(),
+        "这条判据不能空跑（v2 → v1 真的会坏一个组合）：{preview}"
+    );
+
+    // ② 回滚：盘上还是 v2，目标 v1 —— 同一个转变。
+    let dir2 = fixture.root.join("daily-digest");
+    let v2: Value = serde_json::from_str(&git(&fixture.root, &["show", "HEAD:daily-digest/nous.json"])).unwrap();
+    std::fs::write(
+        dir2.join("nous.json"),
+        serde_json::to_string_pretty(&v2).unwrap() + "\n",
+    )
+    .unwrap();
     let (status, rollback) = call(
         &app,
         "POST",
@@ -463,53 +397,90 @@ async fn preflight_and_rollback_agree_on_the_same_affected_list() {
     .await;
     assert_eq!(status, StatusCode::OK, "{rollback}");
     assert_eq!(
-        preview["affected"], rollback["affected"],
-        "一处实现两个时刻：发布前说的和回滚说的必须一字不差\npreview={preview}\nrollback={rollback}"
+        affected_of(&rollback).len(),
+        1,
+        "morning 会坏：{rollback}"
     );
-    assert!(
-        !preview["affected"].as_array().unwrap().is_empty(),
-        "这条判据不能空跑：{preview}"
+    (preview["affected"].clone(), rollback["affected"].clone())
+}
+
+#[tokio::test]
+async fn preflight_and_rollback_agree_on_the_same_affected_list() {
+    let (preview, rollback) = transition_both_ways().await;
+    assert_eq!(
+        preview, rollback,
+        "一处实现两个时刻：发布前说的和回滚说的必须一字不差"
     );
+    assert_eq!(preview[0]["combo"], json!("morning"), "{preview}");
+    assert_eq!(preview[0]["params"], json!({ "mode": "详细" }), "{preview}");
+}
+
+#[tokio::test]
+async fn rollback_reports_affected_alongside_its_normal_receipt() {
+    let fixture = fixture();
+    write_project(&fixture, "daily-digest", schema_at());
+    let app = app(&fixture);
+    publish(&app, "daily-digest").await;
+    write_project(
+        &fixture,
+        "daily-digest",
+        json!([{ "name": "mode", "type": "string", "required": true }]),
+    );
+    publish(&app, "daily-digest").await;
+    combo(&fixture, "morning", "daily-digest", json!({ "mode": "详细" }));
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/rollback",
+        Some(json!({
+            "name": "daily-digest",
+            "toVersion": "0.1.0",
+            "requestId": "rb-affected",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "rollback 要 200：{body}");
+    // 回执的形状一位没变（#107），只是多一个 `affected`。
+    assert_eq!(body["committed"], json!(true), "{body}");
+    assert!(body["head"].as_str().is_some_and(|head| head.len() == 7), "{body}");
+    let affected = affected_of(&body);
+    assert_eq!(affected.len(), 1, "morning 会坏：{body}");
+    assert_eq!(affected[0]["combo"], json!("morning"), "{body}");
+    assert_eq!(affected[0]["params"], json!({ "mode": "详细" }), "{body}");
+    let reason = affected[0]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("at"), "要说清回滚后缺哪个必填参数：{reason}");
+
+    // 回滚是「制造坏参数」的那一刻：盘上真的回到 v1 了。
+    let restored: Value = serde_json::from_str(
+        &std::fs::read_to_string(fixture.root.join("daily-digest/nous.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored["params"][0]["name"], json!("at"), "盘上真的回去了：{restored}");
 }
 
 // ── 错误语义 ──────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn preflight_refuses_unknown_projects_and_broken_drafts() {
+async fn preflight_refuses_unknown_projects_and_unreadable_manifests() {
     let fixture = fixture();
-    project(
-        &fixture,
-        "daily-digest",
-        json!([{ "name": "at", "type": "epoch", "required": true }]),
-    );
+    write_project(&fixture, "daily-digest", schema_at());
     let app = app(&fixture);
 
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "nobody-here" })),
-    )
-    .await;
+    let (status, body) = preflight(&app, "nobody-here").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "不存在的工程要 404：{body}");
 
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest", "params": { "at": 1 } })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "params 不是数组 → 400：{body}");
-
-    // 盘上的清单坏了又没给草稿：清单读不出来就直说 400，不假装「没人坏」。
+    // 盘上的清单坏了：清单读不出来就直说 400，不假装「没人坏」。
     std::fs::write(fixture.root.join("daily-digest/nous.json"), "{ 坏").unwrap();
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/trigger-projects/preflight",
-        Some(json!({ "name": "daily-digest" })),
-    )
-    .await;
+    let (status, body) = preflight(&app, "daily-digest").await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "坏清单要 400，不许空 200：{body}");
+
+    // `params` 不是数组同理：判不了就别说没人坏。
+    std::fs::write(
+        fixture.root.join("daily-digest/nous.json"),
+        "{\"name\":\"daily-digest\",\"version\":\"0.1.0\",\"summary\":\"x\",\"params\":{\"at\":1}}",
+    )
+    .unwrap();
+    let (status, body) = preflight(&app, "daily-digest").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "params 不是数组 → 400：{body}");
 }
