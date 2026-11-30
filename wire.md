@@ -955,7 +955,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 #### 上游追踪（#77，`:repo` 恒为 `skills`）
 
 镜像是 `data/upstream/<name>/` 缓存（不进内核库），订阅清单 `sources.json` 在技能私库里，
-`{v, sources:[{name,url,branch?,prefix?,tag?,avatar?,credential?,version?}]}`，整份替换后走 `/commit` 才进历史。
+`{v, sources:[{name,url,branch?,prefix?,version?,avatar?,credential?,license?,license_file?,tag?}]}`，整份替换后走 `/commit` 才进历史。
 `credential`（#103）是元素库里一个 `kind:"credential"` 包的 id；缺省 = 匿名，见下面「凭证包」。
 `version.commit` 是**锚**，只由 `pin` / `sync` 与首拉基线写，其余动作一律不改；
 `tag`（#104）是给人看的**门面**（钉的 tag 名，缺省 = 无），上游删 tag / 改指向时门面失效、
@@ -964,13 +964,21 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 `avatar`（#101）是 **owner 名**（文件按 owner 定位 `data/avatars/<owner>.png`），不是路径；
 只有新增的 GitHub 源（`https://github.com/<owner>/<repo>` / `git@github.com:<owner>/<repo>`）
 取图成功才写，取不到不写键（订阅照常成功）。
+`license` / `license_file`（#105）由**每次 refresh** 重判：只看镜像 HEAD 根目录的
+`LICENSE` / `LICENSE.*` / `COPYING` / `COPYING.*`（不区分大小写，不落工作树），
+值是 `MIT` / `Apache-2.0` / `GPL-3.0` / `GPL-2.0` / `AGPL-3.0` / `LGPL-*` / `MPL-2.0` /
+`BSD-2-Clause` / `BSD-3-Clause` / `custom`（有文件但认不出）/ `none`（看过、没文件）。
+（只认 spec 列的五个家族：MIT / Apache / GNU GPL 系 / Mozilla / BSD；ISC / Unlicense 等一律 `custom`。）
+`license_file` 是有文件时的文件名。**缺键 = 老数据没判过**（读端点不补键、不迁移）。
 
 - `GET/POST /v1/repos/:repo/sources` → `{v, sources:[...]}`；GET 只读盘上正文，POST 整份替换（写盘不提交）。
-- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,cur,cur_sha,latest,latest_sha,behind,tag_orphan,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
+- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,cur,cur_sha,latest,latest_sha,behind,tag_orphan,newer,drift,bytes,entries,dead,dead_reason,license,license_file?}], errors}`。
   `pinned` / `cur_sha` 是认的 commit（同一件事，新老字段并存）；`cur` 是钉的 tag（无 → null）；
   `latest` / `latest_sha` 是**镜像 tag 清单**里最新的那一条（只读盘、不联网；没 tag / 没镜像 →
   null），`behind` = 认的这一版后面还有几个 tag（0 = 最新或算不出来）；`tag_orphan` = 钉的 tag
-  已经不在上游清单里（锚还在）**或**还在但已改指向别的 commit。`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
+  已经不在上游清单里（锚还在）**或**还在但已改指向别的 commit。
+  `license` **每行显式出现**（老数据没判过 = `null`，判过没文件 = `"none"`）；
+  `license_file` 只在有文件时出现。`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
   `drift` = 镜像 HEAD ≠ `pinned`，或镜像工作区有手改（认的版本与看到的不是一版）。
   没有 check 过就 `newer:false`，打开面板不联网。
 
@@ -1005,7 +1013,11 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `kind` 同上封闭枚举 —— 老客户端只读 `error` 也还能用）。
   `check {name?}` 回 `{ok, checks, errors}`：批量（`name` 空）时坏的那条进
   `errors:[{source,error,kind}]`，其余照常进 `checks`；单条失败则直接回 502。
-- `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}]}`（只读上游 tree）。
+- `GET /v1/repos/:repo/upstream/tree?name=&path=` → `{items:[{path,sha,mode,size}], history}`（只读上游 tree）。
+  #106：`history` 是这条技能（`path`）的导入历史，最近在前，空数组 = 没导过；`path` 为空（根目录）
+  时恒为空数组。账本是内核 `data/adopt_history.json`（**不进用户技能仓**），追加式只记事实；
+  `adopt` 时记一条，`purge`（真删除，不是 archive）时给对应那条补 `removed_at`。
+  不要求这个源还在 `sources.json` 里；老仓没有账本 / 老版本 adopt 过的 → 空历史，零变化。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
   `state ∈ same|diff|missing`，按 git blob sha 比本地正文。
@@ -1013,6 +1025,12 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，
   源不存在 → 400；写盘不提交，发布走 `/commit`。
+  #106：`adopt` 回包多 `neighbors:[{skill,present}]` —— 正文里按词边界提到的同仓其它技能
+  （`grill` 不命中 `grilling` / `grill-based`），`present` = 用户技能仓里已有一条同名目录。
+  只报不代做，批量导入由客户端逐条走这条腿；`copy` 不扫邻居（`neighbors:[]`）。
+  **#105 版权伴随文件**：`adopt` 时若 `license != "none"` 且有 `license_file`，把上游那份声明
+  原样拷到技能目录旁 `LICENSE.upstream`（内容逐字节一致，**不进** `nous.json`、不进文件清单）；
+  `none` 不拷也不拦（提示归 Desk 确认层），`custom` 照拷。
 - `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
   列表行挂 chip 的唯一依据；只列**导入过**的技能（`nous.json` 里有 `upstream` 脚标）。
   `local ∈ same|drift|unknown`（本地 vs 镜像那一版；`same` 还要求本地没有上游之外的文件）。

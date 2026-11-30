@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 36 条（#75 / #76 / #77 / #101 / #104）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 36 条（#75 / #76 / #77 / #101 / #104 / #105 / #106）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -410,7 +410,26 @@ async fn purge<H: Host>(
     AxumPath(kind): AxumPath<String>,
     Json(body): Json<NameBody>,
 ) -> EndpointResult {
-    lifecycle(select(&host, &kind)?, |r| r.purge(&body.name, body.request_id.as_deref()))
+    let repo = select(&host, &kind)?;
+    // #106：删除腿收尾 —— 删之前读归档目录里的脚标，删成功才补 `removed_at`。
+    let foot = if kind == "skills" { archived_upstream_foot(&repo, &body.name) } else { None };
+    let result = repo.purge(&body.name, body.request_id.as_deref());
+    if result.is_ok() {
+        if let (Some(foot), Ok(up)) = (foot, upstream(&host, &kind)) {
+            // 账本写不进去不该让已经删掉的技能「看起来没删」。
+            let _ = up.record_removal(&foot);
+        }
+    }
+    json_result(result)
+}
+
+/// 归档区里的那条技能还带不带 `upstream` 脚标；名字不合法就当没有。
+fn archived_upstream_foot(repo: &Repo, name: &str) -> Option<String> {
+    let name = crate::check_name(name).ok()?;
+    let path = repo.root().join(".archive").join(name).join("nous.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let doc: Value = serde_json::from_str(&text).ok()?;
+    doc.get("upstream").and_then(Value::as_str).map(str::to_string)
 }
 
 fn lifecycle<F>(repo: Arc<Repo>, f: F) -> EndpointResult
@@ -528,7 +547,27 @@ async fn avatar<H: Host>(
 async fn overview<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {
     let up = upstream(&host, &kind)?;
     let (sources, errors) = up.status_with_errors();
-    Ok(Json(json!({ "sources": sources, "errors": errors })))
+    let rows: Vec<Value> = sources
+        .iter()
+        .map(upstream_row)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| HttpRefusal::internal(e.to_string()))?;
+    Ok(Json(json!({ "sources": rows, "errors": errors })))
+}
+
+/// #105：概览每行都显式带 `license`（`null` = 老数据没判过）+ 有文件时的 `license_file`。
+///
+/// `Source` 自己的 serde 对这两个键是 `skip_serializing_if = None`（`sources.json`
+/// 里老数据保持缺键），而回包需要 `license: null` 这一语义 —— 所以在这一层补。
+fn upstream_row(row: &crate::UpstreamStatus) -> std::result::Result<Value, serde_json::Error> {
+    let mut value = serde_json::to_value(row)?;
+    if let Some(map) = value.as_object_mut() {
+        map.insert("license".into(), json!(row.source.license));
+        if let Some(file) = &row.source.license_file {
+            map.insert("license_file".into(), json!(file));
+        }
+    }
+    Ok(value)
 }
 
 async fn refresh<H: Host>(
@@ -622,13 +661,17 @@ async fn tree<H: Host>(
     Query(q): Query<UpstreamNameQuery>,
 ) -> EndpointResult {
     let up = upstream(&host, &kind)?;
-    let items = up
-        .tree_items(
-            q.name.as_deref().unwrap_or_default(),
-            q.path.as_deref().unwrap_or_default(),
-        )
-        .map_err(http)?;
-    Ok(Json(json!({ "items": items })))
+    let name = q.name.as_deref().unwrap_or_default();
+    let path = q.path.as_deref().unwrap_or_default();
+    let items = up.tree_items(name, path).map_err(http)?;
+    // #106：这条技能的导入历史并进 tree 回包（确认层本来就问 tree 拿文件清单，
+    // 不再多开一个端点）。根目录不是一条技能，history 就是空数组。
+    let history = if path.trim().is_empty() {
+        Vec::new()
+    } else {
+        up.history(name, path).map_err(http)?
+    };
+    Ok(Json(json!({ "items": items, "history": history })))
 }
 
 async fn file<H: Host>(
@@ -751,7 +794,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/publish", MODULE, || post(variant_publish::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/prune", MODULE, || post(variant_prune::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/variants/usage", MODULE, || get(variant_usage::<H>)),
-        // 上游追踪（#77 / #100 / #101 / #104，18 条）
+        // 上游追踪（#77 / #100 / #101 / #104，18 条；#105 协议判定 / #106 历史并进 tree 回包）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/sources", MODULE, || get(sources::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/sources", MODULE, || post(write_sources::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream", MODULE, || get(overview::<H>)),

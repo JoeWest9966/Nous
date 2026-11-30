@@ -2054,6 +2054,29 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
 
+## 2026-11-30 · #106 导入历史与依赖邻居：账本在 data、历史单独一条读端点、删除只认 purge
+
+**决定**：① 导入历史落在**内核 data**（`data/adopt_history.json`），不进用户技能仓：它是账本，
+不是用户内容；追加式只记 `{skill,source,sha,adopted_at,removed_at}`，不记原因、不自动清理。
+② 历史并进 `GET …/upstream/tree` 的回包（多一个 `history` 字段，最近在前，空数组 = 没导过），
+不新开端点、也不塞进 `adopt` 回包（那时已经导完了，确认层要的是**导之前**能看见）。
+确认层本来就问 tree 拿文件清单，顺手带上历史 = 零额外往返；根目录不是一条技能，history 恒空。③ `removed_at` 只在 **purge**
+（真删除）时补：archive/restore 是归档往返，不是「删了又导」。④ 邻居在内核按镜像 HEAD 的
+已知技能名做**词边界**匹配（`grill` 不命中 `grilling`/`grill-based`），只报
+`{skill,present}`，不代做批量；扫不动就当没有，绝不让一次 adopt 失败。
+
+**为什么**：账本属于内核，放用户仓会让「历史」跟着技能目录一起被删、被提交、被 Desk 误当内容；
+在 data 根下则随 NOUS_DATA 一起备份/清理，语义清楚。历史必须在确认层出现，因此不能只在
+adopt 回包里给。归档可恢复，补 `removed_at` 会制造假事实；purge 不可恢复才是事实上的删除。
+邻居是提示，false negative 可以接受，false positive 会吓用户，所以宁可只在边界明确时命中。
+
+**破的是谁**：`adopt` 回包多一个 `neighbors` 字段（老客户端按未知字段透传，不破）；
+`tree` 回包多一个 `history` 字段（老客户端按未知字段透传，不破）；没有新端点。
+`Repo` 插件 0.11.0（#103 先到）→ 0.12.0（本条，回包新增公开字段，minor）。
+老仓没有历史文件 → 空历史、删除腿零变化。
+
+**反悔点**：若客户端需要「一键恢复」或「跨源按技能名聚合历史」，就单独开一条读端点，
+不要让 tree 越来越胖；若要记录订阅级操作史，另开账本，别把 adopt 的账本撑成审计日志。
 ## 2026-11-30 · #103 凭证住进元素页：元数据进 git，值进 `data/credentials.json`
 
 **决定**：凭证是**元素包的一种 `kind`**（`kind:"credential"`），不是新页面也不是新端点。
@@ -2169,3 +2192,34 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 再改 `sources.json`**；后者失败就把旧回执放回（没有就删），锚与盘面都不变，重放当全新请求。
 两个文件不能同一事务，崩溃窗口仍在（回执落了、sources 没落），所以不把这条当“原子”宣传。
 锚允许 7-39 位前缀：`tag_orphan` / `behind` 与 tag 的完整 sha 比对用前缀匹配（老数据不迁移）。
+
+## 2026-11-30 · #105 License 识别：只在 refresh 判一次、只给 adopt 拷声明
+
+**决定**：① 判定发生在 `refresh` 的 checkout 之后，**每次 refresh 重判**（上游可能换协议），
+结果写 `sources.json` 的可选键 `license` / `license_file`；缺键 = 老数据没判过（读端点不补键、
+不迁移）。② 只看 **git HEAD 根树**里的 `LICENSE` / `LICENSE.*` / `COPYING` / `COPYING.*`
+（不区分大小写）—— 镜像开了 sparse checkout，根目录文件本来就不落工作树。③ 文件头扫前 8KB，
+只认五个常见家族（MIT / Apache / GNU GPL 系 / Mozilla / BSD），认不出回 `custom`；没有文件回 `none`。
+④ `adopt` 时 `license != "none"` 且有 `license_file`，把那份声明逐字节拷成
+`packages/<skill>/LICENSE.upstream`；不写进 `nous.json`、不进 `AdoptResult.files`
+（伴随文件，引擎 read 包时不解析）。上游那个 commit 里已经取不到文件 → 跳过；
+但**写盘失败要报错**，不静默少一份声明（MIT 的硬要求）。⑤ 概览每行显式回 `license`（老数据 `null`、
+判过没文件 `"none"`）+ 有文件时的 `license_file` —— `Source` 自己的 serde 对这两个键
+仍是 `skip_serializing_if = None`，`null` 在 routes 那一层补。
+
+**为什么**：
+
+- 只有 **adopt（拷进用户元素仓）** 构成再分发；订阅 / 钉版本（镜像在 `data/upstream`，不进
+  用户 git 仓）不构成。所以识别只服务 adopt 这一步，面积极小 —— 不拦、不判合规、不解析全文。
+- 每次 refresh 重判而不在读取时现算：`sources.json` 是订阅的身份，判过的结论要能离线看；
+  现算会把「打开面板」变成读盘 + git 操作（现在概览只读盘不联网）。
+- 只认文件头常见串：这是给 Desk 确认层亮一行提示，不是律师。认不出给 `custom` 比硬猜诚实。
+- `none` 不拷也不拦：内核不是执法的，「自行确认」的黄字归 Desk 确认层。
+
+**破的是谁**：`sources.json` 一行多两个可选键（老文件 `#[serde(default)]` 照样解析）；
+概览回包多两个字段（老客户端忽略未知键）。不加端点，`plugin.toml` 版本不变。
+
+**反悔点**：若要更准的 SPDX（`GPL-2.0-or-later`、双协议），得在判定里加全文结构解析，
+而不是继续加字符串；若 `LICENSE.upstream` 将来要进 `nous.json` 元数据，先确认 Desk 的包
+读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
+不要偷偷在现有 `adopt` 里改语义。

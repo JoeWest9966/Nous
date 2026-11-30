@@ -6,7 +6,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{RepoError, Result};
 use crate::files::safe_path;
@@ -16,6 +16,8 @@ const CHECK_FILE: &str = ".git/nous-check.json";
 /// #104：pin 的幂等锚 + 钉版本序号（住在镜像 `.git/` 里，跟镜像同生共死）。
 const PIN_FILE: &str = ".git/nous-pin.json";
 const SOURCES_FILE: &str = "sources.json";
+/// #106：导入历史是**内核账本**，不进用户的元素仓（`data/adopt_history.json`）。
+const HISTORY_FILE: &str = "adopt_history.json";
 /// #102：连续失败证据的落点。放在镜像目录**之外**（`data/upstream/.health/`），
 /// 因为首拉就失败时镜像目录根本不存在 —— 那口气也得记住。
 const HEALTH_DIR: &str = "upstream/.health";
@@ -116,6 +118,17 @@ pub struct Source {
     /// `sources.json` 里、也不在元素库里：值的家是 `data/credentials.json`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// #105：refresh 时看一眼根目录判出来的协议。值是 `MIT` / `Apache-2.0` /
+    /// `none`（看过、没文件）/ `custom`（有文件但认不出）。
+    ///
+    /// **缺键 = 老数据没判过**（回包 `license: null`）；有键 `none` 是判过的结论。
+    /// 写盘时 `None` 不落键，老 `sources.json` 不会因为一次无关写入被迁移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// #105：判定依据的那个文件名（`LICENSE`、`COPYING` 或它们的变体）。
+    /// 没有文件时无键；`license: "none"` 时必然是 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license_file: Option<String>,
 }
 
 /// 人认的版本：commit 是主键，at 是钉住时刻（ISO-8601）。
@@ -317,11 +330,47 @@ pub struct PreviewHome {
     pub bytes: u64,
 }
 
+/// #106：一条导入历史。只记事实（谁、哪一版、什么时候进来 / 删掉），
+/// 不记「为什么删」，也不自动清理 —— 它是提示，不是门禁。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdoptRecord {
+    /// 上游仓内路径（含 prefix），如 `skills/research`。
+    pub skill: String,
+    /// 订阅名。
+    pub source: String,
+    /// adopt 那一刻钉住的技能树 sha。
+    pub sha: String,
+    pub adopted_at: String,
+    /// 删除（purge）时补；还在仓里就是 `None`。
+    #[serde(default)]
+    pub removed_at: Option<String>,
+}
+
+/// `data/adopt_history.json` 的形状：追加式、只记事实。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct AdoptHistoryFile {
+    #[serde(default)]
+    v: u32,
+    #[serde(default)]
+    records: Vec<AdoptRecord>,
+}
+
+/// #106：adopt 回包里的邻居。`present=false` = 用户技能仓里还没有这条。
+///
+/// 只报不代做：批量导入由客户端逐条走既有 adopt 腿，内核不提供批量端点。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AdoptNeighbor {
+    pub skill: String,
+    pub present: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AdoptResult {
     pub name: String,
     pub files: Vec<String>,
     pub foot: Option<String>,
+    /// #106：正文里引用的同仓邻居；只报不代做。
+    pub neighbors: Vec<AdoptNeighbor>,
 }
 
 pub struct Upstream {
@@ -431,6 +480,8 @@ fn validate_source(raw: &Source) -> Result<Source> {
         version,
         avatar: raw.avatar.clone(),
         credential,
+        license: raw.license.clone(),
+        license_file: raw.license_file.clone(),
     })
 }
 
@@ -530,7 +581,13 @@ impl Upstream {
         for raw in sources {
             let mut source = validate_source(raw)?;
             match existing.iter().find(|s| s.name == source.name) {
-                Some(old) => source.avatar = old.avatar.clone(),
+                Some(old) => {
+                    source.avatar = old.avatar.clone();
+                    // #105：判定只由 refresh 写。整份替换（Desk 把 GET 回来的表原样提交）
+                    // 不许改写 license / license_file —— 否则客户端能伪造 verdict 决定 adopt 拷什么。
+                    source.license = old.license.clone();
+                    source.license_file = old.license_file.clone();
+                }
                 None => {
                     // 新增的源：这一格只由「真的取到了」写，提交里自带的值不作数。
                     source.avatar = crate::avatar::owner_from_url(&source.url);
@@ -542,6 +599,9 @@ impl Upstream {
                             source.avatar = None;
                         }
                     }
+                    // 新源还没判过：等第一次 refresh。
+                    source.license = None;
+                    source.license_file = None;
                 }
             }
             next.push(source);
@@ -651,13 +711,53 @@ impl Upstream {
         git::git_ok(&dir, &["checkout", "--quiet", "--force", &branch])?;
         git::git_ok(&dir, &["reset", "--hard", "--quiet", &format!("origin/{branch}")])?;
         self.sparse(&dir, &source)?;
-        // 首拉顺手记基线：这是唯一一次非 pin 写 version。门面 tag 能对上的顺手记上。
-        if source.version.is_none() {
-            let head = self.head(&dir, &source)?;
-            let tag = self.matching_tag(&dir, &head);
-            self.write_version(&source.name, &head, tag.as_deref())?;
+        let head = self.head(&dir, &source)?;
+        // #105：每次 refresh 重判一次根目录协议（上游可能加/换 LICENSE）。
+        // #104：首拉顺带记基线（唯一一次非 pin 写 version）+ 门面 tag 能对上就记上。
+        let (license, license_file) = self.judge_license(&dir, &head)?;
+        let baseline = source.version.is_none();
+        let changed = source.license.as_deref() != Some(license.as_str())
+            || source.license_file.as_deref() != license_file.as_deref();
+        if baseline || changed {
+            let tag = baseline.then(|| self.matching_tag(&dir, &head)).flatten();
+            self.update_source(&source.name, |row| {
+                if baseline {
+                    row.version = Some(SourceVersion { commit: head.clone(), at: chrono_like_now() });
+                    row.tag = tag.clone();
+                    row.pin = None;
+                }
+                row.license = Some(license.clone());
+                row.license_file = license_file.clone();
+            })?;
         }
-        self.head(&dir, &source)
+        Ok(head)
+    }
+
+    /// #105：根目录的协议文件 → `(license, license_file)`。
+    ///
+    /// 只看 **git HEAD 的根树**，不看工作区：镜像开了 sparse checkout，根目录的
+    /// `LICENSE` 本来就不落到盘上。没有候选文件 → `("none", None)`。
+    fn judge_license(&self, dir: &Path, head: &str) -> Result<(String, Option<String>)> {
+        // `ls-tree <head>`（不带 -r）= 根树一层。只认 blob：同名目录（`LICENSE/`）不是声明 ——
+        // `git show HEAD:LICENSE` 对目录会成功（吐出树清单），不能拿它当文件读。
+        let listing = git::git_ok(dir, &["ls-tree", head])?;
+        let mut names: Vec<&str> = listing
+            .lines()
+            .filter_map(|line| {
+                let (meta, name) = line.split_once('\t')?;
+                let kind = meta.split_whitespace().nth(1)?;
+                (kind == "blob" && is_license_name(name)).then_some(name)
+            })
+            .collect();
+        names.sort_by_key(|name| license_name_rank(name));
+        for name in names {
+            // 坏掉的文件（非 UTF-8 / 读不出）不该让 refresh 死：跳过，继续看下一个候选。
+            let Ok(bytes) = git::git_bytes(dir, &["show", &format!("{head}:{name}")]) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            let kind = detect_license(&text);
+            return Ok((kind.to_string(), Some(name.to_string())));
+        }
+        Ok((String::from("none"), None))
     }
 
     /// 从 origin 抓 tag（#104）。**唯一一份参数**：显式 refspec + `--prune` 才会删掉
@@ -739,18 +839,23 @@ impl Upstream {
     }
 
     fn write_version(&self, name: &str, commit: &str, tag: Option<&str>) -> Result<String> {
+        self.update_source(name, |source| {
+            source.version = Some(SourceVersion { commit: commit.to_string(), at: chrono_like_now() });
+            source.tag = tag.map(str::to_string);
+            source.pin = None;
+        })?;
+        Ok(commit.to_string())
+    }
+
+    /// 改**一条**订阅行并整份写回（`write_sources` 仍然是唯一的写盘面）。
+    fn update_source(&self, name: &str, change: impl FnOnce(&mut Source)) -> Result<()> {
         let mut sources = self.sources()?;
         let target = sources.iter_mut().find(|s| s.name == name).ok_or_else(|| {
             RepoError::BadRequest(format!("没有订阅「{name}」这个上游"))
         })?;
-        target.version = Some(SourceVersion {
-            commit: commit.to_string(),
-            at: chrono_like_now(),
-        });
-        target.tag = tag.map(str::to_string);
-        target.pin = None;
+        change(target);
         self.write_sources(&sources)?;
-        Ok(commit.to_string())
+        Ok(())
     }
 
     /// `pin` 是日常唯一写 `version` 的入口（首拉基线除外）。
@@ -1849,10 +1954,17 @@ impl Upstream {
             });
         }
         let items = self.tree(&source.name, &home)?;
-        let commit = self.head(&self.mirror(&source.name)?, &source)?;
-        let skill_sha = git::git_ok(&self.mirror(name)?, &["rev-parse", &format!("{commit}:{home}")])
+        let mirror = self.mirror(&source.name)?;
+        let commit = self.head(&mirror, &source)?;
+        let skill_sha = git::git_ok(&mirror, &["rev-parse", &format!("{commit}:{home}")])
             .unwrap_or_else(|_| commit.clone());
         let skill_sha = skill_sha.trim().to_string();
+        // 邻居是**提示性质**：扫不动就当没有，绝不能因为它让一次 adopt 失败。
+        let neighbors = if foot {
+            self.neighbors_for(&mirror, &commit, &home, &items).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         fs::create_dir_all(&target).map_err(|e| RepoError::Io(e.to_string()))?;
         let mut written = Vec::new();
         for item in items {
@@ -1861,8 +1973,7 @@ impl Upstream {
             if rel_path.components().any(|c| !matches!(c, Component::Normal(_))) {
                 return Err(RepoError::BadRequest(format!("上游路径不合法：{rel}")));
             }
-            let dir = self.mirror(name)?;
-            let content = git::git_bytes(&dir, &["cat-file", "blob", &item.sha])?;
+            let content = git::git_bytes(&mirror, &["cat-file", "blob", &item.sha])?;
             let out = target.join(rel);
             fs::create_dir_all(out.parent().unwrap()).map_err(|e| RepoError::Io(e.to_string()))?;
             fs::write(&out, content).map_err(|e| RepoError::Io(e.to_string()))?;
@@ -1881,12 +1992,188 @@ impl Upstream {
             format!("{}\n", serde_json::to_string_pretty(&serde_json::Value::Object(manifest)).unwrap_or_default()),
         )
         .map_err(|e| RepoError::Io(e.to_string()))?;
+        if foot {
+            // 历史是账本，不是 adopt 的前置条件：落盘失败不回滚已经导入的技能
+            // （回错会让客户端重试，撞上「目标已存在」的 409）。
+            let _ = self.record_adopt(&source.name, &home, &skill_sha);
+        }
+        // #105：adopt 才构成再分发 —— 把上游声明原样随包带一份。
+        // `none`（看过、没文件）不拷也不拦；`custom`（有文件但认不出）照拷。
+        // 老数据缺 `license` 键 = 没判过，也就没有 `license_file` 可拷（等下次 refresh 判）。
+        // 取不到 blob（上游在那个 commit 里已删）→ 跳过，不拖垮导入；写盘失败 → 报错。
+        if source.license.as_deref() != Some("none") {
+            if let Some(file) = source.license_file.as_deref() {
+                if let Ok(rel) = clean_rel("license_file", file) {
+                    if !rel.is_empty() && !rel.contains('/') {
+                        let dir = self.mirror(name)?;
+                        if let Ok(content) = git::git_bytes(&dir, &["show", &format!("{commit}:{rel}")]) {
+                            // 上游在那个 commit 里已经没有这份文件 → 跳过（声明取不到不是错）。
+                            // 但**写盘失败必须报错**：静默少一份版权声明，比导入失败更坏（MIT 的硬要求）。
+                            fs::write(target.join("LICENSE.upstream"), content)
+                                .map_err(|e| RepoError::Io(e.to_string()))?;
+                        }
+                    }
+                }
+            }
+        }
         Ok(AdoptResult {
             name: target_name,
             files: written,
             foot: foot.then_some(mark),
+            neighbors,
         })
     }
+
+    // ------------------------------------------------------------ #106 导入历史
+
+    fn history_path(&self) -> PathBuf {
+        self.data.join(HISTORY_FILE)
+    }
+
+    fn read_history(&self) -> Result<AdoptHistoryFile> {
+        match fs::read_to_string(self.history_path()) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| RepoError::BadRequest(format!("{HISTORY_FILE} 不是合法 JSON：{e}"))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AdoptHistoryFile::default()),
+            Err(e) => Err(RepoError::Io(e.to_string())),
+        }
+    }
+
+    fn write_history(&self, doc: &AdoptHistoryFile) -> Result<()> {
+        let path = self.history_path();
+        let body = serde_json::to_string_pretty(doc).map_err(|e| RepoError::Io(e.to_string()))?;
+        let tmp = self.data.join(format!(".{HISTORY_FILE}-tmp-{}", std::process::id()));
+        fs::write(&tmp, format!("{body}\n")).map_err(|e| RepoError::Io(e.to_string()))?;
+        fs::rename(&tmp, &path).map_err(|e| RepoError::Io(e.to_string()))?;
+        Ok(())
+    }
+
+    /// 该技能（`source` + 上游路径）的导入历史，最近在前；没导过 = 空数组。
+    ///
+    /// **不要求这个源现在还在 `sources.json` 里**：删了订阅又回来时，账本仍要看得见。
+    pub fn history(&self, source: &str, skill: &str) -> Result<Vec<AdoptRecord>> {
+        let source = clean_name(source)?;
+        let skill = clean_rel("path", skill)?;
+        if skill.is_empty() {
+            return Err(RepoError::BadRequest("path 不能空".into()));
+        }
+        Ok(self
+            .read_history()?
+            .records
+            .into_iter()
+            .rev()
+            .filter(|r| r.source == source && r.skill == skill)
+            .collect())
+    }
+
+    fn record_adopt(&self, source: &str, skill: &str, sha: &str) -> Result<()> {
+        let mut doc = self.read_history()?;
+        doc.v = 1;
+        doc.records.push(AdoptRecord {
+            skill: skill.to_string(),
+            source: source.to_string(),
+            sha: sha.to_string(),
+            adopted_at: chrono_like_now(),
+            removed_at: None,
+        });
+        self.write_history(&doc)
+    }
+
+    /// 删除腿的收尾：把最近一条还没补 `removed_at` 的同技能记录补上。
+    ///
+    /// `foot` 是 `nous.json` 的 `upstream` 脚标（`<source>/<path>@<sha>`）。没有对应历史
+    /// （老版本 adopt 过）就什么都不做 —— 老仓零变化。
+    pub fn record_removal(&self, foot: &str) -> Result<bool> {
+        let Some((left, sha)) = foot.rsplit_once('@') else { return Ok(false) };
+        let Some((source, skill)) = left.split_once('/') else { return Ok(false) };
+        let source = clean_name(source)?;
+        let skill = clean_rel("path", skill)?;
+        if skill.is_empty() {
+            return Ok(false);
+        }
+        let mut doc = self.read_history()?;
+        // 同一条技能可以用不同 `to` 导入多份；删哪份认脚标里的 sha。老账本里没有
+        // 能对上的 sha（比如同一 sha 重导过）就退回最近一条还在仓里的记录。
+        let live = |r: &AdoptRecord| {
+            r.source == source && r.skill == skill && r.removed_at.is_none()
+        };
+        let found = doc
+            .records
+            .iter()
+            .rposition(|r| live(r) && r.sha == sha)
+            .or_else(|| doc.records.iter().rposition(live));
+        let Some(at) = found else { return Ok(false) };
+        doc.records[at].removed_at = Some(chrono_like_now());
+        self.write_history(&doc)?;
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------ #106 依赖邻居
+
+    /// 扫目标技能正文里提到的**同仓已知技能名**，按词边界匹配。
+    ///
+    /// 只报不代做；认不准宁可漏报（宁缺勿滥），`present` = 用户技能仓里有没有这个目录。
+    fn neighbors_for(
+        &self,
+        dir: &Path,
+        head: &str,
+        home: &str,
+        items: &[TreeItem],
+    ) -> Result<Vec<AdoptNeighbor>> {
+        let all = self.tree_at(dir, head, "")?;
+        let mut known = std::collections::BTreeSet::new();
+        for item in all {
+            let Some(home) = item.path.strip_suffix("SKILL.md") else { continue };
+            let Some(name) = Path::new(home.trim_end_matches('/')).file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.is_empty() && !name.starts_with('.') {
+                known.insert(name.to_string());
+            }
+        }
+        let mut text = String::new();
+        for item in items {
+            // 只扫正文；图片 / 压缩包这类二进制跳过（宁可漏报，别让字节串撞出邻居）。
+            if item.size > 2 * 1024 * 1024 || is_binary_path(&item.path) {
+                continue;
+            }
+            let Ok(bytes) = git::git_bytes(dir, &["cat-file", "blob", &item.sha]) else { continue };
+            text.push_str(&String::from_utf8_lossy(&bytes));
+            text.push('\n');
+        }
+        let self_name = Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        Ok(known
+            .into_iter()
+            .filter(|name| name != self_name && mentions_word(&text, name))
+            .map(|skill| AdoptNeighbor { present: self.root.join(&skill).is_dir(), skill })
+            .collect())
+    }
+}
+
+/// 附件类扩展名不算正文。未知扩展名按文本处理 —— 宁可多扫，也不漏掉不带后缀的正文。
+fn is_binary_path(path: &str) -> bool {
+    const BINARY: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "pdf", "zip", "gz", "tgz", "bz2",
+        "xz", "7z", "rar", "woff", "woff2", "ttf", "otf", "wasm", "so", "dll", "dylib",
+        "mp3", "mp4", "mov", "webm", "wav", "ogg", "class", "jar", "bin",
+    ];
+    let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) else { return false };
+    BINARY.iter().any(|b| ext.eq_ignore_ascii_case(b))
+}
+
+/// #106：词边界匹配 —— `grill` 不能命中 `grilling` / `grill-based`。
+///
+/// 边界字符是 ASCII 字母数字、下划线、连字符：技能名本身可以带连字符，
+/// 所以 `code-review` 只在整词出现时才算。中文包着英文名时按边界算（`用 grill 时`）。
+fn mentions_word(text: &str, word: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let word = word.to_ascii_lowercase();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(&word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
 }
 
 /// #103：一次出网 git 的凭证上下文。临时文件都在 `data/.auth/` 下，最后一份引用消失即删。
@@ -1925,6 +2212,76 @@ impl Drop for TempFiles {
 /// `GIT_SSH_COMMAND` 是 shell 串：路径里有空格 / 引号得先包起来。
 fn sh_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// #105：根目录的协议文件候选（不区分大小写，只看文件名不看位置）。
+fn is_license_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "LICENSE"
+        || upper.starts_with("LICENSE.")
+        || upper == "COPYING"
+        || upper.starts_with("COPYING.")
+}
+
+/// 多个候选同时存在时的确定性顺序：`LICENSE` → `LICENSE.*` → `COPYING` → `COPYING.*`，
+/// 同一档按名字排。别让「磁盘枚举顺序」决定我们认哪一份。
+fn license_name_rank(name: &str) -> (u8, String) {
+    let upper = name.to_ascii_uppercase();
+    let rank = if upper == "LICENSE" {
+        0
+    } else if upper.starts_with("LICENSE.") {
+        1
+    } else if upper == "COPYING" {
+        2
+    } else {
+        3
+    };
+    (rank, upper)
+}
+
+/// #105：只认文件头里的常见串，认不出就是 `custom`（有文件 != 认得出协议）。
+///
+/// 不解析全文、不做合规判断：这一格是给 Desk 亮一行提示用的，不是律师。
+/// 顺序要紧：`Affero` / `Lesser` 都含 `GNU GENERAL PUBLIC LICENSE`，得先判。
+fn detect_license(text: &str) -> &'static str {
+    // 只扫头部：真 LICENSE 的判定信息都在开头；也避免把一整个大文件搬进内存比较。
+    let head: String = text.chars().take(8192).collect::<String>().to_ascii_lowercase();
+    let has = |needle: &str| head.contains(needle);
+    // 值域是封闭的（wire.md）：认出版本才报具体名字，认出版本结构但读不出版本 → custom。
+    if has("gnu affero general public license") {
+        return if has("version 3") { "AGPL-3.0" } else { "custom" };
+    }
+    if has("gnu lesser general public license") {
+        return if has("version 3") {
+            "LGPL-3.0"
+        } else if has("version 2.1") {
+            "LGPL-2.1"
+        } else {
+            "custom"
+        };
+    }
+    if has("gnu general public license") {
+        return if has("version 3") {
+            "GPL-3.0"
+        } else if has("version 2") {
+            "GPL-2.0"
+        } else {
+            "custom"
+        };
+    }
+    if has("apache license") {
+        return "Apache-2.0";
+    }
+    if has("mozilla public license") {
+        return "MPL-2.0";
+    }
+    if has("redistribution and use in source and binary forms") {
+        return if has("neither the name") { "BSD-3-Clause" } else { "BSD-2-Clause" };
+    }
+    if has("mit license") || has("permission is hereby granted, free of charge") {
+        return "MIT";
+    }
+    "custom"
 }
 
 /// 出网失败的分类：**只按 git 自己吐出来的那行文本判** —— 那是我们拿得到的唯一证据，
@@ -2183,7 +2540,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor_matches, behind_count, classify_failure, natural_cmp, remote_tags, DeadReason, Tag,
+        anchor_matches, behind_count, classify_failure, detect_license, is_license_name,
+        license_name_rank, natural_cmp, remote_tags, DeadReason, Tag,
     };
 
     /// 分类只认 git 吐出来的原文：这些串是实测敲出来的（见 坑.md）。
@@ -2215,6 +2573,44 @@ mod tests {
             classify_failure("fatal: unable to access 'https://x/does-not-exist': The requested URL returned error: 401"),
             Some(DeadReason::AuthFailed)
         );
+    }
+
+    /// #105：文件头里的常见串 → 封闭的几种值；认不出就 `custom`。
+    #[test]
+    fn license_header_recognizes_common_kinds() {
+        let cases = [
+            ("MIT License\n\nCopyright (c) 2026 x\n\nPermission is hereby granted, free of charge…", "MIT"),
+            ("Apache License\nVersion 2.0, January 2004\n", "Apache-2.0"),
+            ("GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n", "GPL-3.0"),
+            ("GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991\n", "GPL-2.0"),
+            ("GNU LESSER GENERAL PUBLIC LICENSE\nVersion 2.1, February 1999\n", "LGPL-2.1"),
+            ("GNU AFFERO GENERAL PUBLIC LICENSE\nVersion 3, 19 November 2007\n", "AGPL-3.0"),
+            ("GNU GENERAL PUBLIC LICENSE\nCopyright (c) someone\n", "custom"),
+            ("Mozilla Public License Version 2.0\n", "MPL-2.0"),
+            ("Redistribution and use in source and binary forms, with or without\nmodification, are permitted provided that the following conditions are met:\n\n1. …\n3. Neither the name of the copyright holder…", "BSD-3-Clause"),
+            ("Redistribution and use in source and binary forms…", "BSD-2-Clause"),
+            // 只认 spec 列的五个家族；ISC / Unlicense 不在里面 → custom（有文件 != 认得出）。
+            ("ISC License\n\nCopyright (c) 2026 x\n", "custom"),
+            ("This is free and unencumbered software released into the public domain.", "custom"),
+            ("All rights reserved. Ask the author.\n", "custom"),
+        ];
+        for (text, want) in cases {
+            assert_eq!(detect_license(text), want, "{text}");
+        }
+    }
+
+    /// #105：候选只认根目录那几种写法（不区分大小写），目录名里的不算。
+    #[test]
+    fn license_candidates_match_case_insensitively() {
+        for name in ["LICENSE", "license", "LICENSE.md", "License.txt", "COPYING", "copying.LESSER"] {
+            assert!(is_license_name(name), "{name}");
+        }
+        for name in ["LICENSES", "COPYING2", "LICENSE2", "README.md", "SKILL.md", "licenses/LICENSE"] {
+            assert!(!is_license_name(name), "{name}");
+        }
+        // 同一档按名字排；LICENSE 永远先于 COPYING。
+        assert!(license_name_rank("LICENSE") < license_name_rank("LICENSE.md"));
+        assert!(license_name_rank("LICENSE.md") < license_name_rank("COPYING"));
     }
 
     /// 本地错误不是死链证据：盘满、镜像目录坏了都不许标 dead。
