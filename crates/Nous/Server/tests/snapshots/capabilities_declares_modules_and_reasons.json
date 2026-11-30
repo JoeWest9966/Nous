@@ -427,5 +427,6 @@
       "base": "http://127.0.0.1:4789",
       "enabled": true
     }
-  ]
+  ],
+  "resumeOrphans": false
 }

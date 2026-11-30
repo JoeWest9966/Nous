@@ -476,6 +476,12 @@ impl nous_device::routes::Host for AppState {
         AppState::origin(self).to_string()
     }
 
+    /// #113：有装配运行时（provider + 工具表）才会接管孤儿续写 —— 没有 runtime 的进程
+    /// （只读装配 / 测试 router）连轮次都起不了，报 `true` 就是假话。
+    fn resume_orphans(&self) -> bool {
+        AppState::runtime(self).is_some()
+    }
+
     fn module_toggles(&self) -> &nous_device::toggles::ModuleToggles {
         AppState::module_toggles(self)
     }
