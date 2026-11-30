@@ -2053,3 +2053,23 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 （`POST …/upstream/avatar/refresh?owner=`），不要把取图重新塞回整份替换；若要客户端自己做缓存
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
+
+## 2026-12-06 探针判定只落一处（#111）
+
+**决定**：`POST /v1/extensions/probe` 的五步判定放在 `library-extend/src/probe.rs`，
+dev 的 `nous-ext-probe` 与 HTTP handler 共用它；不把判定写进 `Extend-Probe`
+（dev 层）再让 app 依赖 dev，也不在 handler 里重写 manifest / spawn / handshake 规则。
+
+**为什么**：
+
+- 层规矩：dev 不进产品产物，app 不能依赖 dev；判定若住在 dev 里，产物要么缺它要么破层。
+- 一步一真动作：`probe.rs` 直接调 `LoadedManifest::load` / `Runtime::start_one` /
+  `Runtime::call_tool` / `Runtime::kill_process`，没有第二份状态机。
+- 只读靠 `RuntimeConfig::db = None`（探针 runtime 不接审计库），不是靠 handler 不写库：
+  即便以后有人给 runtime 加写入口，探针这条路径仍然没库可写。
+- 30s 是握手与调用的共用预算，不是另立一个计时器；超时原样透出错误文案。
+- legacy 在 manifest 步就被判为 `LegacyJsExtension`，端点回 422，不伪装成「重试能好」。
+
+**反悔点**：若探针要跑「正常服务里那个扩展进程」而不是独立只读进程，得先解决
+「探针 teardown 不能杀掉在线进程」这个矛盾；那时改成只读投影现有 pid 的观测，
+不要在同一个 runtime 里既探又杀。

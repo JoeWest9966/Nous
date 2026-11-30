@@ -817,6 +817,22 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 失败的那一项保留旧进程与旧状态，错误进扩展自己的诊断；不返回假成功。
 文件管理面（`{file,files,publish,create}`）由 #75 的 repo 层提供，不在这里重复实现。
 
+### POST /v1/extensions/probe（#111）
+
+跑一次**只读**探针：body `{ name }`，回
+`{ steps: [{ step, ok, detail }], ok, elapsedMs }`。
+`step` 五值封闭：`manifest` / `spawn` / `handshake` / `invoke` / `teardown`；
+第一步失败即停，后面的步骤不出现。`detail` 是给人看的错误原文（例如
+`handshake: handshake timeout 2000ms`），原样透出、不美化。
+复用 `library-extend` 那一份五步判定（`nous-ext-probe` 与端点共用），
+**不写第二份判定**。跑的是盘上现状，与 reload 同一语义：只在已注册
+（启用中清单）的扩展上跑；未注册 / 已卸载 → 404。legacy-js 档位回
+`422`，detail 带 `legacy-js` 与「需按 nous-ext-sdk 重写」的待重写语义，
+不把它伪装成「重试能好」的探针失败。
+探针进程独立、不进会话记录、不写任何库（`db: None`），teardown 必须
+退干净；teardown 失败本身就是一步红。同名探针进行中 → `409`。
+**30s 硬上限**（握手与调用预算被压到这个上限内）；超时按失败回，不挂死。
+
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 
 人手动作都写在 `NOUS_EXTEND` 这份私库里，git 发布与 pending 一律复用 #75 的

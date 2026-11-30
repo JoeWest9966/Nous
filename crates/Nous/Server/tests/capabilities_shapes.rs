@@ -571,9 +571,10 @@ async fn capabilities_declares_modules_and_reasons() {
     let ext_endpoints = by_name["Extend"]["endpoints"]
         .as_array()
         .expect("Extend 解冻后有 endpoints");
-    assert_eq!(ext_endpoints.len(), 15, "扩展 15 条端点（编辑 4 + 管理 9 + 清单/重载 2）");
+    assert_eq!(ext_endpoints.len(), 16, "扩展 16 条端点（编辑 4 + 管理 9 + 清单/重载 2 + 探针 1）");
     assert!(ext_endpoints.iter().any(|e| e == "GET /v1/extensions"));
     assert!(ext_endpoints.iter().any(|e| e == "POST /v1/extensions/reload"));
+    assert!(ext_endpoints.iter().any(|e| e == "POST /v1/extensions/probe"));
     assert!(ext_endpoints.iter().any(|e| e == "PUT /v1/extensions/file"));
     assert!(by_name["Extend"].get("reason").is_none(), "enabled:true 不带 reason");
     // #61：combos 也不再是 not_implemented，Desk「终极模板」页的 gate 才能打开。
