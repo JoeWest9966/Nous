@@ -622,3 +622,14 @@ Repo 提交没进 git log。
 **症状**：拿 annotated tag 的 sha 去 pin/checkout 失败。
 **根因**：`for-each-ref` 的 `%(objectname)` 对 annotated tag 是 **tag 对象**，不是 commit。
 **解**：按 `%(objecttype)` 取剥壳后的 `%(*objectname)`；`ls-remote` 认 `refs/tags/x^{}` 行。
+
+## 2026-11-30 · 同一触发器连点两次发布：两条提交 + 两个 cargo 抢同一个 target
+
+**症状**：`git log` 里两条 `trigger(<name>): vX.Y.Z`；日志里两次 `cargo check 开始` 交错。
+
+**根因**：publish 是同步长请求，五步（check → build → index.json → commit → push）里
+**没有任何互斥**；cargo 自己的 target 锁只挡编译，`index.json` + `commit` 两步不排队。
+
+**解**：按 `(仓根, name)` 抢进程内的 `publish_gate`（`#107` 落地时与 rollback 共用），
+进行中回 409 `stage:"lock"`；释放走 `try_lock` 的 guard —— 这个函数有十来条早退，
+手写释放必然漏一条（漏的那条会把触发器永久锁死）。

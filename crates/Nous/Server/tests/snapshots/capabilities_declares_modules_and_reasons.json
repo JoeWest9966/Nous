@@ -219,7 +219,7 @@
     },
     {
       "name": "Trigger_Core",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "kind": "编译期",
       "layer": "app",
       "required": false,

@@ -2223,3 +2223,44 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 而不是继续加字符串；若 `LICENSE.upstream` 将来要进 `nous.json` 元数据，先确认 Desk 的包
 读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
 不要偷偷在现有 `adopt` 里改语义。
+
+## 2026-11-30 · #109 发布锁补完：409 带 `stage:"lock"`，cargo 每步进/出各一行日志
+
+**前提**：#107 落地时已经把「同名发布互斥」做了（`publish_gate`，`publish` 与 `rollback`
+共用 `publish_locked`，`try_lock` 的 guard 天然覆盖所有退出路径含 panic）。本票**不新造
+第二把锁** —— 那会让同一件事有两份真相。本票只补 #107 没做的三件。
+
+**决定**：① 409 的 body 从 `{error}` 补成 `{error, stage: "lock"}` —— `stage` 与失败那
+422 的 `stage` 是**同一个词表**（`check`/`build`/`index`/`commit`）多一个 `lock`，
+客户端不用给「现在不行」单开一条分支。`error` 文案不变（`触发器正在发布：<name>`）。
+② `run_cargo` 每步**进/出各打一行**日志（`nous-trigger: 发布 <name> → cargo check 开始 /
+通过（Ns）/ 失败（退出码 N，Ns）`），部署侧 `journalctl -u nous-app` 就能看进度，不用等
+这个同步长请求回包。日志不属于回包契约。③ 补齐 **publish 侧**的三条验收测试（#107 只测了
+「rollback 被在飞的 publish 挡住」，没测「publish 被在飞的 publish 挡住」），
+并补一条「不同名字互不挡」—— 那条**轮询到 cargo 真起跑**（target 目录出现）才打第二次，
+不用固定 sleep（固定时长在慢机器上等于空跑的绿）。
+⑤ `409` 的构造收进 `refusal.rs` 的 `conflict_at(stage, msg)`：`refusal.rs` 是「哪一种失败
+回哪个状态码」的唯一一处，在 `projects.rs` 里直接 `HttpRefusal::new(409, json!)` 等于长
+第二份映射。
+④ job 化（jobId + 轮询/SSE）**明确不做**：五步里用户没有任何可做的动作，失败已带 `stage`；
+批量发布 / 超 10 分钟 / 要可取消时再上 job 骨架（那时 #107 / #108 搭同一条）。
+
+**为什么**：
+
+- 409 加 `stage` 而不是新开一个错误形状：客户端已经在按 `stage` 分支（422 那条路），
+  多一个值比多一条 `if status == 409` 便宜；也让「为什么没发出去」在日志/回包里同构。
+- 日志按 `name` 而不是只按 `step`：并发时两条 `cargo check 开始` 分不清谁是谁，
+  而这正是本票要解决的场景。
+- 不持久化锁：引擎重启锁自然清零，发布反正从头再跑；落盘就要处理「上次没释放」的陈旧锁。
+- 锁粒度是 `(仓根, name)`：不同触发器、不同私库互不挡，没有理由互相排队。
+
+**破的是谁**：`POST /v1/trigger-projects/publish` 的 409 多一个 `stage` 字段（只增不改，
+老客户端读 `error` 不受影响）；`POST …/rollback` 的 409 同样。成功路径、回执形状、
+其余端点一个字没动。`plugin.toml` 0.5.0 → **0.6.0**（规则 8：**改回包形状 = minor** —— 409 的 body 从
+`{error}` 变成 `{error, stage}` 就是形状变化，不是 patch）。
+
+**反悔点**：若要「发布进度条」（真需要中间进度而不是一行日志），那才是 job 骨架 —— 加
+`POST publish` 回 `{jobId}` + `GET /v1/trigger-projects/publish/:jobId`，把现在这把
+`publish_gate` 换成 job 表里的 `running` 行；不要在这条同步端点上叠 SSE。若同一触发器
+要允许**排队**（点两次等于发两次），把 409 换成队列 + 请求体带 `requestId` 幂等锚，
+那是另一个端点（发布现在**没有**锚，回滚有）。
