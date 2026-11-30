@@ -74,6 +74,29 @@ fn delete_is_a_tombstone_and_the_code_stays_occupied() {
     assert_eq!(store.triggers().expect("list").len(), 1);
 }
 
+/// #110：规则列递归扫名字，墓碑不算，子串不算引用。
+#[test]
+fn trigger_ext_refs_scans_rules_only_and_skips_tombstones() {
+    let (_dir, store) = open();
+    store.create_trigger(new("nightly_digest"), 1_000).unwrap();
+    let spec = serde_json::json!({
+        "spec_version": 1,
+        "schedule": "0 9 * * *",
+        "on": "alpha",
+        "params": { "nested": ["alpha", "alpha-beta"] }
+    }).to_string();
+    store.update_definition("nightly_digest", &spec).unwrap();
+    let refs = store.trigger_ext_refs("alpha").unwrap();
+    assert_eq!(refs.len(), 1, "一条触发器引用 alpha：{refs:?}");
+    assert_eq!(refs[0].0, "夜报");
+    assert!(refs[0].1.contains("0 9 * * *"), "detail 给周期摘要：{refs:?}");
+    assert!(store.trigger_ext_refs("alpha-beta").unwrap().len() == 1, "精确值也能查");
+    assert!(store.trigger_ext_refs("beta").unwrap().is_empty(), "子串不算引用");
+
+    store.delete_trigger("nightly_digest", 9_000).unwrap();
+    assert!(store.trigger_ext_refs("alpha").unwrap().is_empty(), "删掉的触发器不算");
+}
+
 #[test]
 fn code_format_is_enforced_on_create() {
     let (_dir, store) = open();

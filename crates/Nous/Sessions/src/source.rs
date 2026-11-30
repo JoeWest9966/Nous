@@ -85,6 +85,12 @@ pub trait SessionSource: Send + Sync {
         let _ = field;
         Ok(json!({}))
     }
+
+    /// #110：active 会话里谁还在用这个扩展（只读，按生效值扫）。
+    /// 返回 `(会话名, detail)`；假源默认没引用，不假装读得出库。
+    fn ext_refs(&self, _name: &str) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
 }
 
 /// 只读打开一份库（上游 v2 或本库自己的都行）。**永远不写回去**。
@@ -191,5 +197,10 @@ impl SessionSource for ImportedSource {
     fn usage(&self, field: &str) -> Result<Value> {
         pi_durable::usage(&self.store()?, field)
             .map_err(|error| SessionError::Internal(format!("usage {field}: {error}")))
+    }
+
+    fn ext_refs(&self, name: &str) -> Result<Vec<(String, String)>> {
+        pi_durable::ext_refs(&self.store()?, name)
+            .map_err(|error| SessionError::Internal(format!("ext refs {name}: {error}")))
     }
 }
