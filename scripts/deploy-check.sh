@@ -306,44 +306,6 @@ for (doc, content) in c.execute("select document_id, content from document_revis
 print(json.dumps({'deltas': deltas, 'half': ''.join(texts)}))
 PROBE
 )
-			# 重启要落在「正文已经开始跳」之后：模型先 thinking / toolcall 几十秒，
-			# 这个窗口里重启，库里一个 text 块都没有 —— 半截锚取不到，内容判据只能 SKIP
-			# （2026-12-01 j1900 连跑三次都是这个形状）。所以先等正文出现再掐。
-			for _ in $(seq 1 150); do
-				HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
-				[ "${#HALF_BEFORE}" -ge 40 ] && break
-				sleep 2
-				PRE=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'PROBE'
-import json, sqlite3, sys
-c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-want = int(sys.argv[2])
-live = set()
-for (rec,) in c.execute("select record from documents"):
-    d = json.loads(rec)
-    if d.get("kind") == "pi.live" and (d.get("scope") or {}).get("conversationId") == want:
-        live.add(d.get("id"))
-deltas = sum(1 for (doc, kind) in c.execute("select document_id, kind from document_revisions")
-             if doc in live and kind == "delta")
-texts = []
-for (doc, content) in c.execute("select document_id, content from document_revisions"):
-    if doc not in live:
-        continue
-    for line in content.splitlines():
-        line = line.strip()
-        if not line.startswith('{') and not line.startswith('['):
-            continue
-        try:
-            blob = json.loads(line)
-        except Exception:
-            continue
-        blob = blob if isinstance(blob, list) else [blob]
-        for op in blob:
-            if isinstance(op, dict) and op.get('type') == 'text_delta' and op.get('delta'):
-                texts.append(op['delta'])
-print(json.dumps({'deltas': deltas, 'half': ''.join(texts)}))
-PROBE
-)
-			done
 			DELTAS=$(printf '%s' "$PRE" | jq -r '.deltas // 0' 2>/dev/null || echo 0)
 			HALF_BEFORE=$(printf '%s' "$PRE" | jq -r '.half // ""' 2>/dev/null || true)
 			printf '  重启前的半截正文：%s 字\n' "${#HALF_BEFORE}"
@@ -363,12 +325,12 @@ PROBE
 				# 那段时间库里一条 `text_delta` 都没有（2026-12-01 j1900 连跑三次都是这样）。
 				SSE0=/tmp/nous-113-pre.log
 				: > "$SSE0"
-				# `--max-time` 必须**长于**下面等正文的窗口（150 秒 vs 300 秒那次：
-				# curl 先退场，后面一直在读一个死文件，锚永远是空的 —— 2026-12-01 实测）。
-				curl -sS -N --max-time 420 "${CURL_AUTH[@]}" \
+				# 预读只占一小段（90 秒）：整个判据必须在引擎的 10 分钟接管窗口内收尾，
+				# 等太久会被按设计定稿成 abandoned。锚取不到就 SKIP，不硬等。
+				curl -sS -N --max-time 120 "${CURL_AUTH[@]}" \
 					"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE0" 2>/dev/null &
 				SSE0_PID=$!
-				for _ in $(seq 1 150); do
+				for _ in $(seq 1 45); do
 					HALF_BEFORE=$(grep '^data: ' "$SSE0" 2>/dev/null \
 						| sed 's/^data: //' \
 						| jq -r 'select(.type=="message_update") | .changes[]? | select(.type=="text_delta") | .delta' 2>/dev/null \
