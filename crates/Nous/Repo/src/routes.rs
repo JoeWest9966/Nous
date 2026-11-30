@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 34 条（#75 / #76 / #77 / #101）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 36 条（#75 / #76 / #77 / #101 / #104）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -9,7 +9,7 @@
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
 //! - 前 18 条是私库本体（status / pending / history / archive / variants）；
-//! - 后 16 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
+//! - 后 18 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -436,15 +436,22 @@ pub struct UpstreamNameQuery {
 #[derive(Debug, Deserialize, Default)]
 pub struct UpstreamBody {
     pub name: String,
+    /// 老字段：认的 commit（`pin` 的别名，两个都收）。
     #[serde(default)]
     pub commit: Option<String>,
+    /// #104：任意 tag 指向的 commit（7-40 位 sha）。缺省 = 镜像 HEAD。
+    #[serde(default)]
+    pub pin: Option<String>,
+    /// #104：门面 tag；必须在镜像 tag 清单里且指向这一版。
+    #[serde(default)]
+    pub tag: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
     pub to: Option<String>,
-    /// 协议字段：客户端可带，服务端只接收不解释（AGENTS.md「协议是哑的」）。
-    #[allow(dead_code)]
-    #[serde(default)]
+    /// 幂等锚（#104 起 pin 真的用它）：同一个值重放回第一次的回执。
+    /// 老客户端写 `request_id`、新客户端写 `requestId`，两个都收。
+    #[serde(default, alias = "requestId")]
     pub request_id: Option<String>,
 }
 
@@ -540,8 +547,50 @@ async fn pin<H: Host>(
     Json(body): Json<UpstreamBody>,
 ) -> EndpointResult {
     let up = upstream(&host, &kind)?;
-    let commit = up.pin(&body.name, body.commit.as_deref()).map_err(http)?;
-    Ok(Json(json!({ "ok": true, "name": body.name, "commit": commit })))
+    let commit = body.pin.clone().or_else(|| body.commit.clone());
+    let receipt = up
+        .pin_version(
+            &body.name,
+            commit.as_deref(),
+            body.tag.as_deref(),
+            body.request_id.as_deref(),
+        )
+        .map_err(http)?;
+    Ok(Json(json!({
+        "ok": true,
+        "name": receipt.name,
+        // `commit` 是老客户端的字段；`pin` / `tag` / `version` 是 #104 的新形状。
+        "commit": receipt.commit,
+        "pin": receipt.pin,
+        "tag": receipt.tag,
+        "version": receipt.version,
+        "checked_out": receipt.checked_out,
+        "requestId": receipt.request_id,
+    })))
+}
+
+/// `GET …/upstream/:id/tags`：镜像里 `git tag` 现查。没镜像 / 没 tag → 空数组。
+async fn tags<H: Host>(
+    State(host): State<H>,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    let list = up.tags(&id).map_err(http)?;
+    Ok(Json(json!({
+        "mirror": list.mirror,
+        "mirror_head": list.mirror_head,
+        "tags": list.tags,
+    })))
+}
+
+/// `GET …/upstream/:id/check`：轻量探测最新 tag（只 `ls-remote`，不拉不 checkout）。
+async fn check_latest<H: Host>(
+    State(host): State<H>,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    let check = up.check_latest(&id).map_err(http)?;
+    Ok(Json(serde_json::to_value(check).unwrap_or(Value::Null)))
 }
 
 async fn check<H: Host>(
@@ -702,7 +751,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/publish", MODULE, || post(variant_publish::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/prune", MODULE, || post(variant_prune::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/variants/usage", MODULE, || get(variant_usage::<H>)),
-        // 上游追踪（#77，16 条）
+        // 上游追踪（#77 / #100 / #101 / #104，18 条）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/sources", MODULE, || get(sources::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/sources", MODULE, || post(write_sources::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream", MODULE, || get(overview::<H>)),
@@ -721,5 +770,8 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/purge", MODULE, || post(purge_upstream::<H>)),
         // #101：头像（字节流）。订阅表里没有这个 owner 的 GitHub 源 → 404。
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/avatar", MODULE, || get(avatar::<H>)),
+        // #104：版本管理三个（pin 是放宽，tags 是只读现查，check 是 ls-remote 一条腿）。
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/{id}/tags", MODULE, || get(tags::<H>)),
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/{id}/check", MODULE, || get(check_latest::<H>)),
     ]
 }
