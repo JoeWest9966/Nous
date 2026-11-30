@@ -22,6 +22,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post, put};
 use axum::Json;
+
 use nous_repo::Refusal;
 use nous_routes::HttpRefusal;
 use serde::Deserialize;
@@ -66,6 +67,12 @@ pub trait Host {
 
     /// #110：active 会话里谁还在用这个扩展（durable 只读，按生效值）。
     fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal>;
+
+    /// #111 探针配置：复用宿主 runtime 那一份盘面口径（不读 env）。
+    /// handler 内部会把它改成只读副本（`db=None`、预算 ≤30s）。
+    fn ext_probe_config(&self) -> Option<&crate::RuntimeConfig> {
+        self.ext_runtime().map(|runtime| &runtime.config)
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -90,6 +97,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
         (**self).ext_session_refs(name)
+    }
+    fn ext_probe_config(&self) -> Option<&crate::RuntimeConfig> {
+        (**self).ext_probe_config()
     }
 }
 
@@ -273,6 +283,37 @@ async fn refs<H: Host>(
 async fn reload<H: Host>(State(host): State<H>) -> EndpointResult {
     let reloaded = runtime(&host)?.reload_all();
     Ok(Json(json!({ "reloaded": reloaded })))
+}
+
+/// `POST /v1/extensions/probe`（#111）：跑一次只读五步探针。
+///
+/// 404 未注册 / 409 同名在跑 / 422 legacy 待重写，都是**拒绝**而不是探针失败；
+/// 只有真跑起来的五步才回 `200 { steps, ok, elapsedMs }`。
+async fn probe<H: Host>(
+    State(host): State<H>,
+    Json(body): Json<NameBody>,
+) -> std::result::Result<(StatusCode, Json<Value>), HttpRefusal> {
+    let config = host.ext_probe_config().ok_or_else(|| {
+        HttpRefusal::conflict("extensions runtime not configured")
+    })?;
+    let dir = config.exts_root.join(&body.name);
+    let manifest = crate::probe::run_manifest_step(&dir);
+    if !manifest.ok {
+        return match crate::probe::classify(&manifest) {
+            crate::probe::ProbeRefusal::Legacy => Err(HttpRefusal::new(
+                StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+                json!({ "error": manifest.detail }),
+            )),
+            crate::probe::ProbeRefusal::NotFound => {
+                Err(HttpRefusal::not_found(manifest.detail))
+            }
+        };
+    }
+    let _guard = crate::probe::ProbeGuard::acquire(&body.name)
+        .ok_or_else(|| HttpRefusal::conflict(format!("probe already running: {}", body.name)))?;
+    let outcome = crate::probe::probe(config, &dir);
+    let value = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+    Ok((StatusCode::OK, Json(value)))
 }
 
 // ── 编辑页（4 条，盘面规矩在 `nous_repo::entries`）──────────────────
@@ -462,6 +503,7 @@ where
         nous_routes::Route::new("GET", "/v1/extensions", MODULE, || get(extensions::<H>)),
         nous_routes::Route::new("GET", "/v1/extensions/refs", MODULE, || get(refs::<H>)),
         nous_routes::Route::new("POST", "/v1/extensions/reload", MODULE, || post(reload::<H>)),
+        nous_routes::Route::new("POST", "/v1/extensions/probe", MODULE, || post(probe::<H>)),
         nous_routes::Route::new("GET", "/v1/extensions/files", MODULE, || get(files::<H>)),
         nous_routes::Route::new("GET", "/v1/extensions/file", MODULE, || get(file::<H>)),
         nous_routes::Route::new("PUT", "/v1/extensions/file", MODULE, || put(save::<H>)),
@@ -529,9 +571,9 @@ mod tests {
     }
 
     #[test]
-    fn declarations_are_the_sixteen_extensions_endpoints() {
+    fn declarations_are_the_seventeen_extensions_endpoints() {
         let declared = routes::<Bare>();
-        assert_eq!(declared.len(), 16);
+        assert_eq!(declared.len(), 17);
         for route in &declared {
             assert!(
                 route.path().starts_with("/v1/extensions"),

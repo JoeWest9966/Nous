@@ -59,6 +59,12 @@ fn assemble_extensions(state: Arc<AppState>) -> Arc<AppState> {
         "prompts".to_string(),
         library_extend::HandleValue::dir(nous_env::PROMPTS.resolve()),
     );
+    // #111：探针样例（exts-tool / exts-section）声明的 `probe` 句柄；
+    // 与 ext-probe 沙盒一致，住在 workdir/data/probe 下。
+    config.handles.insert(
+        "probe".to_string(),
+        library_extend::HandleValue::dir(std::path::PathBuf::from("data").join("probe")),
+    );
     let runtime = library_extend::Runtime::new(config);
     // 一个扩展坏了只记诊断, 主进程照常监听 (EX-66).
     runtime.start_all();
