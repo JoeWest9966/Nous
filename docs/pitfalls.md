@@ -587,3 +587,14 @@ extension_runtime_endpoints` 单独跑却 3 passed。
 
 **解**：共享缓存跨 worktree 切换后，先 `touch` 改过的源文件（或 `cargo clean -p <crate>`）
 再跑测试；对「改动没生效」先怀疑陈旧产物，再怀疑代码。
+
+## 2026-11-30 · 生成物表在合并中途重算：漏算本分支自己的提交
+
+**症状**：解 `docs/plugin-versions.md` 的合并冲突时顺手 `--write-doc`，提交后 0d 又红
+（Repo 48 ≠ 49）：表是在 HEAD 还指着 main 旧尖（合并未提交）时算的，分支侧的
+Repo 提交没进 git log。
+
+**根因**：考古计数从 `git log HEAD` 出；合并未提交时 HEAD 不含 MERGE_HEAD 的提交。
+
+**解**：生成物（版本表、routes、快照）一律在**合并提交落地之后**再重算；冲突先随便
+解一边，提交完跑一遍 `--doc-check` 验收。
