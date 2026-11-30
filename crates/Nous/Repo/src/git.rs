@@ -14,6 +14,10 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output> {
         .args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        // git 的报错文案跟着用户 locale 走（zh 下是「仓库 '…' 未找到」），
+        // 而 dead/dead_reason 的证据分类只认英文句子 —— 出口统一钉死 C locale，
+        // 让 classify_failure 的输入语言可预期（坑：#102 合并后在中文机上死链判不出）。
+        .env("LC_ALL", "C")
         // 隔离系统/全局配置（可复现），所以身份也只能自己给：不给的话 `git commit`
         // 在服务账号下会「作者身份未知」直接失败（j1900 实测，nous 没有 ~/.gitconfig）。
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -73,6 +77,7 @@ pub(crate) fn git_push(root: &Path) -> Result<crate::Pushed> {
         .args(["-c", "http.version=HTTP/1.1", "push", "--porcelain"])
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdout(std::process::Stdio::piped())

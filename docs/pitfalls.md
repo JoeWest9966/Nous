@@ -562,3 +562,28 @@ extension_runtime_endpoints` 单独跑却 3 passed。
 
 **解**：全量用 `cargo test --workspace -- --test-threads=8`；红了先单跑那个文件复核，再判是不是
 自己的锅（别改测试去迁就机器）。
+
+## 2026-11-29 · 死链分类在中文机器上判不出：git 报错文案跟着 locale 走
+
+**症状**：`f2e3a9c`（merge #100）之后，`LC_ALL=zh_CN.UTF-8` 的机器上
+`cargo test -p nous-repo --test upstream` 3 挂、`-p nous-server --test upstream_endpoints` 2 挂
+（`404 要报 repo-gone：Io("git fetch 失败：致命错误：仓库 '…' 未找到")`）；纯英文机器上同树全绿
+—— 「1696 全绿」是环境红利，不是回归证据。
+
+**根因**：`classify_failure` 只认 git 的英文报错句（`not found` / `returned error: 403`），
+而 git 的 stderr 走 gettext 跟宿主 locale 走；zh 机器上装了 `git.mo` 就吐中文，分类不中。
+
+**解**：唯一调用面 `git.rs` 的 `git()` / `git_push()` 都钉死 `LC_ALL=C`（判死的证据语言要
+由我们决定，不是枚举各国正则）；复现/回归时把宿主的
+`/usr/share/locale/zh_CN/LC_MESSAGES/git.mo` 拷到测试机上即可开关中文路径。
+
+## 2026-11-29 · 共享 `CARGO_TARGET_DIR` 吃进陈旧 rlib：改了源码测试行为不变
+
+**症状**：远端两个 worktree（main / fix 分支）共用 `/workspace/target`，fix 分支上
+`git.rs` 的改动明显生效不了——挂的测试连报错文案都和 main 一字不差；`touch` 源文件强制重编后立刻转绿。
+
+**根因**：跨 worktree 复用同一 target 目录时，cargo 的指纹/时间戳判断会漏判这次源码变更，
+直接复用了旧 rlib。
+
+**解**：共享缓存跨 worktree 切换后，先 `touch` 改过的源文件（或 `cargo clean -p <crate>`）
+再跑测试；对「改动没生效」先怀疑陈旧产物，再怀疑代码。
