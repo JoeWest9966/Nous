@@ -1944,6 +1944,32 @@ minor），加目录的这次算 patch。考古推出 0.2.1、`--check` 要求�
 **反悔点**：若将来规定「模块出生前不计端点经历」，先改 `plugin-versions.py` 与
 `docs/plugin-versions.md` 的口径，再回头统一降版；单独降 `presets` 会让 `--check` 红。
 
+**#118 补记（依赖边）**：上面只说了版本口径，没说 `plugin.toml` 的
+`[requires] nous-presets-admin` 是怎么回事 —— 那是**薄壳转发的暂时形态，不是真实语义依赖**。
+那 13 条读端点要的是模板私库根与名册投影，不需要管理面的形状闸 / 引用解析 / 写面；
+`/v1/modules/graph` 把这条边画出来，会让读图的人以为读面依赖写面（实际正好相反）。
+拆 handler 的方案 `crates/Template/Presets/src/lib.rs` 头注释里已经写着「把那 13 条拆出来
+是另一票」，口径以那条为准，这里不重复第二套。
+
+**为什么不能顺手删这一条边**：它被两处咬住 —— `scripts/check-plugins.sh` 把 `[requires]`
+与 `cargo metadata` **双向逐条比对**（真实 Cargo 依赖必须写在 requires 里，少写多写都红）；
+`docs/dependency-graph.toml` 里也有 `nous-presets = ["nous-presets-admin"]`（`scripts/verify.sh`
+§4e 只许契约图里那几条边，图里没有就红）。只删 `[requires]` 让 check-plugins 红，
+只删图里的边让 verify 红，只删 Cargo 依赖让两边一起红 —— 三处是同一条边的三个写法。
+
+**反悔点（真拆 handler 那天）**：四步按顺序走，别跳、别并 ——
+① 删 `crates/Template/Presets/Cargo.toml` 对 `nous-presets-admin` 的依赖（handler 搬进本 crate）；
+② 删 `crates/Template/Presets/plugin.toml` 的 `[requires]` 那行；
+③ 删 `docs/dependency-graph.toml` 的 `nous-presets = ["nous-presets-admin"]` 边，并同步
+`docs/harness.md` §7 的人读版（两处逐行相等，只改一处 = 空跑的绿）；
+④ **端点归属（13/19）不动** —— 拆的是实现，不是账：那 13 条仍归 `Presets`、19 条仍归
+`Presets-Admin`，URL 一格不改。
+判据是 `check-plugins.sh` 与 `verify.sh` §4e **两条同时绿**（任一红 = 顺序做错了），
+不是「删干净了就算完」。
+
+**破的是谁**：只有读 `GET /v1/modules/graph` 的人（少一条边、图更准）；协议形状、URL、
+`capability`、客户端都不动。
+
 ## 2026-11-29 · #99 端点模块整理：Template / Settings 两家 vendor，7 个模块改名
 
 **决定**：`Sessions` / `Repo` / `Prompts`（原 `Nous_Prompts`）/ `Presets` / `Presets-Admin` /
