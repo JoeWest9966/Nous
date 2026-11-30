@@ -534,3 +534,67 @@ async fn rollback_leaves_the_repo_dirty_until_a_publish() {
         "回滚之后也不许自己补提交"
     );
 }
+
+/// 票面验收第 5 条：回滚本身不生效 —— 之后 `POST /v1/extensions/publish` 才把旧版
+/// 落成一次提交，引擎读的才是旧版。
+///
+/// 这条把「回滚 → 发布」两段串起来判：回滚后 HEAD 不动、仓是脏的；发布后 HEAD 前进
+/// 一笔，且那笔提交里 `<name>/nous.json` 是**旧**版本号。
+#[tokio::test]
+async fn the_old_version_only_lands_after_an_explicit_publish() {
+    let (_tmp, root) = fixture("extend");
+    let app = app_with("extend", &root);
+    extension(&root, "tool-journal", "0.1.0", "记日志");
+    let first = publish(&root, "tool-journal", "发布 0.1.0");
+    extension(&root, "tool-journal", "0.2.0", "记更好的日志");
+    publish(&root, "tool-journal", "发布 0.2.0");
+    let head_before = git(&root, &["rev-parse", "HEAD"]);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/extend/rollback",
+        Some(json!({ "name": "tool-journal", "hash": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        git(&root, &["rev-parse", "HEAD"]),
+        head_before,
+        "回滚不许推进 HEAD"
+    );
+    // 引擎此刻看到的仍是已发布的那一版（HEAD 里是 0.2.0）。
+    assert!(
+        git(&root, &["show", "HEAD:tool-journal/nous.json"]).contains("\"0.2.0\""),
+        "回滚只改盘，已发布的那一版还是 0.2.0"
+    );
+
+    // 再点发布：这时才落一笔新提交，内容是旧版。
+    let (status, published) = call(
+        &app,
+        "POST",
+        "/v1/extensions/publish",
+        Some(json!({ "message": "回滚到 0.1.0" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "publish 要 200：{published}");
+    assert!(
+        published["commit"].as_str().is_some_and(|c| !c.is_empty()),
+        "发布要落一笔提交：{published}"
+    );
+    assert_ne!(
+        git(&root, &["rev-parse", "HEAD"]),
+        head_before,
+        "发布之后 HEAD 才前进"
+    );
+    assert!(
+        git(&root, &["show", "HEAD:tool-journal/nous.json"]).contains("\"0.1.0\""),
+        "发布之后引擎读到的才是旧版"
+    );
+    // 发布完盘上干净了（回滚造成的脏被这次提交收走）。
+    assert_eq!(
+        git(&root, &["status", "--porcelain", "--", "tool-journal/"]),
+        "",
+        "发布之后这个扩展不再脏"
+    );
+}
