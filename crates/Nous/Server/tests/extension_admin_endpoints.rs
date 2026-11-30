@@ -537,3 +537,52 @@ async fn trash_purge_rejects_path_traversal() {
     }
     assert!(root.is_dir(), "私库根没被铲");
 }
+
+/// #112：draft 数的是文件级差异（对照私库 HEAD 的已发布快照），只有 on 档位给。
+/// 这缝同时验三件事：改一个文件=1、发布归零、新建未发布=全部文件数。
+#[tokio::test]
+async fn draft_counts_file_differences_against_head_and_resets_after_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let root = base.join("exts");
+    let trash = base.join("data/extend-trash");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let runtime = install_runnable(&root, "alpha", &sample_ext_bin());
+    let app = router(
+        AppState::with_source(common::FakeSource::two_sessions())
+            .with_repos_for_test("extend", &root)
+            .with_ext_admin(&root, &trash)
+            .with_ext(runtime.clone()),
+    );
+
+    // 新建且没发布过：盘上文件全部算草稿（这里种子只落了 nous.json = 1 个）。
+    let (status, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(1), "新建未发布 = nous.json 一个文件：{alpha}");
+
+    // 发布（git commit）之后归零。
+    let (status, published) = call(&app, Method::POST, "/v1/extensions/publish", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "publish 实测 {status:?} {published}");
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(0), "发布后归零：{alpha}");
+
+    // 改一个文件再查 → 1。
+    std::fs::write(root.join("alpha/README.md"), "改过的正文\n").unwrap();
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(1), "改一个文件 = 1 处：{alpha}");
+    // 非 on 档位不给 draft：invalid 的清单坏掉、absent 是删除名单里的名字。
+    std::fs::create_dir_all(root.join("broken")).unwrap();
+    std::fs::write(root.join("broken/nous.json"), "not json").unwrap();
+    std::fs::write(root.join("deleted-extensions.json"), r#"["gone"]"#).unwrap();
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let items = list["items"].as_array().unwrap();
+    for name in ["broken", "gone"] {
+        let item = items.iter().find(|i| i["name"] == json!(name)).unwrap_or_else(|| panic!("{name} 要在清单里：{list}"));
+        assert!(item.get("draft").is_none(), "非 on 档位 {name} 不给 draft：{item}");
+    }
+}
