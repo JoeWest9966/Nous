@@ -125,7 +125,7 @@
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.4.0"
+   "version": "0.5.0"
   },
   {
    "name": "Wire",
