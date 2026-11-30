@@ -138,6 +138,7 @@
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）；同名触发器正在发布 → **409 + `stage:"lock"`**（#109）。 |
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
 | `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
+| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（形状以引擎事件总线 `{\"type\":…}` 为准），`params` 是名→标量。回 `{ok, exitCode, stdout, stderr, result, elapsedMs}`。**跑工作区版**（不是 HEAD）：源码复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` 指向一次性临时目录，跑完删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:\"lock\"`**（共用发布锁）。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -148,6 +149,8 @@
 | `PUT /v1/trigger-projects/order` | body `{order[]}`；整段写 `<root>/order.json`（`{"v":1,"order":[...]}`）。不认的名字丢掉、漏掉的按名字补在后面，**不提交**（等 sync/publish）。语义照 `/v1/presets/:section/order`。 |
 | `POST /v1/trigger-projects/sync` | 只提交词表 / 清单（`categories.json`、`index.json`、各 `nous.json`），不碰 `.rs`。 |
 
+- **试跑 ≠ 发布**：`POST test` 只跑一遍工作区版给 stdout/stderr/退出码，不编译到 `index.json`、不提交；
+  它和发布共用同一把锁（同名互斥），因为它俩碰的是同一份源码与 `target/`。
 - **保存 ≠ 发布**：`PUT file` 只落盘；`POST publish` 才
   `cargo check → cargo build → index.json → commit（只 add 这一个项目 + index.json）→ push`。
   构建在系统临时目录（`${TMPDIR}/nous-trigger-build/<name>`），`target/` 永不进提交。

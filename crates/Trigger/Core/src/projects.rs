@@ -1,8 +1,9 @@
-//! 触发器项目面：`/v1/trigger-projects*` 那 17 条端点。
+//! 触发器项目面：`/v1/trigger-projects*` 那 18 条端点。
 //!
 //! 搬自 `server/src/trigger_projects.rs`，一行逻辑没改。每个触发器项目是仓里一个
 //! 目录（`nous.json` + `Cargo.toml` + `src/main.rs`），「发布」= cargo check → cargo
 //! build → 写根 `index.json` → 只 add 这一个项目的文件 → 提交（可推则推）。
+//! 「试跑」（`POST test`）是同一段编译面的一次性用法：跑工作区版，不落盘、不提交。
 //!
 //! 起进程**不在这里**：走 `nous_tools::os_env::run_capture_async`（spec 第 1 章
 //! 判据 6 / 12 守的唯一执行面）。宿主要给的只有一件事：`triggers` 那个私库的句柄。
@@ -605,6 +606,160 @@ pub async fn rollback<H: Host>(
     publish_locked(repo, &body.name, Some(&body.request_id)).await
 }
 
+// ── 沙箱试跑（#108）───────────────────────────────────────────────────
+
+/// 试跑的超时上限（#108 票面）：超了按失败回，不挂死。
+///
+/// 与发布的 `BUILD_TIMEOUT` 分开：发布是 check + build 两步、给 180s；试跑是**一步**
+/// （`cargo run` 顺带编译 + 跑），票面把上限钉在 60s。
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Deserialize)]
+pub struct TestBody {
+    name: String,
+    /// 假事件：任意 JSON。形状以引擎事件总线为准（`nous_wire::RemoteEvent`，
+    /// `{"type": "...", ...}`），不另造一套「测试事件格式」。
+    #[serde(default)]
+    event: Value,
+    /// 参数名 → 取值。形状与触发器 `spec.params` 同一条闸（标量）。
+    #[serde(default)]
+    params: Value,
+}
+
+/// `POST /v1/trigger-projects/test`：把**工作区版**跑一遍，回 stdout / stderr / exit code。
+///
+/// 边界（票面第 3 条）：**不落盘 · 不提交 · 不触发真事件**。所以这条路径不碰 git、
+/// 不写 `index.json`、不开会话、不写 inbox，也不进 `publish_gate` 的「发布」语义 ——
+/// 它只**共用那把锁**：同名触发器正在发布时 409 `stage:"lock"`（两件事都要碰同一个
+/// 工作区的源码与 `target/`，同时跑只会互相踩）。
+///
+/// 跑的是工作区版而不是 HEAD：发布前验证的意义就在这里（HEAD 版已经过了 cargo check）。
+/// `cargo run` 本来就只读工作区的源码，所以「工作区版」是默认行为，不用 checkout。
+pub async fn test<H: Host>(
+    State(host): State<H>,
+    Json(body): Json<TestBody>,
+) -> Result<Json<Value>> {
+    let repo = repo(&host)?;
+    let dir = project_dir(&repo, &body.name)?;
+    // 先过形状再取锁：params 写坏了没必要排队等别人的发布。
+    if !body.params.is_null() {
+        let object = body
+            .params
+            .as_object()
+            .ok_or_else(|| bad("params 必须是对象"))?;
+        if object.values().any(|value| {
+            !(value.is_string() || value.is_number() || value.is_boolean() || value.is_null())
+        }) {
+            return Err(bad("params 的值只能是字符串 / 数字 / 布尔 / null"));
+        }
+    }
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(bad("缺 Cargo.toml，没法编译"));
+    }
+    let gate = publish_gate(&repo, &body.name);
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
+
+    let params = if body.params.is_null() {
+        json!({})
+    } else {
+        body.params.clone()
+    };
+    // stdin 一行 JSON：`{event, params}`。事件原样透传（不校验、不改写），产物自己解释。
+    let payload = json!({ "event": body.event, "params": params });
+    let payload = serde_json::to_string(&payload)
+        .map_err(|error| internal(format!("试跑载荷序列化失败：{error}")))?;
+
+    // 沙箱：源码**复制**到一次性的临时目录再编，库路径也指到那里，跑完连目录一起删。
+    //
+    // 为什么复制而不是原地跑：`cargo` 会在 `Cargo.toml` 旁边写 `Cargo.lock`，
+    // `build.rs` 也可能往项目目录里落东西 —— 那都是**落盘**（票面第 3 条不许）。
+    // 复制出来的那份就是**当前工作区**的内容（不是 HEAD），所以「跑工作区版」照样成立，
+    // 而且工作区一个字节都不会被碰。构建目录仍与发布共用（`${TMPDIR}/nous-trigger-build/<name>`）：
+    // 依赖的编译产物能复用，只有本地 crate 因源码路径变化要重编（几秒）。
+    //
+    // 这**不是**安全沙箱（没有 uid / 命名空间），只是把「别碰真库、别碰工作区」变成默认行为；
+    // 真正的隔离归 `ext` 那一层（`#81`）。
+    let sandbox = std::env::temp_dir().join(format!(
+        "nous-trigger-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let staged = sandbox.join(&body.name);
+    if let Err(error) = copy_project(&dir, &staged) {
+        let _ = std::fs::remove_dir_all(&sandbox);
+        return Err(internal(format!("建试跑沙箱失败：{error}")));
+    }
+    let db = sandbox.join("nous.db").to_string_lossy().to_string();
+    let plugins_db = sandbox.join("nous-plugins.db").to_string_lossy().to_string();
+    let scratch = sandbox.to_string_lossy().to_string();
+
+    let target_dir = std::env::temp_dir().join("nous-trigger-build").join(&body.name);
+    let target = target_dir.to_string_lossy().to_string();
+    let manifest = staged.join("Cargo.toml").to_string_lossy().to_string();
+    let args = [
+        "run",
+        "--quiet",
+        "--manifest-path",
+        manifest.as_str(),
+        "--target-dir",
+        target.as_str(),
+    ];
+    let started = std::time::Instant::now();
+    let captured = nous_tools::os_env::run_capture_async_with(
+        "cargo",
+        &args,
+        Some(&staged),
+        TEST_TIMEOUT,
+        Some(&format!("{payload}\n")),
+        &[
+            ("NOUS_TRIGGER_SANDBOX", "1"),
+            ("NOUS_DB", db.as_str()),
+            ("NOUS_PLUGINS_DB", plugins_db.as_str()),
+            ("NOUS_TRIGGER_SCRATCH", scratch.as_str()),
+        ],
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    let _ = std::fs::remove_dir_all(&sandbox);
+
+    let captured = match captured {
+        Ok(captured) => captured,
+        // 起不来 / 超时：不是「产物说了失败」，而是试跑本身没跑成 —— 按失败回，
+        // 但**仍然是 200 + ok:false**：Desk 拿到的是「试跑结果」，不是协议错。
+        Err(error) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "exitCode": Value::Null,
+                "stdout": "",
+                "stderr": error,
+                "result": Value::Null,
+                "elapsedMs": elapsed_ms,
+            })))
+        }
+    };
+
+    // `result`：产物的结构化输出（stdout 最后一行是 JSON 就取它），没有回 null。
+    // 不美化、不改写：Desk 把 stdout / stderr 原样显示。
+    let result = captured
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "ok": captured.success,
+        "exitCode": captured.code,
+        "stdout": captured.stdout,
+        "stderr": captured.stderr,
+        "result": result,
+        "elapsedMs": elapsed_ms,
+    })))
+}
+
 // ── 发布 ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -788,6 +943,28 @@ async fn run_cargo(
         captured.code.unwrap_or(-1),
         tail.trim()
     ))
+}
+
+/// 把项目目录**原样**复制到沙箱（跳过 `target` / `.git` / 隐藏项 —— 与提交面同一套跳法）。
+///
+/// 只给试跑用：复制出来的那一份才是 `cargo` 的 `current_dir`，工作区一个字节都不会被碰。
+fn copy_project(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let target = to.join(&name);
+        if path.is_dir() {
+            copy_project(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// 项目内所有该提交的文件（相对仓根），跳过 target / .git / 隐藏项。
