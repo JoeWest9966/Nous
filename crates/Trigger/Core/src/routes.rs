@@ -1,13 +1,13 @@
-//! 本插件自己的 26 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（15）。
+//! 本插件自己的 28 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（17）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
 //!
-//! 二十四条端点分两个接缝 —— 这是搬家时最要紧的一条判断：
+//! 二十八条端点分两个接缝 —— 这是搬家时最要紧的一条判断：
 //!
 //! - **定义面 11 条**（`/v1/triggers*`）：库里的**一行定义** + 点火账 + 调度健康。
 //!   要的是 [`Host::triggers_runtime`]（`nous-store` 的账本 + 同一个 durable 会话）。
-//! - **工程面 13 条**（`/v1/trigger-projects*`）：盘上的**一个 cargo 项目目录**，
+//! - **工程面 17 条**（`/v1/trigger-projects*`）：盘上的**一个 cargo 项目目录**，
 //!   有源码、能编译、能发布。要的是 [`Host::triggers_repo`]（`nous-repo` 是唯一的
 //!   git 进程面，插件不自己 `git add`）。
 //!
@@ -53,7 +53,7 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
 }
 
-/// 这 26 条端点的声明（`server` 只做遍历 → mount → 收集）。
+/// 这 28 条端点的声明（`server` 只做遍历 → mount → 收集）。
 ///
 /// 两个面各有一个同名 handler：`catalog::list` 是库里的行，`projects::list` 是盘上的
 /// 目录。路径不同、语义不同，只是英文撞名 —— 靠模块前缀分开，不靠改名。
@@ -111,6 +111,12 @@ where
         nous_routes::Route::new("POST", "/v1/trigger-projects/publish", MODULE, || {
             post(projects::publish::<H>)
         }),
+        nous_routes::Route::new("GET", "/v1/trigger-projects/history", MODULE, || {
+            get(projects::history::<H>)
+        }),
+        nous_routes::Route::new("POST", "/v1/trigger-projects/rollback", MODULE, || {
+            post(projects::rollback::<H>)
+        }),
         nous_routes::Route::new("POST", "/v1/trigger-projects/archive", MODULE, || {
             post(projects::archive::<H>)
         }),
@@ -163,10 +169,11 @@ mod tests {
         routes::<Arc<NoHost>>()
     }
 
-    /// 26 条不多不少：11 条定义面 + 15 条工程面（含 `/order`），少一条 = 有条端点凭空消失。
+    /// 28 条不多不少：11 条定义面 + 17 条工程面（含 `/order` / `history` / `rollback`），
+    /// 少一条 = 有条端点凭空消失。
     #[test]
-    fn declares_exactly_twenty_six_endpoints() {
-        assert_eq!(table().len(), 26);
+    fn declares_exactly_twenty_eight_endpoints() {
+        assert_eq!(table().len(), 28);
     }
 
     /// 归属只有一个模块名（规则 12），且是 URL 之外的另一套写法。
@@ -179,7 +186,7 @@ mod tests {
     }
 
     /// 同 path + 同 method 声明两次会让 axum 在 mount 时 panic（`pitfalls.md`）：
-    /// 26 条声明必须两两不同。这条判据不看代码，只看表。
+    /// 28 条声明必须两两不同。这条判据不看代码，只看表。
     #[test]
     fn no_duplicate_method_and_path() {
         let mut seen = std::collections::BTreeSet::new();

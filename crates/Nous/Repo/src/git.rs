@@ -55,6 +55,24 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// 把某个目录落回某个提交（#107 回滚的第一步）。只认完整/短 hex 与相对路径，
+/// 不认 `..` / 绝对路径 —— 目录边界由调用方先过 `check_name`，这里再守一道。
+pub fn checkout_path(root: &Path, hash: &str, path: &str) -> Result<()> {
+    let hash = hash.trim();
+    if hash.len() < 4 || hash.len() > 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RepoError::BadRequest(format!("commit 非法：{hash}")));
+    }
+    let path = path.trim().trim_matches('/');
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(RepoError::BadRequest(format!("路径非法：{path}")));
+    }
+    git_ok(root, &["checkout", hash, "--", path])?;
+    Ok(())
+}
+
 /// 仓是否配了可用的 push 目标。没有 origin → `Unknown`（wire null）。
 pub fn has_push_target(root: &Path) -> bool {
     git_ok(root, &["remote"])

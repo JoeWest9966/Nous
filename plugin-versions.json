@@ -1,6 +1,6 @@
 {
  "release": "0.1.44",
- "generatedAt": "2026-11-29T14:49:18Z",
+ "generatedAt": "2026-11-30T04:01:36Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -125,7 +125,7 @@
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.4.0"
+   "version": "0.5.0"
   },
   {
    "name": "Wire",

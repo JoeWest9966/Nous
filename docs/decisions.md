@@ -2053,3 +2053,26 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 （`POST …/upstream/avatar/refresh?owner=`），不要把取图重新塞回整份替换；若要客户端自己做缓存
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
+
+## 2026-11-30 · #107 发布历史是 git 的投影；回滚是「checkout + 再发布」而不是 revert
+
+**决定**：① `GET /v1/trigger-projects/history?name=` 不建 journal / SQLite —— 每条 = 碰过
+该项目目录的提交，`version` / `summary` 取那一版提交里的 `nous.json`，`time` 是提交时间。
+② `POST …/rollback` 先 `git checkout <commit> -- <name>/`，再走**同一段** publish
+（check → build → index → commit → push）；失败照旧 422 + `stage`，一个字节都没提交。
+③ `requestId` 必填：先查提交 trailer 的 `Request-Id`，同锚重放回第一次的回执、不再落提交。
+④ 发布锁按 `(仓根, 名字)` 分格：同名 409，别的名字 / 别的仓不排队。
+
+**为什么**：历史若另存一份，就必须回答「谁先写、失败了怎么补」—— 而 git 已经回答了。
+回滚不 revert：revert 会抵消旧提交，历史读起来像「从没发过那版」；checkout + 再发布留下
+一条真实的新提交，客户端看到的仍是「发布了一次」。面数据（`order.json` / `categories.json`）
+与内容版本是两码事，回滚只碰项目目录与 `index.json`。
+
+**破的是谁**：两个新端点，谁都不破；`plugin.toml` 0.4.0 → 0.5.0（新公开面，minor）。
+重放回执仍是 `TriggerPublish` 那六格（`committed/pushed/pushError/head/branch/ahead`），
+不额外塞 `version` / `note` —— 「同锚回第一次回执」的形状必须和第一次一样。
+
+**反悔点**：若「重放回第一次回执」需要逐字节相等（现在 `pushed` 只能回 `null`，因为推没推
+不记在提交里），就得把回执也写进提交 trailer 或另存；那会引入一份「回执账本」，先问
+「它比 git 多提供了什么」再动手。若历史要跨版本聚合（同 version 多条压成一条），那是在
+投影层做的事，不要改 git 的口径。
