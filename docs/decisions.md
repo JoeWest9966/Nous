@@ -2342,3 +2342,32 @@ dev 的 `nous-ext-probe` 是**场景判据**（每个 EX-nn 一个 case），它
 
 **破的是谁**：`GET /v1/extensions/refs` 在「触发器只有 on 同名」时不再误报（少一条引用）；
 其余形状不变。
+
+## 2026-12-06 · #116 扩展回滚：checkout 停在盘上，history 的 version/summary 读提交里的清单
+
+**决定**：① `POST /v1/repos/extend/rollback` 只做 `git checkout <hash> -- <name>/`，
+**不 commit、不 push、不动 HEAD**，回 `{name, hash, head, filesChanged[]}`；`filesChanged`
+用 `git status --porcelain -- <name>/` 收（与用户自己跑 `git status` 看到的一致）。
+② 与 #107 的触发器回滚**刻意分家**：那边是 checkout + 同段发布（cargo check/build/index/commit/push），
+这边停在盘上，等用户再点 `POST /v1/extensions/publish`。
+③ 只接受 `repo = extend`，其它仓 404 `该仓不支持回滚`；`hash` 非 `[0-9a-f]+` → 400；
+提交不存在（或那条提交里没有 `<name>/`）→ 404 `该版本不存在`；同名 unit 正在发布 → 409。
+④ `GET /v1/repos/:repo/history` 每条多 `version?` / `summary?`：读**该提交里**的
+`<name>/nous.json`，清单没这个键就整个省略（`skip_serializing_if`），不是空串。
+⑤ 锁用 `try_lock`：409 的语义是「现在不行」，挂在那儿等它跑完就成了静默排队。
+
+**为什么**：
+
+- 发布搞砸时「自动生效」正是危险的那一半 —— 与「保存 ≠ 发布」同一条铁律。回滚是编辑动作，
+  不是发布动作；两个动作一个按钮，用户就没机会在旧版落盘之后先看一眼。
+- 历史是「发生过什么」，不是「盘上现在写着什么」：version/summary 必须取自提交里的清单，
+  否则「改了没发布」会让历史第一行谎报版本（验收第 1 条）。
+- 天然幂等（同一 hash checkout 两次结果相同），所以**不收** `requestId`；#107 那边要它是因为
+  它落提交。多一个用不上的幂等锚就是多一处会漂的账。
+- 409 只锁同名 unit：别的扩展同时在发布不该拦住这次回滚。
+
+**破的是谁**：`HistoryItem` 新增两个**可选**字段（老客户端忽略即可，NousDesk #67 已经按
+`Option` 解析）；新增一条端点。没有删改任何既有字段 / 状态码。`Repo` 0.14.0 → 0.15.0（minor）。
+
+**反悔点**：若以后要求「回滚即生效」，别直接在这儿补发布 —— 那是把两条铁律换一条，
+要先在票面写清破的是谁（Desk 的确认层文案与「再点发布」这一步都要一起改）。

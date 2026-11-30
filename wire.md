@@ -988,7 +988,17 @@ dev 的 `nous-ext-probe` 是场景判据，复用同一批真动作（manifest �
   `pushed` 三态 `true | false | null`，推送失败不能报 true；pathspec 防搭车。
 - `GET /v1/repos/:repo/history?name=&limit=` → `{items:[{hash, at, actor, message}]}`，是私库 git 历史，
   与 `#60` 的引擎内 `revisions` 不同，不许混。
+  #116 起每条还带 `version?` / `summary?`：读**该提交里**的 `<name>/nous.json`，清单有这两个键才出现，
+  缺省整个键省略（老客户端不受影响）。
 - `POST /v1/repos/:repo/{archive,restore,purge}` `{name, requestId}` → `{commit, pushed}`。
+- `POST /v1/repos/extend/rollback` `{name, hash}` → `{name, hash, head, filesChanged:[path]}`：
+  `git checkout <hash> -- <name>/` 后**停在盘上** —— 不 commit、不 push、HEAD 不变（与
+  `/v1/presets/:section/:name/rollback`、`/v1/trigger-projects/rollback` 相反，那两个是
+  checkout + 同段发布；扩展这边等用户再点 `POST /v1/extensions/publish`，同「保存 ≠ 发布」）。
+  `hash` 必须是 `[0-9a-f]+` 否则 **400**；不存在 → **404 `该版本不存在`**；
+  `:repo` 不是 `extend` → **404 `该仓不支持回滚`**；同名 unit 正在发布 → **409**（不当成功）。
+  `filesChanged` 是 `git status --porcelain -- <name>/` 收到的相对仓根路径，供确认层/回滚后清单用。
+  幂等天然（同一 hash checkout 两次结果相同），**不**收 `requestId`。
 
 #### 变体（#76，只给 `skills` / `extend`）
 

@@ -54,6 +54,28 @@ pub struct HistoryItem {
     pub at: String,
     pub actor: String,
     pub message: String,
+    /// #116：那一版提交里 `<name>/nous.json` 的 `version`。清单没这个键就整个省略
+    /// （不是空串 —— 客户端据此回落短 sha，见 NousDesk `HistoryItem::label`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// #116：同上，那一版清单的 `summary`。缺省 = 「这一版没写」，不是「空摘要」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// #116：`POST /v1/repos/extend/rollback` 的回执。
+///
+/// `head` 是**回滚之后**的 HEAD 短 sha（7 位）—— 回滚不提交，所以它等于回滚之前的那个值；
+/// 带上它是为了让客户端不必再拉一次 `status` 就能说「HEAD 没动」。
+/// `files_changed` 是相对仓根的路径（`<name>/index.js`），来自
+/// `git status --porcelain -- <name>/`。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub name: String,
+    pub hash: String,
+    pub head: String,
+    pub files_changed: Vec<String>,
 }
 
 /// #107：触发器工程的发布历史。一条 = 一次碰到该目录的提交；
@@ -320,6 +342,11 @@ pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     Ok(files)
 }
 
+/// 私库 git 历史（一条 = 一次碰到该目录的提交），新在前。
+///
+/// #116：每条还带那一版提交里的 `version` / `summary`（读 `git show <hash>:<name>/nous.json`），
+/// 清单里没这两个键就整个省略。与 [`project_history`] 同一个读法 —— 历史是「发生过什么」，
+/// 不是「盘上现在写着什么」，所以读的是**提交里**的清单，不是工作树。
 pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>> {
     let name = name.trim().trim_matches('/');
     if name.is_empty() || name.contains("..") || name.starts_with('/') {
@@ -330,8 +357,94 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
     Ok(out.lines().filter_map(|line| {
         let parts: Vec<&str> = line.split('\x1f').collect();
         if parts.len() != 4 { return None; }
-        Some(HistoryItem { hash: parts[0].into(), at: parts[1].into(), actor: parts[2].into(), message: parts[3].into() })
+        let manifest = manifest_at(root, parts[0], name);
+        Some(HistoryItem {
+            hash: parts[0].into(),
+            at: parts[1].into(),
+            actor: parts[2].into(),
+            message: parts[3].into(),
+            version: manifest_field(&manifest, "version"),
+            summary: manifest_field(&manifest, "summary"),
+        })
     }).collect())
+}
+
+/// 某个提交里的 `<name>/nous.json`（读不到 / 不是 JSON / 已删除 → `None`）。
+fn manifest_at(root: &Path, hash: &str, name: &str) -> Option<serde_json::Value> {
+    git::git(root, &["show", &format!("{hash}:{name}/nous.json")])
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+}
+
+/// 清单里的一个字符串键；缺键 / 不是字符串 / 空串都算「没写」（→ `None`，键整个省略）。
+fn manifest_field(manifest: &Option<serde_json::Value>, key: &str) -> Option<String> {
+    manifest
+        .as_ref()
+        .and_then(|value| value.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// #116：把一条扩展落回某个提交 —— **checkout 到工作区就停**。
+///
+/// 与 `/v1/presets/:section/:name/rollback`、`/v1/trigger-projects/rollback` 相反：
+/// 那两个是 checkout + 同段发布，这里刻意不 commit / 不 push / 不动 HEAD。
+/// 理由与「保存 ≠ 发布」同一条：发布搞砸时「自动生效」正是危险的那一半。
+/// 所以也没有 `requestId` —— 同一 hash checkout 两次结果相同，天然幂等。
+///
+/// `name` 走 [`crate::check_name`]（目录名口径），pathspec 只到 `<name>/`：目标提交
+/// 属于别的目录时也不会把别处带坏。
+pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackResult> {
+    let name = crate::check_name(name)?;
+    let hash = hash.trim();
+    // 与 `commit_files` 同一层校验：只认 hex。`HEAD` / 版本号 / 带 `..` 的一律 400，
+    // 不交给 git 去猜（`git checkout` 认得的东西比「一条提交」多得多）。
+    if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RepoError::BadRequest(format!("hash 非法：{hash}")));
+    }
+    if !commit_exists(root, hash) || !path_in_commit(root, hash, &name) {
+        return Err(RepoError::NotFound(format!("该版本不存在：{hash}")));
+    }
+
+    git::checkout_path(root, hash, &name)?;
+
+    // `filesChanged` 就是「回滚之后盘上跟 HEAD 差在哪」：用同一个 `status --porcelain`
+    // 口径收，客户端拿到的路径与它自己跑 `git status` 看到的一致。
+    let porcelain = git::git_ok(root, &["status", "--porcelain", "--", &format!("{name}/")])?;
+    let mut files_changed: Vec<String> = porcelain
+        .lines()
+        .filter_map(|line| {
+            let path = line.get(3..).unwrap_or_default().trim();
+            // 重命名是 `R  old -> new`：取新路径（盘上现在叫这个）。
+            let path = path.rsplit(" -> ").next().unwrap_or(path).trim();
+            (!path.is_empty()).then(|| path.to_string())
+        })
+        .collect();
+    files_changed.sort();
+    files_changed.dedup();
+
+    let head = git::git_ok(root, &["rev-parse", "HEAD"])?;
+    Ok(RollbackResult {
+        name,
+        hash: hash.to_string(),
+        head: head.trim().chars().take(7).collect(),
+        files_changed,
+    })
+}
+
+/// 这个 hash 指的是一条真提交（`git cat-file -e` 认得标签 / 树，所以多问一句 `^{commit}`）。
+fn commit_exists(root: &Path, hash: &str) -> bool {
+    git::git_ok(root, &["rev-parse", "--verify", "--quiet", &format!("{hash}^{{commit}}")])
+        .is_ok()
+}
+
+/// 这条提交的树里有没有 `<name>/`（没有 = 「该扩展的那一版」不存在，不是空目录）。
+fn path_in_commit(root: &Path, hash: &str, name: &str) -> bool {
+    git::git(root, &["cat-file", "-e", &format!("{hash}:{name}")])
+        .is_ok_and(|output| output.status.success())
 }
 
 /// #107：触发器工程面的发布历史 = 碰到该目录的每个提交，配上那一版的 `nous.json`。
@@ -354,26 +467,12 @@ pub fn project_history(root: &Path, name: &str) -> Result<Vec<ProjectHistoryItem
     let mut items = Vec::new();
     for line in out.lines() {
         let Some((hash, time)) = line.split_once('\u{1f}') else { continue };
-        let manifest = git::git(
-            root,
-            &["show", &format!("{hash}:{name}/nous.json")],
-        )
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-        let text = |key: &str| {
-            manifest
-                .as_ref()
-                .and_then(|value| value.get(key))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
+        let manifest = manifest_at(root, hash, name);
         items.push(ProjectHistoryItem {
-            version: text("version"),
+            version: manifest_field(&manifest, "version").unwrap_or_default(),
             commit: hash.to_string(),
             time: time.to_string(),
-            summary: text("summary"),
+            summary: manifest_field(&manifest, "summary").unwrap_or_default(),
         });
     }
     Ok(items)
