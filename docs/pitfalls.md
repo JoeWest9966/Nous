@@ -644,3 +644,15 @@ cargo 的 mtime 判据认为源码没变。之前 touch 过的文件下一次 rs
 
 **解**：判绿之前先看日志里有没有 `Checking` 你改的那个 crate；要强制重编就在
 rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` 再跑 cargo。
+
+## 2026-12-06 · `git checkout <hash> -- <path>` 成功不代表「这一版有这条」
+
+**症状**：回滚到一条**别的目录**的提交时，`git checkout` 退出码 0（它只覆盖 pathspec 里的
+路径，其余原样），于是「该版本不存在」被静默当成成功 —— 盘上什么都没变，客户端以为回滚了。
+
+**根因**：`git checkout <commit> -- <path>` 的语义是「把 `<path>` 恢复成该提交里的样子」；
+该提交里没有这个路径时它**不动手也不报错**。
+
+**解**：先问一句 `git cat-file -e <hash>:<name>`（再配 `rev-parse --verify <hash>^{commit}`
+挡掉 tag/树），两条都过才 checkout；`filesChanged` 用 checkout 之后的 `status --porcelain`
+收，别拿 `git show --name-only` 猜。
