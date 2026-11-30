@@ -169,6 +169,7 @@
 | `PUT /v1/trigger-projects/file` | 保存：body `{name, path, text, base}`；`base` 是上次的 etag，不符 → **409**，不落盘。 |
 | `POST /v1/trigger-projects/create` | body `{name, summary, category[]}`；生成骨架，**不提交**（建完是「未发布」）。 |
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）；同名触发器正在发布 → **409 + `stage:"lock"`**（#109）。 |
+| `POST /v1/trigger-projects/validate` | 草稿清单校验（#115）：body `{name, manifest}`，`manifest` 是**没保存**的 `nous.json`（对象，或它的原文 JSON 字符串——给原文才数得出行号）。回 `{ok, issues:[{field, problem, line}]}`，**一次回全部问题**，`line` 是草稿文本里的行号（1 起；缺字段退到它所属对象那一行）。`manifest` 不是对象 → 400。**不读盘、不碰 git、不编译**（毫秒级），判据与 `publish` 同一份（`nous_repo::manifest_issues`）。 |
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
 | `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
@@ -201,8 +202,13 @@
   目录 / 归档里已有同名 → 409，`code` 永不复用。
 - 发布闸（`nous-repo` 的 `validate_manifest`）：`name/version/summary` 非空、`name` 等于目录名、
   `category` 是字符串数组、`params[].type ∈ epoch|number|string|text|boolean|select`、
-  `select` 必须有非空 `options`、`Cargo.toml` 与 `src/main.rs` 存在。坏清单在清单里标 `error`，
-  不挡列表。
+  `select` 必须有非空 `options`、`params[].default` 与 `type` 同型、顶层不许有不认识的键、
+  `Cargo.toml` 与 `src/main.rs` 存在。坏清单在清单里标 `error`，不挡列表。
+  判据本体是 `nous_repo::manifest_issues`（一次算**全部**问题，每条带草稿行号）；发布闸只取第一句，
+  `POST /v1/trigger-projects/validate` 取全部 —— 两处同一份，编辑器说行发布就必须行（#115）。
+- 三层阶梯：**validate**（毫秒，清单层，不编译）→ **test**（秒级，沙箱试跑，#108）→
+  **publish**（分钟级，cargo check + build + 提交）。编译诊断不进 validate：`cargo check` 10–90s，
+  付不起「保存前」的延迟。
 
 ### GET /v1/sessions
 

@@ -207,61 +207,361 @@ fn validate(root: &Path, paths: &[String]) -> Result<()> {
 ///
 /// 只校验 `nous.json` 这一份声明；`Cargo.toml` / `src/main.rs` 的存在性一并查，
 /// 因为「清单写好了但项目编不了」在触发器页上就是一条坏卡。
+///
+/// 回的是**第一句**（`field：problem`），发布闸只要一句就够。**判据本体是
+/// [`manifest_issues`]** —— 编辑器的 `/validate` 与这里读同一份，不许第二套。
 pub fn validate_manifest(dir: &Path) -> Option<String> {
-    trigger_manifest_issue(&dir.join("nous.json"))
-        .map(|(field, problem)| format!("{field}：{problem}"))
+    let text = std::fs::read_to_string(dir.join("nous.json")).ok()?;
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => return Some(format!("nous.json：不是合法 JSON：{error}")),
+    };
+    let dir_name = dir.file_name()?.to_string_lossy().into_owned();
+    let issues = manifest_issues(&dir_name, &value, Some(&text));
+    if let Some(first) = issues.first() {
+        return Some(format!("{}：{}", first.field, first.problem));
+    }
+    // 骨架两件：清单本身说不了话（「清单写好了但项目编不了」在触发器页上就是一条坏卡）。
+    for (path, problem) in [("Cargo.toml", "缺 Cargo.toml"), ("src/main.rs", "缺 src/main.rs")] {
+        if !dir.join(path).is_file() {
+            return Some(format!("{path}：{problem}"));
+        }
+    }
+    None
 }
 
-fn trigger_manifest_issue(full: &Path) -> Option<(String, String)> {
+/// 清单的一条问题：`field` 是清单里的位置（`params[1].type`），`problem` 是人话，
+/// `line` 是它在那份**草稿 JSON 文本**里的行号（1 起；定位不到自己那一行就退到
+/// 所属对象那一行，顶层对象是第 1 行）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ManifestIssue {
+    pub field: String,
+    pub problem: String,
+    pub line: usize,
+}
+
+/// 清单判据的**唯一来源**：一次回全部问题，不是遇到第一个就停。
+///
+/// `dir_name` 是「目录名」（发布时是项目目录，编辑器草稿是它准备存进去的那个目录名）；
+/// `text` 是草稿原文，给了才能给出行号 —— 没有原文时一律报第 1 行，不假装知道。
+///
+/// 这里**不读盘、不碰 git**：毫秒级，编辑器每敲一下都能问。
+pub fn manifest_issues(
+    dir_name: &str,
+    manifest: &serde_json::Value,
+    text: Option<&str>,
+) -> Vec<ManifestIssue> {
     const TYPES: [&str; 6] = ["epoch", "number", "string", "text", "boolean", "select"];
+    let locator = Locator::new(text);
+    let mut issues: Vec<ManifestIssue> = Vec::new();
+    let Some(object) = manifest.as_object() else {
+        return vec![ManifestIssue {
+            field: "nous.json".into(),
+            problem: "顶层必须是对象".into(),
+            line: 1,
+        }];
+    };
+
+    // 必填三项：缺 / 空都算。缺 name 时不再追一句「name ≠ 目录名」—— 同一件事说两遍是噪音。
+    for field in ["name", "version", "summary"] {
+        if object.get(field).and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+            issues.push(ManifestIssue {
+                field: field.into(),
+                problem: format!("缺字段或为空：{field}"),
+                line: locator.line(&[field]),
+            });
+        }
+    }
+    if let Some(name) = object.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+        if name != dir_name {
+            issues.push(ManifestIssue {
+                field: "name".into(),
+                problem: format!("name 必须等于目录名 {dir_name}"),
+                line: locator.line(&["name"]),
+            });
+        }
+    }
+    if let Some(category) = object.get("category") {
+        if !category.as_array().is_some_and(|list| list.iter().all(|v| v.is_string())) {
+            issues.push(ManifestIssue {
+                field: "category".into(),
+                problem: "必须是字符串数组".into(),
+                line: locator.line(&["category"]),
+            });
+        }
+    }
+    match object.get("params") {
+        None => {}
+        Some(serde_json::Value::Array(params)) => {
+            for (i, param) in params.iter().enumerate() {
+                let at = |key: &str| locator.line(&[&format!("params[{i}]"), key]);
+                let kind = param.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+                if param.get("name").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
+                    issues.push(ManifestIssue {
+                        field: format!("params[{i}].name"),
+                        problem: "缺字段".into(),
+                        line: at("name"),
+                    });
+                }
+                if !TYPES.contains(&kind) {
+                    issues.push(ManifestIssue {
+                        field: format!("params[{i}].type"),
+                        problem: format!("不认识：{kind}"),
+                        line: at("type"),
+                    });
+                } else if let Some(problem) = default_conflict(kind, param.get("default")) {
+                    issues.push(ManifestIssue {
+                        field: format!("params[{i}].default"),
+                        problem,
+                        line: at("default"),
+                    });
+                }
+                if kind == "select"
+                    && !param.get("options").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
+                {
+                    issues.push(ManifestIssue {
+                        field: format!("params[{i}].options"),
+                        problem: "select 必须给非空 options".into(),
+                        line: at("options"),
+                    });
+                }
+            }
+        }
+        Some(_) => issues.push(ManifestIssue {
+            field: "params".into(),
+            problem: "必须是数组".into(),
+            line: locator.line(&["params"]),
+        }),
+    }
+
+    // 未知顶层键：`nous.json` 认得的就这些（`binary` / `upstream` / `copiedFrom` 各有读者）。
+    // 参数写成顶层键是最常见的一种手滑，这里只报「不认识」，不猜它想干什么。
+    const KNOWN: [&str; 8] = [
+        "name", "version", "summary", "category", "binary", "params", "upstream", "copiedFrom",
+    ];
+    for key in object.keys() {
+        if !KNOWN.contains(&key.as_str()) {
+            issues.push(ManifestIssue {
+                field: key.clone(),
+                problem: "不是 nous.json 认识的键".into(),
+                line: locator.line(&[key.as_str()]),
+            });
+        }
+    }
+    issues
+}
+
+/// `default` 与 `type` 打架：只判能一句话说清的五种，认不出来不猜。
+fn default_conflict(kind: &str, default: Option<&serde_json::Value>) -> Option<String> {
+    let default = default?;
+    let ok = match kind {
+        // `epoch` 是 UTC 秒：只认整数（`1800000060.5` 不是秒）。
+        "epoch" => default.as_i64().is_some(),
+        "number" => default.is_number(),
+        "boolean" => default.is_boolean(),
+        "string" | "text" => default.is_string(),
+        // `select` 的默认值必须是选项之一（词表本身在 options 那一栏判）。
+        "select" => default.is_string(),
+        _ => true,
+    };
+    if ok {
+        return None;
+    }
+    let got = match default {
+        serde_json::Value::String(_) => "字符串",
+        serde_json::Value::Number(_) => "数字",
+        serde_json::Value::Bool(_) => "布尔",
+        serde_json::Value::Array(_) => "数组",
+        serde_json::Value::Object(_) => "对象",
+        serde_json::Value::Null => "null",
+    };
+    Some(format!("default 与 type 打架：{kind} 的默认值不能是{got}"))
+}
+
+/// 字段路径 → 草稿文本里的行号。
+///
+/// 做法是顺着草稿文本走一遍：每读到一个键，记下这个键所在的行（对象从第 1 行开始）；
+/// 找不到的路径退到最近一个找到了的祖先（缺字段的 `summary` 就落在顶层对象那一行）。
+/// 行号只为「标红跳到那一行」，**不参与判据** —— 文本与 `manifest` 对不上时最坏只是行号不准。
+struct Locator {
+    lines: std::collections::HashMap<String, usize>,
+}
+
+impl Locator {
+    fn new(text: Option<&str>) -> Self {
+        let mut lines = std::collections::HashMap::new();
+        if let Some(text) = text {
+            let mut chars = text.chars().peekable();
+            walk_value(&mut chars, &mut lines, "", 1);
+        }
+        Self { lines }
+    }
+
+    /// `path` 是逐段的键（`params[3]` / `type`）。找不到自己就退到最近一个找得到的祖先，
+    /// 一个都没有就报第 1 行（顶层对象就在那儿）。
+    fn line(&self, path: &[&str]) -> usize {
+        for take in (1..=path.len()).rev() {
+            if let Some(line) = self.lines.get(&path[..take].join(".")) {
+                return *line;
+            }
+        }
+        1
+    }
+}
+
+/// 跳空白并推进行号：换行是行号的唯一来源，任何一处跳过空白都得记账。
+fn skip_ws(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, line: &mut usize) {
+    while let Some(c) = chars.peek() {
+        if c.is_whitespace() {
+            if *c == '\n' {
+                *line += 1;
+            }
+            chars.next();
+        } else {
+            break;
+        }
+    }
+}
+
+/// 走一段 JSON 文本，把每个键 / 数组元素的起始行记进 `lines`。
+///
+/// 返回值是走完这段之后「当前行号」：调用方拿它继续往下走（单遍扫描，不做二次解析）。
+fn walk_value(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    lines: &mut std::collections::HashMap<String, usize>,
+    prefix: &str,
+    mut line: usize,
+) -> usize {
+    skip_ws(chars, &mut line);
+    match chars.peek().copied() {
+        Some('{') => {
+            chars.next();
+            let mut first = true;
+            loop {
+                skip_ws(chars, &mut line);
+                match chars.peek().copied() {
+                    Some('}') => {
+                        chars.next();
+                        return line;
+                    }
+                    Some(',') if !first => {
+                        chars.next();
+                        continue;
+                    }
+                    Some('"') => {}
+                    _ => return line,
+                }
+                first = false;
+                let key_line = line;
+                let key = match read_string(chars, &mut line) {
+                    Some(key) => key,
+                    None => return line,
+                };
+                skip_ws(chars, &mut line);
+                if chars.peek() == Some(&':') {
+                    chars.next();
+                }
+                let path = if prefix.is_empty() { key.clone() } else { format!("{prefix}.{key}") };
+                lines.insert(path.clone(), key_line);
+                line = walk_value(chars, lines, &path, line);
+            }
+        }
+        Some('[') => {
+            chars.next();
+            let mut index = 0usize;
+            let mut first = true;
+            loop {
+                skip_ws(chars, &mut line);
+                match chars.peek().copied() {
+                    Some(']') => {
+                        chars.next();
+                        return line;
+                    }
+                    Some(',') if !first => {
+                        chars.next();
+                        continue;
+                    }
+                    None => return line,
+                    _ => {}
+                }
+                first = false;
+                let path = format!("{prefix}[{index}]");
+                lines.insert(path.clone(), line);
+                line = walk_value(chars, lines, &path, line);
+                index += 1;
+            }
+        }
+        Some('"') => {
+            read_string(chars, &mut line);
+            line
+        }
+        Some(_) => {
+            // 数字 / true / false / null：吃到分隔符为止。
+            while let Some(c) = chars.peek().copied() {
+                if c == ',' || c == '}' || c == ']' || c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+            }
+            line
+        }
+        None => line,
+    }
+}
+
+/// 读一个字符串字面量（含转义），返回解码后的值；换行会推进 `line`。
+fn read_string(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    line: &mut usize,
+) -> Option<String> {
+    if chars.peek() != Some(&'"') {
+        return None;
+    }
+    chars.next();
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
+                Some('u') => {
+                    let mut code = String::new();
+                    for _ in 0..4 {
+                        code.push(chars.next()?);
+                    }
+                    if let Some(ch) = u32::from_str_radix(&code, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                    }
+                }
+                Some(other) => out.push(other),
+                None => return None,
+            },
+            '\n' => {
+                *line += 1;
+                out.push(c);
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// 发布闸里那一条（`commit` 的 `triggers` 分支）：读盘取**第一句**，形状与以前一致。
+fn trigger_manifest_issue(full: &Path) -> Option<(String, String)> {
     let text = std::fs::read_to_string(full).ok()?;
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => return Some(("nous.json".into(), format!("不是合法 JSON：{error}"))),
     };
-    let object = match value.as_object() {
-        Some(object) => object,
-        None => return Some(("nous.json".into(), "顶层必须是对象".into())),
-    };
     let dir = full.parent()?.file_name()?.to_string_lossy().into_owned();
-    for field in ["name", "version", "summary"] {
-        if object.get(field).and_then(|v| v.as_str()).is_none_or(str::is_empty) {
-            return Some((field.into(), format!("缺字段或为空：{field}")));
-        }
-    }
-    if object.get("name").and_then(|v| v.as_str()) != Some(dir.as_str()) {
-        return Some(("name".into(), format!("name 必须等于目录名 {dir}")));
-    }
-    if !object.get("category").is_none_or(|v| v.as_array().is_some()) {
-        return Some(("category".into(), "必须是字符串数组".into()));
-    }
-    let params = match object.get("params") {
-        None => &Vec::new(),
-        Some(serde_json::Value::Array(params)) => params,
-        Some(_) => return Some(("params".into(), "必须是数组".into())),
-    };
-    for (i, param) in params.iter().enumerate() {
-        let kind = param.get("type").and_then(|v| v.as_str()).unwrap_or_default();
-        if param.get("name").and_then(|v| v.as_str()).is_none_or(str::is_empty) {
-            return Some((format!("params[{i}].name"), "缺字段".into()));
-        }
-        if !TYPES.contains(&kind) {
-            return Some((format!("params[{i}].type"), format!("不认识：{kind}")));
-        }
-        if kind == "select"
-            && !param.get("options").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty())
-        {
-            return Some((format!("params[{i}].options"), "select 必须给非空 options".into()));
-        }
-    }
-    let project = full.parent()?;
-    if !project.join("Cargo.toml").is_file() {
-        return Some(("Cargo.toml".into(), "缺 Cargo.toml".into()));
-    }
-    if !project.join("src/main.rs").is_file() {
-        return Some(("src/main.rs".into(), "缺 src/main.rs".into()));
-    }
-    None
+    manifest_issues(&dir, &value, Some(&text))
+        .into_iter()
+        .next()
+        .map(|issue| (issue.field, issue.problem))
 }
 
 fn detect_kind(root: &Path) -> String {
