@@ -2224,6 +2224,124 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
 不要偷偷在现有 `adopt` 里改语义。
 
+## 2026-11-30 · #109 发布锁补完：409 带 `stage:"lock"`，cargo 每步进/出各一行日志
+
+**前提**：#107 落地时已经把「同名发布互斥」做了（`publish_gate`，`publish` 与 `rollback`
+共用 `publish_locked`，`try_lock` 的 guard 天然覆盖所有退出路径含 panic）。本票**不新造
+第二把锁** —— 那会让同一件事有两份真相。本票只补 #107 没做的三件。
+
+**决定**：① 409 的 body 从 `{error}` 补成 `{error, stage: "lock"}` —— `stage` 与失败那
+422 的 `stage` 是**同一个词表**（`check`/`build`/`index`/`commit`）多一个 `lock`，
+客户端不用给「现在不行」单开一条分支。`error` 文案不变（`触发器正在发布：<name>`）。
+② `run_cargo` 每步**进/出各打一行**日志（`nous-trigger: 发布 <name> → cargo check 开始 /
+通过（Ns）/ 失败（退出码 N，Ns）`），部署侧 `journalctl -u nous-app` 就能看进度，不用等
+这个同步长请求回包。日志不属于回包契约。③ 补齐 **publish 侧**的三条验收测试（#107 只测了
+「rollback 被在飞的 publish 挡住」，没测「publish 被在飞的 publish 挡住」），
+并补一条「不同名字互不挡」—— 那条**轮询到 cargo 真起跑**（target 目录出现）才打第二次，
+不用固定 sleep（固定时长在慢机器上等于空跑的绿）。
+⑤ `409` 的构造收进 `refusal.rs` 的 `conflict_at(stage, msg)`：`refusal.rs` 是「哪一种失败
+回哪个状态码」的唯一一处，在 `projects.rs` 里直接 `HttpRefusal::new(409, json!)` 等于长
+第二份映射。
+④ job 化（jobId + 轮询/SSE）**明确不做**：五步里用户没有任何可做的动作，失败已带 `stage`；
+批量发布 / 超 10 分钟 / 要可取消时再上 job 骨架（那时 #107 / #108 搭同一条）。
+
+**为什么**：
+
+- 409 加 `stage` 而不是新开一个错误形状：客户端已经在按 `stage` 分支（422 那条路），
+  多一个值比多一条 `if status == 409` 便宜；也让「为什么没发出去」在日志/回包里同构。
+- 日志按 `name` 而不是只按 `step`：并发时两条 `cargo check 开始` 分不清谁是谁，
+  而这正是本票要解决的场景。
+- 不持久化锁：引擎重启锁自然清零，发布反正从头再跑；落盘就要处理「上次没释放」的陈旧锁。
+- 锁粒度是 `(仓根, name)`：不同触发器、不同私库互不挡，没有理由互相排队。
+
+**破的是谁**：`POST /v1/trigger-projects/publish` 的 409 多一个 `stage` 字段（只增不改，
+老客户端读 `error` 不受影响）；`POST …/rollback` 的 409 同样。成功路径、回执形状、
+其余端点一个字没动。`plugin.toml` 0.5.0 → **0.6.0**（规则 8：**改回包形状 = minor** —— 409 的 body 从
+`{error}` 变成 `{error, stage}` 就是形状变化，不是 patch）。
+
+**反悔点**：若要「发布进度条」（真需要中间进度而不是一行日志），那才是 job 骨架 —— 加
+`POST publish` 回 `{jobId}` + `GET /v1/trigger-projects/publish/:jobId`，把现在这把
+`publish_gate` 换成 job 表里的 `running` 行；不要在这条同步端点上叠 SSE。若同一触发器
+要允许**排队**（点两次等于发两次），把 409 换成队列 + 请求体带 `requestId` 幂等锚，
+那是另一个端点（发布现在**没有**锚，回滚有）。
+
+## 2026-12-06 探针判定只落一处（#111）
+
+**决定**：`POST /v1/extensions/probe` 的五步判定放在 `library-extend/src/probe.rs`，
+端点自己不判任何一步（只做 HTTP 分类：注册表里没有 → 404、legacy-js → 422）。
+dev 的 `nous-ext-probe` 是**场景判据**（每个 EX-nn 一个 case），它复用同一批真动作
+（`LoadedManifest::load` / `Runtime::start_one` / `call_tool` / `kill_process`），
+但**不调用**这个五步合成 —— 那个合成是端点的产品行为，不是判据场景；仓库里也
+没有 `Runtime::probe_once` 这种东西（之前这条文档写错了，已改）。判定的唯一性靠
+「五步只写在 probe.rs、每一步都调真动作」，不靠 dev 与 app 互相 import。
+
+**为什么**：
+
+- 层规矩：dev 不进产品产物，app 不能依赖 dev；判定若住在 dev 里，产物要么缺它要么破层。
+- 一步一真动作：`probe.rs` 直接调 `LoadedManifest::load` / `Runtime::start_one_staged` /
+  `Runtime::probe_section` / `Runtime::kill_process`，没有第二份状态机。
+- 阶段由类型给出：`start_one_staged` 返回 `(LoadStage, ExtError)`，探针不靠
+  「错误文案里有没有 handshake / protocol」反推 step。
+- invoke 打的是**清单里真有的东西**：工具名不在清单契约里（`nous.json` 只声明
+  sections / handles），硬编码 `echo` 是撞运气。所以 invoke = 向清单声明的**第一个
+  section** 发一次真帧；清单没有 sections 时这一步红，并如实写「没有可发起的调用」。
+- teardown 是真判据：装载成功后先记 pid，kill 后再读 `/proc/<pid>` 确认进程真退了
+  —— 不是「kill 后 `pid_of` 变 None」那种恒真判据（同步 kill 之后它必为 None）。
+- 只读靠 `RuntimeConfig::db = None`（探针 runtime 不接审计库），不是靠 handler 不写库：
+  即便以后有人给 runtime 加写入口，探针这条路径仍然没库可写。
+- 30s 是**一份全局 deadline**：握手与 invoke 都从同一个 deadline 里取剩余时间，
+  不是每步各给 30s（那会变成最坏 60s+）。
+- 坏清单不是 404：停在 `manifest` 步红（`200 {ok:false}`）；只有名字不在注册表才 404
+  （`ext_known`，与 refs 同口径），legacy 是 422。
+
+**反悔点**：若探针要跑「正常服务里那个扩展进程」而不是独立只读进程，得先解决
+「探针 teardown 不能杀掉在线进程」这个矛盾；那时改成只读投影现有 pid 的观测，
+不要在同一个 runtime 里既探又杀。若扩展协议以后在握手时自报工具名，invoke 可以
+从 tool 改成第一个工具；在那之前用 section 是唯一不猜的调用。
+
+## 2026-12-06 · #112 draft 的基准与成本：已发布 = 推上去的快照，内容指纹保留但批量算
+
+**决定**：① `draft` 的基准是**发布端点推上去的那个快照**：私库的上游跟踪引用
+（`@{upstream}`，退到 `refs/remotes/origin/{main,master}`），完全没远端的本地单用户仓
+才退到 HEAD。不是无条件拿 HEAD —— install / uninstall / 本地 commit 都会推进 HEAD，
+那会把「还没发布」算成「已发布」。② 仍然比**内容指纹**（每文件 blob sha），不只比
+路径集合：同路径改正文也是「一处待发布」，只比路径集合会把它静默算成 0，那是判据失真。
+③ 为了不「每文件两个 git 子进程」，一次 `GET /v1/extensions` 把 on 档位的名字收齐后
+批量算：一次 `ls-tree -r` + 一次 `hash-object --stdin-paths`（固定两个子进程，
+不随条目数增长）。④ 文件集合与 `/files` 共用一个遍历（`entries::walk`），
+超过 200 文件上限时结果里如实带 `truncated`（draft 是下限），不静默截断。
+
+**为什么**：
+
+- 「已发布」在发布流里的唯一事实是它 push 成功的那条 ref；commit 本身不是发布。
+- 内容指纹是发现「改了正文」的唯一准确方式（`git status` 会看索引区，且不能按条目切片）。
+- 子进程数按「每次 GET」收敛，而不是按条目：条目数增长不该让清单端点线性变慢。
+- 截断静默 = 用户以为「只剩这些」，实际是「只数了这些」；`truncated` 把这个假话拆掉。
+
+**破的是谁**：`GET /v1/extensions` 的 `draft` 数值在「有远端且推过」的仓里会变小
+（未推送的本地提交不再算已发布）—— 这是修正，不是破契约；`GET /v1/extensions/files`
+多一个可选 `truncated` 字段（仅 true 时出现），老客户端忽略即可。`Extend` 0.12.0 → 0.13.0。
+
+**反悔点**：若以后发布改成「只写本地不推」（离线模式成为常态），基准要跟着发布流改，
+别在这里硬编码 upstream；若 `hash-object --stdin-paths` 在超大仓上仍嫌慢，
+可加一份只读缓存（但必须先有第二写者签字，见 `docs/storage.md`）。
+
+## 2026-12-06 · #110 引用扫描：名字只认一处注册表，触发器只扫 params，会话只看生效值
+
+**决定**：① `ext_known` 只走 `AdminStore::known`（core ∪ 启用中 ∪ 删除名单 ∪ 垃圾站），
+不再从 env 二次推一个私库根、也不拿 `runtime.items()` 拼第二套口径。② 触发器引用只扫
+`spec.params` 的**字符串值**（含嵌套），不扫 `spec_version` / `schedule` / `on`：
+后三者是封闭数字 / cron / 事件 slug，与扩展名碰巧相同不是引用。③ 会话引用只看
+`settings.extensions`（生效值），不回落会话记录顶层的 `extensions`（建会话时的请求值）。
+
+**为什么**：三处「看起来也一样」的口径正是漂移的温床；引用扫描误报会让人不敢卸载，
+漏报会让人卸掉还在用的东西 —— 两边都得按同一个注册表和同一份生效值说话。
+
+**反悔点**：若触发器以后支持在 `on` 或新字段里写扩展名（协议扩展），把那个字段加进
+`params_reference` 的白名单，别重新退回「递归整份 spec」。
+
+**破的是谁**：`GET /v1/extensions/refs` 在「触发器只有 on 同名」时不再误报（少一条引用）；
+其余形状不变。
 ## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
 
 **决定**：引擎重启后，把上一辈子断在半轮的生成**接着写完**，形状是：

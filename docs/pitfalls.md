@@ -622,6 +622,28 @@ Repo 提交没进 git log。
 **症状**：拿 annotated tag 的 sha 去 pin/checkout 失败。
 **根因**：`for-each-ref` 的 `%(objectname)` 对 annotated tag 是 **tag 对象**，不是 commit。
 **解**：按 `%(objecttype)` 取剥壳后的 `%(*objectname)`；`ls-remote` 认 `refs/tags/x^{}` 行。
+
+## 2026-11-30 · 同一触发器连点两次发布：两条提交 + 两个 cargo 抢同一个 target
+
+**症状**：`git log` 里两条 `trigger(<name>): vX.Y.Z`；日志里两次 `cargo check 开始` 交错。
+
+**根因**：publish 是同步长请求，五步（check → build → index.json → commit → push）里
+**没有任何互斥**；cargo 自己的 target 锁只挡编译，`index.json` + `commit` 两步不排队。
+
+**解**：按 `(仓根, name)` 抢进程内的 `publish_gate`（`#107` 落地时与 rollback 共用），
+进行中回 409 `stage:"lock"`；释放走 `try_lock` 的 guard —— 这个函数有十来条早退，
+手写释放必然漏一条（漏的那条会把触发器永久锁死）。
+
+## 2026-11-30 · rsync 保留源 mtime：远端 cargo 把改动当「没变」直接绿
+
+**症状**：remote-build 把 worktree rsync 到开发机后，`cargo check/test` 几秒内
+`Finished`，日志里没有 `Checking <你改的 crate>`；`touch` 一次再跑才对。
+
+**根因**：`rsync -a` 把本地文件 mtime 原样带过去；若目标目录里的产物比源文件新，
+cargo 的 mtime 判据认为源码没变。之前 touch 过的文件下一次 rsync 又被改回旧 mtime。
+
+**解**：判绿之前先看日志里有没有 `Checking` 你改的那个 crate；要强制重编就在
+rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` 再跑 cargo。
 ## 2026-11-30 · #113 快照 500 `delta replay is not wired`
 **症状**：`interval_ms` 改成 100ms 后，页面一重连就 500（轮次本身跑得好好的）。
 **根因**：`snapshot` 读 `pi.live` 走旧引擎的只读投影 `latest_base_content`，它只认 base、见 delta 就报错。

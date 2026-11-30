@@ -21,7 +21,7 @@ use nous_routes::HttpRefusal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::refusal::{bad, conflict, internal, not_found};
+use crate::refusal::{bad, conflict, conflict_at, internal, not_found};
 use crate::routes::Host;
 
 /// 本模块的失败都是「拒绝 + 状态码」：语义在 `nous_routes::HttpRefusal`，不另造一套枚举。
@@ -517,6 +517,9 @@ pub async fn create<H: Host>(
 // ── 发布历史 / 回滚（#107）─────────────────────────────────────────
 
 /// 同名触发器同一时刻只许有一个发布（含回滚）。别的名字 / 别的仓不排队 —— 409 只锁同名。
+///
+/// 锁在 `try_lock()` 拿到的 guard 上，**所有**退出路径（成功 / 没有改动 / 各 stage 失败 /
+/// panic）都由 `Drop` 释放；调用方只负责让 `_guard` 活到函数结束，别手动 drop 在中间。
 fn publish_gate(repo: &Repo, name: &str) -> Arc<tokio::sync::Mutex<()>> {
     static GATES: OnceLock<Mutex<BTreeMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>> =
         OnceLock::new();
@@ -526,6 +529,17 @@ fn publish_gate(repo: &Repo, name: &str) -> Arc<tokio::sync::Mutex<()>> {
         .entry((repo.root().to_path_buf(), name.to_string()))
         .or_default()
         .clone()
+}
+
+/// 同名触发器正在被引擎动着：409 + `stage: "lock"`（#109）。
+///
+/// 409 而不是排队 / 静默丢弃：第二个调用方什么都没做，它该知道「现在不行」。
+/// 也**不**顺手把第一次的回执复制回去 —— 两次请求不是同一件事（`requestId` 那一套
+/// 是幂等锚，发布这条路没有锚，冒充幂等只会让人以为第二次也生效了）。
+/// `stage` 与失败那 422 的 `stage` 同一套词（`check`/`build`/`index`/`commit`），
+/// 多一个 `lock`：客户端不用再给「现在不行」单开一条分支。
+fn already_publishing(name: &str) -> HttpRefusal {
+    conflict_at("lock", format!("触发器正在发布：{name}"))
 }
 
 /// `GET /v1/trigger-projects/history?name=`：git log 里每次碰到该项目目录的提交。
@@ -564,9 +578,7 @@ pub async fn rollback<H: Host>(
         return Err(bad("requestId 必填"));
     }
     let gate = publish_gate(&repo, &body.name);
-    let _guard = gate
-        .try_lock()
-        .map_err(|_| conflict(format!("触发器正在发布：{}", body.name)))?;
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
 
     // 幂等锚先于版本查找：同一次回滚的重试要回第一次的回执，哪怕之后又发了新版。
     if let Some(hash) = repo.find_request_id(&body.request_id).map_err(repo_error)? {
@@ -616,9 +628,7 @@ pub async fn publish<H: Host>(
     let repo = repo(&host)?;
     project_dir(&repo, &body.name)?;
     let gate = publish_gate(&repo, &body.name);
-    let _guard = gate
-        .try_lock()
-        .map_err(|_| conflict(format!("触发器正在发布：{}", body.name)))?;
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
     publish_locked(repo, &body.name, None).await
 }
 
@@ -641,10 +651,10 @@ async fn publish_locked(
     }
 
     let target_dir = std::env::temp_dir().join("nous-trigger-build").join(name);
-    if let Err(error) = run_cargo("check", &dir, &target_dir).await {
+    if let Err(error) = run_cargo("check", name, &dir, &target_dir).await {
         return Ok(unprocessable("check", error));
     }
-    if let Err(error) = run_cargo("build", &dir, &target_dir).await {
+    if let Err(error) = run_cargo("build", name, &dir, &target_dir).await {
         return Ok(unprocessable("build", error));
     }
     if let Err(error) = write_index(&repo) {
@@ -720,7 +730,19 @@ async fn publish_locked(
 
 /// 跑一步 `cargo`。**不在这个文件里起进程**：走 `nous_tools::os_env::run_capture_async`
 /// （S1 的唯一执行面，spec ch1 判据 6 / 12 守的就是这条）。
-async fn run_cargo(step: &str, dir: &Path, target_dir: &Path) -> std::result::Result<(), String> {
+///
+/// 每步**进日志一行、出日志一行**（#109）：部署侧 `journalctl -u nous-app` 就能看出
+/// 「现在卡在 check 还是 build」，不用等这个同步长请求回包。日志不是回包的一部分，
+/// 失败仍然只经 `stage` + `error` 回。
+///
+/// `name` 只用于日志（`<name> → cargo <step> …`）—— 日志里必须能区分并发着的两个触发器，
+/// 光有 `step` 时两条 `cargo check 开始` 分不清谁是谁。
+async fn run_cargo(
+    step: &str,
+    name: &str,
+    dir: &Path,
+    target_dir: &Path,
+) -> std::result::Result<(), String> {
     let manifest = dir.join("Cargo.toml").to_string_lossy().to_string();
     let target = target_dir.to_string_lossy().to_string();
     let args = [
@@ -731,16 +753,31 @@ async fn run_cargo(step: &str, dir: &Path, target_dir: &Path) -> std::result::Re
         "--target-dir",
         target.as_str(),
     ];
+    eprintln!("nous-trigger: 发布 {name} → cargo {step} 开始");
+    let started = std::time::Instant::now();
     let captured = nous_tools::os_env::run_capture_async(
         "cargo",
         &args,
         Some(dir),
         BUILD_TIMEOUT,
     )
-    .await?;
+    .await;
+    let elapsed = started.elapsed().as_secs();
+    let captured = match captured {
+        Ok(captured) => captured,
+        Err(error) => {
+            eprintln!("nous-trigger: 发布 {name} → cargo {step} 起不来/超时（{elapsed}s）：{error}");
+            return Err(error);
+        }
+    };
     if captured.success {
+        eprintln!("nous-trigger: 发布 {name} → cargo {step} 通过（{elapsed}s）");
         return Ok(());
     }
+    eprintln!(
+        "nous-trigger: 发布 {name} → cargo {step} 失败（退出码 {}，{elapsed}s）",
+        captured.code.unwrap_or(-1)
+    );
     let tail: String = captured
         .stderr
         .chars()

@@ -297,6 +297,147 @@ async fn core_extensions_cannot_be_uninstalled() {
     }
 }
 
+/// #110：refs 把触发器规则与 active 会话的生效值合流；结束后只剩触发器那条。
+#[tokio::test]
+async fn refs_lists_trigger_and_active_session_then_drops_finished_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let root = base.join("exts");
+    std::fs::create_dir_all(&root).unwrap();
+    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    // 注册表里要有这个名字：refs 的名字合法性按注册表判断（含 core / 归档项）。
+    let alpha = root.join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    std::fs::write(alpha.join("nous.json"), json!({
+        "name": "alpha", "version": "0.1.0", "protocol": 3,
+        "file": "alpha", "entry": "alpha", "sections": []
+    }).to_string()).unwrap();
+
+    let durable_db = base.join("durable.db");
+    let plugins_db = base.join("plugins.db");
+    let trash = base.join("data/extend-trash");
+    // 注册表只有 AdminStore 一处（ext_known），不再从 env 二次推私库根。
+    let state = AppState::durable(&durable_db)
+        .unwrap()
+        .with_plugins_db(plugins_db.clone())
+        .with_ext_admin(&root, &trash);
+
+    // 触发器规则里提到 alpha（放在 params 里，规则列 spec 是完整 JSON 原文）。
+    let store = nous_store::Store::open(&plugins_db).unwrap();
+    let trigger = nous_store::Trigger::new(
+        nous_store::NewTriggerDefinition {
+            code: "daily_report",
+            name: "日报",
+            spec: Box::leak(serde_json::json!({
+                "spec_version": 1,
+                "schedule": "0 9 * * *",
+                "on": "conversation",
+                "params": { "extension": "alpha" }
+            }).to_string().into_boxed_str()),
+            template_ref: r#"{"kind":"preset","ref":"nightly"}"#,
+            fires_allowed_by: r#"[{"kind":"system","id":"cron"}]"#,
+            target: r#"{"kind":"new"}"#,
+            policy: "serial",
+        },
+        1_000,
+        Some(&store),
+    ).unwrap();
+    store.update_definition(trigger.code(), &trigger.definition_json()).unwrap();
+    drop(store);
+
+    // 进行中的会话：生效值（`settings.extensions`）里带 alpha + 默认 core 扩展。
+    // 顶层 `extensions` 是建会话时的请求值，refs 不看它。
+    let session = pi_durable::session::Session::open(&durable_db).unwrap();
+    session.commit(
+        vec![
+            pi_durable::StorageWrite::Conversation(json!({
+                "id": 42,
+                "title": "早会",
+                "settings": { "extensions": ["alpha", "nous"] },
+                "updatedAt": 1_700_000_000_000_i64
+            })),
+            pi_durable::StorageWrite::Conversation(json!({
+                "id": 43,
+                "title": "请求过但没生效",
+                "extensions": ["alpha"],
+                "updatedAt": 1_700_000_000_000_i64
+            })),
+            pi_durable::StorageWrite::DocumentCreate {
+                id: 500,
+                record: json!({
+                    "id": 500, "kind": "qrd3wh.sessions",
+                    "scope": { "kind": "session" }
+                }),
+                content: pi_durable::DocumentContent::Base {
+                    version: 1,
+                    value: json!({ "names": { "42": "早会" } }),
+                },
+            },
+        ],
+        pi_durable::session::CommitOptions::default(),
+    ).await.unwrap();
+    session.close().await.unwrap();
+
+    let app = router(state);
+    let (status, body) = call(&app, Method::GET, "/v1/extensions/refs?name=alpha", None).await;
+    assert_eq!(status, StatusCode::OK, "refs 实测 {status:?} {body}");
+    let refs = body["refs"].as_array().expect("refs 是数组：{body}");
+    assert_eq!(refs.len(), 2, "一条触发器 + 一条 active 会话：{body}");
+    let kinds: Vec<&str> = refs.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert!(kinds.contains(&"trigger"), "有触发器引用：{body}");
+    assert!(kinds.contains(&"session"), "有会话引用：{body}");
+    for r in refs {
+        assert_eq!(r["name"].as_str().unwrap(), if r["kind"] == json!("trigger") { "日报" } else { "早会" });
+        assert!(!r["detail"].as_str().unwrap().is_empty(), "detail 给人看：{r}");
+    }
+
+    // 会话归档后再查：只剩触发器那条（会话扫的是 active 会话）。
+    let session = pi_durable::session::Session::open(&durable_db).unwrap();
+    session.commit(
+        vec![pi_durable::StorageWrite::DocumentChange {
+            id: 500,
+            content: pi_durable::DocumentContent::Base {
+                version: 2,
+                value: json!({
+                    "names": { "42": "早会" },
+                    "archived": { "42": { "at": 1_700_000_100_000_i64, "gen": "g1", "purged": false } }
+                }),
+            },
+        }],
+        pi_durable::session::CommitOptions::default(),
+    ).await.unwrap();
+    session.close().await.unwrap();
+    let (_, body) = call(&app, Method::GET, "/v1/extensions/refs?name=alpha", None).await;
+    let refs = body["refs"].as_array().unwrap();
+    assert_eq!(refs.len(), 1, "归档后只剩触发器：{body}");
+    assert_eq!(refs[0]["kind"], json!("trigger"), "{body}");
+}
+
+/// #110：没人用回空数组；名字不在注册表里 404。
+#[tokio::test]
+async fn refs_empty_is_not_404_but_unknown_name_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let root = base.join("exts");
+    std::fs::create_dir_all(root.join("alpha")).unwrap();
+    std::fs::write(root.join("alpha/nous.json"), json!({
+        "name": "alpha", "version": "0.1.0", "protocol": 3,
+        "file": "alpha", "entry": "alpha", "sections": []
+    }).to_string()).unwrap();
+    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let state = AppState::durable(&base.join("durable.db")).unwrap()
+        .with_plugins_db(base.join("plugins.db"))
+        .with_ext_admin(&root, base.join("data/extend-trash"));
+    let app = router(state);
+
+    let (status, body) = call(&app, Method::GET, "/v1/extensions/refs?name=alpha", None).await;
+    assert_eq!(status, StatusCode::OK, "没人用也是 200：{body}");
+    assert_eq!(body, json!({"refs": []}), "空数组不是 404：{body}");
+
+    let (status, body) = call(&app, Method::GET, "/v1/extensions/refs?name=does-not-exist", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "注册表里没有才 404：{body}");
+}
+
 /// 判据 6：有会话用了扩展就回该会话 id（usage 复用 #85 的扫描，不另写扫描器）。
 #[tokio::test]
 async fn usage_lists_the_session_that_uses_an_extension() {
@@ -536,4 +677,53 @@ async fn trash_purge_rejects_path_traversal() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{entry} 必须 400：{body}");
     }
     assert!(root.is_dir(), "私库根没被铲");
+}
+
+/// #112：draft 数的是文件级差异（对照私库 HEAD 的已发布快照），只有 on 档位给。
+/// 这缝同时验三件事：改一个文件=1、发布归零、新建未发布=全部文件数。
+#[tokio::test]
+async fn draft_counts_file_differences_against_head_and_resets_after_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("base");
+    let root = base.join("exts");
+    let trash = base.join("data/extend-trash");
+    std::fs::create_dir_all(&root).unwrap();
+    init_repo(&root);
+    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let runtime = install_runnable(&root, "alpha", &sample_ext_bin());
+    let app = router(
+        AppState::with_source(common::FakeSource::two_sessions())
+            .with_repos_for_test("extend", &root)
+            .with_ext_admin(&root, &trash)
+            .with_ext(runtime.clone()),
+    );
+
+    // 新建且没发布过：盘上文件全部算草稿（这里种子只落了 nous.json = 1 个）。
+    let (status, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(1), "新建未发布 = nous.json 一个文件：{alpha}");
+
+    // 发布（git commit）之后归零。
+    let (status, published) = call(&app, Method::POST, "/v1/extensions/publish", Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "publish 实测 {status:?} {published}");
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(0), "发布后归零：{alpha}");
+
+    // 改一个文件再查 → 1。
+    std::fs::write(root.join("alpha/README.md"), "改过的正文\n").unwrap();
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).unwrap();
+    assert_eq!(alpha["draft"], json!(1), "改一个文件 = 1 处：{alpha}");
+    // 非 on 档位不给 draft：invalid 的清单坏掉、absent 是删除名单里的名字。
+    std::fs::create_dir_all(root.join("broken")).unwrap();
+    std::fs::write(root.join("broken/nous.json"), "not json").unwrap();
+    std::fs::write(root.join("deleted-extensions.json"), r#"["gone"]"#).unwrap();
+    let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
+    let items = list["items"].as_array().unwrap();
+    for name in ["broken", "gone"] {
+        let item = items.iter().find(|i| i["name"] == json!(name)).unwrap_or_else(|| panic!("{name} 要在清单里：{list}"));
+        assert!(item.get("draft").is_none(), "非 on 档位 {name} 不给 draft：{item}");
+    }
 }
