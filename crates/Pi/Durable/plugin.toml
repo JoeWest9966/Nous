@@ -1,6 +1,6 @@
 name = "durable"
 vendor = "Pi"
-version = "0.4.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；#113 加接管计划（ScanOutcome / TakeoverPlan + 三个护栏常量）= 新公开面，minor；0.4.1 #113 评审收口：LiveGeneration.startedAt（加法键）、StreamRequest.prefill、PartialChanges.take/commit 的块偏移（实现修正）；0.4.2 复核：partial.rs 里 block 改名 part，S8 词表基线只减不增
+version = "0.4.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；#113 加接管计划（ScanOutcome / TakeoverPlan + 三个护栏常量）= 新公开面，minor；0.4.1 #113 评审收口：LiveGeneration.startedAt（加法键）、StreamRequest.prefill、PartialChanges.take/commit 的块偏移（实现修正）；0.4.2 复核：partial.rs 里两个局部变量改名，S8 词表基线只减不增
 layer = "kernel"          # 必须 == docs/plugins.md 的 layer 列
 crate = "pi-durable"
 
