@@ -950,15 +950,21 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 #### 上游追踪（#77，`:repo` 恒为 `skills`）
 
 镜像是 `data/upstream/<name>/` 缓存（不进内核库），订阅清单 `sources.json` 在技能私库里，
-`{v, sources:[{name,url,branch?,prefix?,version?,avatar?}]}`，整份替换后走 `/commit` 才进历史。
-`version` 只由 `pin` / `sync` 与首拉基线写，其余动作一律不改。
+`{v, sources:[{name,url,branch?,prefix?,tag?,avatar?,version?}]}`，整份替换后走 `/commit` 才进历史。
+`version.commit` 是**锚**，只由 `pin` / `sync` 与首拉基线写，其余动作一律不改；
+`tag`（#104）是给人看的**门面**（钉的 tag 名，缺省 = 无），上游删 tag / 改指向时门面失效、
+锚仍在（`tag_orphan`）。顶层 `pin` 键是外部写者的锚别名，读进来折进 `version.commit`，
+写出去只写 `version`（老文件不动、不迁移）。
 `avatar`（#101）是 **owner 名**（文件按 owner 定位 `data/avatars/<owner>.png`），不是路径；
 只有新增的 GitHub 源（`https://github.com/<owner>/<repo>` / `git@github.com:<owner>/<repo>`）
 取图成功才写，取不到不写键（订阅照常成功）。
 
 - `GET/POST /v1/repos/:repo/sources` → `{v, sources:[...]}`；GET 只读盘上正文，POST 整份替换（写盘不提交）。
-- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
-  `pinned` 是认的 commit；`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
+- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,cur,cur_sha,latest,latest_sha,behind,tag_orphan,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
+  `pinned` / `cur_sha` 是认的 commit（同一件事，新老字段并存）；`cur` 是钉的 tag（无 → null）；
+  `latest` / `latest_sha` 是**镜像 tag 清单**里最新的那一条（只读盘、不联网；没 tag / 没镜像 →
+  null），`behind` = 认的这一版后面还有几个 tag（0 = 最新或算不出来）；`tag_orphan` = 钉的 tag
+  已经不在上游清单里（锚还在）。`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
   `drift` = 镜像 HEAD ≠ `pinned`，或镜像工作区有手改（认的版本与看到的不是一版）。
   没有 check 过就 `newer:false`，打开面板不联网。
 
@@ -970,9 +976,23 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `data/upstream/.health/<name>.json`（镜像目录之外 —— 首拉就失败时镜像根本不存在）。
   镜像还在（`mirror:ready`）的源标 dead **只报不降级**：`tree` / `file` / `adopt` 照常。
 - `POST /v1/repos/:repo/upstream/{refresh,pin,check,sync}`：
-  `refresh` 只拉不改 `pinned`；`pin {name,commit?,requestId}` 是日常唯一写 `version` 的入口；
+  `refresh` 只拉不改 `pinned`（顺带抓 tag：`fetch --tags --prune-tags`，镜像里的 tag 清单要能离线现查）；
+  `pin {name, pin?|commit?, tag?, requestId?}` 是日常唯一写 `version` 的入口：
+  `pin`（老客户端写 `commit`，两个都收）是任意 7-40 位 commit sha，缺省 = 镜像 HEAD；
+  `tag` 可选，必须在镜像 tag 清单里且必须指向这一版（否则 400，回包带 `{tag,tags:[{t,sha,date}]}`）；
+  pin 会把镜像 **checkout 到目标 commit**（#104 起认的版本与看到的版本不再分叉），回执
+  `{ok,name,commit,pin,tag,version,checked_out,requestId}` —— `version` 每次真的钉成功 +1，
+  同一个 `requestId` 重放回第一次的回执、`version` 不涨、盘一个字节都不碰；
   `check {name?}` 只 `ls-remote` 问 refs，写 `.git/nous-check.json` 缓存，不下载对象；
   `sync {name}` = refresh + pin 到远端 HEAD。首拉自动记基线是唯一一次非 pin 写入。
+- `GET /v1/repos/:repo/upstream/:id/tags` → `{mirror, mirror_head, tags:[{t,sha,date}]}`：
+  **只读镜像**（`git for-each-ref refs/tags`，不联网、不新增存储），按版本号新→旧排；
+  annotated tag 的 `sha` 是剥壳后的 commit（钉它就是钉那一版）。镜像不存在 / 未拉过 / 无 tag
+  仓 → `tags:[]` + `mirror:"missing"|"ready"`，不 500。
+- `GET /v1/repos/:repo/upstream/:id/check` → `{latest, latest_sha, behind, checked_at}`：
+  `git ls-remote --tags` 只查不拉不 checkout，**不落盘、不动镜像、不动 pin**（Desk 定时探新版
+  专用，量小）。出网失败 → 200 `{latest:null,latest_sha:null,behind:0,checked_at,unreachable:true}`
+  （语义与 #102 dead-link 一致：只是没问到，不在这条腿上判死）。
 
   `refresh` / `sync` 出网失败 → **502**，回包 `{error, source, kind}`（`error` 是人话，
   `kind` 同上封闭枚举 —— 老客户端只读 `error` 也还能用）。

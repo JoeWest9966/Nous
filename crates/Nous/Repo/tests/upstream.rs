@@ -71,6 +71,8 @@ impl Fixture {
             url: self.upstream.to_string_lossy().into_owned(),
             branch: Some("main".into()),
             prefix: None,
+            tag: None,
+            pin: None,
             version: None,
             avatar: None,
         }])
@@ -175,12 +177,12 @@ fn check_reports_newer_sync_pins_and_only_pin_writes_version() {
     let _ = up.status().unwrap();
     assert_eq!(up.sources().unwrap()[0].version.as_ref().unwrap().commit, second, "只有 pin/sync 能改 version");
 
-    // pin 显式钉到旧版本：version 变了，drift 立刻可见。
+    // #104 起 pin 会 checkout 到目标：认的版本与看到的版本不再分叉。
     let pinned = up.pin("skills", Some(&first)).unwrap();
     assert_eq!(pinned, first);
     assert_eq!(up.sources().unwrap()[0].version.as_ref().unwrap().commit, first);
     let status = up.status().unwrap();
-    assert!(status[0].drift, "镜像 HEAD second != pinned first");
+    assert!(!status[0].drift, "pin 之后镜像 checkout 到目标 commit：{status:?}");
 }
 
 #[test]

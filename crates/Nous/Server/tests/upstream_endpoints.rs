@@ -1029,3 +1029,389 @@ async fn old_sources_without_avatar_still_parses() {
     );
     assert_eq!(mock.hits(), 0, "读 sources 不出网");
 }
+
+// ---------------------------------------------------------------- #104 版本管理内核半边
+
+impl Fixture {
+    fn tag(&self, name: &str, rev: &str) {
+        git(&self.upstream, &["tag", name, rev]);
+    }
+
+    fn annotated_tag(&self, name: &str, rev: &str) {
+        git(&self.upstream, &["tag", "-a", name, "-m", name, rev]);
+    }
+
+    fn mirror(&self) -> PathBuf {
+        self.data.join("upstream/skills")
+    }
+
+    fn mirror_head(&self) -> String {
+        git(&self.mirror(), &["rev-parse", "HEAD"])
+    }
+}
+
+async fn subscribe_and_refresh(f: &Fixture, app: &axum::Router) {
+    let (status, written) = call(
+        app,
+        "POST",
+        "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "订阅 200：{written}");
+    let (status, refreshed) = call(
+        app,
+        "POST",
+        "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+}
+
+/// 两个 tag（一轻一重）+ 三个提交，返回 (first, second)。
+fn seed_tagged_upstream(f: &Fixture) -> (String, String) {
+    let first = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.tag("v1.0.0", &first);
+    let second = f.commit("demo/extra.md", "附件\n");
+    f.annotated_tag("v2.4.0", &second);
+    (first, second)
+}
+
+#[tokio::test]
+async fn tags_endpoint_lists_from_mirror() {
+    let f = Fixture::new();
+    let (first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/skills/tags", None).await;
+    assert_eq!(status, StatusCode::OK, "tags 200：{body}");
+    assert_eq!(body["mirror"], json!("ready"));
+    assert_eq!(body["mirror_head"], json!(second), "分支 HEAD：{body}");
+    let tags = body["tags"].as_array().unwrap();
+    assert_eq!(tags.len(), 2, "镜像里两个 tag：{body}");
+    assert_eq!(tags[0]["t"], json!("v2.4.0"), "版本号新→旧：{body}");
+    assert_eq!(tags[0]["sha"], json!(second), "annotated tag 要剥壳成 commit：{body}");
+    assert_eq!(tags[1]["t"], json!("v1.0.0"));
+    assert_eq!(tags[1]["sha"], json!(first), "轻量 tag 直接指向 commit");
+    assert!(
+        tags.iter().all(|row| row["date"].as_str().is_some_and(|d| !d.is_empty())),
+        "每行要有日期：{body}"
+    );
+}
+
+#[tokio::test]
+async fn tags_empty_for_mirrorless_source() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "x\n");
+    let app = f.app();
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "订阅 200：{body}");
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/skills/tags", None).await;
+    assert_eq!(status, StatusCode::OK, "没拉过镜像不是 500：{body}");
+    assert_eq!(body["mirror"], json!("missing"));
+    assert_eq!(body["tags"], json!([]), "镜像不存在 → 空数组 + 镜像状态：{body}");
+}
+
+#[tokio::test]
+async fn tags_empty_for_notag_repo() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "x\n");
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/skills/tags", None).await;
+    assert_eq!(status, StatusCode::OK, "无 tag 仓：{body}");
+    assert_eq!(body["mirror"], json!("ready"));
+    assert_eq!(body["tags"], json!([]), "无 tag 回空数组，不是错误：{body}");
+}
+
+#[tokio::test]
+async fn pin_to_tag_and_sha() {
+    let f = Fixture::new();
+    let (first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+
+    // 从最新（v2.4.0 / second）钉回 v1.0.0 / first：门面 + 锚 + 幂等锚一起带。
+    let (status, pinned) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "pin": first, "tag": "v1.0.0", "requestId": "pin-v1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "pin 200：{pinned}");
+    assert_eq!(pinned["pin"], json!(first));
+    assert_eq!(pinned["commit"], json!(first), "老客户端读 commit：{pinned}");
+    assert_eq!(pinned["tag"], json!("v1.0.0"));
+    assert_eq!(pinned["version"], json!(1), "第一次钉 → version 1：{pinned}");
+    assert_eq!(pinned["checked_out"], json!(true), "从第二版钉回第一版要 checkout：{pinned}");
+    assert_eq!(pinned["requestId"], json!("pin-v1"));
+
+    // sources.json 落两行：门面 tag + 既有锚 version.commit。
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["sources"][0]["tag"], json!("v1.0.0"), "门面落盘：{on_disk}");
+    assert_eq!(on_disk["sources"][0]["version"]["commit"], json!(first), "锚不动：{on_disk}");
+    assert!(
+        on_disk["sources"][0].get("pin").is_none(),
+        "写出去只有 version，不是两份真相：{on_disk}"
+    );
+
+    assert_eq!(f.mirror_head(), first, "镜像必须真的 checkout 到目标");
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["cur"], json!("v1.0.0"), "cur = 钉的 tag：{row}");
+    assert_eq!(row["cur_sha"], json!(first), "cur_sha = 锚：{row}");
+    assert_eq!(row["latest"], json!("v2.4.0"), "latest = 上游最新 tag：{row}");
+    assert_eq!(row["latest_sha"], json!(second), "{row}");
+    assert_eq!(row["behind"], json!(1), "v1.0.0 后面还有 v2.4.0：{row}");
+    assert_eq!(row["tag_orphan"], json!(false));
+    assert_eq!(row["pinned"], json!(first), "老字段照旧：{row}");
+}
+
+#[tokio::test]
+async fn pin_replay_same_request_id_is_inert() {
+    let f = Fixture::new();
+    let (first, _second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+
+    let body = json!({ "name": "skills", "pin": first, "tag": "v1.0.0", "requestId": "replay-1" });
+    let (status, first_receipt) =
+        call(&app, "POST", "/v1/repos/skills/upstream/pin", Some(body.clone())).await;
+    assert_eq!(status, StatusCode::OK, "第一次 pin：{first_receipt}");
+    let sources_before = fs::read(f.root.join("sources.json")).unwrap();
+    let head_before = f.mirror_head();
+
+    let (status, replay) = call(&app, "POST", "/v1/repos/skills/upstream/pin", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "重放 200：{replay}");
+    assert_eq!(replay, first_receipt, "同一个 requestId 回第一次的回执");
+    assert_eq!(replay["version"], json!(1), "重放 version 不涨");
+    assert_eq!(
+        fs::read(f.root.join("sources.json")).unwrap(),
+        sources_before,
+        "重放一个字节都不碰 sources.json"
+    );
+    assert_eq!(f.mirror_head(), head_before, "重放不动镜像 HEAD");
+}
+
+#[tokio::test]
+async fn pin_to_missing_tag_400_with_list() {
+    let f = Fixture::new();
+    let (_first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+
+    let sources_before = fs::read(f.root.join("sources.json")).unwrap();
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "pin": second, "tag": "v9.9.9" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "不存在的 tag → 400：{body}");
+    assert_eq!(body["tag"], json!("v9.9.9"));
+    let listed = body["tags"].as_array().expect("400 要带现有 tag 清单");
+    assert!(
+        listed.iter().any(|row| row["t"] == json!("v2.4.0")),
+        "回包列出镜像里真有的 tag：{body}"
+    );
+    assert_eq!(
+        fs::read(f.root.join("sources.json")).unwrap(),
+        sources_before,
+        "失败的 pin 不改 sources.json"
+    );
+}
+
+#[tokio::test]
+async fn pin_absent_pins_latest_unchanged() {
+    let f = Fixture::new();
+    let (first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+
+    // 老调用一：只带 commit（老 Desk 形状）—— 认这个锚，门面顺手补上。
+    let (status, receipt) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "commit": first })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "老调用 200：{receipt}");
+    assert_eq!(receipt["commit"], json!(first));
+    assert_eq!(receipt["tag"], json!("v1.0.0"), "门面能对上就顺手记：{receipt}");
+    assert_eq!(f.mirror_head(), first);
+
+    // 老调用二：什么都不带 = 钉当前镜像 HEAD（refresh 之后就是分支最新版）。
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (status, receipt) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "缺省 pin 200：{receipt}");
+    assert_eq!(receipt["pin"], json!(second), "缺省 = 镜像 HEAD：{receipt}");
+    assert_eq!(receipt["tag"], json!("v2.4.0"));
+
+    let on_disk: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
+    assert!(
+        on_disk["sources"][0].get("pin").is_none() && on_disk["sources"][0]["version"]["commit"] == json!(second),
+        "老形状的盘面不变（还是 version.commit）：{on_disk}"
+    );
+}
+
+#[tokio::test]
+async fn tag_orphan_after_remote_deletes_tag() {
+    let f = Fixture::new();
+    let (first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+    call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "pin": first, "tag": "v1.0.0", "requestId": "orphan-1" })),
+    )
+    .await;
+
+    // 上游删掉 v1.0.0：门面失效，锚（first）还在 —— refresh 把镜像里的 tag 也 prune 掉。
+    git(&f.upstream, &["tag", "-d", "v1.0.0"]);
+    let (status, refreshed) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    let (_, tags) = call(&app, "GET", "/v1/repos/skills/upstream/skills/tags", None).await;
+    assert_eq!(tags["tags"].as_array().unwrap().len(), 1, "镜像 tag 跟着上游消失：{tags}");
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["cur"], json!("v1.0.0"), "门面照旧显示（客户端降级标「已移除」）：{row}");
+    assert_eq!(row["cur_sha"], json!(first), "锚在退路就在：{row}");
+    assert_eq!(row["tag_orphan"], json!(true), "上游删了 tag → 标 orphan：{row}");
+    assert_eq!(row["latest"], json!("v2.4.0"));
+    assert_eq!(row["latest_sha"], json!(second));
+}
+
+#[tokio::test]
+async fn check_ls_remote_only() {
+    let f = Fixture::new();
+    let (first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+    call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "pin": first, "tag": "v1.0.0", "requestId": "check-1" })),
+    )
+    .await;
+
+    let mirror = f.mirror();
+    let before = files_with_mtime(&mirror);
+    let head_before = f.mirror_head();
+    let sources_before = fs::read(f.root.join("sources.json")).unwrap();
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/skills/check", None).await;
+    assert_eq!(status, StatusCode::OK, "check 200：{body}");
+    assert_eq!(body["latest"], json!("v2.4.0"), "ls-remote 现查最新 tag：{body}");
+    assert_eq!(body["latest_sha"], json!(second));
+    assert_eq!(body["behind"], json!(1), "钉在 v1.0.0，落后 1 个 tag：{body}");
+    assert!(
+        body["checked_at"].as_str().is_some_and(|s| !s.is_empty()),
+        "回执要带时刻：{body}"
+    );
+    assert!(body.get("unreachable").is_none(), "问得到就没有 unreachable：{body}");
+
+    assert_eq!(files_with_mtime(&mirror), before, "check 不落盘、不动镜像文件");
+    assert_eq!(f.mirror_head(), head_before, "check 不 checkout");
+    assert_eq!(
+        fs::read(f.root.join("sources.json")).unwrap(),
+        sources_before,
+        "check 不动 pin"
+    );
+}
+
+#[tokio::test]
+async fn check_unreachable_shape() {
+    let f = Fixture::new();
+    let (_first, second) = seed_tagged_upstream(&f);
+    let app = f.app();
+    subscribe_and_refresh(&f, &app).await;
+    f.rehome(&refused_url());
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/skills/check", None).await;
+    assert_eq!(status, StatusCode::OK, "出网失败不是 5xx：{body}");
+    assert_eq!(body["unreachable"], json!(true), "回 unreachable:true：{body}");
+    assert_eq!(body["latest"], Value::Null);
+    assert_eq!(body["latest_sha"], Value::Null);
+
+    // pin / 锚都没被动过：这只是「没问到」，不在这条腿上判死。
+    let (_, sources) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(sources["sources"][0]["version"]["commit"], json!(second));
+}
+
+#[tokio::test]
+async fn old_sources_without_tag_key_unchanged() {
+    let f = Fixture::new();
+    let first = f.commit("demo/SKILL.md", "x\n");
+    // 老文件：只有 version，没有 tag / pin 键。
+    f.seed_sources(json!([{
+        "name": "skills",
+        "url": f.upstream.to_string_lossy(),
+        "branch": "main",
+        "version": { "commit": first, "at": "2026-11-12T00:00:00Z" },
+    }]));
+    let app = f.app();
+
+    let (status, sources) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "老文件照常解析：{sources}");
+    assert_eq!(sources["sources"][0]["version"]["commit"], json!(first));
+    assert!(
+        sources["sources"][0].get("tag").is_none(),
+        "没写过的 tag 不凭空出现：{sources}"
+    );
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["cur"], Value::Null, "老数据 cur=null（与现状一致）：{row}");
+    assert_eq!(row["cur_sha"], json!(first), "锚读得出来：{row}");
+    assert_eq!(row["tag_orphan"], json!(false));
+    assert_eq!(row["behind"], json!(0));
+}
+
+#[tokio::test]
+async fn pin_accepts_top_level_pin_key_in_sources() {
+    // #104 的另一种写者把锚写成顶层 `pin`：读进来折成 version，写出去只写 version。
+    let f = Fixture::new();
+    let first = f.commit("demo/SKILL.md", "x\n");
+    f.seed_sources(json!([{
+        "name": "skills",
+        "url": f.upstream.to_string_lossy(),
+        "branch": "main",
+        "pin": first,
+    }]));
+    let app = f.app();
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "顶层 pin 也能读：{body}");
+    assert_eq!(body["sources"][0]["version"]["commit"], json!(first));
+}

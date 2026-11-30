@@ -29,9 +29,9 @@ pub use publish::{
     WriteCommitResult,
 };
 pub use upstream::{
-    AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile, DeadReason, Preview, PreviewHome,
-    SkillState, Source, SourceVersion, TreeItem, Upstream, UpstreamFailure, UpstreamFile, UpstreamStatus,
-    DEAD_STRIKES,
+    AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile, DeadReason, PinReceipt, Preview,
+    PreviewHome, SkillState, Source, SourceVersion, Tag, TagList, TreeItem, Upstream, UpstreamFailure,
+    UpstreamFile, UpstreamStatus, VersionCheck, DEAD_STRIKES,
 };
 pub use variants::{
     variants, BindVariant, BoundVariant, PruneVariant, PrunedVariant, PublishedVariant, VariantFamily,

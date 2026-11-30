@@ -13,6 +13,8 @@ use crate::files::safe_path;
 use crate::git;
 
 const CHECK_FILE: &str = ".git/nous-check.json";
+/// #104：pin 的幂等锚 + 钉版本序号（住在镜像 `.git/` 里，跟镜像同生共死）。
+const PIN_FILE: &str = ".git/nous-pin.json";
 const SOURCES_FILE: &str = "sources.json";
 /// #102：连续失败证据的落点。放在镜像目录**之外**（`data/upstream/.health/`），
 /// 因为首拉就失败时镜像目录根本不存在 —— 那口气也得记住。
@@ -91,6 +93,14 @@ pub struct Source {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
+    /// #104：钉的是哪个**门面**版本（tag 名）。锚仍然是 [`SourceVersion::commit`] ——
+    /// 上游删 tag / 改指向时锚还在退路就在（`tag_orphan` 只标门面失效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// #104：外部写者的锚键别名（`{"pin": "<sha>"}`）。读进来折进 `version`，
+    /// 写出去只写 `version`（老文件不动、不迁移）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<SourceVersion>,
     /// #101：这一行有没有头像。值就是 **owner 名**（文件按 owner 定位
@@ -109,6 +119,66 @@ pub struct SourceVersion {
     pub at: String,
 }
 
+/// 镜像里的一条 tag（#104）：`t` 名字、`sha` **提交**哈希（annotated tag 已剥壳）、
+/// `date` 作者日期（`creatordate:short`）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct Tag {
+    pub t: String,
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+
+/// `GET …/upstream/:id/tags` 的回包：tag 清单 + 镜像状态（没镜像不是错误）。
+#[derive(Debug, Clone, Serialize)]
+pub struct TagList {
+    pub mirror: &'static str,
+    pub mirror_head: Option<String>,
+    pub tags: Vec<Tag>,
+}
+
+/// `GET …/upstream/:id/check` 的回包：只问远端、不拉不 checkout。
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionCheck {
+    pub latest: Option<String>,
+    pub latest_sha: Option<String>,
+    /// 认的这一版后面还有几个 tag（0 = 最新；算不出来也是 0）。
+    pub behind: u64,
+    pub checked_at: String,
+    /// 出网失败（语义与 #102 dead-link 一致：只是「没问到」，不在这一条腿上判死）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<bool>,
+}
+
+/// `POST …/upstream/pin` 的回执。
+///
+/// `version` 是这条订阅的**钉版本序号**（每次真的钉成功 +1；重放同一个
+/// `requestId` 不涨）—— 给「这次到底有没有落第二条」一个可数的证据。
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PinReceipt {
+    pub name: String,
+    /// 锚（= `commit`；新字段名，老客户端读 `commit`）。
+    pub pin: String,
+    /// 老客户端读的那一格（与 `pin` 同值，不重复两次真相）。
+    pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    pub version: u64,
+    /// 这次真的把镜像 checkout 过去了（已经在目标 commit 上就是 false）。
+    pub checked_out: bool,
+    #[serde(rename = "requestId", default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+/// 幂等锚的落点（住在镜像 `.git/` 里，跟镜像同生共死）。
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+struct PinJournal {
+    version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_id: Option<String>,
+    receipt: PinReceipt,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SourcesFile {
     v: u32,
@@ -124,6 +194,17 @@ pub struct UpstreamStatus {
     pub mirror_head: Option<String>,
     #[serde(rename = "pinned")]
     pub pinned_commit: Option<String>,
+    /// #104：门面版本 = 钉的 tag（没 tag → null）。
+    pub cur: Option<String>,
+    /// #104：锚 = 钉的 commit（老字段 `pinned` 是同一件事）。
+    pub cur_sha: Option<String>,
+    /// #104：镜像 tag 清单里最新的那个 tag（没 tag / 没镜像 → null）。
+    pub latest: Option<String>,
+    pub latest_sha: Option<String>,
+    /// #104：认的这一版后面还有几个 tag（0 = 最新 / 算不出来）。
+    pub behind: u64,
+    /// #104：钉的 tag 已经不在上游 tag 清单里（上游删了 / 改了名）。锚还在。
+    pub tag_orphan: bool,
     pub newer: bool,
     pub drift: bool,
     pub bytes: u64,
@@ -315,17 +396,24 @@ fn validate_source(raw: &Source) -> Result<Source> {
     }
     let branch = clean_git_arg("branch", raw.branch.as_deref())?;
     let prefix = clean_git_arg("prefix", raw.prefix.as_deref())?;
-    let version = match &raw.version {
-        None => None,
-        Some(v) => {
-            let commit = clean_git_arg("version.commit", Some(&v.commit))?.unwrap_or_default();
-            if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(RepoError::BadRequest(format!("{name}: version 要是一个 7-40 位 commit sha")));
-            }
-            Some(SourceVersion { commit, at: v.at.clone() })
-        }
+    let tag = clean_git_arg("tag", raw.tag.as_deref())?;
+    // `version.commit` 是既有锚；#104 允许外部写者用顶层 `pin`。两者都在时 `version` 优先，
+    // 写出去只写 `version`（不迁移、不两份真相）。
+    let version = match (&raw.version, raw.pin.as_deref()) {
+        (Some(v), _) => Some(SourceVersion { commit: clean_commit("version.commit", &v.commit, &name)?, at: v.at.clone() }),
+        (None, Some(pin)) => Some(SourceVersion { commit: clean_commit("pin", pin, &name)?, at: String::new() }),
+        (None, None) => None,
     };
-    Ok(Source { name, url, branch, prefix, version, avatar: raw.avatar.clone() })
+    Ok(Source { name, url, branch, prefix, tag, pin: None, version, avatar: raw.avatar.clone() })
+}
+
+/// 锚只认 7-40 位十六进制（短 sha 在 pin 时才解析成完整 40 位）。
+fn clean_commit(label: &str, value: &str, name: &str) -> Result<String> {
+    let commit = clean_git_arg(label, Some(value))?.unwrap_or_default().to_lowercase();
+    if !(7..=40).contains(&commit.len()) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(RepoError::BadRequest(format!("{name}: {label} 要是一个 7-40 位 commit sha")));
+    }
+    Ok(commit)
 }
 
 impl Upstream {
@@ -507,19 +595,32 @@ impl Upstream {
             found.ok_or_else(|| RepoError::BadRequest(format!("{}: 镜像里没有可用分支", source.name)))?
         };
         git::git_ok(&dir, &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
+        // #104：tag 清单要能离线现查（tags 端点 / 列表的 latest·behind），所以 refresh
+        // 顺手把 tag 也抓到镜像里。`--prune-tags`：上游删了 tag，镜像也要删 —— 否则
+        // `tag_orphan` 永远报不出来。代价是每个 tag 的提交都按 `--depth=1` 浅拉一份；
+        // 不抓的话「无 tag 仓」和「有 tag 仓」在盘上长得一模一样。
+        git::git_ok(
+            &dir,
+            &["fetch", "--quiet", "--depth=1", "--force", "--prune", "origin", "+refs/tags/*:refs/tags/*"],
+        )?;
         git::git_ok(&dir, &["checkout", "--quiet", "--force", &branch])?;
         git::git_ok(&dir, &["reset", "--hard", "--quiet", &format!("origin/{branch}")])?;
         self.sparse(&dir, &source)?;
-        // 首拉顺手记基线：这是唯一一次非 pin 写 version。
+        // 首拉顺手记基线：这是唯一一次非 pin 写 version。门面 tag 能对上的顺手记上。
         if source.version.is_none() {
             let head = self.head(&dir, &source)?;
-            self.write_version(&source.name, &head)?;
+            let tag = self.matching_tag(&dir, &head);
+            self.write_version(&source.name, &head, tag.as_deref())?;
         }
         self.head(&dir, &source)
     }
 
     fn sparse(&self, dir: &Path, source: &Source) -> Result<()> {
-        let head = self.head(dir, source)?;
+        // 用 **HEAD** 而不是分支 ref：pin 会把镜像 checkout 到任意 commit（detached），
+        // 此时 `refs/heads/<branch>` 还指着分支最新版 —— 拿它算稀疏模式会算错一棵树。
+        let head = self
+            .head_any(dir)
+            .ok_or_else(|| RepoError::BadRequest(format!("{}: 找不到镜像 HEAD", source.name)))?;
         let out = git::git_ok(dir, &["ls-tree", "-r", "-z", &head])?;
         let mut homes = std::collections::BTreeSet::new();
         for row in out.split('\0').filter(|r| !r.is_empty()) {
@@ -550,9 +651,12 @@ impl Upstream {
     }
 
     fn head(&self, dir: &Path, source: &Source) -> Result<String> {
+        // **HEAD 优先**：pin 会把镜像 checkout 到任意 commit（detached），那时
+        // `refs/heads/<branch>` 还指着分支最新版 —— 拿它当“镜像里的那一版”会把
+        // 浏览 / drift / states 全算到别的树上。分支 ref 只是 HEAD 读不出来时的兵底。
         let mut refs = vec!["HEAD".to_string()];
         if let Some(branch) = &source.branch {
-            refs.insert(0, format!("refs/heads/{branch}"));
+            refs.push(format!("refs/heads/{branch}"));
         }
         for reference in refs {
             if let Ok(out) = git::git_ok(dir, &["rev-parse", &format!("{reference}^{{commit}}")]) {
@@ -564,7 +668,7 @@ impl Upstream {
         Err(RepoError::BadRequest(format!("{}: 找不到镜像 HEAD", source.name)))
     }
 
-    fn write_version(&self, name: &str, commit: &str) -> Result<String> {
+    fn write_version(&self, name: &str, commit: &str, tag: Option<&str>) -> Result<String> {
         let mut sources = self.sources()?;
         let target = sources.iter_mut().find(|s| s.name == name).ok_or_else(|| {
             RepoError::BadRequest(format!("没有订阅「{name}」这个上游"))
@@ -573,21 +677,239 @@ impl Upstream {
             commit: commit.to_string(),
             at: chrono_like_now(),
         });
+        target.tag = tag.map(str::to_string);
+        target.pin = None;
         self.write_sources(&sources)?;
         Ok(commit.to_string())
     }
 
     /// `pin` 是日常唯一写 `version` 的入口（首拉基线除外）。
+    ///
+    /// 老形态（只有 commit）：钉到那个 commit（缺省 = 镜像 HEAD），顺手把能对上的
+    /// tag 当门面记下；镜像 checkout 过去（#104 起「认的版本」与「看到的版本」不再分叉）。
     pub fn pin(&self, name: &str, commit: Option<&str>) -> Result<String> {
+        self.pin_version(name, commit, None, None).map(|receipt| receipt.pin)
+    }
+
+    /// #104 的完整 pin：`pin` 任意 tag/commit + `tag` 门面 + `requestId` 幂等锚。
+    ///
+    /// 1. `requestId` 与上次相同 → 原样回执，一个字节都不碰（幂等锚）；
+    /// 2. `pin` 缺省 = 镜像 HEAD（现状）；给了就校验 7-40 位 sha，盘上没有就浅拉一次；
+    /// 3. `tag` 可带：必须在镜像 tag 清单里，且必须指向这个 commit（防手滑钉错版本），
+    ///    不在 → 400 且回包带现有 tag 清单；
+    /// 4. 镜像 checkout 到目标 commit（稀疏模式重算），写 `sources.json` 的门面 + 锚；
+    /// 5. 回执的 `version` +1。
+    pub fn pin_version(
+        &self,
+        name: &str,
+        pin: Option<&str>,
+        tag: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Result<PinReceipt> {
         let source = self.source(name)?;
-        let commit = match clean_git_arg("commit", commit)? {
-            Some(commit) => commit.to_lowercase(),
-            None => self.head(&self.mirror(name)?, &source)?,
-        };
-        if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(RepoError::BadRequest("pin 的 commit 必须是 40 位 sha".into()));
+        let dir = self.mirror(name)?;
+        // 幂等：重放同一个 requestId = 第一次的回执，version 不涨、盘不重写。
+        let journal = self.pin_journal(&dir);
+        if let (Some(rid), Some(journal)) = (request_id, journal.as_ref()) {
+            if journal.request_id.as_deref() == Some(rid) {
+                return Ok(journal.receipt.clone());
+            }
         }
-        self.write_version(name, &commit)
+        let commit = match clean_git_arg("pin", pin)? {
+            Some(raw) => self.resolve_commit(&dir, &raw)?,
+            None => self.head(&dir, &source)?,
+        };
+        let provided = clean_git_arg("tag", tag)?;
+        let mut tags = self.mirror_tags(&dir)?;
+        // 门面 tag 可能是刚发布的（Desk 从 check 拿到），镜像里还没有：先补一次 tag 清单
+        // 再判生死。补完还不存在 / 指向别的 commit 才算用户钉错。
+        if let Some(t) = &provided {
+            if !tags.iter().any(|row| &row.t == t && row.sha == commit) {
+                let _ = git::git_ok(
+                    &dir,
+                    &["fetch", "--quiet", "--depth=1", "--force", "--prune", "origin", "+refs/tags/*:refs/tags/*"],
+                );
+                tags = self.mirror_tags(&dir)?;
+            }
+        }
+        let resolved_tag = match provided {
+            Some(t) => {
+                // 先取成 owned 的 Option<Tag>，再决定：None 那支要把 `tags` 原样搬进错误里，
+                // 还借着 `tags.iter()` 的话就搬不动了。
+                match tags.iter().find(|row| row.t == t).cloned() {
+                    Some(row) if row.sha == commit => Some(t),
+                    Some(row) => {
+                        return Err(RepoError::BadRequest(format!(
+                            "tag {t} 指向 {}，不是这一版 {commit}",
+                            &row.sha[..row.sha.len().min(7)]
+                        )))
+                    }
+                    None => {
+                        return Err(RepoError::TagMissing {
+                            source: source.name.clone(),
+                            tag: t,
+                            tags,
+                        })
+                    }
+                }
+            }
+            None => tags.iter().find(|row| row.sha == commit).map(|row| row.t.clone()),
+        };
+        let current = self.head_any(&dir);
+        let mut checked_out = false;
+        if current.as_deref() != Some(commit.as_str()) {
+            git::git_ok(&dir, &["checkout", "--quiet", "--force", &commit])?;
+            self.sparse(&dir, &source)?;
+            checked_out = true;
+        }
+        self.write_version(&source.name, &commit, resolved_tag.as_deref())?;
+        let version = journal.map(|j| j.version).unwrap_or(0) + 1;
+        let receipt = PinReceipt {
+            name: source.name.clone(),
+            pin: commit.clone(),
+            commit,
+            tag: resolved_tag,
+            version,
+            checked_out,
+            request_id: request_id.map(str::to_string),
+        };
+        self.write_pin_journal(
+            &dir,
+            &PinJournal { version, request_id: request_id.map(str::to_string), receipt: receipt.clone() },
+        );
+        Ok(receipt)
+    }
+
+    /// pin 的目标 commit：盘上有就解析；没有就浅拉一次（commit 要完整 40 位才能按 sha 拉，
+    /// tag 名先补一次 tag 清单）。
+    ///
+    /// `pin` 字段既收 sha 也收 tag/ref：Desk 的正常形状是 `tag` + `pin` 两个都给，
+    /// 但“只给 pin”的调用（老客户端 / 脚本）不该被拒。
+    fn resolve_commit(&self, dir: &Path, raw: &str) -> Result<String> {
+        let raw = raw.trim().to_string();
+        let rev = |value: &str| -> Option<String> {
+            as_commit(&git::git_ok(dir, &["rev-parse", "--verify", &format!("{value}^{{commit}}")]).ok()?)
+        };
+        if let Some(commit) = rev(&raw) {
+            return Ok(commit);
+        }
+        let hex = (7..=40).contains(&raw.len()) && raw.bytes().all(|b| b.is_ascii_hexdigit());
+        if hex && raw.len() == 40 {
+            let _ = git::git_ok(dir, &["fetch", "--quiet", "--depth=1", "origin", &raw]);
+            if let Some(commit) = rev(&raw) {
+                return Ok(commit);
+            }
+        }
+        // tag 名：镜像可能还没抓这一条，先补一次 tag 清单再试。
+        let _ = git::git_ok(
+            dir,
+            &["fetch", "--quiet", "--depth=1", "--force", "origin", "+refs/tags/*:refs/tags/*"],
+        );
+        if let Some(commit) = rev(&raw) {
+            return Ok(commit);
+        }
+        Err(RepoError::BadRequest(format!(
+            "镜像里没有这个 commit / tag：{raw}（先 refresh，或钉完整 40 位 sha）"
+        )))
+    }
+
+    fn matching_tag(&self, dir: &Path, commit: &str) -> Option<String> {
+        self.mirror_tags(dir)
+            .ok()?
+            .into_iter()
+            .find(|row| row.sha == commit)
+            .map(|row| row.t)
+    }
+
+    /// 镜像里的 tag 清单，**只读盘**（`for-each-ref refs/tags`，不联网、不新增存储）。
+    fn mirror_tags(&self, dir: &Path) -> Result<Vec<Tag>> {
+        let out = git::git_ok(
+            dir,
+            &[
+                "for-each-ref",
+                "refs/tags",
+                "--format=%(refname:short)%09%(objecttype)%09%(objectname)%09%(*objectname)%09%(creatordate:short)",
+            ],
+        )?;
+        let mut tags = Vec::new();
+        for line in out.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() < 5 {
+                continue;
+            }
+            // annotated tag 的 `objectname` 是 tag 对象；`*objectname` 才是它指向的 commit。
+            let sha = if fields[1] == "tag" && !fields[3].is_empty() { fields[3] } else { fields[2] };
+            if sha.is_empty() {
+                continue;
+            }
+            tags.push(Tag {
+                t: fields[0].to_string(),
+                sha: sha.to_string(),
+                date: (!fields[4].is_empty()).then(|| fields[4].to_string()),
+            });
+        }
+        tags.sort_by(|a, b| natural_cmp(&b.t, &a.t));
+        Ok(tags)
+    }
+
+    /// `GET …/upstream/:id/tags`：镜像 tag 清单 + 镜像状态。没镜像/没 tag → 空数组，不 500。
+    pub fn tags(&self, name: &str) -> Result<TagList> {
+        let name = clean_name(name)?.to_string();
+        self.source(&name)?;
+        let dir = self.data.join("upstream").join(&name);
+        if !dir.join(".git").is_dir() {
+            return Ok(TagList { mirror: "missing", mirror_head: None, tags: Vec::new() });
+        }
+        Ok(TagList {
+            mirror: "ready",
+            mirror_head: self.head_any(&dir),
+            tags: self.mirror_tags(&dir)?,
+        })
+    }
+
+    /// `GET …/upstream/:id/check`：`git ls-remote --tags` 比对最新 tag，**只查不拉**。
+    ///
+    /// **成功路径不落盘**、不动镜像、不动 pin；出网失败回 `unreachable:true`，同时按 #102
+    /// 记一笔 Health 证据（连败计数与 POST check 共用 —— 判死口径只有一份），
+    /// 但这条腿自己不回错、不阻塞 Desk 的定时探测。
+    pub fn check_version(&self, name: &str) -> Result<VersionCheck> {
+        let source = self.source(name)?;
+        let checked_at = chrono_like_now();
+        let raw = match git::git_ok(&self.root, &["ls-remote", "--tags", &source.url]) {
+            Ok(raw) => raw,
+            Err(error) => {
+                let _ = self.note_failure(&source.name, error);
+                return Ok(VersionCheck {
+                    latest: None,
+                    latest_sha: None,
+                    behind: 0,
+                    checked_at,
+                    unreachable: Some(true),
+                });
+            }
+        };
+        self.clear_health(&source.name);
+        let tags = remote_tags(&raw);
+        let latest = tags.first().cloned();
+        let behind = behind_count(&tags, source.tag.as_deref(), source.version.as_ref().map(|v| v.commit.as_str()));
+        Ok(VersionCheck {
+            latest: latest.as_ref().map(|row| row.t.clone()),
+            latest_sha: latest.map(|row| row.sha),
+            behind,
+            checked_at,
+            unreachable: None,
+        })
+    }
+
+    fn pin_journal(&self, dir: &Path) -> Option<PinJournal> {
+        fs::read_to_string(dir.join(PIN_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    }
+
+    fn write_pin_journal(&self, dir: &Path, journal: &PinJournal) {
+        let body = serde_json::to_string_pretty(journal).unwrap_or_default();
+        let _ = fs::write(dir.join(PIN_FILE), format!("{body}\n"));
     }
 
     /// `check` 只问 refs 并写缓存，不下载任何对象、不改镜像文件。
@@ -942,6 +1264,18 @@ impl Upstream {
             let ready = dir.join(".git").is_dir();
             let head = if ready { self.head(&dir, &source).ok() } else { None };
             let pinned = source.version.as_ref().map(|v| v.commit.as_str());
+            // #104：tag 清单只在镜像里现查（不联网、不新增存储）。没镜像 / 没 tag = 空。
+            let tags = if ready {
+                self.mirror_tags(&dir).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let latest = tags.first().cloned();
+            let tag_orphan = source
+                .tag
+                .as_ref()
+                .is_some_and(|t| !tags.iter().any(|row| &row.t == t));
+            let behind = behind_count(&tags, source.tag.as_deref(), pinned);
             let check = if ready { self.check_cache(&source.name) } else { None };
             // 死的是「远端更新」，不是库存：镜像还在就照常报 ready / bytes / entries。
             let dead_reason = self.dead_reason(&source.name);
@@ -971,6 +1305,12 @@ impl Upstream {
                 mirror: if ready { "ready" } else { "missing" },
                 mirror_head: head.clone(),
                 pinned_commit: pinned.map(str::to_string),
+                cur: source.tag.clone(),
+                cur_sha: pinned.map(str::to_string),
+                latest: latest.as_ref().map(|row| row.t.clone()),
+                latest_sha: latest.map(|row| row.sha),
+                behind,
+                tag_orphan,
                 newer: check.as_ref().is_some_and(|c| pinned.is_some_and(|p| c.head != p)),
                 drift: head.as_ref().is_some_and(|h| pinned.is_some_and(|p| h != p)) || dirty,
                 bytes,
@@ -1382,6 +1722,99 @@ fn unquote(text: &str) -> String {
     out
 }
 
+/// `git ls-remote --tags` 的输出 → tag 清单（annotated tag 剥壳成 commit，按版本号新→旧）。
+///
+/// `ls-remote` 不给日期，所以这里的 `date` 恒为 `None`；日期只有镜像里现查才有
+///（`mirror_tags`）。顺序在本地用 `natural_cmp` 排，不依赖 git 的 `--sort`：
+/// 镜像清单与远端清单必须用同一把尺，否则 `behind` 会在两个端点里差一个。
+fn remote_tags(raw: &str) -> Vec<Tag> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: std::collections::HashMap<String, Tag> = std::collections::HashMap::new();
+    for line in raw.lines() {
+        let Some((sha, reference)) = line.split_once('\t') else { continue };
+        let Some(rest) = reference.strip_prefix("refs/tags/") else { continue };
+        if let Some(name) = rest.strip_suffix("^{}") {
+            if let Some(tag) = map.get_mut(name) {
+                tag.sha = sha.to_string();
+            } else {
+                order.push(name.to_string());
+                map.insert(name.to_string(), Tag { t: name.to_string(), sha: sha.to_string(), date: None });
+            }
+            continue;
+        }
+        if map.contains_key(rest) {
+            continue;
+        }
+        order.push(rest.to_string());
+        map.insert(rest.to_string(), Tag { t: rest.to_string(), sha: sha.to_string(), date: None });
+    }
+    // `order` 里可能有被剥壳行提前建档的名字：按 `map` 收一遍，避免重复。
+    let mut tags: Vec<Tag> = order.into_iter().filter_map(|name| map.remove(&name)).collect();
+    tags.sort_by(|a, b| natural_cmp(&b.t, &a.t));
+    tags
+}
+
+/// 认的这一版在 `tags`（新→旧）里的位置 = 后面还有几个 tag。
+///
+/// 先认门面 tag、再认锚：上游删了 tag 时锚还能对上别的 tag 就算得出来（`tag_orphan` 时不丢）。
+/// 都对不上 / 没钉过 → 0（“算不出来” 与 “最新” 同一个数，界面上两者都不报落后）。
+fn behind_count(tags: &[Tag], cur: Option<&str>, cur_sha: Option<&str>) -> u64 {
+    let Some(cur_sha) = cur_sha else { return 0 };
+    for (index, tag) in tags.iter().enumerate() {
+        if cur.is_some_and(|name| name == tag.t) || tag.sha == cur_sha {
+            return index as u64;
+        }
+    }
+    0
+}
+
+/// 版本号的自然序（`v1.10.0` > `v1.9.0`）：数字段按数值比，其余按字节比。
+///
+/// 只用来说明「谁是新的」，不当作 semver —— 前缀里那些预发布标记按字面排序就够了。
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        match (a.is_empty(), b.is_empty()) {
+            (true, true) => return Ordering::Equal,
+            (true, false) => return Ordering::Less,
+            (false, true) => return Ordering::Greater,
+            (false, false) => {}
+        }
+        let a_digit = a[0].is_ascii_digit();
+        let b_digit = b[0].is_ascii_digit();
+        if a_digit && b_digit {
+            let ae = a.iter().position(|c| !c.is_ascii_digit()).unwrap_or(a.len());
+            let be = b.iter().position(|c| !c.is_ascii_digit()).unwrap_or(b.len());
+            let at = trim_zeros(&a[..ae]);
+            let bt = trim_zeros(&b[..be]);
+            let ord = at.len().cmp(&bt.len()).then_with(|| at.cmp(bt));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = &a[ae..];
+            b = &b[be..];
+        } else if !a_digit && !b_digit {
+            let ae = a.iter().position(u8::is_ascii_digit).unwrap_or(a.len());
+            let be = b.iter().position(u8::is_ascii_digit).unwrap_or(b.len());
+            let ord = a[..ae].cmp(&b[..be]);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            a = &a[ae..];
+            b = &b[be..];
+        } else {
+            // 一边是数字段、一边不是：按字节定序，保证比较是全序。
+            return a.cmp(b);
+        }
+    }
+}
+
+fn trim_zeros(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| *b != b'0').unwrap_or(bytes.len());
+    &bytes[start..]
+}
+
 fn remote_head(raw: &str, branch: Option<&str>) -> Option<String> {
     let mut fallback = None;
     let mut symbolic_head = None;
@@ -1461,7 +1894,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_failure, DeadReason};
+    use super::{behind_count, classify_failure, natural_cmp, remote_tags, DeadReason, Tag};
 
     /// 分类只认 git 吐出来的原文：这些串是实测敲出来的（见 坑.md）。
     #[test]
@@ -1507,5 +1940,43 @@ mod tests {
         for text in cases {
             assert_eq!(classify_failure(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn version_tags_sort_naturally_not_lexically() {
+        use std::cmp::Ordering;
+        assert_eq!(natural_cmp("v1.10.0", "v1.9.0"), Ordering::Greater);
+        assert_eq!(natural_cmp("v2.4.0", "v2.4.0"), Ordering::Equal);
+        assert_eq!(natural_cmp("v2.4.0", "v2.4.0-rc1"), Ordering::Less);
+        assert_eq!(natural_cmp("v0.9.0", "v0.10.0"), Ordering::Less);
+        // 前导零不当数值（001 == 1）。
+        assert_eq!(natural_cmp("v1.01.0", "v1.1.0"), Ordering::Equal);
+    }
+
+    #[test]
+    fn behind_counts_tags_newer_than_the_anchor() {
+        let tags = vec![
+            Tag { t: "v3.0.0".into(), sha: "c".into(), date: None },
+            Tag { t: "v2.0.0".into(), sha: "b".into(), date: None },
+            Tag { t: "v1.0.0".into(), sha: "a".into(), date: None },
+        ];
+        assert_eq!(behind_count(&tags, Some("v1.0.0"), Some("a")), 2);
+        assert_eq!(behind_count(&tags, Some("v3.0.0"), Some("c")), 0, "最新 = 0");
+        assert_eq!(behind_count(&tags, None, Some("b")), 1, "只认锚也能算");
+        assert_eq!(behind_count(&tags, Some("v9.9.9"), Some("z")), 0, "对不上 = 0（算不出来）");
+        assert_eq!(behind_count(&tags, None, None), 0, "没钉过 = 0");
+    }
+
+    #[test]
+    fn ls_remote_tags_peel_annotated_tags() {
+        // annotated tag：`refs/tags/v2` 是 tag 对象，`^{}` 才是 commit —— sha 必须取剥壳后的。
+        let raw = "aaaa\trefs/tags/v1\nbbbb\trefs/tags/v2\ncccc\trefs/tags/v2^{}\n";
+        let tags = remote_tags(raw);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].t, "v2");
+        assert_eq!(tags[0].sha, "cccc", "剥壳成 commit");
+        assert_eq!(tags[1].t, "v1");
+        assert_eq!(tags[1].sha, "aaaa", "轻量 tag 就是 commit");
+        assert!(tags.iter().all(|row| row.date.is_none()), "ls-remote 不给日期");
     }
 }

@@ -1,6 +1,6 @@
 name = "Repo"
 vendor = "Nous"
-version = "0.10.0"  # #101 新增 GET …/upstream/avatar（新公开面，minor）+ sources 行多一个可选 avatar 键；前两档：0.9.0 = #100 上游 purge（新端点）+ states 的 remote 多一档 orphan；0.8.0 = #99 模块全名 repo → Repo（身份变更）+ /v1/repos/* 端点搬进本插件
+version = "0.11.0"  # #104 版本管理内核半边：pin 放宽到任意 tag/commit、sources 加可选 tag 键、列表加 cur/latest/behind/tag_orphan、新增 GET …/upstream/:id/{tags,check}（新端点，minor）；上一档 0.10.0 = #101 头像；前两档：0.9.0 = #100 上游 purge（新端点）+ states 的 remote 多一档 orphan；0.8.0 = #99 模块全名 repo → Repo（身份变更）+ /v1/repos/* 端点搬进本插件
 layer = "platform"
 crate = "nous-repo"
 

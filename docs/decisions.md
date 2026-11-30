@@ -2053,3 +2053,44 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 （`POST …/upstream/avatar/refresh?owner=`），不要把取图重新塞回整份替换；若要客户端自己做缓存
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
+
+## 2026-11-30 · #104 版本管理：锚与门面分两格，tag 只从镜像读
+
+**决定**：① `sources.json` 的**锚**继续是 `version.commit`（老字段、老文件、Desk 的
+`SourceVersion` 都不动），只**新增**一个可选顶层 `tag` 当门面；外部写者用顶层 `pin` 当锚的，
+读进来折进 `version.commit`，写出去只写 `version` —— 不迁移、不造两份真相。② `pin` 请求体
+同时收 `pin` 与 `commit`（老客户端零变化），`tag` 可选；给了 tag 就必须在镜像 tag 清单里
+**且指向这一版的 commit**，否则 400，回包带 `{tag,tags:[{t,sha,date}]}`。③ pin 会把镜像
+**checkout 到目标 commit**（`checked_out` 回执诚实报有没有动），`version` 是每条订阅自己的
+幂等序号（`data/upstream/<name>/.git/nous-pin.json`），同一个 `requestId` 重放回第一次的
+回执、序号不涨、盘一个字节不碰。④ tag 清单只有一处：**镜像里的 `for-each-ref refs/tags`**
+（`refresh` 用 `fetch --tags --prune-tags` 维护），按版本号自然序新→旧；列表的
+`latest` / `behind` 也只读镜像（打开面板不联网）。⑤ 新的轻量 `check` 只 `ls-remote --tags`，
+**不落盘、不动镜像、不动 pin**；出网失败回 200 `unreachable:true`，Health 只记证据不在这条腿判死。
+
+**为什么**：
+
+- **锚与门面分家**：tag 是给人看的（UI 胶囊），commit 是给 git 用的（checkout 锚）。上游删 tag /
+  改指向时门面失效（`tag_orphan`）但锚还在 —— 回退永远有路。把 tag 也当锚会把「上游改了 tag」
+  变成「我们钉的版本凭空消失」。
+- **锚名不换**：`version.commit` 已经在 `wire.md`、Desk 的 `SourceVersion`、每一份老
+  `sources.json` 里。换成 `pin` 要么迁移（违背「老数据不动」），要么双读双写（两份真相）。
+  收顶层 `pin` 只是**读**的兼容口，不是第二份写。
+- **pin 必须 checkout**：不 checkout 时「认的版本」和「镜像里看到的那棵树」会分叉（老行为里
+  drift 就是这个分叉），版本胶囊切过去后预览到的却还是分支最新版 —— 用户会以为切失败。
+- **幂等序号落在镜像 `.git/` 里**：跟镜像同生共死；purge 掉镜像，旧的 requestId 也就没有
+  replay 的意义了（没有镜像是另一条错误，不该假装成功）。`requestId` 不带时照常钉，只是没有重放保护。
+- **tag 只在镜像里查**：新存储就是第二个真相。代价是 refresh 要抓 tag（见反悔点），换来
+  `tags` / `latest` / `behind` 全部离线、可复现。
+
+**破的是谁**：`Source` 多两个可选键（`tag` / 读侧 `pin`）；`UpstreamStatus` 加
+`cur/cur_sha/latest/latest_sha/behind/tag_orphan`；pin 回执加 `pin/tag/version/checked_out/requestId`
+（`commit` 保留）；两条新端点 `GET …/upstream/:id/{tags,check}`。老调用 `{name,commit?}` 一字不改
+照样 200。`Repo` 0.10.0 → 0.11.0（新端点，minor）。
+
+**反悔点**：① 如果 tag 抓取在真实大户仓上把镜像撑到不可接受（`fetch --depth=1 --tags` 每个 tag
+一份浅树），换成「tags 端点在请求时 `ls-remote` + 只对当前 tag 取日期」，但那时 `tags` 不再离线，
+`latest` 要改从 check 缓存读 —— 先把这条写进 wire 再动。② 如果 Desk 需要「按 tag 排序看全部
+commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；另开 `…/commits`，形状单独定。
+③ 幂等序号若以后要跨 purge 存活，把 journal 移到 `data/upstream/.pins/<name>.json`
+（与 #102 的 `.health/` 同款），代价是「镜像没了却回执说钉过」的错位要单独处理。

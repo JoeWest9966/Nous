@@ -23,6 +23,9 @@ pub enum RepoError {
     /// `kind` 是封闭枚举的证据，Desk 拿它区分「仓库没了」和「这次网络抖了」。
     /// 判不出来的失败（盘满、镜像目录坏了）仍是 `Io` —— 本地错误不许标死。
     Upstream { source: String, kind: crate::upstream::DeadReason, message: String },
+    /// #104：`pin` 带了一个镜像里没有的 tag → 400，回包带**现有 tag 清单**
+    /// （客户端就地显示，不用再拉一次 tags 端点）。
+    TagMissing { source: String, tag: String, tags: Vec<crate::upstream::Tag> },
     /// git / IO 失败 → 500；push 失败不在这里冒 500，见 `CommitResult.pushed`。
     Io(String),
 }
@@ -38,6 +41,9 @@ impl std::fmt::Display for RepoError {
         match self {
             Self::BadRequest(m) | Self::NotFound(m) | Self::Busy(m) | Self::Io(m) | Self::InvalidPath(m) => f.write_str(m),
             Self::Upstream { message, .. } => f.write_str(message),
+            Self::TagMissing { source, tag, .. } => {
+                write!(f, "{source}: 镜像里没有 tag「{tag}」—— 先 refresh 拉一遍 tag 清单")
+            }
             Self::Validation { field, problem } => write!(f, "内容闸未过：{field} / {problem}"),
             Self::Conflict { message, .. } => f.write_str(message),
             Self::Locked(m) => f.write_str(m),
@@ -71,7 +77,7 @@ pub struct PathInfo {
 /// 为什么不在 `nous-routes`：那一层被 `nous-env` 依赖（`env` 插件自带端点），
 /// 而 `nous-env` 又是本 crate 的依赖 —— 放那里会成环（`env → routes → repo → env`）。
 /// 本 crate 拥有 `RepoError`，翻译自己家的错误，依赖方向永远是对的。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Refusal {
     /// HTTP 状态码的数值（`nous-repo` 不引入 HTTP 框架的类型，只给数）。
     pub status: u16,
@@ -89,6 +95,8 @@ pub struct Refusal {
     pub kind: Option<String>,
     /// #102：失败的是哪条订阅（`upstream` 类错误的回包要能定位）。
     pub source: Option<String>,
+    /// #104：`TagMissing` 的现有 tag 清单（`{tags:[{t,sha,date}]}`）；别的错误为 `None`。
+    pub extra: Option<serde_json::Value>,
 }
 
 impl Refusal {
@@ -101,6 +109,7 @@ impl Refusal {
             etag: None,
             kind: None,
             source: None,
+            extra: None,
         }
     }
 
@@ -142,6 +151,7 @@ impl Refusal {
                 etag: None,
                 kind: None,
                 source: None,
+                extra: None,
             },
             RepoError::NotFound(m) => Self::not_found(m),
             // 409 的三格照搬：`{error}` 之外还带磁盘当前正文与 etag（#75 票面）。
@@ -153,6 +163,7 @@ impl Refusal {
                 etag,
                 kind: None,
                 source: None,
+                extra: None,
             },
             // #102：上游出网失败是 **502**（网关那边的事，不是我们算错了），
             // 回包带 `kind` + `source`，老客户端只看 `error` 也还能用。
@@ -164,6 +175,18 @@ impl Refusal {
                 etag: None,
                 kind: Some(kind.as_str().to_string()),
                 source: Some(source),
+                extra: None,
+            },
+            // #104：tag 不在镜像清单里 —— 400 且把清单一起回，客户端就地展示。
+            RepoError::TagMissing { source, tag, tags } => Self {
+                status: 400,
+                message: format!("{source}: 镜像里没有 tag「{tag}」—— 先 refresh 拉一遍 tag 清单"),
+                validation: None,
+                content: None,
+                etag: None,
+                kind: None,
+                source: Some(source),
+                extra: Some(serde_json::json!({ "tag": tag, "tags": tags })),
             },
             RepoError::Busy(m) => Self::conflict(m),
             RepoError::Locked(m) => Self::locked(m),
@@ -190,6 +213,15 @@ impl Refusal {
         }
         if let Some(source) = &self.source {
             body["source"] = serde_json::json!(source);
+        }
+        if let Some(extra) = &self.extra {
+            if let Some(object) = body.as_object_mut() {
+                if let Some(fields) = extra.as_object() {
+                    for (key, value) in fields {
+                        object.insert(key.clone(), value.clone());
+                    }
+                }
+            }
         }
         body
     }
