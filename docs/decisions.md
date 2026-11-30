@@ -2264,3 +2264,40 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 `publish_gate` 换成 job 表里的 `running` 行；不要在这条同步端点上叠 SSE。若同一触发器
 要允许**排队**（点两次等于发两次），把 409 换成队列 + 请求体带 `requestId` 幂等锚，
 那是另一个端点（发布现在**没有**锚，回滚有）。
+
+## 2026-12-04 · #114 账本补「谁敲的 / 什么参数」：`fired_by` 存 actor id 原样，`params` 在写入路径截 4KB
+
+**决定**：`fires` 加四列（`fired_by` / `event` / `params` / `params_truncated`），迁移只
+`ALTER TABLE ADD COLUMN`、**不回填**；`GET /v1/triggers/{code}/fires` 在同一路径上扩三件事
+（每行带这三样 + 截断标记、回包并进 `counts`、`since` 当 `fire_at` 游标）。
+
+**为什么**：
+
+- **`fired_by` 存 actor 的 id 原样，不拼 `kind:id`。** 账本要回答的是「谁敲的」
+  （`webhook:github` / `tick:09:00` / 用户 id），而 kind 的三值语义已经记在 durable 的
+  entry 上。拼成 `system:webhook:github` 就是第二份真相，两边迟早对不上；而且排障的人
+  读的是 slug，不是 kind 前缀。
+- **`event` / `params` 存 JSON 原文，不解析。** 账本只负责记。存原文意味着我们哪天改了
+  解析规则，历史账不会被读成另一个意思。
+- **4KB 截断在写入路径上（`record_fire` 里），不在读的时候。** 截断与 `params_truncated`
+  同一次 INSERT 落盘，两者不可能对不上；反过来（读时截）会让「库里多大」和「回包多大」
+  变成两个数，备份也照样被撑大。按字节截、退到 `char_boundary` —— 上限是「别让账本变成
+  附件库」，不是「保证截断后是合法 JSON」。
+- **`since` 是 `fire_at` 严格上界，不是 offset。** 翻页期间账本还在长（新触发不断插到最前），
+  offset 会让第二页漏行或重复；时间戳是账本自己的顺序键，插新行不影响旧页。
+- **`counts` 永远是整个账本的**，不随 `limit` / `since` 缩水。否则「共 N 条」会跟着翻页变，
+  Desk 就没法判断翻到头了没有。它和 `GET /v1/triggers` 的 `counts` 是同一份 `GROUP BY state`
+  （同一个 `fire_counts`），不是第二套计数器。
+- **老账不回填。** 补列之前那批行三列为 `null`，读成「当时没记」，不是「没人敲」。
+  回填要么编造（假数据进排障台），要么留一个「猜的」标记 —— 两种都比空更坏。
+
+**破的是谁**：`GET /v1/triggers/{code}/fires` 的回包形状（`counts` 新键、每行四个新键），
+所以 `Trigger_Core` 涨 minor（0.6.0 → 0.7.0）；`Store` 只是内部签名与列（0.3.0 → 0.3.1）。
+客户端（NousDesk `feat/trigger-history`）按「老引擎回 null 字段照收」写的，所以旧引擎配新
+客户端仍然能画；新引擎配旧客户端时旧客户端忽略未知键 —— 两个方向都不用改客户端。
+
+**反悔点**：如果以后要给 `params` 存**完整**正文（比如「点这一行重放那次 webhook」），
+4KB 上限就得挪到一张单独的 `fire_payloads` 表、账本只留摘要与长度 —— 不要在 `fires` 上加
+一列 `params_full`：那会让每一次 `SELECT * FROM fires` 都可能拖出附件。若 `since` 翻页在
+真机上出现「翻到一半账本被 purge」，得让回包带一个「更早的账已被删」的信号，而不是让
+客户端一直按空页往下点。

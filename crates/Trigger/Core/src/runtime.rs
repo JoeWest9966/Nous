@@ -57,6 +57,29 @@ fn map_actor(actor: &Actor) -> FireActor {
 /// 这里用闭包把它包起来：函数只认「按 ref 取文本」。
 pub type TemplateLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// #114：点火时**外面带进来的两件事**（事件与参数），原样落账本。
+///
+/// 为什么是「两段 JSON 字符串」而不是 `Value`：账本只负责记，不解释语义；
+/// 存原文就不会因为我们哪天改了解析就把历史账读成另一个意思。
+/// `params` 超过 `nous_store::fires::PARAMS_MAX_BYTES` 由 store 在写入路径上截断。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FireInput<'a> {
+    /// 点火事件的**短标签**（`git.push`，或 `{"kind":"event","ref":"git.push"}` 这种一行 JSON）。
+    /// 它是「哪一类事件」，不是 payload —— 大的东西走 `params`，4KB 上限才有的放矢。
+    /// 定时点火没有（`None`）。
+    pub event: Option<&'a str>,
+    /// 收到的参数 JSON 原文；没有就是 `None`。
+    pub params: Option<&'a str>,
+}
+
+/// 账本里的 `firedBy` 字符串：**actor 的 id 原样**。
+///
+/// 不拼 `kind:id`：账本回答的是「谁敲的」（`webhook:github` / `tick:09:00` / 用户 id），
+/// 而 kind 的三值语义已经记在 durable 的 entry 上，这里再拼一份就是第二份真相。
+pub fn fired_by_label(actor: &Actor) -> &str {
+    &actor.id
+}
+
 /// 固定六步的点火函数。**不做调度、不读时钟**（`now_ms` 由调用方给）。
 ///
 /// `store` 用 `Arc<Mutex<..>>` 包着：每个步骤一个同步的 `with_store` 闭包，绝不把
@@ -70,6 +93,7 @@ pub async fn fire(
     code: &str,
     fired_by: &Actor,
     now_ms: i64,
+    input: &FireInput<'_>,
 ) -> Result<FireOutcome> {
     let trigger = {
         let definition = definitions.read().unwrap_or_else(|p| p.into_inner());
@@ -84,10 +108,22 @@ pub async fn fire(
             slug: format!("fire-denied: {code} by {}", fired_by.id),
         });
     }
-    // ② 记账（唯一键去重）
+    // ② 记账（唯一键去重）。#114：谁敲的 + 什么事件 + 什么参数一起落 ——
+    // 这三样在作用域里本来就有，只是以前没进库。
     let inserted = {
         let store = store.lock().await;
-        store.record_fire(code, now_ms, None).map_err(internal)?
+        store
+            .record_fire(
+                code,
+                now_ms,
+                &nous_store::FireRecord {
+                    note: None,
+                    fired_by: Some(fired_by_label(fired_by)),
+                    event: input.event,
+                    params: input.params,
+                },
+            )
+            .map_err(internal)?
     };
     if inserted == Inserted::AlreadyThere {
         return Ok(FireOutcome::AlreadyFired);
@@ -219,19 +255,26 @@ pub fn observation_report(
 
 /// 一个触发器最近的账（#58 的 `GET /v1/triggers/:code/fires`），时间倒序。
 /// 与 [`observation_report`] 同一条接缝：`&Store` 进，JSON 出。
+///
+/// #114：`since` 是 `fire_at` 游标（`fire_at < since`），`counts` 并进同一回包 ——
+/// 引擎本来就 `GROUP BY` 过一次，省 Desk 一次往返。**`counts` 永远是整个账本的**，
+/// 不随游标缩水：否则「共 N 条」会跟着翻页变，读的人没法判断翻到头了没有。
 pub fn fire_history(
     store: &TriggerStore,
     definitions: &[TriggerDefinition],
     code: &str,
     limit: i64,
+    since: Option<i64>,
 ) -> Result<Value> {
     if !definitions.iter().any(|trigger| trigger.code() == code) {
         return Err(not_found(format!("trigger {code} not found")));
     }
-    let rows = store.recent_fires(code, limit).map_err(internal)?;
+    let rows = store.recent_fires_since(code, limit, since).map_err(internal)?;
+    let counts = store.fire_counts(code).map_err(internal)?;
     Ok(json!({
         "code": code,
-        "fires": rows.iter().map(|fire| fire_row_json(fire)).collect::<Vec<_>>(),
+        "counts": counts_json(&counts),
+        "fires": rows.iter().map(fire_row_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -239,8 +282,14 @@ fn fire_row_json(fire: &nous_store::Fire) -> Value {
     json!({
         "fireAt": fire.fire_at,
         "state": fire.state.as_str(),
-        "requestId": fire.request_id,
+        "firedBy": fire.fired_by,
+        "event": fire.event,
+        "params": fire.params,
         "note": fire.note,
+        "requestId": fire.request_id,
+        // 恒在的布尔：`true` = 落库时被砍过尾巴（正文只有前 4KB）。
+        // `false` 不等于「没参数」—— 那个看 `params` 是不是 null。
+        "paramsTruncated": fire.params_truncated,
     })
 }
 
@@ -366,8 +415,20 @@ impl TriggerRuntime {
 
     /// 经统一六步点火；成功时若有 faux 装配就顺手跑一轮 assistant。
     pub async fn fire(&self, code: &str, fired_by: &Actor, now_ms: i64) -> Result<FireOutcome> {
+        self.fire_with(code, fired_by, now_ms, &FireInput::default()).await
+    }
+
+    /// #114：带事件/参数的点火。定时与手动点火走 [`Self::fire`]（没有事件参数），
+    /// 事件源（webhook / ext）走这条 —— 两条都在同一个六步里，**不是第二条写通道**。
+    pub async fn fire_with(
+        &self,
+        code: &str,
+        fired_by: &Actor,
+        now_ms: i64,
+        input: &FireInput<'_>,
+    ) -> Result<FireOutcome> {
         // 每一步单独取/放锁：rusqlite 的 Connection 不是 Sync，MutexGuard 不许跨 await。
-        let outcome = fire(&self.store, &self.durable, &self.lookup, &self.definitions, &self.durable_db, code, fired_by, now_ms).await?;
+        let outcome = fire(&self.store, &self.durable, &self.lookup, &self.definitions, &self.durable_db, code, fired_by, now_ms, input).await?;
         if let FireOutcome::Fired { session, submission, entry } = &outcome {
             let submitted = submission_to_turn(&self.durable_db, *session, *submission, *entry).await?;
             let trigger_actor = Actor::system(format!("trigger:{code}"));

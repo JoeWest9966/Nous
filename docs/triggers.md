@@ -104,6 +104,18 @@ fires.mark_done(...)?;
 - `scripts/verify.sh`：Nous 侧库里 grep 不到 durable 的表名（域分离，双向）。
 - **人工哨兵**：真扩展点火一次，看 `fires` 多一行 + 会话里多一轮（自动化点不了"真扩展"）。
 
+### 账本记什么（#114）
+
+`fires` 一行回答四个问题：**什么时候**（`fire_at`）、**成没成**（`state`）、
+**谁敲的**（`fired_by`）、**带了什么**（`event` / `params`）。后两样是排障真正要看的，
+`#114` 之前只存在于调用栈里，过去了就没了。
+
+- `fired_by` 是 actor 的 id 原样（`webhook:github` / `tick:09:00` / 用户 id），不拼 kind ——
+  kind 的三值语义记在 durable 的 entry 上，账本再拼一份就是第二份真相。
+- `event` / `params` 存 JSON 原文，账本**不解释**它们；`params` 落库前截到 4KB，
+  同一行留 `params_truncated` —— 账本是排障索引，不是请求体存档。
+- 补列之前的老行三列为 `null`（"当时没记"），**不回填**。唯一键 `(code, fire_at)` 一个字没动。
+
 ## 7 边界与待定
 
 | 关系 | 规矩 |

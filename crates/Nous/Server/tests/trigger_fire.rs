@@ -46,6 +46,10 @@ fn definition(code: &str, template: &str, allow: &str, target: &str, policy: &st
 
 const PRESET_ALLOW: &str = r#"[{"kind":"system","id":"cron"},{"kind":"system","id":"local"}]"#;
 const CRON_ONLY: &str = r#"[{"kind":"system","id":"cron"}]"#;
+/// #114 的记账判据要真点一次火：许可名单必须含那几个 actor，否则点的是 Denied 分支
+/// （判据就变成「拒绝时不记账」，与本票无关）。
+const EVENT_ALLOW: &str =
+    r#"[{"kind":"system","id":"webhook:github"},{"kind":"system","id":"tick:09:00"}]"#;
 
 struct Fixture {
     runtime: TriggerRuntime,
@@ -260,4 +264,116 @@ async fn serial_policy_skips_when_the_target_has_a_live_task() {
     );
     drop(store);
     assert_eq!(entries(&fixture, 1).len(), before, "durable entries 不增");
+}
+
+// ── #114：点火路径把「谁敲的 / 什么参数」记进账本 ──────────────────────────────
+
+#[tokio::test]
+async fn a_webhook_fire_records_the_actor_and_params_in_the_ledger() {
+    // 判据 1 的内核半边：actor 与事件参数真的落进 `fires`，不是只在内存里过一手。
+    let fixture = fixture("ledger-actor", &[("nightly", "hello {{code}}")]);
+    create(
+        &fixture,
+        definition("nightly_digest", "nightly", EVENT_ALLOW, r#"{"kind":"new"}"#, "serial", None),
+    )
+    .await;
+
+    let fired_by = Actor::system("webhook:github");
+    let event = r#"{"kind":"event","ref":"git.push","repo":"nous"}"#;
+    let params = r#"{"repo":"nous","commits":2}"#;
+    let outcome = fixture
+        .runtime
+        .fire_with(
+            "nightly_digest",
+            &fired_by,
+            7_000,
+            &trigger_core::FireInput {
+                event: Some(event),
+                params: Some(params),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, FireOutcome::Fired { .. }), "{outcome:?}");
+
+    let store = fixture.runtime.store.lock().await;
+    let row = store.fire("nightly_digest", 7_000).unwrap().unwrap();
+    assert_eq!(row.fired_by.as_deref(), Some("webhook:github"), "排障第一问「谁敲的」");
+    assert_eq!(row.event.as_deref(), Some(event), "事件原样落（JSON 字符串）");
+    assert_eq!(row.params.as_deref(), Some(params), "参数原样落");
+    assert!(!row.params_truncated);
+}
+
+#[tokio::test]
+async fn a_plain_tick_fire_records_the_actor_without_params() {
+    // 定时点火没有事件参数：fired_by 仍要落（`tick:...`），params 是 null。
+    let fixture = fixture("ledger-tick", &[("nightly", "hello")]);
+    create(
+        &fixture,
+        definition("nightly_digest", "nightly", EVENT_ALLOW, r#"{"kind":"new"}"#, "serial", None),
+    )
+    .await;
+
+    fixture
+        .runtime
+        .fire("nightly_digest", &actor(ActorKind::System, "tick:09:00"), 8_000)
+        .await
+        .unwrap();
+
+    let store = fixture.runtime.store.lock().await;
+    let row = store.fire("nightly_digest", 8_000).unwrap().unwrap();
+    assert_eq!(row.fired_by.as_deref(), Some("tick:09:00"), "老调用方（不带 params）也要记谁敲的");
+    assert_eq!(row.event, None);
+    assert_eq!(row.params, None);
+}
+
+#[tokio::test]
+async fn a_skipped_fire_also_keeps_who_knocked() {
+    // skipped 也是账：谁敲的、带了什么，照样记 —— 排障最常问的就是「为什么跳过了」。
+    let fixture = fixture("ledger-skipped", &[("nightly", "hello")]);
+    fixture
+        .durable
+        .commit(
+            vec![
+                pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+                pi_durable::StorageWrite::Task(json!({
+                    "id": 10, "conversationId": 1, "kind": "pi.generation",
+                    "version": 1, "input": {}, "background": false,
+                    "abortRequested": false, "state": { "status": "running" },
+                })),
+            ],
+            pi_durable::session::CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    create(
+        &fixture,
+        definition(
+            "serial_digest",
+            "nightly",
+            EVENT_ALLOW,
+            r#"{"kind":"conversation","id":1}"#,
+            "serial",
+            None,
+        ),
+    )
+    .await;
+
+    let outcome = fixture
+        .runtime
+        .fire_with(
+            "serial_digest",
+            &Actor::system("webhook:github"),
+            9_000,
+            &trigger_core::FireInput { event: Some("git.push"), params: Some(r#"{"repo":"nous"}"#) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, FireOutcome::Skipped);
+
+    let store = fixture.runtime.store.lock().await;
+    let row = store.fire("serial_digest", 9_000).unwrap().unwrap();
+    assert_eq!(row.state, FireState::Skipped);
+    assert_eq!(row.fired_by.as_deref(), Some("webhook:github"));
+    assert_eq!(row.params.as_deref(), Some(r#"{"repo":"nous"}"#));
 }
