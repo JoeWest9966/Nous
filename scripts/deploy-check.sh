@@ -262,7 +262,7 @@ else
 		SEND=/tmp/nous-113-send.json
 		CODE=$(curl -sS -o "$SEND" -w '%{http_code}' --max-time 10 "${CURL_AUTH[@]}" \
 			-H 'content-type: application/json' \
-			-d '{"content":"请写一段约 2000 字的说明，讲清楚 SQLite 的 WAL 是怎么工作的，分小节，每节至少四段。","waitMs":0}' \
+			-d '{"content":"不要调用任何工具、不要做任务规划，直接连续输出中文正文：用 800 字讲清楚 SQLite 的 WAL 是怎么工作的，分成五小节。","waitMs":0}' \
 			"$BASE_URL/v1/sessions/$PROBE/messages" 2>/dev/null || true)
 		SUBMISSION=$(jq -r '.submissionId // empty' "$SEND" 2>/dev/null || true)
 		if [ "$CODE" != 202 ] || [ -z "$SUBMISSION" ]; then
