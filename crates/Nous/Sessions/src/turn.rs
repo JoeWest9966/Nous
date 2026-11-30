@@ -59,10 +59,18 @@ pub trait TurnDriver: Send + Sync {
 ///
 /// `ProviderRegistry` / `ToolRegistry` 不在 sessions 里造：它们属于宿主配置，
 /// server 才是组装根。sessions 只消费这里的两张注册表。
+///
+/// `clock` 也在这里，而且**是必填的**：生产时钟的唯一实现住在 app 装配处
+/// （`crates/Nous/Server/src/clock.rs`，`scripts/check-dispatcher-clock.sh` 钉着），
+/// sessions 这一层只注入、不实现 —— 上一版在 `turn.rs` 里另写了一份 `WallClock`，
+/// 逐字抄了 `SystemClock`（`docs/decisions.md` 2026-11-23 明令禁止复制时钟实现）。
+/// 必填而不是「有默认值」：默认值一旦是冻结的虚拟表，partial 就永不出帧，而且没人发现。
 #[derive(Clone)]
 pub struct TurnRuntime {
     pub providers: Arc<dyn Provider>,
     pub tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>>,
+    /// 这一轮用的时钟：partial 节拍闸与 `generation.startedAt` 都读它。
+    pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
 }
 
 /// 客户端 abort 走同一个 token：cancellation 停 provider，落库终态仍由 `cancel` 做。
@@ -93,31 +101,6 @@ pub async fn on_extension_process_death(
     .await
 }
 
-/// 生产时钟：app 层才允许等真定时器（kernel 不读时钟，时间一律注入）。
-///
-/// #113 之前驱动器给 `stream_response` 的是一块**冻结**的 `ManualClock::new(0)` ——
-/// 谁来 `advance` 它？没人，于是 `interval_ms` 就算调成 100 也不会 flush 一次（`wait_until`
-/// 永不返回）。partial 落库是两件事：节拍常量 + 真会走的表，缺一样都还是没断点。
-#[derive(Debug)]
-pub struct WallClock;
-
-#[async_trait]
-impl pi_durable::harness::clock::Clock for WallClock {
-    fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
-    }
-
-    async fn wait_until(&self, at_ms: u64) {
-        let now = self.now_ms();
-        if at_ms > now {
-            tokio::time::sleep(std::time::Duration::from_millis(at_ms - now)).await;
-        }
-    }
-}
-
 /// 一个具体的轮次驱动器：provider 流 → 工具调用 → durable harness 一次提交。
 /// 一轮最多读多少条 entry 当上下文。与 `wire.md` 的 `/v1/entries` 同一条上限：
 /// 超了**截断不报错**，但截的是最老的（取最新的 N 条再升序）。
@@ -140,8 +123,6 @@ pub struct HarnessTurnDriver {
     on_event: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>,
     /// partial 落库节拍。默认 [`PARTIAL_INTERVAL_MS`]；harness 判据可调短。
     interval_ms: u64,
-    /// 节拍闸用的表。默认真时钟；判据可换虚拟时钟。
-    clock: Arc<dyn pi_durable::harness::clock::Clock>,
 }
 
 impl HarnessTurnDriver {
@@ -149,7 +130,6 @@ impl HarnessTurnDriver {
         Self {
             on_event: Arc::new(|_| {}),
             interval_ms: PARTIAL_INTERVAL_MS,
-            clock: Arc::new(WallClock),
             session,
             runtime,
             actor: Actor::system("nous-app"),
@@ -160,12 +140,6 @@ impl HarnessTurnDriver {
     /// [`PARTIAL_INTERVAL_MS`]（调大等于把「中途」又变回没有断点，那正是 #113 要修的病）。
     pub fn with_partial_interval_ms(mut self, interval_ms: u64) -> Self {
         self.interval_ms = interval_ms.max(1);
-        self
-    }
-
-    /// 换节拍闸的表（判据用虚拟时钟；生产不调）。
-    pub fn with_clock(mut self, clock: Arc<dyn pi_durable::harness::clock::Clock>) -> Self {
-        self.clock = clock;
         self
     }
 
@@ -182,34 +156,80 @@ impl HarnessTurnDriver {
         self
     }
 
-    /// 确保这一轮的 `pi.live` 已经存在（`{}` 的 base）。已存在就什么都不写。
+    /// 起轮的第一件事：把 `pi.live.generation` 摆成这一轮的**起点**，返回 live 的快照
+    /// （不存在就是新建的那份 base）。
     ///
-    /// #113：从「收尾那次提交负责建」提到「流式之前建」。位置是被逼的：`generation::flush`
-    /// 只写已存在的文档（`harness_generation.rs` 的 `MissingDocument`），所以 live 不在，
-    /// partial 就无处可落。
-    async fn ensure_live(&self, live: Id, conversation: i64) -> Result<(), String> {
+    /// 三件事，一次提交：
+    ///
+    /// 1. **文档在**：`generation::flush` 只写已存在的文档（`MissingDocument`），live 不在，
+    ///    partial 就无处可落（#113 的全部前提）；
+    /// 2. **`startedAt`**：这一轮**开始生成**的墙钟（加法字段）。启动扫描用它算「死了多久」，
+    ///    不再用用户提问那条 entry 的时间戳 —— 否则一次超过 10 分钟的长生成被重启就必判
+    ///    `abandoned`。它还有一个用途：接管路径的屏障就等这个键（见 `resume_orphan`）；
+    /// 3. **续写的基线**：`prefill` 存在时把 `generation.message` 归一成「一条文本块 = 半截
+    ///    正文」。**这是 P0 的那条修法**：flush 的 diff 从这份基线起算，于是续写的每一片都是
+    ///    `a`（追加）→ `text_delta` 帧；不然 diff 是「半截 → 只剩续写片段」，投影出的是
+    ///    `Block`（整块替换），客户端上的正文会被抹掉再从零长回来，中途再崩就永久只剩片段。
+    async fn seed_live(
+        &self,
+        live: Id,
+        conversation: i64,
+        attempt: u64,
+        prefill: Option<&str>,
+        started_at: u64,
+    ) -> Result<(), String> {
         let existing = self
             .session
             .snapshot(live)
             .await
             .map_err(|error| error.to_string())?;
-        if existing.is_some() {
-            return Ok(());
-        }
+        // 半截正文缺席（首轮 / 世界 B）或只有非文本块时不碰消息，别把库里已有的东西删掉。
+        //
+        // 归一化**只换 `content`**（其它字段原样留着）：`usage` / `timestamp` / `api` 这些
+        // 是那次生成本来的元数据，重写它们会让这次提交多出一帧整条 `message`（对客户端是
+        // 一次无谓的整条替换）。内容恰好已经是一条文本块时，这次提交完全不碰消息 ——
+        // 续写的第一帧就只会是追加。
+        let existing_message = existing
+            .as_ref()
+            .and_then(|snapshot| snapshot.value.get("generation"))
+            .and_then(|generation| generation.get("message"))
+            .cloned();
+        let baseline = match prefill {
+            Some(prefix) if !prefix.trim().is_empty() => {
+                let mut message = existing_message
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| baseline_message(prefix));
+                message["content"] = serde_json::json!([{ "type": "text", "text": prefix }]);
+                Some(message)
+            }
+            _ => existing_message,
+        };
+        let generation = pi_durable::harness::live::LiveGeneration {
+            attempt,
+            started_at: Some(started_at),
+            message: baseline,
+            retry: None,
+            deferred: None,
+        };
+        let writes = match &existing {
+            None => vec![StorageWrite::DocumentCreate {
+                id: live,
+                record: serde_json::to_value(live_record(live, conversation))
+                    .map_err(|error| error.to_string())?,
+                content: DocumentContent::Base {
+                    version: 0,
+                    value: serde_json::json!({
+                        "generation": serde_json::to_value(&generation)
+                            .map_err(|error| error.to_string())?,
+                    }),
+                },
+            }],
+            Some(snapshot) => vec![generation_change(live, snapshot, Some(&generation))
+                .map_err(|error| error.to_string())?],
+        };
         let committed = self
             .session
-            .commit(
-                vec![StorageWrite::DocumentCreate {
-                    id: live,
-                    record: serde_json::to_value(live_record(live, conversation))
-                        .map_err(|error| error.to_string())?,
-                    content: DocumentContent::Base {
-                        version: 0,
-                        value: serde_json::json!({}),
-                    },
-                }],
-                CommitOptions::default(),
-            )
+            .commit(writes, CommitOptions::default())
             .await
             .map_err(|error| error.to_string())?;
         if committed.stored == 0 {
@@ -217,6 +237,19 @@ impl HarnessTurnDriver {
         }
         Ok(())
     }
+}
+
+/// 续写基线：库里的半截正文收成**一条** assistant 消息。
+///
+/// 为什么归一成一条文本块：`flush` 的 `attach_prefill` 要能在同一个块上追加（`a` 而不是
+/// `s`）。半截原文可能有多个文本块（老形状 / provider 分段），先拼平才不会在第一次 diff
+/// 时整个数组换一遍。
+fn baseline_message(prefix: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "assistant",
+        "content": [{ "type": "text", "text": prefix }],
+        "stopReason": "pending",
+    })
 }
 
 #[async_trait]
@@ -254,10 +287,34 @@ impl TurnDriver for HarnessTurnDriver {
         // #113：半截回答作为 **assistant prefill** 交给 provider —— 让它「接着写」，
         // 而不是从头重生成（那会让客户端看到字被清空重来）。转录里没有它（partial 不落
         // entry），所以它天然是最后一条消息。
-        if let Some(partial) = &prefill {
-            if let Ok(message) = serde_json::from_value::<Message>(partial.clone()) {
-                context.messages.push(message);
-            }
+        //
+        // **解析失败不许静默吞掉**（review 抓到的 R1 违纪）：`if let Err(_)` 会让这一轮悄悄
+        // 退化成「没有 prefill 的首轮」——provider 从头写一遍，而半截还留在库里被拼在后面，
+        // 两条完整的回答连成一段，读起来通顺、语义断掉。这里显式失败：这一轮按「无法续写」
+        // 收敛（`start_turn` 的失败路径把 submission 判 `unanswered`），不要把坏数据写进历史。
+        let prefill_message = match prefill.as_ref() {
+            None => None,
+            Some(partial) => match serde_json::from_value::<Message>(partial.clone()) {
+                Ok(Message::Assistant(message)) => Some(message),
+                Ok(_) => {
+                    return Err(
+                        "#113 续写：库里的半截回答不是 assistant 消息（generation.message 只该放                          assistant prefill）"
+                            .to_string(),
+                    )
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "#113 续写：库里的半截回答解析失败（{error}）—— 这一轮按「无法续写」收敛，                         不许静默当成首轮重跑"
+                    ))
+                }
+            },
+        };
+        let prefill_text = prefill_message
+            .as_ref()
+            .map(|message| content_text(&message.content))
+            .unwrap_or_default();
+        if let Some(message) = &prefill_message {
+            context.messages.push(Message::Assistant(message.clone()));
         }
         let tool_list: Vec<pi_ai::Tool> = self
             .runtime
@@ -267,13 +324,19 @@ impl TurnDriver for HarnessTurnDriver {
             .collect();
         context.tools = tool_list;
 
-        // #113：让「中途」有断点。流式开始**之前**先把 `pi.live` 建出来（值 `{}`，与收尾那次
-        // 提交同一个形状）—— 没有这份文档 `flush` 拿不到快照（`MissingDocument`），半截回答就
-        // 一个字节都不会落库，重启后「续写」没有断点可接。这一步单独就会开始发
-        // `message_update` 帧（partial 提交 → 投影），对桌面端是正面变化。
-        self.ensure_live(live, conversation).await?;
+        // #113：让「中途」有断点。流式开始**之前**先把 `pi.live` 摆成这一轮的起点
+        // （文档 + `startedAt` + 续写基线，见 `seed_live`）。没有这份文档 `flush` 拿不到快照
+        // （`MissingDocument`），半截回答就一个字节都不会落库，重启后「续写」没有断点可接。
+        let clock = self.runtime.clock.clone();
+        self.seed_live(
+            live,
+            conversation,
+            attempt,
+            Some(prefill_text.as_str()),
+            clock.now_ms(),
+        )
+        .await?;
 
-        let clock = self.clock.clone();
         let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
         let stream = self
             .runtime
@@ -286,6 +349,13 @@ impl TurnDriver for HarnessTurnDriver {
             attempt,
             // 节拍是策略默认值（100ms）。续写靠的就是这些 partial 落在 `pi.live.generation`。
             interval_ms: self.interval_ms,
+            // 续写的半截正文是**流的基线**：每次 partial 都拼在正文前面再算 diff，于是
+            // 提交出来的是 `a`（追加）→ `text_delta` 帧，客户端的正文接着长，不被抹掉。
+            prefill: if prefill_text.is_empty() {
+                None
+            } else {
+                Some(prefill_text.clone())
+            },
         };
         let mut assistant = generation::stream_response(
             &self.session,
@@ -351,7 +421,10 @@ impl TurnDriver for HarnessTurnDriver {
 
         // #113：续写的终态是「半截 + 续写」一条消息（历史里仍只有一个 assistant 气泡）。
         let assistant = match &prefill {
-            Some(partial) => merge_prefill(partial, assistant),
+            Some(partial) => {
+                let prefix_blocks = text_blocks(partial);
+                merge_prefill(&prefix_blocks, assistant)
+            }
             None => assistant,
         };
 
@@ -366,32 +439,16 @@ impl TurnDriver for HarnessTurnDriver {
             pi_durable::types::TerminalReason::Done
         };
         // 一轮的所有写一次提交：终态 entry、清 live、submission done。
-        // live 已在流式之前建好（`ensure_live`）；这里的 `snapshot.is_none()` 分支是
-        // 「万一有人绕过驱动器预建」的兼底，不再是一轮的主路径。
-        let snapshot = self
+        // live 一定在：起轮时 `seed_live` 建/写过它（这也是接管路径的屏障等的那次提交）。
+        // 不在就不是「首轮」，而是那一步的提交被拒了 —— 明确报错，不在这里补建。
+        let live_snapshot = self
             .session
             .snapshot(live)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("pi.live {live} 不在：起轮那次提交没落库"))?;
         let entry_id: Id = entry_id;
         let mut writes = Vec::new();
-        if snapshot.is_none() {
-            writes.push(StorageWrite::DocumentCreate {
-                id: live,
-                record: serde_json::to_value(live_record(live, conversation)).unwrap(),
-                content: DocumentContent::Base {
-                    version: 0,
-                    value: serde_json::json!({}),
-                },
-            });
-        }
-        let live_existed = snapshot.is_some();
-        let live_snapshot = snapshot.unwrap_or(pi_durable::StoredDocument {
-            record: serde_json::to_value(live_record(live, conversation)).unwrap(),
-            version: 0,
-            value: serde_json::json!({}),
-            deltas_since_base: 0,
-        });
         // 终态 entry 同时记下工具调用与结果（同一个 submissionId），不再另造 id。
         let mut final_entry = assistant_entry(
                 &ClassifyRequest {
@@ -420,14 +477,13 @@ impl TurnDriver for HarnessTurnDriver {
             });
         }
         writes.push(pi_durable::StorageWrite::Entry(final_entry.clone()));
-        if live_existed
-            && live_snapshot
-                .value
-                .get("generation")
-                .is_some_and(|generation| !generation.is_null())
+        if live_snapshot
+            .value
+            .get("generation")
+            .is_some_and(|generation| !generation.is_null())
         {
-            // 只在真有 `generation` 时才写一条清除：空 ops 的 delta 也会长一条 revision，
-            // 而短答案（一帧 partial 都没落）每轮都白长一条 —— 那是 storage 的账，不是语义。
+            // 起轮已经写过 `generation`（`startedAt` + 续写基线），所以这一条清除是必须的：
+            // 留着它，下次启动会把这条已经答完的 live 当成孤儿，`checkpoint_when` 也永远为假。
             writes.push(
                 generation_change(live, &live_snapshot, None).map_err(|error| error.to_string())?,
             );
@@ -500,31 +556,49 @@ impl TurnDriver for HarnessTurnDriver {
     }
 }
 
-/// 把「库里的半截回答」与「这次续写的正文」拼成一条完整消息。
+/// 把「库里的半截回答」与「这次续写的正文」收成一条终态消息。
 ///
-/// 两个分支，都不许「静默拼两段」（`docs/decisions.md` 2026-11-30 的 R1）：
+/// 两条路，**都不许静默**（`docs/decisions.md` 2026-11-30 的 R1；review 的原话是
+/// 「不许静默拼接两段」）：
 ///
-/// - provider 从**头**重写（新正文以半截开头，说明它没吃 prefill 或自己重写了）→
-///   用它的全文，不叠两遍；
-/// - provider 接着写（新正文是后半段）→ 半截的文本块在前，这一轮的块在后。
+/// - **provider 从头重写**：新正文的**开头**就是半截的开头（回显了 prefill，或者压根没吃
+///   它、自己重写了一遍整轮）→ 用它的全文，**不叠两遍**，并在日志里留一行；
+/// - **接着写**（常态）：新正文是后半段 → 半截的文本块在前，这一轮的块在后。
+///
+/// 第二条不是「偷偷拼两段」：客户端在 SSE 上看到的就是同一段文本的追加
+/// （`pi.live.generation.message` 的基线 + `a` 操作），终态只是它的最后一帧；
+/// 真正被禁的是「没有 prefill 却把两段完整的回答粘起来」—— 那种情况第一条会把它认出来
+/// 并**整轮重写**（`docs/decisions.md` 2026-12-01「续写基线与退化路径」）。
 ///
 /// **只搬文本块**：thinking / toolCall 属于「哪一次生成」，把上一辈子的工具调用抄进这一轮
 /// 的终态，会在历史里留一张永远没有结果的工具卡片。
-fn merge_prefill(partial: &serde_json::Value, message: AssistantMessage) -> AssistantMessage {
-    let prefix_blocks = text_blocks(partial);
-    if prefix_blocks.is_empty() {
+fn merge_prefill(
+    prefix_blocks: &[serde_json::Value],
+    message: AssistantMessage,
+) -> AssistantMessage {
+    let prefix = blocks_text(prefix_blocks);
+    if prefix.trim().is_empty() {
         return message;
     }
     let Ok(mut value) = serde_json::to_value(&message) else {
+        eprintln!(
+            "nous-sessions: 续写：终态消息序列化失败，这一轮只能保留 provider 的正文（半截留在 \
+             pi.live 的那份基线里）"
+        );
         return message;
     };
-    let prefix = blocks_text(&prefix_blocks);
     let continuation = blocks_text(&text_blocks(&value));
-    if continuation.trim_start().starts_with(prefix.trim()) {
-        // provider 从头写了：它已经包含半截，别叠。
+    if continuation.trim_start().starts_with(prefix.trim())
+        || looks_like_a_rewrite(&continuation, &prefix)
+    {
+        // provider 从头写了（回显 prefill 或自己重写）：正文里已经有半截，别叠第二遍。
+        eprintln!(
+            "nous-sessions: 续写：provider 输出以半截开头（重写/回显了 prefill），终态用它的全文、\
+             不拼接（decisions 2026-11-30 R1）"
+        );
         return message;
     }
-    let mut merged = prefix_blocks;
+    let mut merged = prefix_blocks.to_vec();
     if let Some(rest) = value.get("content").and_then(serde_json::Value::as_array) {
         merged.extend(rest.iter().cloned());
     }
@@ -534,6 +608,33 @@ fn merge_prefill(partial: &serde_json::Value, message: AssistantMessage) -> Assi
         // 拼出来的形状不合法（不该发生）：宁可用这一轮的正文，也不发一条坏消息。
         Err(_) => message,
     }
+}
+
+/// 「这段输出不是续写，而是从头重写了一遍」。
+///
+/// 判据只有一条，且**故意短**：续写从半截的**末尾**接话，开头不该等于半截的**开头**；
+/// 重写从第一句开始，前二十来个字通常与半截同源（同一个问题、同一个模型、同一段开头）。
+/// 之所以不拿整段前缀比：回显 prefill 的 provider 会带全文，而自己重写的 provider 往往在
+/// 第一句的后半就换措辞 —— 比全文会漏掉后者，比开头才不会。
+fn looks_like_a_rewrite(continuation: &str, prefix: &str) -> bool {
+    const HEAD_CHARS: usize = 24;
+    let head: String = prefix.trim_start().chars().take(HEAD_CHARS).collect();
+    if head.chars().count() < 8 {
+        // 半截太短，判断没有意义（"好的"这种开头到处都是）。
+        return false;
+    }
+    continuation.trim_start().starts_with(&head)
+}
+
+/// 一条消息的正文（各文本块拼起来）。续写基线、prefill 交给 provider 都用它。
+fn content_text(content: &[pi_ai::Content]) -> String {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            pi_ai::Content::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// 一条消息 JSON 里的文本块（`{type:"text", text}` 且文本非空）。

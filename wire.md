@@ -512,9 +512,17 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
 续写的正文仍走 `message_update`（同一个 `pi.live.generation.message`），收尾仍走
 `message_end`；客户端零改动。
 
-- 判据窗口：断点（该会话最新一条 entry 的 `model[].timestamp`）距今 ≤ 10 分钟，
-  且每次启动最多接管 3 条；窗口外 / 超上限 / 同一会话第 3 次接管 → 仍按今天的语义
-  补一条 `reason:"abandoned"` 的终态 entry（`wire.md` 的终态五值不变）。
+- 判据窗口：**这一轮生成死了多久** —— 锚是 `pi.live.generation.startedAt`（见下一条），
+  距今 ≤ 10 分钟；老文档没有这个键时回退到该会话最新一条 entry 的 `model[].timestamp`。
+  每次启动最多接管 3 条；同一条会话最多接管 **3 次（含第一次接管）**。
+  窗口外 / 超上限 / 次数用满 → 仍按今天的语义补一条 `reason:"abandoned"` 的终态 entry
+  （终态五值不变）。
+- `pi.live.generation.startedAt`（`#113` 新加的键，epoch ms，**加法**）：这一轮**开始生成**
+  的时刻，起轮时写一次。客户端**一律忽略**它（老客户端读到未知键也不会坏）；引擎用它算上面
+  那个窗口，也用它当接管的屏障。缺省（#113 之前写的库）意味着「不知道」，按回退锚算。
+- 续写期间的帧仍是 `message_update`，但变更类型是 `text_delta`（**追加**）：库里的半截正文是
+  `pi.live.generation.message` 的基线，每次 partial 提交都是「基线 + 增量」。客户端**不需要**
+  改代码 —— 关键是它不会收到把正文抹掉再长回来的 `block`。
 - 接管**不写第二条 `pi.user`**：复用原来那条 `input/queued` submission（`submissionId` 不变）
   与原来那条用户 entry；终态 entry 的 `reason` 是 `done`，`settle_submission` 用原 submission id。
 - 半截回答留在 `pi.live.generation.message`（不落 entry），续写时作为 assistant prefill 交给

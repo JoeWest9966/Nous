@@ -348,14 +348,17 @@ fn agent_state(store: &ImportedStore, conversation_id: i64) -> Result<AgentState
     Ok(AgentState::default())
 }
 
-/// 一篇文档最新一条 `base` revision 的内容。
-///
-/// 最新 revision 是 `delta` 时**明确失败**；没有 revision 时返回 `None`（文档还没写过值）。
 /// 一份**由我们自己的写者写出来的**文档的当前值：最新 base + 它之后的 delta，按 seq
 /// 升序逐个重放。
 ///
-/// 与 [`latest_base_content`] 的分工：那个读的是旧引擎文档（delta 一律当脏数据报错）；
-/// 这个读 `pi.live`。链首不是 base（没有 base 可重放）仍然报错 —— 那是坏库，不是空值。
+/// 与 [`latest_base_content`] 的分工：那个读的是旧引擎文档（最新一条是 delta 就一律当脏数据
+/// 报错）；这个读 `pi.live`（partial 就是 delta）。链首不是 base（没有 base 可重放）仍然报错
+/// —— 那是坏库，不是空值。
+///
+/// **已知代价**：这里为了重放把**整张 `document_revisions`** 走一遍再筛本文档（`render_live_message`
+/// 的循环里每份 live 文档一次）。partial 100ms 一条之后，快照成本是 O(文档 × revision)。
+/// 今天一次重连只算一次，够用；要优化就按 `document_id` 把过滤下推到 SQL，再只重放最后一段
+/// （`docs/decisions.md` 2026-12-01 那条的「已知代价」与反悔点）。
 fn replayed_content(store: &ImportedStore, document_id: i64) -> Result<Option<Value>> {
     let mut revisions: Vec<(i64, String, String)> = Vec::new();
     for row in &store.document_revisions {
@@ -389,6 +392,10 @@ fn replayed_content(store: &ImportedStore, document_id: i64) -> Result<Option<Va
     Ok(value)
 }
 
+/// 一篇**旧引擎**文档最新一条 `base` revision 的内容。
+///
+/// 最新 revision 是 `delta` 时**明确失败**（不拿旧 base 冒充当前值）；没有 revision 时返回
+/// `None`（文档还没写过值）。我们自己写的文档（`pi.live`）不要走这里 —— 见 [`replayed_content`]。
 pub(crate) fn latest_base_content(store: &ImportedStore, document_id: i64) -> Result<Option<Value>> {
     let mut newest: Option<(i64, &str, &str)> = None;
     for row in &store.document_revisions {

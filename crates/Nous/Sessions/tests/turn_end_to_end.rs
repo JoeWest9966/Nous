@@ -12,6 +12,31 @@ use pi_durable::{Storage, StorageWrite};
 use nous_sessions::turn::{HarnessTurnDriver, TurnDriver, TurnRequest, TurnRuntime};
 use serde_json::{json, Value};
 
+/// 判据用的真时钟：**十行夹具，不是第二份生产实现**。
+///
+/// 生产时钟唯一在 app 装配处（`crates/Nous/Server/src/clock.rs`，零时钟判据钉着，
+/// `docs/decisions.md` 2026-11-23 不许复制）。sessions 这一层只**注入** `Clock`：所以这里的
+/// 判据要么给它一个会走的表（就是下面这个），要么给 `ManualClock` 自己推。
+#[derive(Debug)]
+struct TickingClock;
+
+#[async_trait::async_trait]
+impl pi_durable::harness::clock::Clock for TickingClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    async fn wait_until(&self, at_ms: u64) {
+        let now = self.now_ms();
+        if at_ms > now {
+            tokio::time::sleep(std::time::Duration::from_millis(at_ms - now)).await;
+        }
+    }
+}
+
 fn actor_json(actor: &Actor) -> Value {
     serde_json::to_value(actor).expect("actor 是可序列化的")
 }
@@ -100,6 +125,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
+        clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime).with_event_sink(sink);
     let outcome = driver
@@ -195,6 +221,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools: Arc::new(tools),
+        clock: Arc::new(TickingClock),
     };
     let outcome = HarnessTurnDriver::new(session.clone(), runtime)
         .run(TurnRequest {
@@ -366,6 +393,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
+        clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
         .with_actor(actor.clone())
@@ -499,14 +527,14 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
             .with_tokens_per_second(120.0),
     );
     // 这条判据要的是「真表在走」：真时钟 × 节拍（判据里调短到 50ms ——
-    // `with_partial_interval_ms` 与 `with_clock` 就是给判据用的两个旋钮，生产不调）。
+    // `with_partial_interval_ms` 是给判据用的旋钮，生产不调；时钟来自 `TurnRuntime`）。
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools: Arc::new(BTreeMap::new()),
+        clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
         .with_partial_interval_ms(50)
-        .with_clock(Arc::new(nous_sessions::turn::WallClock))
         .with_event_sink(sink);
 
     // 另一个读口：轮次在写，这里在读同一份库。

@@ -154,12 +154,15 @@ pub trait CommandSource: Send + Sync {
     /// 还带「该接管哪些断点」。`now_ms` 由组装根注入（kernel 不读墙钟）。
     async fn reclaim_orphans(&self, now_ms: u64) -> Result<ScanOutcome>;
 
-    /// #113：只把「现在启动会接管谁」列出来。
+    /// #113：这次启动会接管哪几条断点（诊断用的视图）。
     ///
-    /// 与 [`CommandSource::reclaim_orphans`] 是**同一次扫描**的两个视图（`abandoned` 那条
-    /// first-wins，幂等）：启动路径只调 `reclaim_orphans`，**别两个都调** —— 那会把
-    /// `generation.attempt` 计数器一次走两遍（同一份断点被当成续过两次）。
-    /// 这个入口留给诊断与判据（例如部署后问一句「重启会接着写哪几条」）。
+    /// **它是一次完整的 `scan_orphans`，会写库**：窗口外 / 超上限的那些会照常补
+    /// `abandoned` 终态 entry，窗口内的会照常把 `generation.attempt + 1` 写回（防抖计数器）。
+    /// 返回的只是这次扫描里「该接管」的那一列 —— 别把它当只读查询用。
+    ///
+    /// 与 [`CommandSource::reclaim_orphans`] 是**同一次扫描**的两个视图，所以启动路径只调
+    /// `reclaim_orphans`，**别两个都调** —— 那会把计数器一次走两遍（同一份断点被当成续过
+    /// 两次，少接管一条）。这个入口留给诊断与判据（例如部署后问一句「重启会接着写哪几条」）。
     async fn takeover_orphans(&self, now_ms: u64) -> Result<Vec<TakeoverPlan>>;
 }
 
@@ -477,6 +480,100 @@ impl CommandSource for ReadOnlyCommands {
 
     async fn takeover_orphans(&self, _now_ms: u64) -> Result<Vec<TakeoverPlan>> {
         Ok(Vec::new())
+    }
+}
+
+/// #113：接管一条断点 —— **票面第 2 条要的那个函数，它就该在这里**。
+///
+/// 分工（`docs/decisions.md` 2026-12-01「续写入口归位」）：
+///
+/// - **durable** 只扫描、出 [`TakeoverPlan`]（谁断了、断在哪、半截正文是什么）；
+/// - **sessions（本函数）** 起这一轮：`TurnRequest`、驱动、失败收敛都是会话自己的面；
+/// - **server** 只做它才做得了的两件：注入时钟、解析模型（要编目与配置）。
+///
+/// 上一版把起轮写在 `Server/src/resume.rs` 里，sessions 只多了个 `takeover_orphans`
+/// —— 那是偏离票面的实现位置，不是设计（起轮离不开 `TurnDriver` / `Provider`）。
+///
+/// ## 屏障（R7：「先接管、后点火」不能是空话）
+///
+/// 返回前等**这一轮的第一次提交**落库：起轮的第一步 `seed_live` 会把
+/// `generation.startedAt` 写成「现在」，所以「`startedAt >= since_ms`」就是
+/// 「写者已经被拿过一次」的证据（另一个读口，不是读同一份内存变量）。带超时：
+/// 等不到就返回 `Err`（调用方打印并继续），不许把启动挂在这里。
+///
+/// 它保证的是「扫描 → 起轮」不与 dispatcher 点火交错；**不保证**这一轮跑完（那要等
+/// provider，启动不可能等它）。
+pub async fn resume_orphan(
+    session: Arc<Session>,
+    driver: Arc<dyn crate::turn::TurnDriver>,
+    commands: Arc<dyn CommandSource>,
+    plan: TakeoverPlan,
+    model: pi_ai::Model,
+    since_ms: u64,
+) -> std::result::Result<(), String> {
+    let conversation = plan.conversation;
+    let submission = plan.submission;
+    let live = plan.live;
+    let request = crate::turn::TurnRequest {
+        conversation,
+        submission,
+        entry_id: plan.entry_id,
+        live,
+        model,
+        // 上下文由驱动自己按会话转录拼（续写不重注入 `pi.system` 段）。
+        context: pi_ai::Context::new(Vec::new()),
+        attempt: plan.attempt.saturating_add(1),
+        prefill: plan.partial.clone(),
+    };
+    let failing = commands.clone();
+    tokio::spawn(async move {
+        if let Err(error) = driver.run(request).await {
+            eprintln!(
+                "nous-server: 续写失败（会话 {conversation}，submission {submission}）：{error}"
+            );
+            if let Err(fail) = failing
+                .fail_submission(conversation, submission, "model_error")
+                .await
+            {
+                eprintln!("nous-server: submission 收敛失败：{fail}");
+            }
+        }
+    });
+    wait_for_first_commit(&session, live, since_ms).await
+}
+
+/// 等 `live` 的 `generation.startedAt` 落到 `since_ms` 之后（见 [`resume_orphan`]）。
+///
+/// `generation` 整个不见了也算等到了：那是这一轮**已经收尾**（短答案快得连 partial 都没有），
+/// 写者当然拿过锁。超时 5 秒：起轮的第一步只是一次提交，拿不到锁说明写者队列里有人卡着，
+/// 那种事不该让启动陪着等。
+async fn wait_for_first_commit(
+    session: &Session,
+    live: i64,
+    since_ms: u64,
+) -> std::result::Result<(), String> {
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let snapshot = session
+            .snapshot(live)
+            .await
+            .map_err(|error| format!("读 pi.live {live} 失败：{error}"))?;
+        if let Some(snapshot) = &snapshot {
+            let generation = snapshot.value.get("generation");
+            let started = generation
+                .and_then(|generation| generation.get("startedAt"))
+                .and_then(Value::as_u64);
+            if generation.is_none() || started.is_some_and(|at| at >= since_ms) {
+                return Ok(());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "5 秒内没等到 pi.live {live} 的起轮提交（接管没接上）"
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
 

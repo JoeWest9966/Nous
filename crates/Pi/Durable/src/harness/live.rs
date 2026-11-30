@@ -319,6 +319,12 @@ pub struct AfterRun {
 pub struct LiveGeneration {
     /// 第几次尝试（从 1 起）。
     pub attempt: u64,
+    /// 这一轮**开始生成**的墙钟（epoch ms）。加法字段（#113）：起轮时写一次，判据与启动扫描
+    /// 用它算「这一轮死了多久」——没有它就只能退回 entry 的时间戳（那是**用户提问**的时刻，
+    /// 一次长生成超过窗口就会被误判成「上一辈子的事」）。老文档没有这个键：`Option` +
+    /// `serde(default)`，读到 `None` 就走回退路径，不是坏数据。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
     /// 已提交的节流 partial：**整条 assistant 消息的 JSON 形态**，不是 `AssistantMessage` 结构体
     /// （文档里存的是 JSON）。上游类型是 `JsonRepresentation<AssistantMessage>`，同一个意思。
     #[serde(skip_serializing_if = "Option::is_none")]

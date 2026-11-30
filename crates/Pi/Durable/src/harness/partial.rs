@@ -75,6 +75,12 @@ pub struct PartialCommit {
     pub plan: AssignPlan,
     /// 每个被跟踪的工具调用：它自上次提交以来的参数改动（按顺序），以及它的快照。
     pub tool_calls: BTreeMap<usize, ToolCallCommit>,
+    /// 这个计划里的下标比【流自己的】下标大多少。
+    ///
+    /// 非 0 只有一个来处（`generation::attach_prefill`）：续写时半截正文作为一个独立的
+    /// 文本块被插在 0 号位，流自己的块整体后移一格。`take` 记计划时要加它，`commit`
+    /// 找已提交的块也要加它 —— 两处用同一个数，否则追加会落到别的块上（值对、帧错）。
+    pub offset: usize,
 }
 
 /// 一个工具调用在这次提交里要写的东西。
@@ -173,11 +179,14 @@ impl PartialChanges {
     /// 取走"自上次调用以来"的改动，用来提交 `message`（partial 的一份副本）。被跟踪的工具调用的
     /// `arguments` 会在 `message` 里清空：提交时按改动逐条写。提交失败就调
     /// [`restore`](Self::restore) 把它们放回去。
-    pub fn take(&mut self, message: &mut Value) -> PartialCommit {
+    ///
+    /// `offset` 是「`message` 里流自己的块相对它在这一帧里的位置差了多少」：续写时半截正文
+    /// 占了 0 号位，流的第一块就变成 1 号（见 [`PartialCommit::offset`]）。
+    pub fn take(&mut self, message: &mut Value, offset: usize) -> PartialCommit {
         let mut blocks: BTreeMap<Seg, AssignPlan> = BTreeMap::new();
         for (index, pending) in std::mem::take(&mut self.text) {
             blocks.insert(
-                Seg::index(index),
+                Seg::index(index + offset),
                 AssignPlan::Fields(BTreeMap::from([(
                     Seg::key(pending.field.name()),
                     AssignPlan::Append { text: pending.text },
@@ -188,7 +197,7 @@ impl PartialChanges {
         for (index, call) in self.tool_calls.iter_mut() {
             let Some(block) = message
                 .get_mut("content")
-                .and_then(|content| content.get_mut(*index))
+                .and_then(|content| content.get_mut(*index + offset))
             else {
                 continue;
             };
@@ -211,7 +220,7 @@ impl PartialChanges {
                 },
             );
             blocks.insert(
-                Seg::index(*index),
+                Seg::index(*index + offset),
                 AssignPlan::Fields(BTreeMap::from([(Seg::key("arguments"), AssignPlan::Keep)])),
             );
         }
@@ -221,6 +230,7 @@ impl PartialChanges {
                 AssignPlan::Fields(blocks),
             )])),
             tool_calls,
+            offset,
         }
     }
 
@@ -235,7 +245,11 @@ impl PartialChanges {
         message: &mut Value,
         commit: PartialCommit,
     ) -> Result<(), OpError> {
-        let PartialCommit { plan, tool_calls } = commit;
+        let PartialCommit {
+            plan,
+            tool_calls,
+            offset,
+        } = commit;
         let message_path = under(prefix, &[Seg::key("message")]);
         let committed_blocks = value_at(generation.value(), &message_path)
             .and_then(|message| message.get("content"))
@@ -246,17 +260,19 @@ impl PartialChanges {
             let Some(call) = self.tool_calls.get_mut(&index) else {
                 continue;
             };
-            let block = message.get("content").and_then(|content| content.get(index));
+            let block = message
+                .get("content")
+                .and_then(|content| content.get(index + offset));
             let is_tool_call = block
                 .and_then(|block| block.get("type"))
                 .and_then(Value::as_str)
                 == Some("toolCall");
-            if index >= committed_blocks && call.committed && is_tool_call {
+            if index + offset >= committed_blocks && call.committed && is_tool_call {
                 // 之前那些改动不在已提交消息里：整块写快照，并停止跟踪这次调用。
                 self.tool_calls.remove(&index);
                 if let Some(object) = message
                     .get_mut("content")
-                    .and_then(|content| content.get_mut(index))
+                    .and_then(|content| content.get_mut(index + offset))
                     .and_then(Value::as_object_mut)
                 {
                     object.insert("arguments".to_string(), taken.snapshot);
@@ -275,13 +291,16 @@ impl PartialChanges {
             .cloned()
             .unwrap_or_default();
         for (index, changes) in apply {
-            let Some(block) = content.get(index) else {
+            let Some(block) = content.get(index + offset) else {
                 continue;
             };
             if block.get("type").and_then(Value::as_str) != Some("toolCall") {
                 continue;
             }
-            let block_path = under(&message_path, &[Seg::key("content"), Seg::index(index)]);
+            let block_path = under(
+                &message_path,
+                &[Seg::key("content"), Seg::index(index + offset)],
+            );
             for change in changes {
                 apply_change(generation, &block_path, &change)?;
             }
