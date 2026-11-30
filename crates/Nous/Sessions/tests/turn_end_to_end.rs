@@ -12,6 +12,31 @@ use pi_durable::{Storage, StorageWrite};
 use nous_sessions::turn::{HarnessTurnDriver, TurnDriver, TurnRequest, TurnRuntime};
 use serde_json::{json, Value};
 
+/// 判据用的真时钟：**十行夹具，不是第二份生产实现**。
+///
+/// 生产时钟唯一在 app 装配处（`crates/Nous/Server/src/clock.rs`，零时钟判据钉着，
+/// `docs/decisions.md` 2026-11-23 不许复制）。sessions 这一层只**注入** `Clock`：所以这里的
+/// 判据要么给它一个会走的表（就是下面这个），要么给 `ManualClock` 自己推。
+#[derive(Debug)]
+struct TickingClock;
+
+#[async_trait::async_trait]
+impl pi_durable::harness::clock::Clock for TickingClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    async fn wait_until(&self, at_ms: u64) {
+        let now = self.now_ms();
+        if at_ms > now {
+            tokio::time::sleep(std::time::Duration::from_millis(at_ms - now)).await;
+        }
+    }
+}
+
 fn actor_json(actor: &Actor) -> Value {
     serde_json::to_value(actor).expect("actor 是可序列化的")
 }
@@ -22,6 +47,24 @@ fn event_payloads(events: &[nous_wire::RemoteEvent]) -> Vec<Value> {
         .iter()
         .map(|event| serde_json::to_value(event).expect("事件可序列化"))
         .collect()
+}
+
+/// 生产路径的投影：`CommitObserver → project::events`。partial 的 `message_update` 只从这里出，
+/// 轮次自己的 sink 只看得到终态那次提交（它拿到的是 `committed.publication` 的 Entry 部分）。
+struct ProjectingObserver(tokio::sync::mpsc::UnboundedSender<nous_wire::RemoteEvent>);
+
+impl pi_durable::session::CommitObserver for ProjectingObserver {
+    fn advance(
+        &self,
+        publication: &pi_durable::session::CommitPublication,
+        _context: &pi_durable::session::publish::Context,
+    ) {
+        for event in nous_sessions::project::events(publication).unwrap_or_default() {
+            let _ = self.0.send(event);
+        }
+    }
+
+    fn end(&self, _end: &pi_durable::session::publish::WatchEnd) {}
 }
 
 fn temp_db(tag: &str) -> std::path::PathBuf {
@@ -82,6 +125,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
+        clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime).with_event_sink(sink);
     let outcome = driver
@@ -93,6 +137,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
             model: provider.default_model().clone(),
             context: Context::new(Vec::new()),
             attempt: 1,
+            prefill: None,
         })
         .await
         .expect("一轮跑完");
@@ -176,6 +221,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools: Arc::new(tools),
+        clock: Arc::new(TickingClock),
     };
     let outcome = HarnessTurnDriver::new(session.clone(), runtime)
         .run(TurnRequest {
@@ -186,6 +232,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
             model: provider.default_model().clone(),
             context: Context::new(Vec::new()),
             attempt: 1,
+            prefill: None,
         })
         .await
         .expect("工具轮跑完");
@@ -346,6 +393,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
+        clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
         .with_actor(actor.clone())
@@ -359,6 +407,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
             model: provider.default_model().clone(),
             context: Context::new(Vec::new()),
             attempt: 1,
+            prefill: None,
         })
         .await
         .expect("一轮跑完");
@@ -423,4 +472,150 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
             assert!(!key.contains("actor"), "帧协议字段不许带 actor：{payload}");
         }
     }
+}
+
+/// #113 的前置改动：**中途要有断点**。
+///
+/// 判据形态是「物理上真的落库了」而不是「代码里有那行」：
+/// 慢流跑着的过程中反复读 `pi.live`（另一个读口，不是轮次自己的状态），必须读到过
+/// `generation.message`；同时 SSE 上必须出现过 `message_update`（那条帧的唯一来源就是
+/// 一次 partial 提交 → 投影）。
+///
+/// 反证：把 `interval_ms` 换回 `u64::MAX`（或把时钟换回冻结的 `ManualClock`），
+/// 两条断言都会红 —— 这正是 #113 之前「重启后库里没有半截文本」的样子。
+#[tokio::test]
+async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_commit() {
+    let path = temp_db("partial-turn");
+    // 真观察者：生产路径里 partial 的帧来自 CommitObserver → project，而不是轮次的 sink。
+    // 只靠 sink 断「有 message_update」会漏掉 partial 那一路（sink 只看终态那次提交）。
+    let registry = pi_durable::session::ObserverRegistry::new();
+    let session = Arc::new(Session::with_observers(
+        Storage::open(&path).unwrap(),
+        registry.clone(),
+    ));
+    session
+        .commit(
+            vec![StorageWrite::Conversation(json!({ "id": 1 }))],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let submitted = pi_durable::session::commands::submit_message(
+        &session,
+        pi_durable::session::commands::SubmitRequest {
+            conversation: 1,
+            content: json!("write a long answer"),
+            request_id: Some("partial-req".into()),
+        },
+        &Actor::system("nous-app"),
+    )
+    .await
+    .unwrap();
+
+    let (sse_tx, mut sse_rx) = tokio::sync::mpsc::unbounded_channel::<nous_wire::RemoteEvent>();
+    registry.attach(Arc::new(ProjectingObserver(sse_tx.clone())));
+    let sink = Arc::new({
+        let sse_tx = sse_tx.clone();
+        move |event: &nous_wire::RemoteEvent| {
+            let _ = sse_tx.send(event.clone());
+        }
+    }) as Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>;
+
+    let provider = FauxProvider::new(
+        FauxScript::new()
+            .with_text("word ".repeat(120))
+            .with_tokens_per_second(120.0),
+    );
+    // 这条判据要的是「真表在走」：真时钟 × 节拍（判据里调短到 50ms ——
+    // `with_partial_interval_ms` 是给判据用的旋钮，生产不调；时钟来自 `TurnRuntime`）。
+    let runtime = TurnRuntime {
+        providers: provider.clone(),
+        tools: Arc::new(BTreeMap::new()),
+        clock: Arc::new(TickingClock),
+    };
+    let driver = HarnessTurnDriver::new(session.clone(), runtime)
+        .with_partial_interval_ms(50)
+        .with_event_sink(sink);
+
+    // 另一个读口：轮次在写，这里在读同一份库。
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let session = session.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut seen = false;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(Some(doc)) = session.snapshot(100).await {
+                    let partial = doc
+                        .value
+                        .get("generation")
+                        .and_then(|generation| generation.get("message"))
+                        .is_some_and(|message| !message.is_null());
+                    seen |= partial;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            seen
+        })
+    };
+
+    driver
+        .run(TurnRequest {
+            conversation: 1,
+            submission: submitted.submission_id,
+            entry_id: 400,
+            live: 100,
+            model: provider.default_model().clone(),
+            context: Context::new(Vec::new()),
+            attempt: 1,
+            prefill: None,
+        })
+        .await
+        .expect("一轮跑完");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let partial_landed = watcher.await.unwrap();
+    assert!(
+        partial_landed,
+        "生成中途库里必须有过 pi.live.generation.message（否则重启没有断点可续）"
+    );
+
+    let mut updates = 0usize;
+    while let Ok(event) = sse_rx.try_recv() {
+        if event.type_tag() == Some("message_update") {
+            updates += 1;
+        }
+    }
+    assert!(updates > 0, "partial 落库必须投影成 message_update 帧");
+
+    drop(session);
+    let storage = Storage::open_read_only(&path).unwrap();
+    let live = storage
+        .materialize(100, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .expect("live 文档在");
+    assert!(
+        live.value.get("generation").is_none(),
+        "终态提交之后 generation 要清掉：{:?}",
+        live.value
+    );
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 1,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let assistants: Vec<_> = entries
+        .items
+        .iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 1, "partial 不落 entry：一轮仍只有一条终态");
+    assert_eq!(assistants[0]["reason"], json!("done"));
 }

@@ -354,9 +354,23 @@ impl AppState {
         })
     }
 
-    /// 启动时补写孤儿终态：走**已经持有的那个写者**，不另开 `Session`。
-    pub async fn reclaim_orphans(&self) -> Result<usize> {
-        self.commands.reclaim_orphans().await.map_err(Into::into)
+    /// 启动时处理孤儿：走**已经持有的那个写者**，不另开 `Session`。
+    ///
+    /// #113：回 [`nous_sessions::commands::ScanOutcome`]（abandoned 数 + 接管清单）；
+    /// `now_ms` 由 `main` 注入（这里不读时钟）。
+    pub async fn reclaim_orphans(
+        &self,
+        now_ms: u64,
+    ) -> Result<pi_durable::session::commands::ScanOutcome> {
+        self.commands.reclaim_orphans(now_ms).await.map_err(Into::into)
+    }
+
+    /// #113：只列「现在启动会接管谁」（同一次扫描的诊断视图；启动路径不用它）。
+    pub async fn takeover_orphans(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<pi_durable::session::commands::TakeoverPlan>> {
+        self.commands.takeover_orphans(now_ms).await.map_err(Into::into)
     }
 
     /// 装上组装根（provider / tool 注册表），只在 `main` 里做一次。

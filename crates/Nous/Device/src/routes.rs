@@ -174,6 +174,14 @@ pub trait Host {
 
     /// 名字在不在 MANIFEST（含清单关掉的模块）。
     fn manifest_has(&self, name: &str) -> bool;
+
+    // —— 能力自述（#113） ——
+
+    /// 这个进程会不会**接管孤儿 live 续写**（`/v1/capabilities` 的 `resumeOrphans`）。
+    ///
+    /// 语义是「本进程有这个能力」，不是「这个发行版有这段代码」：只读装配 / `--check` /
+    /// 没装运行时（provider 与工具表）的进程根本起不了轮，返回 `true` 就是假话。
+    fn resume_orphans(&self) -> bool;
 }
 
 impl<T: Host + ?Sized> Host for Arc<T> {
@@ -236,6 +244,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn manifest_has(&self, name: &str) -> bool {
         (**self).manifest_has(name)
+    }
+    fn resume_orphans(&self) -> bool {
+        (**self).resume_orphans()
     }
 }
 
@@ -450,6 +461,9 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
         "kind": kind,
         "message": message,
     });
+    // #113：接管孤儿 live 续写的能力位。语义钉在 `wire.md` 那一节：**这个进程**会不会接管
+    // （有装配运行时的进程才会 —— 没有 runtime 根本起不了轮）。老桌面端忽略这个键。
+    body["resumeOrphans"] = json!(host.resume_orphans());
     Json(body)
 }
 
