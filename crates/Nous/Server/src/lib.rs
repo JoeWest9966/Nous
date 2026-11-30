@@ -34,7 +34,7 @@ pub mod module_toggles;
 pub mod repos;
 pub mod runtime;
 
-pub use app::AppState;
+pub use app::{plugins_db_path, AppState};
 pub use coalesce::{Framing, FRAME_INTERVAL};
 pub use commands::{CommandSource, DurableCommands, ForkResult, SubmitResult};
 pub use error::{Result, ServerError};

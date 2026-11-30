@@ -17,6 +17,22 @@ use crate::observer::SessionObserver;
 use crate::project;
 use crate::source::{ImportedSource, SessionSource};
 
+/// 插件库路径（启动与 #110 只读 refs 共用这一份推导，不许两处漂移）。
+/// `NOUS_PLUGINS_DB` 显式给；缺省和 `NOUS_DB` 同目录（systemd 的 WorkingDirectory 是
+/// /srv/nous/work，落 cwd 会把数据写到工作目录而不是数据目录）。
+pub fn plugins_db_path(db: &str) -> std::path::PathBuf {
+    match std::env::var("NOUS_PLUGINS_DB") {
+        Ok(path) if !path.trim().is_empty() => std::path::PathBuf::from(path),
+        _ => {
+            let path = std::path::Path::new(db);
+            match path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+                Some(parent) => parent.join("nous-plugins.db"),
+                None => std::path::PathBuf::from("nous-plugins.db"),
+            }
+        }
+    }
+}
+
 /// 路由共享的状态。
 pub struct AppState {
     source: Arc<dyn SessionSource>,
@@ -47,6 +63,8 @@ pub struct AppState {
     /// #62：stats 的只读句柄（两个库路径）。没有装配时端点回 409，不假装空数据。
     /// #62/搬家：data-manager 插件的只读句柄（两个库路径）。
     stats: Option<data_data_manager::routes::Paths>,
+    /// #110：插件库路径（只读 refs 用；真正的写者仍是 `TriggerRuntime` 持有的 Store）。
+    plugins_db: Option<std::path::PathBuf>,
     /// #81：扩展运行时。只有一个入口可 spawn 扩展子进程，装配一次后由端点读观测。
     ext: Option<Arc<library_extend::Runtime>>,
     /// #84：扩展源码管理面（私库根 + 垃圾站）。运行时装配时一并注入。
@@ -87,6 +105,7 @@ impl AppState {
             variant_tables: crate::repos::variant_tables_from_env(),
             presets: None,
             stats: None,
+            plugins_db: None,
             ext: None,
             ext_admin: None,
             combos: None,
@@ -111,6 +130,7 @@ impl AppState {
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(),
             triggers: self.triggers.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
@@ -170,6 +190,7 @@ impl AppState {
             variant_tables: crate::repos::variant_tables_from_env(),
             presets: None,
             stats: None,
+            plugins_db: None,
             ext: None,
             ext_admin: None,
             combos: None,
@@ -219,6 +240,7 @@ impl AppState {
             ),
             origin: self.origin.clone(),
             triggers: self.triggers.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
@@ -272,6 +294,7 @@ impl AppState {
             ),
             origin: self.origin.clone(),
             triggers: self.triggers.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
@@ -315,6 +338,7 @@ impl AppState {
             ),
             origin,
             triggers: self.triggers.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
@@ -376,7 +400,7 @@ impl AppState {
             repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
             avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(), presets: self.presets.clone(),
-            stats: self.stats.clone(), ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
+            stats: self.stats.clone(), plugins_db: self.plugins_db.clone(), ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(), combo_action: self.combo_action.clone(),
             module_toggles: Arc::new(toggles),
             route_owners: self.route_owners.clone(),
@@ -438,6 +462,7 @@ impl AppState {
             combo_action: self.combo_action.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -461,6 +486,7 @@ impl AppState {
             combo_action: self.combo_action.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -485,6 +511,7 @@ impl AppState {
             combo_action: self.combo_action.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -507,7 +534,7 @@ impl AppState {
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: self.repos.clone(), upstream_data: self.upstream_data.clone(), variant_tables: tables,
             avatar_base: self.avatar_base.clone(),
-            presets: self.presets.clone(), stats: self.stats.clone(), ext: self.ext.clone(),
+            presets: self.presets.clone(), stats: self.stats.clone(), plugins_db: self.plugins_db.clone(), ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
@@ -519,6 +546,34 @@ impl AppState {
     /// #76：变体绑定表路径（未装配返回 None，由路由回 409）。
     pub fn variant_table(&self, kind: &str) -> Option<std::path::PathBuf> {
         self.variant_tables.get(kind).cloned()
+    }
+
+    /// #110：插件库路径（只读 refs 用；生产由 main 与触发器共用同一份推导）。
+    pub fn with_plugins_db(self: Arc<Self>, path: impl Into<std::path::PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
+            models: self.models.clone(),
+            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            catalog_env: self.catalog_env.clone(), injected_models: self.injected_models,
+            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            origin: self.origin.clone(), triggers: self.triggers.clone(),
+            plugins_db: Some(path.into()),
+            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(), variant_tables: self.variant_tables.clone(),
+            presets: self.presets.clone(), stats: self.stats.clone(),
+            combos: self.combos.clone(), combo_action: self.combo_action.clone(),
+            module_toggles: self.module_toggles.clone(), route_owners: self.route_owners.clone(),
+            ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
+        })
+    }
+
+    /// 测试注入插件库路径（生产走 `with_plugins_db`）。
+    pub fn with_refs_for_test(self: Arc<Self>, path: impl AsRef<std::path::Path>) -> Arc<Self> {
+        self.with_plugins_db(path.as_ref().to_path_buf())
+    }
+
+    pub fn plugins_db(&self) -> Option<&std::path::PathBuf> {
+        self.plugins_db.as_ref()
     }
 
     /// #57 的点火装配（只有 main 注入一次）。
@@ -544,6 +599,7 @@ impl AppState {
             combo_action: self.combo_action.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -581,6 +637,7 @@ impl AppState {
             combo_action: self.combo_action.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -617,6 +674,7 @@ impl AppState {
             combo_action: Some(nous_combos::Clock { clock, clock_allowed }),
             module_toggles: self.module_toggles.clone(),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
         })
@@ -662,6 +720,7 @@ impl AppState {
             upstream_data: self.upstream_data.clone(),
             avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: Some(runtime),
             ext_admin: self.ext_admin.clone(),
         })
@@ -688,6 +747,7 @@ impl AppState {
             avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(), stats: self.stats.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: Some({
                 let mut admin = library_extend::AdminStore::new(root, trash);
@@ -724,6 +784,7 @@ impl AppState {
             ),
             origin: self.origin.clone(),
             triggers: self.triggers.clone(),
+            plugins_db: self.plugins_db.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),

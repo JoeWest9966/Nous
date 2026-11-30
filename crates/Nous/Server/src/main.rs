@@ -24,7 +24,6 @@
 
 use std::io::Write;
 use std::sync::Arc;
-use std::path::Path;
 use std::process::ExitCode;
 
 use axum::Router;
@@ -36,27 +35,10 @@ use nous_server::refusal::{decide_refusal, EXIT_ERROR, EXIT_REFUSED};
 #[allow(unused_imports)]
 use refusal::REFUSAL_REASONS;
 
+use std::path::Path;
+
 const DEFAULT_ADDR: &str = "127.0.0.1:4789";
 const DEFAULT_DB: &str = "./nous.db";
-
-/// 插件库路径（启动与 `--triggers` 共用这一份推导，不许两处漂移）：
-/// `NOUS_PLUGINS_DB` 显式给；缺省和 `NOUS_DB` 同目录（systemd 的 WorkingDirectory 是
-/// /srv/nous/work，落 cwd 会把数据写到工作目录而不是数据目录）。
-///
-/// **名字跟所有者走，不跟第一个用户走**：这张库归 `nous-store`（插件侧），触发器只是它
-/// 第一个住户；叫 `nous-triggers.db` 的话第二个住户落地就得再改一次名（改数据文件名 =
-/// 迁移）。所以环境变量与文件名同字：`NOUS_PLUGINS_DB` / `nous-plugins.db`。
-fn plugins_db_path(db: &str) -> String {
-    std::env::var("NOUS_PLUGINS_DB").unwrap_or_else(|_| {
-        Path::new(db)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("nous-plugins.db")
-            .to_string_lossy()
-            .into_owned()
-    })
-}
 
 /// #81: 扩展运行时装配。源码根走 #63 的 NOUS_EXTEND (一处解析),
 /// 产物根与源码根并列 (ext-probe 沙盒形状: exts/ 与 artifacts/ 同级).
@@ -268,7 +250,7 @@ async fn run() -> Result<(), RunError> {
             // #58：观测读口的 CLI 出口。与 `GET /v1/triggers` **同一个函数、同一份序列化**
             // （判据 4：不许另写一份 SQL）。库路径与启动同一套规则（同一个函数）。
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
-            let plugins_db = plugins_db_path(&db);
+            let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
             let store = nous_store::Store::open(&plugins_db)
                 .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
             let definitions = trigger_core::TriggerRuntime::open_definitions_only(&store)?;
@@ -377,7 +359,9 @@ async fn run() -> Result<(), RunError> {
     // 点火走的是上面那条同一个 Session。路径推导和 `--triggers` 共用一个函数
     // （`plugins_db_path`）—— 两处各推一次就会分叉：CLI 读 A 库、服务写 B 库，
     // 「同一个读口」就只剩函数名相同了。
-    let plugins_db = plugins_db_path(&db);
+    let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
+    // #110：只读 refs 也走同一份路径推导，不另开第二份环境变量读取。
+    let state = state.with_plugins_db(&plugins_db);
     let trigger_store = nous_store::Store::open(&plugins_db)
         .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
     // #60：模板面 = 模板私库根（NOUS_PRESETS）+ 同一份插件库（修订表）+ 三个外部名册根。

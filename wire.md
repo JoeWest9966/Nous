@@ -806,10 +806,38 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 - `loaded` = 清单 + 握手都过；装载失败也留一项（`loaded:false` + `error`），不静默消失。
 - `pid` 是扩展子进程 pid（`u32`，没进程时 `null`）；`state` 是五态之一，进程死了但状态机
   还没推进时如实给 `crashed`（不是 `normal`）。`error` 只在失败/崩溃时有值。
+- `draft`（#112）：**启用中**（`kind == native` 且清单装载成功）的条目给这个数 —— 盘上
+  比上次发布多了几个**文件**不同（数文件，不数行；新建文件、删除文件、内容变了各算一处）。
+  判定基准是发布端点已经记录的已发布快照（即扩展私库 git HEAD 里 `<name>/…` 的路径集合与
+  内容），只读 GET 顺带扫一次条目目录得到，不另建哈希缓存、不加端点。没发布过的新建条目
+  → 盘上全部文件都算 draft。`0` = 与已发布一致，发布后回 `0`。**非 on 档位**（没装运行时、
+  `legacy-js` / `invalid` / 装载失败 / `absent`）不给这个字段，客户端当 `0` 渲染。
 - 源码根走 `NOUS_EXTEND`（默认 `/opt/Nous-extend`），产物在根下 `artifacts/`。
   没装配运行时（测试路由）仍回 `{ items: [] }`，不伪造内容。
 - `?usage=1`（#85）回 `{ <扩展名>: [<会话 id>, ...] }` —— 扫会话记录里的 `extensions` 字段；
   没人用回 `{}`，不因为一个可选参数把端点判死。
+
+### GET /v1/extensions/refs（#110）
+
+卸载 / 归档前问一句「谁还在用这个扩展」。`?name=<name>` 必填，名字按注册表里的
+条目名判断（含内置 `nous` / `skills` / `prompts` 与已卸载或归档的条目）；不存在 → 404。
+
+```
+{ refs: [
+  { kind: "trigger" | "session", name: string, detail: string },
+  ...
+] }
+```
+
+- `kind` 只有 `trigger` / `session` 两值；`name` 是触发器或会话自己的名字（可空串）。
+  `detail` 是给人看的一句话：触发器给周期 / 条件摘要，会话给日期 / 标题，只作展示。
+- **只读**：不写任何库、不 spawn。触发器扫 `triggers.spec` 的规则列（含 `params` / `on`
+  里的扩展名字符串），不读点火账本；删除 / 归档 / 真删的触发器不算引用。
+  会话扫 durable 里 **active**（非 archived、非 purged）会话的 `settings.extensions`
+  生效值 —— `extensions` 只能加不能减，空数组不是清空；请求里勾没勾不算，只看库里生下来的值。
+- 没人用回 `{refs: []}`（干净，**不是 404**）。未被装配的 store / 会话源按空处理，
+  不把「没装配」伪装成「没有引用」以外的状态码。
+- 未知字段一律 `serde_json::Value` 透传，不加 `deny_unknown_fields`。
 
 ### POST /v1/extensions/reload
 
