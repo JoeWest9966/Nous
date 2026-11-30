@@ -80,12 +80,16 @@ impl Schema {
 /// 六种类型的判定与 `nous_repo::manifest_issues` 的 `default` 判据同一套口径
 /// （`epoch` 只认整数、`select` 只认非空字符串、其余按 JSON 类型）。
 fn value_problem(param: &ParamDecl, value: &Value) -> Option<&'static str> {
+    // 封闭词表之外的 `type` 不猜：清单判据会单独报它（`params[i].type 不认识`）。
+    if !TYPES.contains(&param.kind.as_str()) {
+        return None;
+    }
     let ok = match param.kind.as_str() {
         "epoch" => value.as_i64().is_some_and(|seconds| seconds >= 0),
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
         "select" | "string" | "text" => value.is_string(),
-        // 认不出来的类型不猜：清单判据会单独报它。
+        // `TYPES` 已挡在上面；这里的兜底只为 match 完备。
         _ => true,
     };
     if ok {
