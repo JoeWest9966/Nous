@@ -191,6 +191,115 @@ async fn inject_extension_section(
 }
 
 
+/// 这一轮用哪个模型：请求体指定 → 会话的 `model` → 编目默认。
+///
+/// #70 的规矩：解析在**受理之前**，没有来源就 503（不许先 202 再沉默）。首轮与 #113 的
+/// 续写共用这一处 —— 续写没有请求体，于是自然落到「会话 model → 编目默认」。
+pub(crate) fn turn_model(
+    state: &Arc<AppState>,
+    session: i64,
+    request: Option<&nous_device::ModelRef>,
+) -> Result<pi_ai::Model> {
+    let catalog = nous_device::routes::current_catalog(state)
+        .map_err(ServerError::ServiceUnavailable)?;
+    let session_model = state
+        .source()
+        .sessions()?
+        .into_iter()
+        .find(|item| item.id == session)
+        .and_then(|item| item.model);
+    let reference = crate::runtime::resolve_model_ref(request, session_model.as_deref(), &catalog)
+        .ok_or_else(|| ServerError::ServiceUnavailable("没有可用模型".to_string()))?;
+    // #51：faux 验收模式没显式指定模型时仍用固定 echo 模型；否则用解析出的引用构造。
+    if state.provider_kind() == "faux" && request.is_none() {
+        return Ok(pi_ai::Model::new(
+            crate::runtime::FAUX_MODEL_ID,
+            "Faux Echo",
+            pi_ai::Api::Faux,
+            "faux",
+            "http://localhost:0",
+        ));
+    }
+    Ok(crate::runtime::model_from_ref(&reference))
+}
+
+/// 起一轮的入参。**`messages`（首轮）与启动续写共用一套骨架**，差别全在这个结构里。
+pub(crate) struct TurnStart {
+    pub submission: i64,
+    pub entry_id: i64,
+    pub live: i64,
+    pub model: pi_ai::Model,
+    pub attempt: u64,
+}
+
+/// 起一轮：注入系统段（可选）→ 建 context → `spawn(driver.run)` →
+/// 成功送 `completions` / 失败把 submission 收敛成 `unanswered`。
+///
+/// **没有 runtime 就什么都不做**（只读装配 / 测试 router 起不了轮）：调用方自己决定
+/// 是回 503（`/messages`）还是跳过（启动续写）。
+pub(crate) async fn start_turn(
+    state: &Arc<AppState>,
+    session: i64,
+    start: TurnStart,
+    inject: Option<&crate::commands::SubmitResult>,
+) {
+    let Some(runtime) = state.runtime() else {
+        return;
+    };
+    let driver = runtime.driver.clone();
+    let completions = runtime.completions.clone();
+    let commands = state.commands().clone();
+    let mut turn_context = pi_ai::Context::new(Vec::new());
+    if let Some(submitted) = inject {
+        // #72：会话 template 的单值投影，在起轮前落一条 pi.system（与 #74 回放同一条线）。
+        // 缺模板只记诊断，不阻断轮次。注入失败也照跑（诊断可查，不让用户卡住）。
+        let system_message = inject_prompt_section(state, session, submitted).await;
+        // 扩展的段排在模板/技能之后：preamble 在最前，条目细节在后。
+        let extension_message = inject_extension_section(state, session, submitted).await;
+        if let Some(message) = extension_message {
+            turn_context.messages.push(message);
+        }
+        if let Some(message) = system_message {
+            turn_context.messages.push(message);
+        }
+    }
+    let TurnStart {
+        submission,
+        entry_id,
+        live,
+        model,
+        attempt,
+    } = start;
+    tokio::spawn(async move {
+        let outcome = driver
+            .run(TurnRequest {
+                conversation: session,
+                submission,
+                entry_id,
+                live,
+                model,
+                context: turn_context,
+                attempt,
+            })
+            .await;
+        match outcome {
+            Ok(outcome) => {
+                let _ = completions.send((submission, outcome.entry));
+            }
+            Err(error) => {
+                // #70：失败也必须收敛 submission，不能停在 queued 假装受理。
+                eprintln!("nous-server: 轮次失败：{error}");
+                if let Err(fail_error) = commands
+                    .fail_submission(session, submission, "model_error")
+                    .await
+                {
+                    eprintln!("nous-server: submission 收敛失败：{fail_error}");
+                }
+            }
+        }
+    });
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SubmitBody {
@@ -238,22 +347,8 @@ async fn messages(
         // 再受理新的一条。停不掉就报错，不许「假装打断」。
         state.commands().abort(session).await?;
     }
-    let faux = state.provider_kind() == "faux";
     // #70：模型解析在**受理之前**。没有来源就 503，不许先 202 再沉默。
-    let catalog = nous_device::routes::current_catalog(&state)
-        .map_err(ServerError::ServiceUnavailable)?;
-    let session_model = state
-        .source()
-        .sessions()?
-        .into_iter()
-        .find(|item| item.id == session)
-        .and_then(|item| item.model);
-    let reference = crate::runtime::resolve_model_ref(
-        body.model.as_ref(),
-        session_model.as_deref(),
-        &catalog,
-    )
-    .ok_or_else(|| ServerError::ServiceUnavailable("没有可用模型".to_string()))?;
+    let model = turn_model(&state, session, body.model.as_ref())?;
     let result = state
         .commands()
         .submit(session, body.content, body.request_id)
@@ -268,64 +363,19 @@ async fn messages(
     } else {
         None
     };
-    if let Some(runtime) = state.runtime() {
-        let submitted = result.clone();
-        let driver = runtime.driver.clone();
-        let completions = runtime.completions.clone();
-        let commands = state.commands().clone();
-        // #51：faux 验收模式没显式指定模型时仍用固定 echo 模型；否则用解析出的引用构造。
-        let model = if faux && body.model.is_none() {
-            pi_ai::Model::new(
-                crate::runtime::FAUX_MODEL_ID,
-                "Faux Echo",
-                pi_ai::Api::Faux,
-                "faux",
-                "http://localhost:0",
-            )
-        } else {
-            crate::runtime::model_from_ref(&reference)
-        };
-        // #72：会话 template 的单值投影，在起轮前落一条 pi.system（与 #74 回放同一条线）。
-        // 缺模板只记诊断，不阻断轮次。注入失败也照跑（诊断可查，不让用户卡住）。
-        let system_message = inject_prompt_section(&state, session, &submitted).await;
-        // 扩展的段排在模板/技能之后：preamble 在最前，条目细节在后。
-        let extension_message = inject_extension_section(&state, session, &submitted).await;
-        let mut turn_context = pi_ai::Context::new(Vec::new());
-        if let Some(message) = extension_message {
-            turn_context.messages.push(message);
-        }
-        if let Some(message) = system_message {
-            turn_context.messages.push(message);
-        }
-        tokio::spawn(async move {
-            let outcome = driver
-                .run(TurnRequest {
-                    conversation: session,
-                    submission: submitted.submission_id,
-                    entry_id: submitted.assistant_entry_id,
-                    live: submitted.live_id,
-                    model,
-                    context: turn_context,
-                    attempt: 1,
-                })
-                .await;
-            match outcome {
-                Ok(outcome) => {
-                    let _ = completions.send((submitted.submission_id, outcome.entry));
-                }
-                Err(error) => {
-                    // #70：失败也必须收敛 submission，不能停在 queued 假装受理。
-                    eprintln!("nous-server: 轮次失败：{error}");
-                    if let Err(fail_error) = commands
-                        .fail_submission(session, submitted.submission_id, "model_error")
-                        .await
-                    {
-                        eprintln!("nous-server: submission 收敛失败：{fail_error}");
-                    }
-                }
-            }
-        });
-    }
+    start_turn(
+        &state,
+        session,
+        TurnStart {
+            submission: result.submission_id,
+            entry_id: result.assistant_entry_id,
+            live: result.live_id,
+            model,
+            attempt: 1,
+        },
+        Some(&result),
+    )
+    .await;
 
     if wait_ms > 0 {
         if let Some(mut rx) = completion_rx {
