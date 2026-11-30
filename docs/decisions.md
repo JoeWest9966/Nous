@@ -2053,3 +2053,49 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 （`POST …/upstream/avatar/refresh?owner=`），不要把取图重新塞回整份替换；若要客户端自己做缓存
 失效，`Cache-Control` 从一周改成 `no-cache` 即可，端点形状不变。头像源若从 GitHub 扩到别的
 托管（GitLab 等），`avatar::owner_from_url` 的两种写法要按域名拆表，白名单也要按平台各自给。
+
+## 2026-11-30 · #103 凭证住进元素页：元数据进 git，值进 `data/credentials.json`
+
+**决定**：凭证是**元素包的一种 `kind`**（`kind:"credential"`），不是新页面也不是新端点。
+① 元数据（`host` / `ckind` / `scope` / `tags`）随着包 JSON 进元素仓，跟版本走、可导出、可回滚；
+② **值只住 `data/credentials.json`**（`$NOUS_DATA` 下，0600，原子写）；元素 JSON 里**永不出现
+`value` 键**（`nous-repo` 的 `put` 深处挡一道，不只靠 routes）；③ `GET /v1/elements*` 对
+credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ckind,host}` —— **状态是内核
+现算的**，不进 JSON；④ 带 `value` 的保存先对 host 做一次 **5s 最小请求**，401/403/超时/证书
+一律 **400 + 原因**、**两份都不落盘**；不带 `value` 的保存只改元数据，值原样留着；⑤ 删包联动删值，
+回执带 `references`（哪些订阅源会跟着 401），**不拦删除**；⑥ `sources.json` 加可选键
+`credential:"<包 id>"`，缺省 = 匿名；注入用临时 `GIT_ASKPASS` / 临时 key 文件 + `GIT_SSH_COMMAND`，
+**值只走 env、不进 argv**；`insecure_tls` 翻成按域 `-c http.<host>/.sslVerify=false`。
+
+**为什么**：
+
+- **元素页是用户已经会操作的地方**：新开「设置 → 凭证」等于让人再学一遍列表/组/包/表单/JSON
+  双视图。凭证与提示词、清单一样是「一份可复用的东西」，形状相同就该住在同一处。
+- **值不能进 git**：元素仓会被导出、会被 `git log` 翻、会被 Desk 整份拉。值进了仓就是永久泄漏。
+  分成两份文件后，「`rg ghp_ elements/` 无命中」是可以写进验收的硬判据。
+- **回包打码 + 状态现算**：客户端拿不到值，「已保存 · 值在内核」才是一句真话；`ready/missing`
+  只能由内核判（值文件归内核），让客户端猜就等于两份真相。
+- **保存前试探**：存一颗「以为能用」的钥匙比不存更坏 —— 401 当场说，比下次 refresh 才红强。
+- **临时文件注入而不是 URL 里塞 token**：URL 会进 `git remote -v`、进 `.git/config`、进日志、
+  进 `ps`。askpass 脚本读 env，用完即删，三条泄漏面一起堵。
+- **缺值 / 缺包 = `auth-failed`**：那是凭证问题，不会自愈；归 `unreachable` 会诱人「等三天」。
+  `#102` 的 `DEAD_STRIKES` 只给网络抖，凭证不给宽限期。
+- **组名 = 域**（demo 形式① 用户已拍板）：用途表达在包的 `tags` 上，不靠组名；组名与 host
+  不一致标 `mismatch`，让用户自己搬，不替他猜。
+
+**破的是谁**：`sources.json` 的一行多一个可选键（老文件照常解析，不迁移）；`/v1/elements*`
+的回包对 credential 包多 `credential` 块与 `fields.value:"***"`、`DELETE` 回执多
+`valueRemoved` / `references`、`resolved` 多 `mismatch` 与 `mismatched` —— 都是**加字段**，
+老客户端把不认识的键透传即可。端点表一条没新增（`capabilities` / `_routes` 快照不变）。
+
+**没有跟的一条**：票面写「自签证书按域信任（credential 包**或**组上一个 `insecure_tls`）」——
+只做了**包上**那一个。理由：信任的对象是那一把钥匙（同一个域下也可以新旧两份凭证，一份走公网
+一份走自签内网），组只是分类格；两处开关等于两处真相。组级若真成刚需，加的是「包没有就取组的」
+一层回落，不是第二张表。
+
+**反悔点**：若「一个凭证给多个域用」成为常态（同一个 token 服务 GitHub 与内网镜像），
+`host` 单值就要变成 `hosts[]`，`groups` 的「组名 = host」校验也得跟着放宽 —— 那是数据形状变更，
+要迁移老包，不是加个开关。若 `data/credentials.json` 需要跨机共享（多台引擎跑同一份配置），
+这份文件的「内核独占、0600」就自相矛盾，届时得换成外部密钥服务（Vault / SOPS）并让
+`Store` 只剩一个适配层 —— 注入路径不必动。若 ssh-key 也要支持 push（现在只给只读用途），
+`GIT_SSH_COMMAND` 之外还要处理 `known_hosts` 的首次确认策略，`BatchMode=yes` 那条要重审。

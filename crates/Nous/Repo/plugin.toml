@@ -1,6 +1,6 @@
 name = "Repo"
 vendor = "Nous"
-version = "0.10.0"  # #101 新增 GET …/upstream/avatar（新公开面，minor）+ sources 行多一个可选 avatar 键；前两档：0.9.0 = #100 上游 purge（新端点）+ states 的 remote 多一档 orphan；0.8.0 = #99 模块全名 repo → Repo（身份变更）+ /v1/repos/* 端点搬进本插件
+version = "0.11.0"  # #103 sources 行多一个可选 credential 键 + refresh/check 按包注入凭证（值不进 argv）—— 既有端点的行为扩展，minor；前一档：#101 新增 GET …/upstream/avatar（新公开面，minor）+ sources 行多一个可选 avatar 键；前两档：0.9.0 = #100 上游 purge（新端点）+ states 的 remote 多一档 orphan；0.8.0 = #99 模块全名 repo → Repo（身份变更）+ /v1/repos/* 端点搬进本插件
 layer = "platform"
 crate = "nous-repo"
 

@@ -15,6 +15,10 @@ Environment=HOME=/var/lib/nous
 # 进程会 `refuse: no-token-on-non-loopback` 退出 78（不是裸奔启动）。
 Environment=NOUS_LISTEN=0.0.0.0:4789
 Environment=NOUS_DB=/var/lib/nous/nous.db
+# data 根：上游镜像（data/upstream/）、头像缓存（data/avatars/）、凭证值
+# （data/credentials.json，0600）都在这里。**不配这一条上游与凭证都用不了**（端点回 409），
+# 它不在仓里、也不进 git。
+Environment=NOUS_DATA=/var/lib/nous/data
 Environment=NOUS_TOKEN_FILE=/etc/nous/token
 # 供应商密钥：元素包里只存 `$ENV` 引用（`$WB2API_API_KEY` …），值放这个文件，
 # root:nous 0640，不进 git。`-` = 文件可以不存在（没配密钥也能启动，只是轮次会

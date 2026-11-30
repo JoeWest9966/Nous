@@ -32,6 +32,8 @@ struct Fixture {
     upstream: PathBuf,
     root: PathBuf,
     data: PathBuf,
+    /// #103：元素库根（凭证包的元数据在这里）。
+    elements: PathBuf,
 }
 
 impl Fixture {
@@ -40,14 +42,36 @@ impl Fixture {
         let upstream = tmp.path().join("upstream-origin");
         let root = tmp.path().join("skills");
         let data = tmp.path().join("data");
-        for dir in [&upstream, &root, &data] {
+        let elements = tmp.path().join("elements");
+        for dir in [&upstream, &root, &data, &elements] {
             fs::create_dir_all(dir).unwrap();
         }
+        fs::create_dir_all(elements.join("packages")).unwrap();
         git(&upstream, &["init", "-q"]);
         git(&upstream, &["config", "user.email", "t@e"]);
         git(&upstream, &["config", "user.name", "T"]);
         git(&upstream, &["symbolic-ref", "HEAD", "refs/heads/main"]);
-        Self { _tmp: tmp, upstream, root, data }
+        Self { _tmp: tmp, upstream, root, data, elements }
+    }
+
+    /// #103：落一份凭证包的元数据 + 值（元素库 json 里永远没有 `value` 键）。
+    fn seed_credential(&self, id: &str, host: &str, ckind: &str, value: Value) {
+        fs::create_dir_all(self.elements.join("packages")).unwrap();
+        fs::write(
+            self.elements.join(format!("packages/{id}.json")),
+            serde_json::to_string_pretty(&json!({
+                "id": id, "name": id, "kind": "credential", "host": host, "ckind": ckind,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let path = self.data.join("credentials.json");
+        let mut doc: Value = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_else(|| json!({}));
+        doc[id] = value;
+        fs::write(&path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
     }
 
     fn commit(&self, rel: &str, content: &str) -> String {
@@ -62,6 +86,7 @@ impl Fixture {
     fn app(&self) -> axum::Router {
         let state = AppState::with_source(common::FakeSource::two_sessions())
             .with_repos_for_test("skills", &self.root)
+            .with_repos_for_test("elements", &self.elements)
             .with_upstream_data_for_test(&self.data);
         router(state)
     }
@@ -1028,4 +1053,286 @@ async fn old_sources_without_avatar_still_parses() {
         "没写过的键不凭空出现：{body}"
     );
     assert_eq!(mock.hits(), 0, "读 sources 不出网");
+}
+
+// ─────────────────────────────── #103 凭证注入 ───────────────────────────────
+
+/// 标准 base64（只用于拼 `Authorization: Basic` 的期望值）。
+fn b64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// #103：要 Basic 认证的 smart-HTTP 假上游 —— 后端是 `git http-backend`。
+///
+/// 为什么不是「只回状态码」的假上游：凭证注入要真的走得通一次 `clone --depth=1`
+/// （浅克隆只有 smart HTTP 支持，dumb HTTP 会直接拒绝），而匿名又必须失败。
+/// 认证挡在 git 前面一层，`git http-backend` 原样做 smart 协议。
+struct AuthedGit {
+    url: String,
+}
+
+impl AuthedGit {
+    /// `root` 是 `GIT_PROJECT_ROOT`（**包含**裸仓的目录），`repo` 是裸仓目录名。
+    fn start(root: &Path, repo: &str, user: &str, pass: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expect = format!("Basic {}", b64(format!("{user}:{pass}").as_bytes()));
+        let root = root.to_path_buf();
+        let repo_name = repo.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let _ = serve_git_request(stream, &root, &expect);
+            }
+        });
+        Self { url: format!("http://{addr}/{repo_name}") }
+    }
+}
+
+fn serve_git_request(
+    mut stream: std::net::TcpStream,
+    root: &Path,
+    expect: &str,
+) -> std::io::Result<()> {
+    use std::io::{Read as _, Write as _};
+
+    // 头读到 `\r\n\r\n`；按 Content-Length 再读正文（POST 的 upload-pack 请求）。
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        if stream.read(&mut byte)? == 0 || raw.len() > 64 * 1024 {
+            return Ok(());
+        }
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).to_string();
+    let mut lines = head.lines();
+    let request = lines.next().unwrap_or_default().to_string();
+    let mut auth = String::new();
+    let mut content_type = String::new();
+    let mut length = 0usize;
+    for line in lines {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        let key = key.trim().to_ascii_lowercase();
+        let value = value.trim().to_string();
+        match key.as_str() {
+            "authorization" => auth = value,
+            "content-type" => content_type = value,
+            "content-length" => length = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let mut body = vec![0u8; length];
+    if length > 0 {
+        stream.read_exact(&mut body)?;
+    }
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let target = parts.next().unwrap_or("/").to_string();
+
+    if auth != expect {
+        let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"git\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return stream.write_all(response.as_bytes());
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
+    let env: Vec<(String, String)> = vec![
+        ("REQUEST_METHOD".into(), method.clone()),
+        // 请求路径里已经含了仓名（`/origin.git/…`），PATH_INFO 就是它本身。
+        ("PATH_INFO".into(), path.to_string()),
+        ("QUERY_STRING".into(), query.to_string()),
+        ("CONTENT_TYPE".into(), content_type),
+        ("CONTENT_LENGTH".into(), body.len().to_string()),
+        ("GIT_PROJECT_ROOT".into(), root.to_string_lossy().into_owned()),
+        ("GIT_HTTP_EXPORT_ALL".into(), "1".into()),
+        ("REMOTE_USER".into(), "x-access-token".into()),
+    ];
+    let mut command = Command::new("git");
+    command.arg("http-backend");
+    for (key, value) in &env {
+        command.env(key, value);
+    }
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&body)?;
+    }
+    let output = child.wait_with_output()?;
+    let raw = output.stdout;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len());
+    let cgi = String::from_utf8_lossy(&raw[..split]).to_string();
+    let payload = raw.get(split + 4..).unwrap_or(&[]);
+    let mut status = "200 OK".to_string();
+    let mut headers = Vec::new();
+    for line in cgi.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        if key.trim().eq_ignore_ascii_case("status") {
+            status = value.trim().to_string();
+        } else {
+            headers.push(format!("{}: {}", key.trim(), value.trim()));
+        }
+    }
+    let mut response = format!("HTTP/1.1 {status}\r\n");
+    for header in headers {
+        response.push_str(&header);
+        response.push_str("\r\n");
+    }
+    response.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    ));
+    stream.write_all(response.as_bytes())?;
+    stream.write_all(payload)?;
+    Ok(())
+}
+
+/// 把一个普通仓变成「别人 clone 的裸仓」，放进 `root` 供假上游伺服。
+fn bare_copy(root: &Path, source: &Path, name: &str) -> String {
+    fs::create_dir_all(root).unwrap();
+    let target = root.join(name);
+    git(root, &["clone", "-q", "--bare", &source.to_string_lossy(), &target.to_string_lossy()]);
+    target.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn refresh_injects_the_referenced_credential_and_anon_still_fails() {
+    let f = Fixture::new();
+    let head = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let served = f._tmp.path().join("served");
+    bare_copy(&served, &f.upstream, "origin.git");
+    let server = AuthedGit::start(&served, "origin.git", "x-access-token", "ghp_demo");
+    f.seed_credential("gh-pat", "github.com", "token", json!("ghp_demo"));
+
+    let app = f.app();
+    // 引用了凭证包的源：refresh 必须成功（值是通过 askpass 进的 git）。
+    let (status, written) = call(&app, "POST", "/v1/repos/skills/sources", Some(json!({
+        "sources": [{ "name": "skills", "url": server.url, "branch": "main", "credential": "gh-pat" }]
+    })))
+    .await;
+    assert_eq!(status, StatusCode::OK, "写 sources 200：{written}");
+    let (status, refreshed) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "带凭证的 refresh 必须成功：{refreshed}");
+    assert_eq!(refreshed["head"], json!(head));
+
+    // 同一个地址、不写 credential = 匿名 → 401，且分类是 auth-failed（不是 unreachable）。
+    let (status, written) = call(&app, "POST", "/v1/repos/skills/sources", Some(json!({
+        "sources": [
+            { "name": "skills", "url": server.url, "branch": "main", "credential": "gh-pat" },
+            { "name": "anon", "url": server.url, "branch": "main" }
+        ]
+    })))
+    .await;
+    assert_eq!(status, StatusCode::OK, "再写一条匿名源：{written}");
+    let (status, failed) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "anon" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "匿名拉要认证的仓必须失败：{failed}");
+    assert_eq!(failed["kind"], json!("auth-failed"), "{failed}");
+    assert_eq!(failed["source"], json!("anon"), "{failed}");
+}
+
+#[tokio::test]
+async fn a_credential_without_a_value_or_a_package_is_auth_failed() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    // 包在、值不在。
+    fs::create_dir_all(f.elements.join("packages")).unwrap();
+    fs::write(
+        f.elements.join("packages/no-value.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "no-value", "name": "空凭证", "kind": "credential",
+            "host": "github.com", "ckind": "token",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let app = f.app();
+    let url = f.upstream.to_string_lossy().into_owned();
+    let (status, written) = call(&app, "POST", "/v1/repos/skills/sources", Some(json!({
+        "sources": [
+            { "name": "skills", "url": url, "branch": "main", "credential": "no-value" },
+            { "name": "ghost", "url": url, "branch": "main", "credential": "not-there" }
+        ]
+    })))
+    .await;
+    assert_eq!(status, StatusCode::OK, "引用一个没值的包不算写错：{written}");
+
+    for name in ["skills", "ghost"] {
+        let (status, failed) = call(
+            &app,
+            "POST",
+            "/v1/repos/skills/upstream/refresh",
+            Some(json!({ "name": name })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{name}: {failed}");
+        assert_eq!(failed["kind"], json!("auth-failed"), "{name} 缺值/缺包归 auth-failed：{failed}");
+    }
+
+    // 凭证问题也进健康证据：概览那一行要标死，理由是 auth-failed（不会自愈）。
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let ghost = overview["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == json!("ghost"))
+        .unwrap();
+    assert_eq!(ghost["dead"], json!(true), "{ghost}");
+    assert_eq!(ghost["dead_reason"], json!("auth-failed"), "{ghost}");
+}
+
+#[tokio::test]
+async fn old_sources_without_credential_round_trip_unchanged() {
+    let f = Fixture::new();
+    let head = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    // 手写一份「老文件」：没有 credential 键。
+    let before = serde_json::json!({
+        "v": 1,
+        "sources": [{ "name": "skills", "url": f.upstream.to_string_lossy(), "branch": "main" }]
+    });
+    let text = serde_json::to_string_pretty(&before).unwrap();
+    fs::write(f.root.join("sources.json"), format!("{text}\n")).unwrap();
+    let app = f.app();
+
+    let (status, doc) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(status, StatusCode::OK, "老文件照常解析：{doc}");
+    assert!(doc["sources"][0].get("credential").is_none(), "缺省不凭空补键：{doc}");
+
+    // 匿名 refresh 照旧成功，且 sources.json 没被塞进一个 credential 键。
+    let (status, refreshed) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "匿名源行为不变：{refreshed}");
+    assert_eq!(refreshed["head"], json!(head));
+    let after: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
+    assert!(after["sources"][0].get("credential").is_none(), "匿名源不写 credential：{after}");
 }

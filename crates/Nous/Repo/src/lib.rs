@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod credentials;
 mod entries;
 mod error;
 mod files;
@@ -16,6 +17,7 @@ mod upstream;
 mod variants;
 mod views;
 
+pub use credentials::{CredentialKind, ProbeFailure, Spec, Store, MASK};
 pub use entries::{
     check_name, check_path, create_entry, duplicate_entry, list_entry_files, publish_entry,
     read_text, require_entry, write_text, Duplicate, EntryFile, Published, Skeleton, MAX_FILES,

@@ -60,6 +60,16 @@ impl element_core::routes::Host for AppState {
     fn elements_repo(&self) -> Option<Arc<nous_repo::Repo>> {
         self.repo(element_core::routes::REPO_KEY)
     }
+
+    /// #103：值文件的家是 `data/credentials.json` —— 与上游镜像、头像同一个 data 根。
+    fn elements_data(&self) -> Option<std::path::PathBuf> {
+        AppState::upstream_data(self)
+    }
+
+    /// #103：删凭证包时读技能仓的 `sources.json` 数引用（只读，不改它）。
+    fn skills_root(&self) -> Option<std::path::PathBuf> {
+        self.repo("skills").map(|repo| repo.root().to_path_buf())
+    }
 }
 
 /// `skills` 插件要的三件事：技能私库句柄、它的根目录、以及「谁在用」的反查。
@@ -270,6 +280,10 @@ impl nous_repo::routes::Host for AppState {
 
     fn avatar_base(&self) -> Option<String> {
         AppState::avatar_base(self)
+    }
+
+    fn elements_root(&self) -> Option<std::path::PathBuf> {
+        AppState::repo(self, "elements").map(|repo| repo.root().to_path_buf())
     }
 
     fn source_usage(&self, field: &str) -> Result<serde_json::Value, nous_routes::HttpRefusal> {
