@@ -1252,6 +1252,16 @@ if [ "$WHAT" = all ] || [ "$WHAT" = deploy ]; then
 		bad "#91 prune selftest 未通过或没有 kept/removed 输出：$(printf '%s' "$PRUNE_OUT" | head -3 | tr '\n' ' ')"
 	fi
 
+	# #119 判据：文档要铺到盘上每个版本目录（不只 current），否则回滚到上一版
+	# `GET /v1/plugins/{name}/readme` 就是 404。判据本体在 `--selftest-docs`（本地临时目录）。
+	# 四个哨兵：三个版本目录各一份 / 旧名文件不被删（overlay）/ current 链接未动 / 非版本目录不碰。
+	DOCS_OUT=$(./scripts/deploy.sh --selftest-docs 2>&1) || true
+	if [ -n "$DOCS_OUT" ] && printf '%s' "$DOCS_OUT" | grep -q '^docs: '; then
+		ok "#119 文档铺到历史版本目录：$(printf '%s' "$DOCS_OUT" | tr '\n' ' ')"
+	else
+		bad "#119 docs 铺历史版本目录 selftest 未通过：$(printf '%s' "$DOCS_OUT" | head -3 | tr '\n' ' ')"
+	fi
+
 	# 检查者自己那一行 pattern 不算命中（与 c10 排除 verify.sh 同一手法）。
 	CRED=$(git grep -inE 'ssh(PASS)|pass(word)|se(cret)|crab(port)' -- scripts/ | grep -v '零凭据（' || true)
 	if [ -z "$CRED" ]; then
