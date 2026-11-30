@@ -548,6 +548,11 @@ impl AppState {
         self.variant_tables.get(kind).cloned()
     }
 
+    // 注：这一族 `with_*` 是 13 段几乎一样的 `Arc::new(Self { … })`。**故意不抽**：
+    // `AppState` 不是 `Clone`，收成一个 builder 就得把 13 份字段清单藏进一个闭包，
+    // 将来加字段时编译器不会再逐个结构体字面量报错（漏一处 = 静默丢状态）。
+    // 重复在这里是编译器能查的代价，不是懒。
+
     /// #110：插件库路径（只读 refs 用；生产由 main 与触发器共用同一份推导）。
     pub fn with_plugins_db(self: Arc<Self>, path: impl Into<std::path::PathBuf>) -> Arc<Self> {
         Arc::new(Self {
@@ -565,11 +570,6 @@ impl AppState {
             module_toggles: self.module_toggles.clone(), route_owners: self.route_owners.clone(),
             ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
         })
-    }
-
-    /// 测试注入插件库路径（生产走 `with_plugins_db`）。
-    pub fn with_refs_for_test(self: Arc<Self>, path: impl AsRef<std::path::Path>) -> Arc<Self> {
-        self.with_plugins_db(path.as_ref().to_path_buf())
     }
 
     pub fn plugins_db(&self) -> Option<&std::path::PathBuf> {

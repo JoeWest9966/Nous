@@ -133,80 +133,114 @@ pub fn tracked_paths(root: &Path, prefix: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// #112：一个条目比已发布快照（git HEAD）多了几个文件不同。
+/// #112：一个条目比「已发布快照」差了几处文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntryDraft {
+    /// 新建 / 删除 / 同路径内容变了，各算一处（按路径去重）。
+    pub files: usize,
+    /// 条目目录超过 [`crate::MAX_FILES`]：`files` 只是下限，别当成精确值。
+    pub truncated: bool,
+}
+
+/// 已发布快照用哪个 rev 读：发布端点（[`crate::publish_entry`]）把 dirty 路径
+/// commit 再**推**到上游 —— 所以「真的发布出去了」的真相是上游跟踪引用，
+/// 不是 HEAD（HEAD 还包含没推出去的本地提交）。
 ///
-/// 只读：一次 `ls-tree` 拿 HEAD 的 `(path, blob sha)`，一次 `hash-object --stdin-paths`
-/// 拿盘上同样的指纹，再按路径集合比一遍。不建缓存、不读索引区、不碰工作树。
-/// HEAD 不存在（新仓 / 没发布过）时快照为空 → 盘上所有文件都算 draft。
-/// 文件集合的口径与 [`crate::list_entry_files`] 一致（跳过点开头、node_modules、符号链接、
-/// 超过 512KB 的文件，最多 200 个）—— 编辑器看不见的文件不该算进用户的「待发布」。
-pub fn entry_draft_count(root: &Path, name: &str) -> Result<usize> {
-    let name = crate::check_name(name)?;
-    let mut head: std::collections::BTreeMap<String, String> = Default::default();
-    if let Ok(listed) = git::git_ok(root, &["ls-tree", "-r", "-z", "HEAD", "--", &name]) {
-        for record in listed.split('\0') {
-            // 形如 `100644 blob <sha>\t<path>`。
-            let Some((left, path)) = record.split_once('\t') else { continue };
-            let mut fields = left.split_whitespace();
-            let Some(_mode) = fields.next() else { continue };
-            let Some(_kind) = fields.next() else { continue };
-            let Some(sha) = fields.next() else { continue };
-            if path.starts_with(&format!("{name}/")) {
-                head.insert(path.to_string(), sha.to_string());
+/// 没有远端 / 没设 upstream 时退到 `origin` 的远端跟踪引用；本地单用户仓
+/// （完全没远端）才退到 HEAD：那里的 publish 就是一次本地 commit。
+fn published_rev(root: &Path) -> Option<&'static str> {
+    for candidate in ["@{upstream}", "refs/remotes/origin/main", "refs/remotes/origin/master"] {
+        if git::git_ok(root, &["rev-parse", "--verify", "--quiet", candidate]).is_ok() {
+            return Some(candidate);
+        }
+    }
+    if git::git_ok(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_ok() {
+        return Some("HEAD");
+    }
+    None
+}
+
+/// #112：一批条目比已发布快照各差几处文件（一次 GET 只起两个 git 子进程）。
+///
+/// 只读：一次 `ls-tree -r -z <published>` 拿快照里的 `(path, blob sha)`，一次
+/// `hash-object --stdin-paths` 拿**所有条目**盘上文件的指纹，再按路径集合比一遍。
+/// 不建缓存、不读索引区、不碰工作树。
+///
+/// 为什么保留内容指纹而不只比路径集合：同路径改正文也是「一处待发布」，
+/// 只比路径集合会把「改了正文」静默算成 0 —— 那是判据失真，不是省一次 git。
+/// 拍板记在 `docs/decisions.md`（2026-12-06 #112 一条）。
+/// 文件集合的口径与 [`crate::list_entry_files`] 同一份遍历（[`crate::entries::walk`]）。
+pub fn entry_draft_counts(
+    root: &Path,
+    names: &[String],
+) -> Result<std::collections::BTreeMap<String, EntryDraft>> {
+    let mut wanted = std::collections::BTreeSet::new();
+    for name in names {
+        // 清单里的名字是扩展自己报的；不合法（或根本不是目录名）就跳过这一条，
+        // 不为一条坏名字把整批 draft 判死。
+        if let Ok(name) = crate::check_name(name) {
+            wanted.insert(name);
+        }
+    }
+
+    // 快照（一个子进程，整个仓的树）。
+    let mut published: std::collections::BTreeMap<String, String> = Default::default();
+    if let Some(rev) = published_rev(root) {
+        if let Ok(listed) = git::git_ok(root, &["ls-tree", "-r", "-z", rev]) {
+            for record in listed.split('\0') {
+                // 形如 `100644 blob <sha>\t<path>`。
+                let Some((left, path)) = record.split_once('\t') else { continue };
+                let mut fields = left.split_whitespace();
+                let Some(_mode) = fields.next() else { continue };
+                let Some(_kind) = fields.next() else { continue };
+                let Some(sha) = fields.next() else { continue };
+                if path.split('/').next().is_some_and(|unit| wanted.contains(unit)) {
+                    published.insert(path.to_string(), sha.to_string());
+                }
             }
         }
     }
 
+    // 盘上：与 /files 共用的那一份遍历。
     let mut paths = Vec::new();
-    collect_draft_files(&root.join(&name), &name, &mut paths);
+    let mut truncated: std::collections::BTreeMap<String, bool> = Default::default();
+    for name in &wanted {
+        if !root.join(name).is_dir() {
+            continue;
+        }
+        let cut = crate::entries::walk(&root.join(name), name, &mut paths);
+        truncated.insert(name.clone(), cut);
+    }
     let disk_hashes = if paths.is_empty() {
         Vec::new()
     } else {
-        git::hash_object_paths(root, &paths)?
+        let all: Vec<String> = paths.iter().map(|file| file.path.clone()).collect();
+        git::hash_object_paths(root, &all)?
     };
-    let disk: std::collections::BTreeMap<&str, &str> = paths
-        .iter()
-        .zip(disk_hashes.iter())
-        .map(|(path, sha)| (path.as_str(), sha.as_str()))
-        .collect();
-    let mut all: std::collections::BTreeSet<&str> = head.keys().map(String::as_str).collect();
-    all.extend(disk.keys().copied());
-    let mut count = 0usize;
-    for path in all {
-        if head.get(path).map(String::as_str) != disk.get(path).copied() {
-            count += 1;
-        }
+    let mut disk: std::collections::BTreeMap<String, String> = Default::default();
+    for (file, sha) in paths.iter().zip(disk_hashes) {
+        disk.insert(file.path.clone(), sha);
     }
-    // 按路径去重后，HEAD 与盘上同名的路径只算一次（内容变了也只算一处）。
-    Ok(count)
-}
 
-fn collect_draft_files(dir: &Path, rel: &str, out: &mut Vec<String>) {
-    if out.len() >= crate::MAX_FILES {
-        return;
-    }
-    let Ok(read) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = read.flatten().collect();
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        if out.len() >= crate::MAX_FILES {
-            return;
-        }
-        let file_name = entry.file_name().to_string_lossy().into_owned();
-        if file_name.starts_with('.') || file_name == "node_modules" {
-            continue;
-        }
-        let Ok(kind) = entry.file_type() else { continue };
-        let child = if rel.is_empty() { file_name } else { format!("{rel}/{file_name}") };
-        if kind.is_dir() {
-            collect_draft_files(&entry.path(), &child, out);
-        } else if kind.is_file() {
-            let Ok(meta) = entry.metadata() else { continue };
-            if meta.len() <= crate::MAX_FILE_BYTES as u64 {
-                out.push(child);
-            }
+    let mut counts: std::collections::BTreeMap<String, EntryDraft> =
+        wanted.iter().map(|name| (name.clone(), EntryDraft::default())).collect();
+    let mut all: std::collections::BTreeSet<&str> =
+        published.keys().map(String::as_str).collect();
+    all.extend(disk.keys().map(String::as_str));
+    for path in all {
+        let Some(unit) = path.split('/').next() else { continue };
+        let Some(entry) = counts.get_mut(unit) else { continue };
+        if published.get(path).map(String::as_str) != disk.get(path).map(String::as_str) {
+            entry.files += 1;
         }
     }
+    // 盘上被 MAX_FILES 截断时 `files` 只是下限 —— 如实标出来，不静默当真值。
+    for (name, cut) in truncated {
+        if let Some(entry) = counts.get_mut(&name) {
+            entry.truncated = cut;
+        }
+    }
+    Ok(counts)
 }
 
 /// `origin` 的 URL；没配远端给 `None`（本地单用户也是合法用法）。
@@ -343,13 +377,24 @@ mod draft_tests {
         dir
     }
 
+
+    /// 单个条目的 draft（只给测试用；生产走批量 `entry_draft_counts`）。
+    fn draft(root: &Path, name: &str) -> usize {
+        entry_draft_counts(root, &[name.to_string()])
+            .unwrap()
+            .get(name)
+            .copied()
+            .unwrap_or_default()
+            .files
+    }
+
     #[test]
     fn 未发布的新建条目所有文件都算草稿() {
         let root = scratch("new");
         std::fs::create_dir_all(root.join("alpha")).unwrap();
         std::fs::write(root.join("alpha/nous.json"), "{}").unwrap();
         std::fs::write(root.join("alpha/README.md"), "hello").unwrap();
-        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 2);
+        assert_eq!(draft(&root, "alpha"), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -361,9 +406,9 @@ mod draft_tests {
         std::fs::write(root.join("alpha/README.md"), "hello").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "publish"]);
-        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 0);
+        assert_eq!(draft(&root, "alpha"), 0);
         std::fs::write(root.join("alpha/README.md"), "hello world").unwrap();
-        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 1);
+        assert_eq!(draft(&root, "alpha"), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -375,9 +420,30 @@ mod draft_tests {
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "publish"]);
         std::fs::write(root.join("alpha/README.md"), "new").unwrap();
-        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 1);
+        assert_eq!(draft(&root, "alpha"), 1);
         std::fs::remove_file(root.join("alpha/nous.json")).unwrap();
-        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 2);
+        assert_eq!(draft(&root, "alpha"), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 已发布快照是**推上去的那个 ref**，不是 HEAD：本地 commit 还没 push 时
+    /// 盘上已提交但未发布的改动仍算待发布（发布端点「推」才算发布）。
+    #[test]
+    fn 本地提交未推送仍算待发布() {
+        let root = scratch("unpushed");
+        let remote = root.join(".remote.git");
+        git(&root, &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha/nous.json"), "{}").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "publish"]);
+        git(&root, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&root, &["push", "-q", "-u", "origin", "main"]);
+        assert_eq!(draft(&root, "alpha"), 0, "推上去之后归零");
+        std::fs::write(root.join("alpha/README.md"), "next").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "unpushed"]);
+        assert_eq!(draft(&root, "alpha"), 1, "只 commit 没 push，仍算待发布");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

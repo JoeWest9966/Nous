@@ -315,7 +315,12 @@ async fn refs_lists_trigger_and_active_session_then_drops_finished_session() {
 
     let durable_db = base.join("durable.db");
     let plugins_db = base.join("plugins.db");
-    let state = AppState::durable(&durable_db).unwrap().with_refs_for_test(&plugins_db);
+    let trash = base.join("data/extend-trash");
+    // 注册表只有 AdminStore 一处（ext_known），不再从 env 二次推私库根。
+    let state = AppState::durable(&durable_db)
+        .unwrap()
+        .with_plugins_db(plugins_db.clone())
+        .with_ext_admin(&root, &trash);
 
     // 触发器规则里提到 alpha（放在 params 里，规则列 spec 是完整 JSON 原文）。
     let store = nous_store::Store::open(&plugins_db).unwrap();
@@ -340,14 +345,21 @@ async fn refs_lists_trigger_and_active_session_then_drops_finished_session() {
     store.update_definition(trigger.code(), &trigger.definition_json()).unwrap();
     drop(store);
 
-    // 进行中的会话，生效值里带 alpha + 默认 core 扩展。
+    // 进行中的会话：生效值（`settings.extensions`）里带 alpha + 默认 core 扩展。
+    // 顶层 `extensions` 是建会话时的请求值，refs 不看它。
     let session = pi_durable::session::Session::open(&durable_db).unwrap();
     session.commit(
         vec![
             pi_durable::StorageWrite::Conversation(json!({
                 "id": 42,
                 "title": "早会",
-                "extensions": ["alpha", "nous"],
+                "settings": { "extensions": ["alpha", "nous"] },
+                "updatedAt": 1_700_000_000_000_i64
+            })),
+            pi_durable::StorageWrite::Conversation(json!({
+                "id": 43,
+                "title": "请求过但没生效",
+                "extensions": ["alpha"],
                 "updatedAt": 1_700_000_000_000_i64
             })),
             pi_durable::StorageWrite::DocumentCreate {
@@ -414,7 +426,8 @@ async fn refs_empty_is_not_404_but_unknown_name_is() {
     }).to_string()).unwrap();
     let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
     let state = AppState::durable(&base.join("durable.db")).unwrap()
-        .with_refs_for_test(&base.join("plugins.db"));
+        .with_plugins_db(base.join("plugins.db"))
+        .with_ext_admin(&root, base.join("data/extend-trash"));
     let app = router(state);
 
     let (status, body) = call(&app, Method::GET, "/v1/extensions/refs?name=alpha", None).await;

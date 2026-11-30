@@ -4,6 +4,11 @@
 //! `key=value` 观测。**期望值写死在附录 A 里，这里不打印期望值**（spec 读法第 7 条）。
 //!
 //! SKIP 不是这个程序的职责：`judge.sh` 负责"载体不存在 → SKIP"。
+//!
+//! 与 `POST /v1/extensions/probe` 的分工：那个端点的五步判定只写在
+//! `library-extend/src/probe.rs`；本执行器是**场景判据**（EX-01…），复用同一批
+//! runtime 真动作（清单装载 / 起进程 / 握手 / 调一次 / kill），但不调用那个
+//! 五步合成 —— 端点行为不是附录 A 的场景，反过来 dev 也不能进产品产物。
 
 mod cases_audit;
 mod cases_catalog;

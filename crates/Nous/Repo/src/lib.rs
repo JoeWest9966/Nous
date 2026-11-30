@@ -36,7 +36,7 @@ pub use upstream::{
 pub use variants::{
     variants, BindVariant, BoundVariant, PruneVariant, PrunedVariant, PublishedVariant, VariantFamily,
 };
-pub use views::{ArchivedUnit, Diff, PendingUnit, RepoStatus};
+pub use views::{ArchivedUnit, Diff, EntryDraft, PendingUnit, RepoStatus};
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -139,9 +139,10 @@ impl Repo {
         views::tracked_paths(&self.root, prefix)
     }
 
-    /// #112：条目比已发布快照（HEAD）多了几个文件不同。只读，不缓存。
-    pub fn entry_draft_count(&self, name: &str) -> Result<usize> {
-        views::entry_draft_count(&self.root, name)
+    /// #112：一批条目比已发布快照各差几处文件。只读，不缓存；
+    /// 一次调用只起两个 git 子进程（GET 清单时一批算完，不按条目各算一次）。
+    pub fn entry_draft_counts(&self, names: &[String]) -> Result<std::collections::BTreeMap<String, EntryDraft>> {
+        views::entry_draft_counts(&self.root, names)
     }
 
     /// `origin` 的 URL；没配远端给 `None`（本地单用户也是合法用法）。

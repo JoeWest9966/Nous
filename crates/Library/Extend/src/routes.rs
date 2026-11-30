@@ -1,9 +1,9 @@
-//! 本插件自己的端点：`/v1/extensions*` 那 16 条。
+//! 本插件自己的端点：`/v1/extensions*` 那 17 条。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
 //!
-//! 十五条端点分三个接缝：
+//! 17 条端点分四个接缝（清单/重载 2 · 引用扫描 1 · 探针 1 · 管理面 9 · 编辑页 4）：
 //!
 //! - **编辑页 4 条**（`files` / `file` / `publish`）：盘面规矩（名字 / 路径校验、
 //!   递归清单、骨架落盘、发布）在 `nous_repo::entries`，要的是私库句柄 [`Host::ext_repo`]。
@@ -25,7 +25,7 @@ use axum::Json;
 
 use nous_repo::Refusal;
 use nous_routes::HttpRefusal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// 模块全名（规则 12：`<Vendor>_<Module>`）：`/v1/capabilities` 的 `modules[].name`、
@@ -63,16 +63,27 @@ pub trait Host {
 
     /// #110：触发器规则里谁还在引用这个扩展（store 只读）。
     /// 未装配 store 就回空表，不把「没装配」伪装成 404。
-    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal>;
+    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal>;
 
     /// #110：active 会话里谁还在用这个扩展（durable 只读，按生效值）。
-    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal>;
+    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal>;
 
     /// #111 探针配置：复用宿主 runtime 那一份盘面口径（不读 env）。
     /// handler 内部会把它改成只读副本（`db=None`、预算 ≤30s）。
     fn ext_probe_config(&self) -> Option<&crate::RuntimeConfig> {
         self.ext_runtime().map(|runtime| &runtime.config)
     }
+}
+
+/// 一条引用（#110）：触发器或 active 会话在用它。
+///
+/// `kind` 只有 `trigger` / `session` 两值；宿主侧（store / durable 的扫描）只交出
+/// `(name, detail)`，`kind` 由本插件贴 —— 不让每个宿主自己拼字符串标签。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExtRef {
+    pub kind: &'static str,
+    pub name: String,
+    pub detail: String,
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -92,10 +103,10 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn ext_known(&self, name: &str) -> bool {
         (**self).ext_known(name)
     }
-    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal> {
         (**self).ext_trigger_refs(name)
     }
-    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal> {
         (**self).ext_session_refs(name)
     }
     fn ext_probe_config(&self) -> Option<&crate::RuntimeConfig> {
@@ -242,14 +253,26 @@ async fn extensions<H: Host>(
     }
     let items = host.ext_runtime().map(|runtime| runtime.items());
     let mut items = items.unwrap_or_default();
-    // #112：draft 是「盘上比已发布快照多了几处文件改动」。快照在私库 git HEAD 里，
-    // 运行时不知道 git，所以由这个接缝把宿主已有的 repo 句柄注入投影；没装配私库就
-    // 不给这个字段（Desk 当 0 渲染），不因为一个计数把清单端点判死。
+    // #112：draft 是「盘上比上次发布多了几处文件改动」。已发布快照由发布端点推到的
+    // 上游跟踪引用给出（没远端时退到 HEAD），运行时不知道 git，所以由这个接缝把宿主
+    // 已有的 repo 句柄注入投影；没装配私库就不给这个字段（Desk 当 0 渲染），
+    // 不因为一个计数把清单端点判死。
+    //
+    // 一次 GET 只问 git 两次（一次 ls-tree + 一次 hash-object），**不是每条扩展各起
+    // 两个子进程**：先收齐 on 档位的名字，再交给 `entry_draft_counts` 批量算。
     if let Some(repo) = host.ext_repo() {
-        for item in &mut items {
-            if item["kind"] == "native" && item["loaded"] == true {
-                if let Ok(count) = repo.entry_draft_count(item["name"].as_str().unwrap_or_default()) {
-                    item["draft"] = json!(count);
+        let names: Vec<String> = items
+            .iter()
+            .filter(|item| item["kind"] == "native" && item["loaded"] == true)
+            .filter_map(|item| item["name"].as_str().map(str::to_string))
+            .collect();
+        if !names.is_empty() {
+            if let Ok(counts) = repo.entry_draft_counts(&names) {
+                for item in &mut items {
+                    let Some(name) = item["name"].as_str() else { continue };
+                    if let Some(draft) = counts.get(name) {
+                        item["draft"] = json!(draft.files);
+                    }
                 }
             }
         }
@@ -268,13 +291,8 @@ async fn refs<H: Host>(
     if !host.ext_known(&query.name) {
         return Err(HttpRefusal::not_found(format!("扩展不存在：{}", query.name)));
     }
-    let mut refs = Vec::new();
-    for (name, detail) in host.ext_trigger_refs(&query.name)? {
-        refs.push(json!({ "kind": "trigger", "name": name, "detail": detail }));
-    }
-    for (name, detail) in host.ext_session_refs(&query.name)? {
-        refs.push(json!({ "kind": "session", "name": name, "detail": detail }));
-    }
+    let mut refs = host.ext_trigger_refs(&query.name)?;
+    refs.extend(host.ext_session_refs(&query.name)?);
     Ok(Json(json!({ "refs": refs })))
 }
 
@@ -288,30 +306,44 @@ async fn reload<H: Host>(State(host): State<H>) -> EndpointResult {
 /// `POST /v1/extensions/probe`（#111）：跑一次只读五步探针。
 ///
 /// 404 未注册 / 409 同名在跑 / 422 legacy 待重写，都是**拒绝**而不是探针失败；
-/// 只有真跑起来的五步才回 `200 { steps, ok, elapsedMs }`。
+/// 坏清单不是拒绝：停在 `manifest` 步红，仍回 `200 { steps, ok, elapsedMs }`。
 async fn probe<H: Host>(
     State(host): State<H>,
     Json(body): Json<NameBody>,
 ) -> std::result::Result<(StatusCode, Json<Value>), HttpRefusal> {
+    // 名字直接拼进扩展根，先挡住路径穿越；注册表判断与 refs 同口径（`ext_known`），
+    // 不在注册表才 404。
+    let name = body.name.trim();
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(HttpRefusal::bad_request(format!("扩展名非法：{}", body.name)));
+    }
+    if !host.ext_known(name) {
+        return Err(HttpRefusal::not_found(format!("扩展不存在：{name}")));
+    }
     let config = host.ext_probe_config().ok_or_else(|| {
         HttpRefusal::conflict("extensions runtime not configured")
     })?;
-    let dir = config.exts_root.join(&body.name);
-    let manifest = crate::probe::run_manifest_step(&dir);
-    if !manifest.ok {
-        return match crate::probe::classify(&manifest) {
-            crate::probe::ProbeRefusal::Legacy => Err(HttpRefusal::new(
-                StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
-                json!({ "error": manifest.detail }),
-            )),
-            crate::probe::ProbeRefusal::NotFound => {
-                Err(HttpRefusal::not_found(manifest.detail))
-            }
-        };
-    }
-    let _guard = crate::probe::ProbeGuard::acquire(&body.name)
-        .ok_or_else(|| HttpRefusal::conflict(format!("probe already running: {}", body.name)))?;
+    let dir = config.exts_root.join(name);
+    let _guard = crate::probe::ProbeGuard::acquire(name)
+        .ok_or_else(|| HttpRefusal::conflict(format!("probe already running: {name}")))?;
+    // 五步判定只在 `crate::probe` 一处。坏清单不是 404：它停在 manifest 步红
+    // （`200 {ok:false}`），只有 legacy-js 是拒绝（422）。
     let outcome = crate::probe::probe(config, &dir);
+    if outcome.refusal == Some(crate::probe::ProbeRefusal::Legacy) {
+        let detail = outcome
+            .steps
+            .first()
+            .map(|step| step.detail.clone())
+            .unwrap_or_default();
+        return Err(HttpRefusal::new(
+            StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
+            json!({ "error": detail }),
+        ));
+    }
     let value = serde_json::to_value(&outcome).unwrap_or(Value::Null);
     Ok((StatusCode::OK, Json(value)))
 }
@@ -325,6 +357,8 @@ async fn files<H: Host>(
 ) -> EndpointResult {
     let repo = repo(&host)?;
     let name = nous_repo::check_name(&query.name).map_err(http)?;
+    // 遍历有 200 文件上限（与 draft 计数共用同一份 `entries::walk`，见 wire 的
+    // 「单次最多 200 个」）；这里只回文件面，截断语义在 draft 那节写明是下限。
     let list = nous_repo::list_entry_files(&repo, &name).map_err(http)?;
     Ok(Json(json!({ "name": name, "files": list })))
 }
@@ -494,7 +528,7 @@ const LABEL: &str = "扩展";
 /// 发布时的默认文案（与旧面板逐字一致）。
 const DEFAULT_MESSAGE: &str = "extend: 更新扩展仓库";
 
-/// 这 16 条端点的声明（`server` 只做遍历 → mount → 收集）。
+/// 这 17 条端点的声明（`server` 只做遍历 → mount → 收集）。
 pub fn routes<H>() -> Vec<nous_routes::Route<H>>
 where
     H: Host + Clone + Send + Sync + 'static,
@@ -562,10 +596,10 @@ mod tests {
         fn ext_known(&self, _name: &str) -> bool {
             false
         }
-        fn ext_trigger_refs(&self, _name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+        fn ext_trigger_refs(&self, _name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal> {
             Ok(Vec::new())
         }
-        fn ext_session_refs(&self, _name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+        fn ext_session_refs(&self, _name: &str) -> std::result::Result<Vec<ExtRef>, HttpRefusal> {
             Ok(Vec::new())
         }
     }

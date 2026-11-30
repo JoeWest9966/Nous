@@ -101,25 +101,31 @@ pub struct EntryFile {
 ///
 /// 跳过点开头的文件与 `node_modules`；符号链接一律不进列表（面板是编辑器，
 /// 不是任意路径的读口）；超过 [`MAX_FILE_BYTES`] 的也不列（读它必然失败）。
+/// 遍历口径只有 [`walk`] 一份（draft 计数也用它）；200 文件上限由 `walk` 刹车。
 pub fn list_entry_files(repo: &Repo, name: &str) -> Result<Vec<EntryFile>> {
     require_entry(repo, name, "条目")?;
     let mut out = Vec::new();
-    collect(&repo.root().join(name), "", &mut out);
+    walk(&repo.root().join(name), "", &mut out);
     Ok(out)
 }
 
-fn collect(dir: &Path, rel: &str, out: &mut Vec<EntryFile>) {
+/// 递归走一个条目目录。`rel` 是前缀（列清单时是空串，draft 时是 `<name>`）。
+///
+/// 返回 **是否被 [`MAX_FILES`] 截断** —— 截断不是静默事实：调用方要把它带进结果
+/// （列清单回 `truncated`，draft 说明是下限）。文件集合口径只有这一份：
+/// 跳过点开头与 `node_modules`、符号链接不进、超过 [`MAX_FILE_BYTES`] 的不列。
+pub(crate) fn walk(dir: &Path, rel: &str, out: &mut Vec<EntryFile>) -> bool {
     if out.len() >= MAX_FILES {
-        return;
+        return true;
     }
     let Ok(read) = std::fs::read_dir(dir) else {
-        return;
+        return false;
     };
     let mut entries: Vec<_> = read.flatten().collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         if out.len() >= MAX_FILES {
-            return;
+            return true;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || name == "node_modules" {
@@ -134,7 +140,9 @@ fn collect(dir: &Path, rel: &str, out: &mut Vec<EntryFile>) {
             format!("{rel}/{name}")
         };
         if kind.is_dir() {
-            collect(&entry.path(), &child, out);
+            if walk(&entry.path(), &child, out) {
+                return true;
+            }
             continue;
         }
         // 符号链接一律不进列表：面板是编辑器，不是任意路径的读口。
@@ -147,6 +155,7 @@ fn collect(dir: &Path, rel: &str, out: &mut Vec<EntryFile>) {
         }
         out.push(EntryFile { path: child, size: meta.len() });
     }
+    false
 }
 
 /// 条目在不在（是目录才算）。不在 → 404，**不是**空清单：

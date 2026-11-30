@@ -93,6 +93,20 @@ fn trigger_ext_refs_scans_rules_only_and_skips_tombstones() {
     assert!(store.trigger_ext_refs("alpha-beta").unwrap().len() == 1, "精确值也能查");
     assert!(store.trigger_ext_refs("beta").unwrap().is_empty(), "子串不算引用");
 
+    // 收窄到 params：`on` / `schedule` / `spec_version` 里碰巧相同的字符串不是引用。
+    let on_only = serde_json::json!({
+        "spec_version": 1,
+        "schedule": "0 9 * * *",
+        "on": "alpha",
+        "params": {}
+    }).to_string();
+    store.update_definition("nightly_digest", &on_only).unwrap();
+    assert!(
+        store.trigger_ext_refs("alpha").unwrap().is_empty(),
+        "只有 on 等于扩展名不算引用（封闭 slug，不是参数）"
+    );
+    store.update_definition("nightly_digest", &spec).unwrap();
+
     store.delete_trigger("nightly_digest", 9_000).unwrap();
     assert!(store.trigger_ext_refs("alpha").unwrap().is_empty(), "删掉的触发器不算");
 }

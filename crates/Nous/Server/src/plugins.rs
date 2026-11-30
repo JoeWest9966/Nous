@@ -123,25 +123,19 @@ impl library_extend::routes::Host for AppState {
         self.source().usage("extensions").map_err(refusal)
     }
 
+    /// 注册表只有一处：`AdminStore::known`（core ∪ 启用中 ∪ 删除名单 ∪ 垃圾站）。
+    /// 这里不再从 env 二次推一个私库根、也不拿 `runtime.items()` 拼第二套口径 ——
+    /// 那会让「管理面怎么认名字」和「refs/probe 怎么认名字」悄悄漂移。
+    /// 生产装配一定注入 `ext_admin`（见 `main::assemble_extensions`）；没装配就是
+    /// 「不认识这个名字」（refs / probe 回 404），不是另一套注册表。
     fn ext_known(&self, name: &str) -> bool {
-        if let Some(admin) = self.ext_admin() {
-            return admin.known(name);
-        }
-        // 没显式装管理面时按 env 解析出的私库根只读扫一遍（测试路由 / 只读部署）。
-        // AdminStore::new 不建目录、不写盘，只保存根路径。
-        let trash = nous_env::EXTEND.resolve().parent().unwrap_or(std::path::Path::new("."))
-            .join("extend-trash");
-        let admin = library_extend::AdminStore::new(nous_env::EXTEND.resolve(), trash);
-        admin.known(name)
-            || self.ext().is_some_and(|runtime| {
-                runtime.items().iter().any(|item| item["name"] == name)
-            })
+        self.ext_admin().is_some_and(|admin| admin.known(name))
     }
 
     fn ext_trigger_refs(
         &self,
         name: &str,
-    ) -> std::result::Result<Vec<(String, String)>, nous_routes::HttpRefusal> {
+    ) -> std::result::Result<Vec<library_extend::routes::ExtRef>, nous_routes::HttpRefusal> {
         let Some(path) = self.plugins_db() else { return Ok(Vec::new()) };
         // 每次请求现开一个只读 Store：#110 零写入，也不抢 TriggerRuntime 的连接。
         let store = match nous_store::Store::open_read_only(path) {
@@ -149,16 +143,32 @@ impl library_extend::routes::Host for AppState {
             // 库还没建（测试路由 / 新部署）就是没有引用，不是 500。
             Err(_) => return Ok(Vec::new()),
         };
-        store.trigger_ext_refs(name).map_err(|error| {
+        let refs = store.trigger_ext_refs(name).map_err(|error| {
             refusal(crate::ServerError::Internal(format!("trigger refs {name}: {error}")))
-        })
+        })?;
+        Ok(refs
+            .into_iter()
+            .map(|(name, detail)| library_extend::routes::ExtRef {
+                kind: "trigger",
+                name,
+                detail,
+            })
+            .collect())
     }
 
     fn ext_session_refs(
         &self,
         name: &str,
-    ) -> std::result::Result<Vec<(String, String)>, nous_routes::HttpRefusal> {
-        self.source().ext_refs(name).map_err(refusal)
+    ) -> std::result::Result<Vec<library_extend::routes::ExtRef>, nous_routes::HttpRefusal> {
+        let refs = self.source().ext_refs(name).map_err(refusal)?;
+        Ok(refs
+            .into_iter()
+            .map(|(name, detail)| library_extend::routes::ExtRef {
+                kind: "session",
+                name,
+                detail,
+            })
+            .collect())
     }
 }
 

@@ -19,7 +19,10 @@ fn app_with_exts(root: &Path) -> Router {
     let mut config = library_extend::RuntimeConfig::new(root.join("exts"), root.join("artifacts"));
     config.db = None; // 探针只读
     let runtime = library_extend::Runtime::new(config);
-    let state = AppState::with_source(common::FakeSource::two_sessions()).with_ext(runtime);
+    // 注册表只有 AdminStore 一处：probe 的 404 与 refs 同口径。
+    let state = AppState::with_source(common::FakeSource::two_sessions())
+        .with_ext(runtime)
+        .with_ext_admin(root.join("exts"), root.join("data/extend-trash"));
     router(state)
 }
 
@@ -111,7 +114,9 @@ fn app_with_probe(root: &Path) -> Router {
         library_extend::HandleValue::dir(root.join("probe")),
     );
     let runtime = library_extend::Runtime::new(config);
-    let state = AppState::with_source(common::FakeSource::two_sessions()).with_ext(runtime);
+    let state = AppState::with_source(common::FakeSource::two_sessions())
+        .with_ext(runtime)
+        .with_ext_admin(root.join("exts"), root.join("data/extend-trash"));
     router(state)
 }
 
@@ -192,6 +197,37 @@ async fn bad_extension_stops_at_the_failing_step_and_writes_no_db() {
         "detail 带错误原文：{body}"
     );
     assert!(!db.exists() && !plugins_db.exists(), "探针不写库：{body}");
+}
+
+/// 坏清单不是 404：它停在 manifest 步红（`200 {ok:false}`）。
+#[tokio::test]
+async fn broken_manifest_stops_at_manifest_step_not_404() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext = tmp.path().join("exts").join("broken");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(ext.join("nous.json"), "not json").unwrap();
+    let app = app_with_exts(tmp.path());
+
+    let (status, body) = call(&app, "broken").await;
+    assert_eq!(status, StatusCode::OK, "坏清单不是 404：{status} {body}");
+    assert_eq!(body["ok"], json!(false), "{body}");
+    let steps = body["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 1, "第一步失败即停：{body}");
+    assert_eq!(steps[0]["step"], json!("manifest"), "{body}");
+    assert_eq!(steps[0]["ok"], json!(false), "{body}");
+    assert!(!steps[0]["detail"].as_str().unwrap().is_empty(), "{body}");
+}
+
+/// 名字直接拼扩展根：路径穿越要被挡在 404 之前（400），不是去读 `/etc`。
+#[tokio::test]
+async fn probe_rejects_path_traversal_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tmp.path().join("exts")).unwrap();
+    let app = app_with_exts(tmp.path());
+    for name in ["../etc", "..", "a/b", ".hidden"] {
+        let (status, body) = call(&app, name).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name} 必须 400：{status} {body}");
+    }
 }
 
 #[tokio::test]

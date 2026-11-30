@@ -36,5 +36,5 @@ pub use config::{HandleValue, Isolation, Limits, RuntimeConfig};
 pub use error::{ExtError, ExtResult, FailureClass};
 pub use install::Installer;
 pub use manifest::{Artifact, ArtifactMeta, LoadedManifest};
-pub use runtime::{PushHook, Runtime, StateCommit, ToolOutcome, Turn};
+pub use runtime::{LoadStage, PushHook, Runtime, StateCommit, ToolOutcome, Turn};
 pub use state::ExtState;

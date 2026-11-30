@@ -122,7 +122,7 @@ pub fn usage(store: &ImportedStore, field: &str) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
-/// #110：只读扫 active 会话的 `settings.extensions` 生效值。
+/// #110：只读扫 active 会话的 `settings.extensions` 生效值（不回落请求值）。
 ///
 /// 归档 / 真删的会话不算引用；`extensions` 只能加不能减，库里存的就是生效值，
 /// 所以这里不猜请求里勾了什么。`name` / `detail` 只给展示层用。
@@ -135,10 +135,11 @@ pub fn ext_refs(store: &ImportedStore, name: &str) -> Result<Vec<(String, String
             continue;
         }
         let record = record_of(row)?;
+        // 只看生效值（`settings.extensions`）：会话记录顶层的 `extensions` 是
+        // 建会话时的请求值，不是「现在生效」的那份，不能拿来当引用依据。
         let used = record
             .get("settings")
             .and_then(|settings| settings.get("extensions"))
-            .or_else(|| record.get("extensions"))
             .and_then(Value::as_array)
             .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)));
         if !used {
@@ -253,6 +254,15 @@ mod tests {
                         r#"{"id":2,"settings":{"extensions":["alpha"]}}"#.into()
                     )),
                 ]),
+                // 顶层 `extensions` 是请求值：没人把它当生效值。
+                row(vec![
+                    ("id", Cell::Integer(3)),
+                    ("owner_conversation_id", Cell::Integer(0)),
+                    ("owner_task_id", Cell::Integer(0)),
+                    ("record", Cell::Text(
+                        r#"{"id":3,"extensions":["ghost"]}"#.into()
+                    )),
+                ]),
             ],
             entries: vec![],
             tasks: vec![],
@@ -283,5 +293,9 @@ mod tests {
         assert_eq!(refs[0].0, "早会");
         assert!(ext_refs(&store, "nous").unwrap().len() == 1, "core 扩展也能查到");
         assert!(ext_refs(&store, "nobody").unwrap().is_empty());
+        assert!(
+            ext_refs(&store, "ghost").unwrap().is_empty(),
+            "顶层 extensions 是请求值，不算引用"
+        );
     }
 }

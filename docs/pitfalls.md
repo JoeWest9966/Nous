@@ -598,3 +598,14 @@ Repo 提交没进 git log。
 
 **解**：生成物（版本表、routes、快照）一律在**合并提交落地之后**再重算；冲突先随便
 解一边，提交完跑一遍 `--doc-check` 验收。
+
+## 2026-11-30 · rsync 保留源 mtime：远端 cargo 把改动当「没变」直接绿
+
+**症状**：remote-build 把 worktree rsync 到开发机后，`cargo check/test` 几秒内
+`Finished`，日志里没有 `Checking <你改的 crate>`；`touch` 一次再跑才对。
+
+**根因**：`rsync -a` 把本地文件 mtime 原样带过去；若目标目录里的产物比源文件新，
+cargo 的 mtime 判据认为源码没变。之前 touch 过的文件下一次 rsync 又被改回旧 mtime。
+
+**解**：判绿之前先看日志里有没有 `Checking` 你改的那个 crate；要强制重编就在
+rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` 再跑 cargo。
