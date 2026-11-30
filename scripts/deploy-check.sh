@@ -358,6 +358,24 @@ PROBE
 			fi
 
 			if [ "$DELTAS_OK" = 1 ]; then
+				# 半截锚：先从**客户端看到的那条流**里把正文攒出来（与桌面端同源）。
+				# 只靠库里的 delta 会扑空：模型前几十秒都在 thinking / toolcall，
+				# 那段时间库里一条 `text_delta` 都没有（2026-12-01 j1900 连跑三次都是这样）。
+				SSE0=/tmp/nous-113-pre.log
+				: > "$SSE0"
+				curl -sS -N --max-time 150 "${CURL_AUTH[@]}" \
+					"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE0" 2>/dev/null &
+				SSE0_PID=$!
+				for _ in $(seq 1 60); do
+					HALF_BEFORE=$(grep '^data: ' "$SSE0" 2>/dev/null \
+						| sed 's/^data: //' \
+						| jq -r 'select(.type=="message_update") | .changes[]? | select(.type=="text_delta") | .delta' 2>/dev/null \
+						| tr -d '\n')
+					[ "${#HALF_BEFORE}" -ge 40 ] && break
+					sleep 2
+				done
+				kill "$SSE0_PID" 2>/dev/null || true
+				printf '  重启前的半截正文（从 SSE 攒的）：%s 字\n' "${#HALF_BEFORE}"
 				# 生成中途重启 —— 这就是被验的那件事。
 				systemctl restart nous-app || true
 				for _ in $(seq 1 30); do
