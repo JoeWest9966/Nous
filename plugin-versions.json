@@ -1,6 +1,6 @@
 {
  "release": "0.1.45",
- "generatedAt": "2026-11-30T13:25:33Z",
+ "generatedAt": "2026-11-30T14:13:02Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -10,7 +10,7 @@
   {
    "name": "Combos",
    "crate": "nous-combos",
-   "version": "0.3.0"
+   "version": "0.3.1"
   },
   {
    "name": "Data_Archive",
@@ -95,7 +95,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.6.0"
+   "version": "0.6.1"
   },
   {
    "name": "Sessions",

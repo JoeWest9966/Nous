@@ -1,11 +1,13 @@
 name = "Trigger_Core"
 vendor = "Trigger"
 version = "0.8.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；
-                      # 0.8.0：两票的端点契约变更合流 —— 定义面 GET /v1/triggers/{code}/fires
+                      # 0.8.0：两票的端点契约变更合流 —— 定义面 `GET /v1/triggers/{code}/fires`
                       #        回包扩展（firedBy/event/params/paramsTruncated + counts 并进回包 +
-                      #        since 游标，#114）+ 工程面新增 POST /v1/trigger-projects/validate
-                      #        （草稿清单校验，#115）。按规则 8「一张票动到几件，按最大的那条涨
-                      #        一次」：两次 minor 合并成 0.6.0 → 0.8.0，不连涨三档。
+                      #        since 游标，#114）+ 工程面新增 `POST /v1/trigger-projects/validate`
+                      #        （草稿清单校验，#115）+ `GET /v1/trigger-projects/{name}/preflight`
+                      #        与 rollback 回包的 `affected`、定义回包补 templateRef/firesAllowedBy
+                      #        （#117）。按规则 8「一张票动到几件，按最大的那条涨一次」：这几条
+                      #        都是 minor，合流成 0.6.0 → 0.8.0，不连涨。
                       # 0.6.0：发布/回滚进行中回 409 带 stage="lock"（回包形状变化 = minor，#109）
                       # 0.5.0：工程面新增 GET history / POST rollback（端点契约 = minor）；
                       # 0.4.0：GET /v1/triggers 删掉写死 null 的死字段 root
@@ -22,6 +24,7 @@ nous-dispatcher = "^0.1"
 nous-repo = "^0.1"
 nous-tools = "^0.1"
 nous-routes = "^0.1"
+nous-combos = "^0.1"
 
 [provides]
 capability = "core"

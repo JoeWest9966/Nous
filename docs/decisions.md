@@ -2339,3 +2339,50 @@ string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 
 
 **反悔点**：若编辑器要「按字段给出修复动作」（quick fix），那是 `issues[]` 加 `fix` 对象，
 不是客户端猜；若要校验 `Cargo.toml` / 源码，那是 test 阶梯（#108），别塞进 validate。
+
+## 2026-12-04 · #117 引用面：`affected` 一处实现两个时刻，反向面不新增端点
+
+**前提**：发布和回滚都是**制造坏参数**的时刻（参数声明一改，钉着这个触发器的组合可能就传错了），
+而 #107 的回滚回执只说了「committed / head」，没说「谁会坏」。Desk 半边（NousDesk#69）
+要在回滚确认屏和「引用 ›」宽层里显示同一份清单，还要求「不许自己算 diff」。
+
+**决定**：
+① 判据只有一处：`crates/Trigger/Core/src/affected.rs::affected(combos, code, before, after)`。
+   `before` / `after` 是两份 `params[]` 声明（`nous.json` 的 `params`），`combos` 是
+   `GET /v1/combos/Ultimate-Template` 的回包原样（只读 `name` / `trigger` / `params`）。
+   三条坏因：老参数没了、新必填没人给、传着的值在新类型下不合格；**组合传了、两边都没声明**
+   的参数不算（那是它本来就有的毛病，组合页的 `problem` 会显形）。
+② 两个时刻只是「凑哪两份声明」不同，判定同一个函数：
+   - `GET /v1/trigger-projects/{name}/preflight`（发布前）：HEAD 里那一版 vs 盘上草稿；
+   - `POST /v1/trigger-projects/rollback` 回包的 `affected`（回滚前）：盘上的声明 vs 目标版本那份。
+   回滚的影响面在 `checkout_path` **之前**算（落盘后「旧的那份」就没了）。
+③ 反向面**不新增端点**：拿既有 combos 回包按 `trigger == code` 过滤，纯投影、不缓存。
+   正向面两格（`templateRef` / `firesAllowedBy`）加在 `GET /v1/trigger-projects` 与
+   `GET /v1/triggers` 的条目上，取法是同一个函数（`runtime::template_ref_json` /
+   `fires_allowed_by_json`，吃领域定义），**不是**两处各拼一套。
+④ 判不了就说判不了：组合根没装配 → `affected: null`（不是 `[]`）；清单读不出来 / `params`
+   不是数组 → 400。空数组是一句「没人坏」的结论，不许拿来冒充「没看」。
+
+**为什么**：
+- 两份判据一定会漂：发布说行、回滚说坏，是最难查的一类 bug（#115 的 `manifest_issues`
+  已经吃过这一课）。所以 `affected` 是函数不是端点。
+- 不新增反向端点：`combos` 回包本来就是「谁钉着谁」的唯一真相，再开一条就会有两份名单
+  要同步；Desk 那条票也明确写了「纯投影，不算状态、不缓存」。
+- `preflight` 是 `GET` 不是 `POST`：它**只读**（不编译、不碰 git 写面），body 里的草稿不是它的
+  输入 —— 「这次要发什么」就是盘上的 `nous.json`，这也是 `publish` 会读的那一份。
+
+**破的是谁**：只增不改。`/v1/trigger-projects` 与 `/v1/triggers` 的条目多两格（老客户端忽略）；
+`rollback` 回执多一格 `affected`（形状与 #107 一字不差，`committed:false` 那条路径也带）。
+`Trigger_Core` 0.7.0 → **0.8.0**（新端点 + 回包形状 = minor）；`Combos` 0.3.0 → **0.3.1**
+（`roster()` 从 `pub(crate)` 开成 `pub`，只是读口，patch）；`Server` 0.6.0 → **0.6.1**
+（装配第三条宿主能力，patch）。
+
+**顺手记一条既有坑**（不在本票范围，没改）：`nous_repo` 的 `pending_diff` 里 `before` 走的是
+`git HEAD:<path>`（少一个 `show`），git 把 `HEAD:...` 当子命令，`git_ok` 失败被 `unwrap_or_default()`
+吞成空串 —— 于是「HEAD 里有没有这个文件」永远读成「没有」。`preflight` 的 HEAD 基线因此
+走 `status().head` + `history_diff`（`cat-file -p <hash>:<path>`），**不用** `pending_diff`。
+要修它得另开票（会动到文件面的 `base` 语义）。
+
+**反悔点**：若组合侧要「按 `problem` 也报一条」（组合自己就坏着），那是 combos 回包的 `problem`
+在客户端渲染，不要塞进 `affected`（那会让「这次发布弄坏了谁」说不清）；若要按字段给修复动作，
+那是 `affected[].fix`，不是客户端猜。

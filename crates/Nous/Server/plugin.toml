@@ -1,6 +1,6 @@
 name = "Server"
 vendor = "Nous"
-version = "0.6.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8；0.5.1 只动测试（root 死字段的断言）；0.5.0 合并两条 minor：Element_Core 模块改名（manifest 身份行变了）+ 装配 AboutME_ModuleRelationshipNetwork 的端点；0.3.30 含 Library vendor 迁移 + Models 改名；0.5.2 只接 readme 白名单到盘上全集（#97 任务 A））
+version = "0.6.1"  # 插件自己的版本（0.6.1 = #117 装配 trigger-core 的第三条宿主能力 combo_roots）；此前 0.6.0（semver，独立演进；docs/plugins.md 规则 8；0.5.1 只动测试（root 死字段的断言）；0.5.0 合并两条 minor：Element_Core 模块改名（manifest 身份行变了）+ 装配 AboutME_ModuleRelationshipNetwork 的端点；0.3.30 含 Library vendor 迁移 + Models 改名；0.5.2 只接 readme 白名单到盘上全集（#97 任务 A））
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-server"
 

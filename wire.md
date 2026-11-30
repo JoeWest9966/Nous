@@ -104,6 +104,8 @@
   改定义 / 归档 / 捞回 / 真删都由 `version` 守着；归档与捞回不改 `version`（ETag 只描述定义）。
 - `GET /v1/triggers` 的 `triggers[]` **不含**已归档 / 已真删的触发器，但 `fires` 账仍在；
   每条多一个 `category`（字符串或 `null`）。archive → restore → 原样回来。
+  每条还带 `templateRef` / `firesAllowedBy`（#117，与 `GET /v1/trigger-projects` 同一份取法，
+  见「触发器工程面」末的「引用面」）。
 - **purge 的账怎么处理（拍板）**：真删该 `code` 的**全部 `fires` 行**（账随触发器一起销毁，
   不留在孤儿表里），触发器行留墓碑并带 `purgedAt`，`code` 永不复用；对已真删的行再 purge → 409。
   未归档先 purge → 409（与会话归档同规矩）。这与会话「撕原件」不同：会话的 gen 复印件是
@@ -163,7 +165,7 @@
 
 | 方法 + 路径 | 语义 |
 |---|---|
-| `GET /v1/trigger-projects` | 清单：`{triggers, repo, categories, archived}`。坏清单不 500，进 `error` 字段。 |
+| `GET /v1/trigger-projects` | 清单：`{triggers, repo, categories, archived}`。坏清单不 500，进 `error` 字段。每条还带正向引用面两格 `templateRef` / `firesAllowedBy`（#117，见下）。 |
 | `GET /v1/trigger-projects/files?name=` | 项目文件清单（路径相对项目目录），带 size / changed / added / removed。 |
 | `GET /v1/trigger-projects/file?name=&path=` | 正文 + `etag` + `base`（HEAD 版本，未跟踪为 null）。 |
 | `PUT /v1/trigger-projects/file` | 保存：body `{name, path, text, base}`；`base` 是上次的 etag，不符 → **409**，不落盘。 |
@@ -171,7 +173,8 @@
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）；同名触发器正在发布 → **409 + `stage:"lock"`**（#109）。 |
 | `POST /v1/trigger-projects/validate` | 草稿清单校验（#115）：body `{name, manifest}`，`manifest` 是**没保存**的 `nous.json`（对象，或它的原文 JSON 字符串——给原文才数得出行号）。回 `{ok, issues:[{field, problem, line}]}`，**一次回全部问题**，`line` 是草稿文本里的行号（1 起；缺字段退到它所属对象那一行）。`manifest` 不是对象 → 400。**不读盘、不碰 git、不编译**（毫秒级），判据与 `publish` 同一份（`nous_repo::manifest_issues`）。 |
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
-| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
+| `GET /v1/trigger-projects/{name}/preflight` | **发布前**的影响面（#117）：`{name, affected:[{combo, params, reason}]}`。比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：`affected` 说这次参数变化会把哪些组合弄坏。`affected` 为空 = 没人坏；组合根没装配 → `null`（判不了 ≠ 没人坏）。工程不存在 → 404；清单读不出来 / `params` 不是数组 → 400。**只读**：不编译、不碰 git 写面、不提交。 |
+| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`，**外加 `affected`**（#117，与 `/preflight` 同一份判据：盘上的声明对比目标版本那份）。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -209,6 +212,16 @@
 - 三层阶梯：**validate**（毫秒，清单层，不编译）→ **test**（秒级，沙箱试跑，#108）→
   **publish**（分钟级，cargo check + build + 提交）。编译诊断不进 validate：`cargo check` 10–90s，
   付不起「保存前」的延迟。
+- **引用面（#117）**：发布和回滚都是**制造坏参数**的时刻，所以两处都要先说影响面。
+  - 正向：`GET /v1/trigger-projects` 每条 + `GET /v1/triggers` 每条的 `templateRef`
+    （`{kind:"preset", ref}`，读不出来是 `null`）与 `firesAllowedBy`（`["system:cron", "human:joe"]`，
+    顺序即定义里的顺序，缺字段是 `[]`）。两处同一份取法（触发器插件里的一个函数）。
+  - 反向：**不新增「谁钉着我」的端点** —— 拿既有 `GET /v1/combos/Ultimate-Template` 的
+    `combos[]` 按 `trigger == code` 过滤，纯投影、不缓存。`preflight` / `rollback` 的 `affected`
+    就是这么算的（`combo` / `params` 原样回传 / `reason` 是人话），判据本体只有一处
+    （`crates/Trigger/Core/src/affected.rs`），不许写第二份。
+  - `affected` 只报**这次变化**弄坏的：组合传的某个参数两边都没声明，是它本来就有的毛病
+    （组合页的 `problem` 会显形），不算在这次头上。
 
 ### GET /v1/sessions
 

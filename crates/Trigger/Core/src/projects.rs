@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -99,12 +99,39 @@ fn pushed_json(pushed: Pushed) -> Value {
 // ── 清单 ───────────────────────────────────────────────────────────────
 
 /// `GET /v1/trigger-projects`：旧 n8qkkj 的清单形状。
+///
+/// #117：每条多 `templateRef` / `firesAllowedBy`（从库里那一行定义读；没定义就是
+/// `null` / `[]`）。定义快照只取一次，不是每个目录各查一次库。
 pub async fn list<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
     let repo = repo(&host)?;
-    Ok(Json(list_value(&repo)?))
+    let definitions = trigger_definitions(&host);
+    Ok(Json(list_value(&repo, &definitions)?))
 }
 
-fn list_value(repo: &Repo) -> Result<Value> {
+/// 库里的定义行 → `{code: {templateRef, firesAllowedBy}}`（#117）。
+///
+/// 走 `runtime.definition_json` 同一个取法：清单的这两格与 `/v1/triggers` 的必须是
+/// 同一个来源，否则「盘上清单说有模板、库里说没有」这种账对不上。没装配运行时 = 空表。
+fn trigger_definitions<H: Host>(host: &H) -> BTreeMap<String, Value> {
+    let Some(runtime) = host.triggers_runtime() else {
+        return BTreeMap::new();
+    };
+    runtime
+        .definitions()
+        .iter()
+        .map(|trigger| {
+            (
+                trigger.code().to_string(),
+                json!({
+                    "templateRef": crate::runtime::template_ref_json(trigger),
+                    "firesAllowedBy": crate::runtime::fires_allowed_by_json(trigger),
+                }),
+            )
+        })
+        .collect()
+}
+
+fn list_value(repo: &Repo, definitions: &BTreeMap<String, Value>) -> Result<Value> {
     let status = repo.status().map_err(repo_error)?;
     let pending = repo.pending().map_err(repo_error)?;
     // `state == "unpushed"` 是「提交了没推上去」（`ahead`），不是工作树脏 —— 旧版
@@ -137,7 +164,12 @@ fn list_value(repo: &Repo) -> Result<Value> {
                 }
                 continue;
             }
-            let item = item_of(repo, &name, dirty_files.get(&name).copied().unwrap_or(0));
+            let item = item_of(
+                repo,
+                &name,
+                dirty_files.get(&name).copied().unwrap_or(0),
+                definitions.get(&name),
+            );
             triggers.push(item);
         }
     }
@@ -211,7 +243,10 @@ fn archived_value(dir: &Path) -> Vec<Value> {
 }
 
 /// 一条卡片：清单投影 + 仓库状态。`error` 是内容闸的第一句，页面直接显示。
-fn item_of(repo: &Repo, name: &str, dirty_files: usize) -> Value {
+///
+/// #117：多两格正向引用面 —— `templateRef` / `firesAllowedBy`，来自**库里那一行定义**
+/// （同一 `code`）。库里还没有这条定义时是 `null` / `[]`，不拿盘上的目录名瞎猜。
+fn item_of(repo: &Repo, name: &str, dirty_files: usize, definition: Option<&Value>) -> Value {
     let dir = repo.root().join(name);
     let manifest = read_manifest(&dir);
     let (error, params, version, summary, category, binary) = match &manifest {
@@ -251,6 +286,8 @@ fn item_of(repo: &Repo, name: &str, dirty_files: usize) -> Value {
         "dirty": dirty_files > 0,
         "dirtyFiles": dirty_files,
         "error": error,
+        "templateRef": definition.and_then(|item| item.get("templateRef")).cloned().unwrap_or(Value::Null),
+        "firesAllowedBy": definition.and_then(|item| item.get("firesAllowedBy")).cloned().unwrap_or_else(|| json!([])),
     })
 }
 
@@ -514,8 +551,117 @@ pub async fn create<H: Host>(
     Ok(Json(json!({ "name": body.name, "untracked": true })))
 }
 
-// ── 发布历史 / 回滚（#107）─────────────────────────────────────────
+// ── 引用面：谁会坏（#117）───────────────────────────────────────────
+//
+// `affected` 的判据本体在 [`crate::affected`]，这里只负责**凑两份声明**与**凑组合回包**：
+// 发布前（preflight）与回滚前（rollback）两个时刻走同一个函数，不许各写一套。
 
+/// 一份 `nous.json` 的参数声明（`params`）。
+fn manifest_schema(manifest: &Value) -> Result<crate::affected::Schema> {
+    crate::affected::Schema::parse(manifest.get("params"))
+        .map_err(|problem| bad(format!("清单的 params 判不了：{problem}")))
+}
+
+/// 读盘上的 `nous.json`（读不出来就是 400：判不了不等于没人坏）。
+fn disk_schema(dir: &Path) -> Result<crate::affected::Schema> {
+    let text = std::fs::read_to_string(dir.join("nous.json"))
+        .map_err(|error| bad(format!("nous.json 读不出来：{error}")))?;
+    let manifest: Value = serde_json::from_str(&text)
+        .map_err(|error| bad(format!("nous.json 不是合法 JSON：{error}")))?;
+    manifest_schema(&manifest)
+}
+
+/// HEAD 里那一版 `nous.json` 的参数声明（发布前的基线）。
+///
+/// **不用 `pending_diff`**：它的 `before` 走 `git HEAD:<path>`（少一个 `show`），恒为空串
+/// —— 拿它当基线会把「HEAD 里有声明」错读成「还没有基线」。这里走 `history_diff`，
+/// 它用的是 `git cat-file -p <hash>:<path>`，与 `history` / `diff` 同一个读法。
+///
+/// 工程还没进过 HEAD（新建未发布）时：**没有基线**，`Ok(None)` —— 调用方把这次发布
+/// 当成「从零开始」，而不是拿空声明去把每个组合都判成「参数新版没有了」。
+fn head_schema(repo: &Repo, name: &str) -> Result<Option<crate::affected::Schema>> {
+    let Some(head) = repo.status().map_err(repo_error)?.head else {
+        return Ok(None);
+    };
+    commit_schema(repo, name, &head)
+}
+
+/// 某个历史提交里的 `nous.json` 的参数声明（回滚的基线）。
+fn commit_schema(repo: &Repo, name: &str, commit: &str) -> Result<Option<crate::affected::Schema>> {
+    let text = repo
+        .history_diff(name, commit, "nous.json")
+        .map_err(repo_error)?
+        .after;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let manifest: Value = serde_json::from_str(&text)
+        .map_err(|error| bad(format!("那一版 nous.json 不是合法 JSON：{error}")))?;
+    manifest_schema(&manifest).map(Some)
+}
+
+/// 盘上的组合名册（`GET /v1/combos/Ultimate-Template` 的 `combos` 数组）。
+///
+/// 只读不写、不缓存；没装配组合根时 `Ok(None)` —— 那时「谁受影响」判不了，
+/// 回包里的 `affected` 就是 `null`，不是空数组（空数组是一句「没人坏」的假话）。
+fn combos_roster<H: Host>(host: &H) -> Result<Option<Vec<Value>>> {
+    let Some(store) = host.combo_roots() else { return Ok(None) };
+    let roster = store
+        .roster(nous_combos::SECTIONS[0])
+        .map_err(|refusal| HttpRefusal::new(refusal.status, refusal.body))?;
+    Ok(Some(
+        roster
+            .get("combos")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    ))
+}
+
+/// 两个时刻共用的那一步：`before` → `after` 这次声明变化会弄坏谁。
+///
+/// `before = None`（没有基线）→ 拿 `after` 自己当基线：只判「组合传的东西 `after` 收不收」
+/// （删参数 / 换类型 / 缺必填照样会坏），不把「组合传的旧参数」判成「新版没有了」。
+fn affected_between<H: Host>(
+    host: &H,
+    code: &str,
+    before: Option<crate::affected::Schema>,
+    after: &crate::affected::Schema,
+) -> Result<Value> {
+    let Some(combos) = combos_roster(host)? else {
+        return Ok(Value::Null);
+    };
+    let empty = crate::affected::Schema::default();
+    let before = before.unwrap_or_else(|| after.clone());
+    let _ = &empty;
+    Ok(Value::Array(
+        crate::affected::affected(&combos, code, &before, after)
+            .iter()
+            .map(crate::affected::Affected::to_json)
+            .collect(),
+    ))
+}
+
+/// `GET /v1/trigger-projects/{name}/preflight`：**发布前**的引用面。
+///
+/// 比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：发新版参数声明前，
+/// 引擎先说谁会坏。判据与 `rollback` 是同一个函数（[`crate::affected::affected`]）。
+///
+/// 只读：不编译、不碰 git 写面、不提交。工程不存在 → 404；清单读不出来 / `params`
+/// 不是数组 → 400（判不了就别说「没人坏」）。没装配组合根 → `affected: null`。
+pub async fn preflight<H: Host>(
+    State(host): State<H>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>> {
+    let repo = repo(&host)?;
+    let dir = project_dir(&repo, &name)?;
+    let after = disk_schema(&dir)?;
+    let before = head_schema(&repo, &name)?;
+    let affected = affected_between(&host, &name, before, &after)?;
+    Ok(Json(json!({ "name": name, "affected": affected })))
+}
+
+// ── 发布历史 / 回滚（#107）─────────────────────────────────────────
 /// 同名触发器同一时刻只许有一个发布（含回滚）。别的名字 / 别的仓不排队 —— 409 只锁同名。
 ///
 /// 锁在 `try_lock()` 拿到的 guard 上，**所有**退出路径（成功 / 没有改动 / 各 stage 失败 /
@@ -568,12 +714,16 @@ pub struct RollbackBody {
 ///
 /// 回滚不是 revert：源码换回旧提交，check → build → index → commit → push 一步不减。
 /// `requestId` 必填；同锚重放回第一次的回执，不再落第二条提交。
+///
+/// #117：回包多一个 `affected` —— 回滚是**制造坏参数**的另一个时刻，跟发布前同一份判据
+/// （[`crate::affected::affected`]）：盘上的声明（旧）对比目标版本那份（新）。
+/// 判不出来（组合根没装配 / 清单坏了）就回 `null`，不假装「没人坏」。
 pub async fn rollback<H: Host>(
     State(host): State<H>,
     Json(body): Json<RollbackBody>,
 ) -> Result<Response> {
     let repo = repo(&host)?;
-    project_dir(&repo, &body.name)?;
+    let dir = project_dir(&repo, &body.name)?;
     if body.request_id.trim().is_empty() {
         return Err(bad("requestId 必填"));
     }
@@ -590,6 +740,8 @@ pub async fn rollback<H: Host>(
             "head": short_head(hash),
             "branch": status.branch,
             "ahead": status.ahead,
+            // 重放不是新的一次转变，没有新的影响面可报。
+            "affected": Value::Null,
         }))
         .into_response());
     }
@@ -600,9 +752,16 @@ pub async fn rollback<H: Host>(
         .into_iter()
         .find(|item| item.version == body.to_version)
         .ok_or_else(|| not_found(format!("没有这个版本：{}", body.to_version)))?;
+
+    // #117：影响面在**落盘之前**算 —— 两个时刻同一个函数，不许各写一套。
+    // 基线是盘上现在的声明（即将被覆盖的那份），对比的是目标版本那份。
+    let before = disk_schema(&dir)?;
+    let after = commit_schema(&repo, &body.name, &target.commit)?.unwrap_or_else(|| before.clone());
+    let affected = affected_between(&host, &body.name, Some(before), &after)?;
+
     repo.checkout_path(&target.commit, &body.name)
         .map_err(repo_error)?;
-    publish_locked(repo, &body.name, Some(&body.request_id)).await
+    publish_locked(repo, &body.name, Some(&body.request_id), Some(affected)).await
 }
 
 // ── 草稿清单校验（#115）────────────────────────────────────────────
@@ -672,14 +831,18 @@ pub async fn publish<H: Host>(
     project_dir(&repo, &body.name)?;
     let gate = publish_gate(&repo, &body.name);
     let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
-    publish_locked(repo, &body.name, None).await
+    publish_locked(repo, &body.name, None, None).await
 }
 
 /// 发布本体：`publish` 与 `rollback` 共用，锁由调用方先取。
+///
+/// `affected` 是 #117 的影响面（只有回滚会传）：它**不参与**发布判定，只是回执上多一格
+/// —— 状态码与 `stage` 一个字不改。`None` = 这次不报影响面（发布侧用 `/preflight` 先问）。
 async fn publish_locked(
     repo: Arc<Repo>,
     name: &str,
     request_id: Option<&str>,
+    affected: Option<Value>,
 ) -> Result<Response> {
     let dir = project_dir(&repo, name)?;
     if !dir.join("Cargo.toml").is_file() {
@@ -716,7 +879,7 @@ async fn publish_locked(
     // 只看这清单里的文件 —— 仓里别处的 untracked（比如项目下的 target/）不影响。
     if !has_changes(repo.as_ref(), &paths)? {
         let snapshot = repo.status().map_err(repo_error)?;
-        return Ok(Json(json!({
+        return Ok(Json(with_affected(json!({
             "committed": false,
             "pushed": Value::Null,
             "pushError": Value::Null,
@@ -725,7 +888,7 @@ async fn publish_locked(
             "ahead": snapshot.ahead,
             "version": version,
             "note": "没有改动：源码与清单都和 HEAD 一致，未产生新提交",
-        }))
+        }), &affected))
         .into_response());
     }
     let message = format!("trigger({}): v{}", name, version);
@@ -738,7 +901,7 @@ async fn publish_locked(
             let empty = text.trim_end().ends_with('：') || text.contains("nothing to commit");
             if empty {
                 let snapshot = repo.status().map_err(repo_error)?;
-                return Ok(Json(json!({
+                return Ok(Json(with_affected(json!({
                     "committed": false,
                     "pushed": Value::Null,
                     "pushError": Value::Null,
@@ -747,7 +910,7 @@ async fn publish_locked(
                     "ahead": snapshot.ahead,
                     "version": version,
                     "note": "没有改动：未产生新提交",
-                }))
+                }), &affected))
                 .into_response());
             }
             return Ok(unprocessable("commit", text));
@@ -759,7 +922,7 @@ async fn publish_locked(
         Pushed::Unknown => Value::String("没有远端，没推".into()),
         Pushed::No => Value::String("推送未成功：本地提交已保留（查 git 凭据 / 远端）".into()),
     };
-    Ok(Json(json!({
+    Ok(Json(with_affected(json!({
         "committed": true,
         "pushed": pushed_json(commit.pushed),
         "pushError": push_error,
@@ -767,8 +930,17 @@ async fn publish_locked(
         "branch": status.branch,
         "ahead": status.ahead,
         "commit": commit.commit,
-    }))
+    }), &affected))
     .into_response())
+}
+
+/// 回执上多一格 `affected`（#117）。`None` = 这次不报（发布侧先走 `/preflight`），
+/// 回执形状与 #107 一字不差；`Some` = 回滚，`affected` 恒在（判不了时是 `null`，不是缺席）。
+fn with_affected(mut receipt: Value, affected: &Option<Value>) -> Value {
+    if let (Some(affected), Some(object)) = (affected, receipt.as_object_mut()) {
+        object.insert("affected".into(), affected.clone());
+    }
+    receipt
 }
 
 /// 跑一步 `cargo`。**不在这个文件里起进程**：走 `nous_tools::os_env::run_capture_async`
@@ -1279,7 +1451,8 @@ pub async fn put_order<H: Host>(
 }
 
 fn catalog_value(repo: &Repo) -> Result<Value> {
-    let value = list_value(repo)?;
+    // 词表 / 类别端点回的是同一份清单投影（不带库里那两格：它们只要名字与类别）。
+    let value = list_value(repo, &BTreeMap::new())?;
     Ok(json!({
         "catalog": value.get("triggers").cloned().unwrap_or(json!([])),
         "categories": value.get("categories").cloned().unwrap_or(json!([])),

@@ -147,6 +147,12 @@ impl trigger_core::routes::Host for AppState {
     fn triggers_repo(&self) -> Option<Arc<nous_repo::Repo>> {
         self.repo(trigger_core::routes::REPO_KEY)
     }
+
+    /// #117：影响面（谁会坏）按 `trigger == code` 从组合名册里挑 —— 组合插件是那条
+    /// 回包的主人，触发器插件只读它，不另造一份「谁钉着我」的名单。
+    fn combo_roots(&self) -> Option<nous_combos::ComboStore> {
+        self.combos().cloned()
+    }
 }
 
 /// `element-models` 要的另一件事：密钥文件放哪。
