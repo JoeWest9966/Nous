@@ -1,8 +1,8 @@
 {
   "self": null,
   "origin": null,
-  "node": "0.1.45",
-  "version": "0.1.45",
+  "node": "0.1.46",
+  "version": "0.1.46",
   "build": "00000000",
   "target": "test-target",
   "startedAt": 0,
