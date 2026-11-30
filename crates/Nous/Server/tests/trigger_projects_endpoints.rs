@@ -702,6 +702,7 @@ async fn different_trigger_names_do_not_block_each_other() {
     .unwrap();
     project(&root, "quick-b");
 
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("nous-trigger-build").join("slow-a"));
     let app = app_with(&root);
     let first = {
         let app = app.clone();
@@ -715,7 +716,14 @@ async fn different_trigger_names_do_not_block_each_other() {
             .await
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // 轮询到 `slow-a` 真进到 cargo 阶段（它建 target 目录），不睡固定时长：
+    // 慢机器上固定 300ms 可能还没取锁，那样这条判据就是空转的绿。
+    let mut waited = 0;
+    while !cargo_started("slow-a") {
+        assert!(waited < 20_000, "slow-a 没进到 cargo 阶段（等了 {waited}ms）");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 10;
+    }
     let (status, body) = call(
         &app,
         "POST",

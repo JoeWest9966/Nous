@@ -25,6 +25,18 @@ pub(crate) fn conflict(message: impl std::fmt::Display) -> HttpRefusal {
     HttpRefusal::conflict(message.to_string())
 }
 
+/// 现在不行，且要告诉调用方卡在哪一步：409 + `{error, stage}`。
+///
+/// 与 [`conflict`] 同一个状态码，只多一格 `stage` —— 这一步不是另起一份映射，
+/// 而是「409 的回包形状」在这里收一次口：`unprocessable`（422）那条路的 `stage`
+/// 用的是同一套词（`check`/`build`/`index`/`commit`），多一个 `lock`。
+pub(crate) fn conflict_at(stage: &str, message: impl std::fmt::Display) -> HttpRefusal {
+    HttpRefusal::new(
+        409,
+        serde_json::json!({ "error": message.to_string(), "stage": stage }),
+    )
+}
+
 /// 内部错误：500。原文保留在 `error` 里 —— 客户端看到的是能贴进 issue 的一句话。
 pub(crate) fn internal(error: impl std::fmt::Display) -> HttpRefusal {
     HttpRefusal::internal(error.to_string())

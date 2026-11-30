@@ -137,7 +137,7 @@
 | `POST /v1/trigger-projects/create` | body `{name, summary, category[]}`；生成骨架，**不提交**（建完是「未发布」）。 |
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）；同名触发器正在发布 → **409 + `stage:"lock"`**（#109）。 |
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
-| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
+| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -156,7 +156,7 @@
   新提交，而不是抵消旧提交。排序 / 类别是面数据，与内容版本两码事，回滚不碰。
 - 发布失败停在出错那一步：422 `{error, stage}`，后面的步骤不跑、不提交。push 被拒时提交已在本地，
   回包 `pushed:false` + `pushError`，客户端提示「拉一下再点一次」。
-- **同名发布互斥**（#109）：同一个 `name` 同时只允许一次发布（含回滚），进行中再发 → **409**
+- **同名发布互斥**（#109）：同一个 `name` 同时只允许一次发布（含回滚），进行中再发（publish 或 rollback 都一样）→ **409**
   `{error: "触发器正在发布：<name>", stage: "lock"}` —— `stage` 与 422 那套是同一个词表，多一个
   `lock`，客户端不用给「现在不行」单开分支。锁是引擎进程内的一把（重启自然清零，不持久化），
   粒度是 `name`：不同触发器、不同私库互不挡。成功 / 没有改动 / 各 stage 失败 / panic 四条路径

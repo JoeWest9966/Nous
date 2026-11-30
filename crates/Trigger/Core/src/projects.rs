@@ -21,7 +21,7 @@ use nous_routes::HttpRefusal;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::refusal::{bad, conflict, internal, not_found};
+use crate::refusal::{bad, conflict, conflict_at, internal, not_found};
 use crate::routes::Host;
 
 /// 本模块的失败都是「拒绝 + 状态码」：语义在 `nous_routes::HttpRefusal`，不另造一套枚举。
@@ -538,11 +538,8 @@ fn publish_gate(repo: &Repo, name: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// 是幂等锚，发布这条路没有锚，冒充幂等只会让人以为第二次也生效了）。
 /// `stage` 与失败那 422 的 `stage` 同一套词（`check`/`build`/`index`/`commit`），
 /// 多一个 `lock`：客户端不用再给「现在不行」单开一条分支。
-fn publishing(name: &str) -> HttpRefusal {
-    HttpRefusal::new(
-        409,
-        json!({ "error": format!("触发器正在发布：{name}"), "stage": "lock" }),
-    )
+fn already_publishing(name: &str) -> HttpRefusal {
+    conflict_at("lock", format!("触发器正在发布：{name}"))
 }
 
 /// `GET /v1/trigger-projects/history?name=`：git log 里每次碰到该项目目录的提交。
@@ -581,7 +578,7 @@ pub async fn rollback<H: Host>(
         return Err(bad("requestId 必填"));
     }
     let gate = publish_gate(&repo, &body.name);
-    let _guard = gate.try_lock().map_err(|_| publishing(&body.name))?;
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
 
     // 幂等锚先于版本查找：同一次回滚的重试要回第一次的回执，哪怕之后又发了新版。
     if let Some(hash) = repo.find_request_id(&body.request_id).map_err(repo_error)? {
@@ -631,7 +628,7 @@ pub async fn publish<H: Host>(
     let repo = repo(&host)?;
     project_dir(&repo, &body.name)?;
     let gate = publish_gate(&repo, &body.name);
-    let _guard = gate.try_lock().map_err(|_| publishing(&body.name))?;
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
     publish_locked(repo, &body.name, None).await
 }
 

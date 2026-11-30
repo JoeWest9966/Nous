@@ -2135,7 +2135,12 @@ credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ck
 ② `run_cargo` 每步**进/出各打一行**日志（`nous-trigger: 发布 <name> → cargo check 开始 /
 通过（Ns）/ 失败（退出码 N，Ns）`），部署侧 `journalctl -u nous-app` 就能看进度，不用等
 这个同步长请求回包。日志不属于回包契约。③ 补齐 **publish 侧**的三条验收测试（#107 只测了
-「rollback 被在飞的 publish 挡住」，没测「publish 被在飞的 publish 挡住」）。
+「rollback 被在飞的 publish 挡住」，没测「publish 被在飞的 publish 挡住」），
+并补一条「不同名字互不挡」—— 那条**轮询到 cargo 真起跑**（target 目录出现）才打第二次，
+不用固定 sleep（固定时长在慢机器上等于空跑的绿）。
+⑤ `409` 的构造收进 `refusal.rs` 的 `conflict_at(stage, msg)`：`refusal.rs` 是「哪一种失败
+回哪个状态码」的唯一一处，在 `projects.rs` 里直接 `HttpRefusal::new(409, json!)` 等于长
+第二份映射。
 ④ job 化（jobId + 轮询/SSE）**明确不做**：五步里用户没有任何可做的动作，失败已带 `stage`；
 批量发布 / 超 10 分钟 / 要可取消时再上 job 骨架（那时 #107 / #108 搭同一条）。
 
@@ -2150,8 +2155,8 @@ credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ck
 
 **破的是谁**：`POST /v1/trigger-projects/publish` 的 409 多一个 `stage` 字段（只增不改，
 老客户端读 `error` 不受影响）；`POST …/rollback` 的 409 同样。成功路径、回执形状、
-其余端点一个字没动。`plugin.toml` 0.5.0 → 0.5.1（回包多一个字段 = 实现/文案档，规则 8 的
-patch；票面口径是「409 `正在发布`」，字段是补完而不是改契约形状）。
+其余端点一个字没动。`plugin.toml` 0.5.0 → **0.6.0**（规则 8：**改回包形状 = minor** —— 409 的 body 从
+`{error}` 变成 `{error, stage}` 就是形状变化，不是 patch）。
 
 **反悔点**：若要「发布进度条」（真需要中间进度而不是一行日志），那才是 job 骨架 —— 加
 `POST publish` 回 `{jobId}` + `GET /v1/trigger-projects/publish/:jobId`，把现在这把
