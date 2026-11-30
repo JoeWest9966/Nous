@@ -2222,4 +2222,61 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 **反悔点**：若要更准的 SPDX（`GPL-2.0-or-later`、双协议），得在判定里加全文结构解析，
 而不是继续加字符串；若 `LICENSE.upstream` 将来要进 `nous.json` 元数据，先确认 Desk 的包
 读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
-不要偷偷在现有 `adopt` 里改语义。
+不要偷偷在现有 `adopt` 里改语义。## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
+
+**决定**：引擎重启后，把上一辈子断在半轮的生成**接着写完**，形状是：
+
+1. **durable 只出计划**（`scan_orphans` → `ScanOutcome { abandoned, takeover }`）。窗口内
+   （该会话最新 entry 的时间戳距今 ≤ `TAKEOVER_WINDOW_MS` = 10 分钟）+ 本次启动未超
+   `TAKEOVER_LIMIT` = 3 + `generation.attempt < TAKEOVER_MAX_ATTEMPTS` = 3 → 一条
+   `TakeoverPlan`，**不写 entry、不清 `generation`**；其余保持今天的 `abandoned`。
+   时间从参数注入（kernel 不读墙钟），窗口取值与「卡住 10 分钟」同口径（`STUCK_MS`）。
+2. **半截回答留在 `pi.live.generation.message`，作为 assistant prefill 交给 provider**；
+   终态 entry（`reason:"done"`）里是「半截 + 续写」拼成的一条消息，历史里仍只有一个
+   assistant 气泡。**不选「半截先落成一条无 reason 的 `pi.assistant` entry 再重跑」** ——
+   那会让桌面端出现两个气泡（协议里没有按 `submissionId` 合并这回事，加那条等于偷偷扩协议）。
+3. **不写第二条 `pi.user`**，**复用原来那条 `input/queued` submission**，终态用原 submission
+   做的 `settle_submission`。id（终态 entry / live）**现铸**（`Storage::mint_id`），
+   不复用 `entry_id+2/+3` 那套隐式算术 —— 那套的 +4/+5 早被两次 `pi.system` 注入用了。
+4. **状态 D**（终态 entry 已落库、submission 还 `queued`：重启卡在两次提交之间）只补一次
+   `settle_submission`，不重跑、不写第二条 entry。
+5. 能力位 `GET /v1/capabilities.resumeOrphans` 的语义是「**这个进程**会接管」，判据是
+   `Host::resume_orphans()` = 有装配运行时；只读装配 / `--check` 回 `false`（不说假话）。
+6. **防守抖计数器**：接管时把 `generation.attempt + 1` 写回 live。同一份断点续到第 3 次还断
+   （毒会话：每次都崩在同一点）就转成 `abandoned` —— 否则每次开机都拿它撞一次 provider。
+
+**为什么**：demo 01-A 要的是「重启之后字接着跳」。而今天（#113 之前）**库里根本没有半截文本**：
+`turn.rs` 用 `interval_ms = u64::MAX` 关掉了 partial，`pi.live` 只在终态那次提交里建，
+半截回答只活在进程内存里。所以这一票先补地基（起轮先建 `pi.live`、partial 节拍 100ms、
+换掉那块冻结的 `ManualClock`），再谈接管。
+
+**R1（反悔点，写死）**：把半截文本当 assistant prefill 塞回 `context.messages`，「模型接着写」
+只在部分 provider / 部分模型上成立。若某个 provider 不吃 prefill（把前半段重写一遍），
+`merge_prefill` 已经有一道防线：新正文以半截开头时**用它的全文、不叠两遍**；
+再不行（重写的内容与半截不一致）就**退化成「整轮重生成并覆盖 live」**，客户端会看到字闪一下。
+**不许静默拼接两段** —— 那会造出读起来通顺但语义断掉的回答。
+
+**R9（反悔点，写死）**：世界 B（`pi.live` 还不存在 = 一个字都没生成）的「续写」等于**重跑整轮**，
+用户看到的是「等一会儿之后从头吐字」。这是**允许但不完美**的语义，不是 bug；
+所以判据不许把「无缝」当成对所有重启都成立。`pi.live` 存在且 `generation.message` 非空
+才是「从断点续」。世界 B 目前没有防抖计数器（没有 live 可写 attempt）：如果将来出现
+「每个 provider 请求都会带崩进程」的毒库，得把计数搬到 submission 记录上（那是新的一张列，
+先改 `wire.md` 与 `docs/storage.md`，别在 scan 里偷偷加）。
+
+**R7（位置是硬的）**：接管必须在 `assemble` 之后（要 driver / provider / 工具表）、
+dispatcher 之前（两者抢同一把 `Session` 写锁）。上限 3 条也是为了启动时的 provider 并发冲击。
+
+**顺带修掉的一个洞**：SSE 快照读 `pi.live` 走的是旧引擎读法（只认 base），最新一条是 delta
+就 500（`delta replay is not wired`）。#113 之后 partial 就是 delta，于是「生成中途重连」必然
+500 —— 所以 `render_live_message` 改走 `replayed_content`（同一套 `pi_chord` 编解码按 seq
+重放）。旧引擎文档（名字 / 模型）仍保持「delta 一律报错」的 12c 规矩。
+
+**破的是谁**：`scan_orphans` 签名（durable 内部 API）、`CommandSource` 两条 trait 方法、
+`TurnRequest` 多一个 `prefill` 字段；`GET /v1/capabilities` 多一个顶层布尔（加法）。
+**不加新端点、不加 SSE 事件、不加产品 env 旋钮**（窗口 / 上限是 `pub const`，判据直接传参）。
+
+**反悔条件**：① 若真机上发现 provider 大面积不吃 prefill（字频繁闪），把 `merge_prefill` 的
+第一分支改成「整轮重生成 + 覆盖 live」并在 `wire.md` 说明语义变化；② 若 10 分钟窗口在
+「换盘 / 慢重启」上误杀（用户抱怨续写太容易放弃），改 `TAKEOVER_WINDOW_MS` 一个常量，
+不要加 env；③ 若某天要「多设备同库」并发接管，先解决「谁有资格写这一轮」，那是锁的问题，
+不是把 `TAKEOVER_LIMIT` 调大的问题。

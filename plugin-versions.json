@@ -1,6 +1,6 @@
 {
  "release": "0.1.45",
- "generatedAt": "2026-11-30T08:26:40Z",
+ "generatedAt": "2026-11-30T09:54:21Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -25,7 +25,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.13.0"
+   "version": "0.14.0"
   },
   {
    "name": "Dispatcher",
@@ -100,7 +100,7 @@
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.9.0"
+   "version": "0.10.0"
   },
   {
    "name": "Skill",
@@ -150,7 +150,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.3.0"
+   "version": "0.4.0"
   },
   {
    "name": "env",
