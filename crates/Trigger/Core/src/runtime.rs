@@ -205,6 +205,9 @@ pub fn observation_report(
                 "state": fire.state.as_str(),
             })),
             "counts": counts_json(&counts),
+            // #117：定义面与工程面同一份引用（同一个方法，不各算一套）。
+            "templateRef": template_ref_json(trigger),
+            "firesAllowedBy": fires_allowed_by_json(trigger),
         }));
     }
     Ok(json!({
@@ -271,6 +274,9 @@ pub async fn fire_state(store: &tokio::sync::Mutex<TriggerStore>, code: &str, no
 }
 
 /// 一行定义 → 对外 JSON（`/v1/triggers` 与 CLI 观测读口共用同一个形状）。
+///
+/// #117：正向引用面两格 —— `templateRef`（`{kind, ref}`）与 `firesAllowedBy`
+/// （`["<kind>:<id>", …]`，顺序即库里的顺序）。两者都从**定义行**读，不从盘上猜。
 pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
     json!({
         "code": row.code,
@@ -279,7 +285,37 @@ pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
         "nextFireAt": row.next_fire_at,
         "version": row.version,
         "spec": serde_json::from_str::<Value>(&row.spec).unwrap_or(Value::Null),
+        "templateRef": reference_json(row).0,
+        "firesAllowedBy": reference_json(row).1,
     })
+}
+
+/// 定义行的两格引用面（`templateRef` / `firesAllowedBy`）。
+///
+/// 取法是**把行还原成领域定义再问它** —— 清单、观测、`/v1/triggers` 三处只有这一份拼法。
+/// 行读不回来（坏定义）就 `null` / `[]`，不猜、不 500。
+fn reference_json(row: &nous_store::triggers::Trigger) -> (Value, Value) {
+    match nous_store::Trigger::from_row(row, &row.spec) {
+        Ok(definition) => (template_ref_json(&definition), fires_allowed_by_json(&definition)),
+        Err(_) => (Value::Null, Value::Array(Vec::new())),
+    }
+}
+
+/// 正向引用面（#117）：`templateRef` 的 wire 形状 `{"kind":"preset","ref":"…"}`。
+pub fn template_ref_json(trigger: &nous_store::Trigger) -> Value {
+    json!({ "kind": "preset", "ref": trigger.template_ref().ref_name() })
+}
+
+/// 正向引用面（#117）：点火许可名单摊平成 `["<kind>:<id>", …]`（顺序即定义里的顺序）。
+/// 写法与 `FireActor::display()` 同一套，客户端只显示、不解析。
+pub fn fires_allowed_by_json(trigger: &nous_store::Trigger) -> Value {
+    Value::Array(
+        trigger
+            .fires_allowed_by()
+            .iter()
+            .map(|actor| Value::String(actor.display()))
+            .collect(),
+    )
 }
 
 

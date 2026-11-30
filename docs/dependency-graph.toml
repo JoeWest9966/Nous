@@ -38,7 +38,8 @@ library-extend = ["pi-durable", "nous-ext-sdk", "nous-repo", "nous-routes"]
 
 # 触发器插件：点火与观测只要 store/durable/sessions/ai/dispatcher；工程面另需
 # 私库（唯一 git 面）与唯一的执行面（publish 跑 cargo），端点走 nous-routes。
-trigger-core = ["nous-store", "pi-durable", "nous-sessions", "pi-ai", "nous-dispatcher", "nous-repo", "nous-tools", "nous-routes"]
+# #117 影响面（谁会被参数变化弄坏）从组合名册里挑 → 多一条到 nous-combos 的边。
+trigger-core = ["nous-store", "pi-durable", "nous-sessions", "pi-ai", "nous-dispatcher", "nous-repo", "nous-tools", "nous-routes", "nous-combos"]
 
 
 # #73 dispatcher 用 durable sleeping 任务落 tick、store 读写账本、chord 处理增量。

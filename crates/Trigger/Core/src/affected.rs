@@ -8,8 +8,6 @@
 //!
 //! 时间、盘面、HTTP 都不在这层：调用方把两份声明凑齐，这里只做对比。
 
-use std::collections::BTreeSet;
-
 use serde_json::{json, Value};
 
 /// 参数声明的封闭词表（与 `nous_repo::manifest_issues` 的 `TYPES` 同一套）。
@@ -98,11 +96,13 @@ fn value_problem(param: &ParamDecl, value: &Value) -> Option<&'static str> {
 
 /// 一个组合在声明变化前后的**坏因**：空 = 不会坏。
 ///
-/// 四条判据（顺序即 `reason` 里的顺序，客户端原样显示）：
-/// 1. 老参数在新声明里**没了** —— 组合传着的值无处可去；
+/// 三条判据（顺序即 `reason` 里的顺序，客户端原样显示）：
+/// 1. 组合传着的参数在新声明里**没了**（老声明里有）—— 值无处可去；
 /// 2. 新声明里**必填且没有默认值**的参数组合没给；
-/// 3. 组合传着的值在新类型下**不合格**（含 `select` 的选项变了）；
-/// 4. 参数名还在、但新声明把它变成了必填（老组合没给）—— 与 ② 同一条，只是老参数。
+/// 3. 组合传着的值在新类型下**不合格**（`epoch` 要整数秒、`select` 只收字符串）。
+///
+/// 故意**不**报「组合传的某个参数两边都没声明」：那是它本来就有的毛病（组合页的
+/// `problem` 会显形），不是这次发布弄坏的。`affected` 只说**这次变化**会弄坏谁。
 fn combo_problems(before: &Schema, after: &Schema, params: &Value) -> Vec<String> {
     let given = params.as_object();
     let mut problems = Vec::new();
@@ -114,8 +114,6 @@ fn combo_problems(before: &Schema, after: &Schema, params: &Value) -> Vec<String
                 None => {
                     if before.get(name).is_some() {
                         problems.push(format!("参数「{name}」新版没有了"));
-                    } else {
-                        problems.push(format!("参数「{name}」新版也没有（本来就不在声明里）"));
                     }
                 }
                 Some(param) => {
@@ -127,7 +125,7 @@ fn combo_problems(before: &Schema, after: &Schema, params: &Value) -> Vec<String
         }
     }
 
-    // ② 新声明要的、组合没给的必填参数（老声明有没有它都不影响「现在跑不动」）。
+    // ② 新声明要的、组合没给的必填参数。
     for param in &after.params {
         if param.optional() {
             continue;
@@ -181,12 +179,12 @@ pub fn affected(combos: &[Value], code: &str, before: &Schema, after: &Schema) -
     out
 }
 
-/// 从「组合回包」里挑出钉着 `code` 的那些名字（正向面的 `被 N 个组合用` 用它）。
-pub fn pinned_by(combos: &[Value], code: &str) -> BTreeSet<String> {
+/// 从「组合回包」里挑出钉着 `code` 的那些名字（只用来判「有没有人钉着」，不缓存）。
+pub fn pinned_by<'a>(combos: &'a [Value], code: &str) -> Vec<&'a str> {
     combos
         .iter()
         .filter(|combo| combo.get("trigger").and_then(Value::as_str) == Some(code))
-        .filter_map(|combo| combo.get("name").and_then(Value::as_str).map(str::to_string))
+        .filter_map(|combo| combo.get("name").and_then(Value::as_str))
         .collect()
 }
 
@@ -294,7 +292,7 @@ mod tests {
         assert!(Schema::parse(Some(&Value::Null)).unwrap().params.is_empty());
     }
 
-    /// 正向面：谁钉着这个触发器。
+    /// 正向面：谁钉着这个触发器（`preflight` 用它说「没人钉着它」时不算空跑）。
     #[test]
     fn pinned_by_lists_the_combo_names_in_order() {
         let combos = vec![
@@ -302,8 +300,16 @@ mod tests {
             combo("other", "weekly-digest", json!({})),
             combo("evening", "daily-digest", json!({})),
         ];
-        let names: Vec<String> = pinned_by(&combos, "daily-digest").into_iter().collect();
-        assert_eq!(names, vec!["evening".to_string(), "morning".to_string()]);
+        assert_eq!(pinned_by(&combos, "daily-digest"), vec!["morning", "evening"]);
+    }
+
+    /// 两边都没声明的参数不算「这次变化弄坏的」——那是组合自己本来就有的毛病。
+    #[test]
+    fn a_param_nobody_declares_is_not_this_change_s_fault() {
+        let before = schema(json!([{ "name": "at", "type": "epoch" }]));
+        let after = schema(json!([{ "name": "at", "type": "epoch" }]));
+        let combos = vec![combo("morning", "daily-digest", json!({ "at": 1, "junk": true }))];
+        assert!(affected(&combos, "daily-digest", &before, &after).is_empty());
     }
 
     /// `TYPES` 是封闭词表：判据里认不出的类型不猜（与清单判据同一套）。

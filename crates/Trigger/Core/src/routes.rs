@@ -1,4 +1,4 @@
-//! 本插件自己的 29 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（18）。
+//! 本插件自己的 30 条端点：`/v1/triggers*`（11）与 `/v1/trigger-projects*`（19）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -40,6 +40,12 @@ pub trait Host {
 
     /// 触发器工程私库的仓库句柄（写锁 / etag / 归档三代 / git 提交都在里面）。
     fn triggers_repo(&self) -> Option<Arc<nous_repo::Repo>>;
+
+    /// 组合名册的两个盘面根（#117）：影响面要按 `trigger == code` 从组合回包里挑。
+    ///
+    /// 这是**第三条**能力，不并进前两条：影响面判的是「谁钉着这个触发器」，跟
+    /// 「库里的行」「盘上的目录」都不是同一件事。`None` = 没装配（回 `affected: null`）。
+    fn combo_roots(&self) -> Option<nous_combos::ComboStore>;
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -51,9 +57,13 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn triggers_repo(&self) -> Option<Arc<nous_repo::Repo>> {
         (**self).triggers_repo()
     }
+
+    fn combo_roots(&self) -> Option<nous_combos::ComboStore> {
+        (**self).combo_roots()
+    }
 }
 
-/// 这 29 条端点的声明（`server` 只做遍历 → mount → 收集）。
+/// 这 30 条端点的声明（`server` 只做遍历 → mount → 收集）。
 ///
 /// 两个面各有一个同名 handler：`catalog::list` 是库里的行，`projects::list` 是盘上的
 /// 目录。路径不同、语义不同，只是英文撞名 —— 靠模块前缀分开，不靠改名。
@@ -120,6 +130,10 @@ where
         nous_routes::Route::new("POST", "/v1/trigger-projects/rollback", MODULE, || {
             post(projects::rollback::<H>)
         }),
+        // #117：发布前的影响面（谁会被这次参数变化弄坏）。与 rollback 同一份判据。
+        nous_routes::Route::new("GET", "/v1/trigger-projects/{name}/preflight", MODULE, || {
+            get(projects::preflight::<H>)
+        }),
         nous_routes::Route::new("POST", "/v1/trigger-projects/archive", MODULE, || {
             post(projects::archive::<H>)
         }),
@@ -166,17 +180,32 @@ mod tests {
         fn triggers_repo(&self) -> Option<Arc<nous_repo::Repo>> {
             None
         }
+
+        fn combo_roots(&self) -> Option<nous_combos::ComboStore> {
+            None
+        }
     }
 
     fn table() -> Vec<nous_routes::Route<Arc<NoHost>>> {
         routes::<Arc<NoHost>>()
     }
 
-    /// 29 条不多不少：11 条定义面 + 18 条工程面（含 `/order` / `history` / `rollback` /
-    /// `/validate`），少一条 = 有条端点凭空消失。
+    /// 30 条不多不少：11 条定义面 + 19 条工程面（含 `/order` / `history` / `rollback` /
+    /// `/validate` / `{name}/preflight`），少一条 = 有条端点凭空消失。
     #[test]
-    fn declares_exactly_twenty_nine_endpoints() {
-        assert_eq!(table().len(), 29);
+    fn declares_exactly_thirty_endpoints() {
+        assert_eq!(table().len(), 30);
+    }
+
+    /// #117：发布前的引用面与发布平级，但它是**只读**的 `GET`（发布前先问，不动盘）。
+    #[test]
+    fn preflight_is_a_read_only_get_beside_publish() {
+        let paths: Vec<String> = table()
+            .iter()
+            .map(|route| route.declared())
+            .filter(|declared| declared.contains("preflight"))
+            .collect();
+        assert_eq!(paths, vec!["GET /v1/trigger-projects/:name/preflight"], "{paths:?}");
     }
 
     /// #115：草稿校验与发布平级，`POST`，同一条路径拓扑（不是 `/publish/validate`）。
@@ -200,7 +229,7 @@ mod tests {
     }
 
     /// 同 path + 同 method 声明两次会让 axum 在 mount 时 panic（`pitfalls.md`）：
-    /// 29 条声明必须两两不同。这条判据不看代码，只看表。
+    /// 30 条声明必须两两不同。这条判据不看代码，只看表。
     #[test]
     fn no_duplicate_method_and_path() {
         let mut seen = std::collections::BTreeSet::new();

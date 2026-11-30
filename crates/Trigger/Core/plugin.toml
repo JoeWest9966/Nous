@@ -1,6 +1,8 @@
 name = "Trigger_Core"
 vendor = "Trigger"
-version = "0.7.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；
+version = "0.8.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；
+                      # 0.8.0：工程面新增 GET /v1/trigger-projects/{name}/preflight + 定义回包补
+                      #        templateRef / firesAllowedBy + rollback 回包补 affected（端点契约 = minor，#117）
                       # 0.7.0：工程面新增 POST /v1/trigger-projects/validate（草稿清单校验，端点契约 = minor，#115）
                       # 0.6.0：发布/回滚进行中回 409 带 stage="lock"（回包形状变化 = minor，#109）
                       # 0.5.0：工程面新增 GET history / POST rollback（端点契约 = minor）；
@@ -18,6 +20,7 @@ nous-dispatcher = "^0.1"
 nous-repo = "^0.1"
 nous-tools = "^0.1"
 nous-routes = "^0.1"
+nous-combos = "^0.1"
 
 [provides]
 capability = "core"
