@@ -231,7 +231,20 @@ async fn extensions<H: Host>(
         return Ok(Json(host.ext_usage()?));
     }
     let items = host.ext_runtime().map(|runtime| runtime.items());
-    Ok(Json(json!({ "items": items.unwrap_or_default() })))
+    let mut items = items.unwrap_or_default();
+    // #112：draft 是「盘上比已发布快照多了几处文件改动」。快照在私库 git HEAD 里，
+    // 运行时不知道 git，所以由这个接缝把宿主已有的 repo 句柄注入投影；没装配私库就
+    // 不给这个字段（Desk 当 0 渲染），不因为一个计数把清单端点判死。
+    if let Some(repo) = host.ext_repo() {
+        for item in &mut items {
+            if item["kind"] == "native" && item["loaded"] == true {
+                if let Ok(count) = repo.entry_draft_count(item["name"].as_str().unwrap_or_default()) {
+                    item["draft"] = json!(count);
+                }
+            }
+        }
+    }
+    Ok(Json(json!({ "items": items })))
 }
 
 /// `GET /v1/extensions/refs?name=`（#110）：只读合流两个 store 的反查。

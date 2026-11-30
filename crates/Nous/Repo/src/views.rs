@@ -133,6 +133,82 @@ pub fn tracked_paths(root: &Path, prefix: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// #112：一个条目比已发布快照（git HEAD）多了几个文件不同。
+///
+/// 只读：一次 `ls-tree` 拿 HEAD 的 `(path, blob sha)`，一次 `hash-object --stdin-paths`
+/// 拿盘上同样的指纹，再按路径集合比一遍。不建缓存、不读索引区、不碰工作树。
+/// HEAD 不存在（新仓 / 没发布过）时快照为空 → 盘上所有文件都算 draft。
+/// 文件集合的口径与 [`crate::list_entry_files`] 一致（跳过点开头、node_modules、符号链接、
+/// 超过 512KB 的文件，最多 200 个）—— 编辑器看不见的文件不该算进用户的「待发布」。
+pub fn entry_draft_count(root: &Path, name: &str) -> Result<usize> {
+    let name = crate::check_name(name)?;
+    let mut head: std::collections::BTreeMap<String, String> = Default::default();
+    if let Ok(listed) = git::git_ok(root, &["ls-tree", "-r", "-z", "HEAD", "--", &name]) {
+        for record in listed.split('\0') {
+            // 形如 `100644 blob <sha>\t<path>`。
+            let Some((left, path)) = record.split_once('\t') else { continue };
+            let mut fields = left.split_whitespace();
+            let Some(_mode) = fields.next() else { continue };
+            let Some(_kind) = fields.next() else { continue };
+            let Some(sha) = fields.next() else { continue };
+            if path.starts_with(&format!("{name}/")) {
+                head.insert(path.to_string(), sha.to_string());
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    collect_draft_files(&root.join(&name), &name, &mut paths);
+    let disk_hashes = if paths.is_empty() {
+        Vec::new()
+    } else {
+        git::hash_object_paths(root, &paths)?
+    };
+    let disk: std::collections::BTreeMap<&str, &str> = paths
+        .iter()
+        .zip(disk_hashes.iter())
+        .map(|(path, sha)| (path.as_str(), sha.as_str()))
+        .collect();
+    let mut all: std::collections::BTreeSet<&str> = head.keys().map(String::as_str).collect();
+    all.extend(disk.keys().copied());
+    let mut count = 0usize;
+    for path in all {
+        if head.get(path).map(String::as_str) != disk.get(path).copied() {
+            count += 1;
+        }
+    }
+    // 按路径去重后，HEAD 与盘上同名的路径只算一次（内容变了也只算一处）。
+    Ok(count)
+}
+
+fn collect_draft_files(dir: &Path, rel: &str, out: &mut Vec<String>) {
+    if out.len() >= crate::MAX_FILES {
+        return;
+    }
+    let Ok(read) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<_> = read.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if out.len() >= crate::MAX_FILES {
+            return;
+        }
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if file_name.starts_with('.') || file_name == "node_modules" {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        let child = if rel.is_empty() { file_name } else { format!("{rel}/{file_name}") };
+        if kind.is_dir() {
+            collect_draft_files(&entry.path(), &child, out);
+        } else if kind.is_file() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.len() <= crate::MAX_FILE_BYTES as u64 {
+                out.push(child);
+            }
+        }
+    }
+}
+
 /// `origin` 的 URL；没配远端给 `None`（本地单用户也是合法用法）。
 pub fn remote_url(root: &Path) -> Result<Option<String>> {
     let out = git::git_ok(root, &["remote", "get-url", "origin"])?;
@@ -233,5 +309,75 @@ mod archived_tests {
         std::fs::create_dir_all(&dir).expect("mkdir");
         assert!(archived(&dir).expect("archived").is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "repo-draft-{}-{:?}-{tag}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        git(&dir, &["init", "-q", "-b", "main"]);
+        dir
+    }
+
+    #[test]
+    fn 未发布的新建条目所有文件都算草稿() {
+        let root = scratch("new");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha/nous.json"), "{}").unwrap();
+        std::fs::write(root.join("alpha/README.md"), "hello").unwrap();
+        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 发布归零改一个文件算一处() {
+        let root = scratch("changed");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha/nous.json"), "{}").unwrap();
+        std::fs::write(root.join("alpha/README.md"), "hello").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "publish"]);
+        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 0);
+        std::fs::write(root.join("alpha/README.md"), "hello world").unwrap();
+        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn 文件集合增减各算一处() {
+        let root = scratch("added");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("alpha/nous.json"), "{}").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-qm", "publish"]);
+        std::fs::write(root.join("alpha/README.md"), "new").unwrap();
+        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 1);
+        std::fs::remove_file(root.join("alpha/nous.json")).unwrap();
+        assert_eq!(entry_draft_count(&root, "alpha").unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -139,6 +139,11 @@ impl Repo {
         views::tracked_paths(&self.root, prefix)
     }
 
+    /// #112：条目比已发布快照（HEAD）多了几个文件不同。只读，不缓存。
+    pub fn entry_draft_count(&self, name: &str) -> Result<usize> {
+        views::entry_draft_count(&self.root, name)
+    }
+
     /// `origin` 的 URL；没配远端给 `None`（本地单用户也是合法用法）。
     pub fn remote_url(&self) -> Result<Option<String>> {
         views::remote_url(&self.root)
