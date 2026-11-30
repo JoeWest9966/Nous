@@ -260,11 +260,11 @@ impl PartialChanges {
             let Some(call) = self.tool_calls.get_mut(&index) else {
                 continue;
             };
-            let block = message
+            let part = message
                 .get("content")
                 .and_then(|content| content.get(index + offset));
-            let is_tool_call = block
-                .and_then(|block| block.get("type"))
+            let is_tool_call = part
+                .and_then(|part| part.get("type"))
                 .and_then(Value::as_str)
                 == Some("toolCall");
             if index + offset >= committed_blocks && call.committed && is_tool_call {
@@ -291,10 +291,10 @@ impl PartialChanges {
             .cloned()
             .unwrap_or_default();
         for (index, changes) in apply {
-            let Some(block) = content.get(index + offset) else {
+            let Some(part) = content.get(index + offset) else {
                 continue;
             };
-            if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+            if part.get("type").and_then(Value::as_str) != Some("toolCall") {
                 continue;
             }
             let block_path = under(
