@@ -56,6 +56,16 @@ pub struct HistoryItem {
     pub message: String,
 }
 
+/// #107：触发器工程的发布历史。一条 = 一次碰到该目录的提交；
+/// `version` / `summary` 取那一版提交里的 `nous.json`（没有就空串，不跳过）。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectHistoryItem {
+    pub version: String,
+    pub commit: String,
+    pub time: String,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LifecycleResult {
     pub commit: String,
@@ -322,6 +332,51 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
         if parts.len() != 4 { return None; }
         Some(HistoryItem { hash: parts[0].into(), at: parts[1].into(), actor: parts[2].into(), message: parts[3].into() })
     }).collect())
+}
+
+/// #107：触发器工程面的发布历史 = 碰到该目录的每个提交，配上那一版的 `nous.json`。
+///
+/// 不另建 journal：`version` / `summary` 就是提交里那份清单，`time` 是提交时间。
+/// 一个提交只改了 `.rs`、没换版本时照旧出现（两行同 version）—— 历史是「发生过什么」，
+/// 不是「版本号变过几次」。
+pub fn project_history(root: &Path, name: &str) -> Result<Vec<ProjectHistoryItem>> {
+    let name = name.trim().trim_matches('/');
+    if name.is_empty() || name.contains("..") || name.starts_with('/') {
+        return Err(RepoError::BadRequest("name 非法".into()));
+    }
+    let format = "%H%x1f%aI";
+    let out = match git::git_ok(root, &["log", &format!("--pretty=format:{format}"), "--", name]) {
+        Ok(out) => out,
+        // 空仓没有 HEAD：那是「还没有历史」，不是查询失败。
+        Err(_) if !has_commits(root)? => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut items = Vec::new();
+    for line in out.lines() {
+        let Some((hash, time)) = line.split_once('\u{1f}') else { continue };
+        let manifest = git::git(
+            root,
+            &["show", &format!("{hash}:{name}/nous.json")],
+        )
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
+        let text = |key: &str| {
+            manifest
+                .as_ref()
+                .and_then(|value| value.get(key))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        items.push(ProjectHistoryItem {
+            version: text("version"),
+            commit: hash.to_string(),
+            time: time.to_string(),
+            summary: text("summary"),
+        });
+    }
+    Ok(items)
 }
 
 fn commit_and_push(root: &Path, pathspecs: &[&str], message: &str, request_id: Option<&str>) -> Result<LifecycleResult> {

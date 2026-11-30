@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod avatar;
+pub mod credentials;
 mod entries;
 mod error;
 mod files;
@@ -16,6 +17,7 @@ mod upstream;
 mod variants;
 mod views;
 
+pub use credentials::{CredentialKind, ProbeFailure, Spec, Store, MASK};
 pub use entries::{
     check_name, check_path, create_entry, duplicate_entry, list_entry_files, publish_entry,
     read_text, require_entry, write_text, Duplicate, EntryFile, Published, Skeleton, MAX_FILES,
@@ -25,8 +27,8 @@ pub use error::{Refusal, RepoError, Result};
 pub use git::materialize_head_dir;
 pub use files::{sha256, WriteFile, WrittenFile, MAX_FILE_BYTES};
 pub use publish::{
-    validate_manifest, CommitDetail, CommitFile, CommitResult, LifecycleResult, Pushed, WriteCommit,
-    WriteCommitResult,
+    validate_manifest, CommitDetail, CommitFile, CommitResult, HistoryItem, LifecycleResult,
+    ProjectHistoryItem, Pushed, WriteCommit, WriteCommitResult,
 };
 pub use upstream::{
     AdoptNeighbor, AdoptRecord, AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile,
@@ -154,6 +156,17 @@ impl Repo {
 
     pub fn history(&self, name: &str, limit: usize) -> Result<Vec<publish::HistoryItem>> {
         publish::history(&self.root, name, limit)
+    }
+
+    /// #107：触发器工程的发布历史（每条带那一版 `nous.json` 的 version / summary）。
+    pub fn project_history(&self, name: &str) -> Result<Vec<publish::ProjectHistoryItem>> {
+        publish::project_history(&self.root, name)
+    }
+
+    /// #107：把某个项目目录落回某个提交（回滚的第一步；提交仍要走正常发布）。
+    pub fn checkout_path(&self, hash: &str, path: &str) -> Result<()> {
+        let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
+        git::checkout_path(&self.root, hash, path)
     }
 
     pub fn history_diff(&self, name: &str, hash: &str, path: &str) -> Result<Diff> {

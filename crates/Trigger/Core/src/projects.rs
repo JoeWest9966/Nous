@@ -1,4 +1,4 @@
-//! 触发器项目面：`/v1/trigger-projects*` 那 13 条端点。
+//! 触发器项目面：`/v1/trigger-projects*` 那 17 条端点。
 //!
 //! 搬自 `server/src/trigger_projects.rs`，一行逻辑没改。每个触发器项目是仓里一个
 //! 目录（`nous.json` + `Cargo.toml` + `src/main.rs`），「发布」= cargo check → cargo
@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::extract::{Query, State};
@@ -514,6 +514,85 @@ pub async fn create<H: Host>(
     Ok(Json(json!({ "name": body.name, "untracked": true })))
 }
 
+// ── 发布历史 / 回滚（#107）─────────────────────────────────────────
+
+/// 同名触发器同一时刻只许有一个发布（含回滚）。别的名字 / 别的仓不排队 —— 409 只锁同名。
+fn publish_gate(repo: &Repo, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: OnceLock<Mutex<BTreeMap<(PathBuf, String), Arc<tokio::sync::Mutex<()>>>>> =
+        OnceLock::new();
+    let gates = GATES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut gates = gates.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    gates
+        .entry((repo.root().to_path_buf(), name.to_string()))
+        .or_default()
+        .clone()
+}
+
+/// `GET /v1/trigger-projects/history?name=`：git log 里每次碰到该项目目录的提交。
+///
+/// 新在前。`version` / `summary` 取那一版提交里的 `nous.json`（旧仓也没有第二份存储）。
+pub async fn history<H: Host>(
+    State(host): State<H>,
+    Query(query): Query<NameQuery>,
+) -> Result<Json<Value>> {
+    let repo = repo(&host)?;
+    project_dir(&repo, &query.name)?;
+    let items = repo.project_history(&query.name).map_err(repo_error)?;
+    Ok(Json(json!({ "history": items })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollbackBody {
+    name: String,
+    #[serde(rename = "toVersion")]
+    to_version: String,
+    #[serde(rename = "requestId")]
+    request_id: String,
+}
+
+/// `POST /v1/trigger-projects/rollback`：checkout 旧版落盘，再走**同一段**发布流程。
+///
+/// 回滚不是 revert：源码换回旧提交，check → build → index → commit → push 一步不减。
+/// `requestId` 必填；同锚重放回第一次的回执，不再落第二条提交。
+pub async fn rollback<H: Host>(
+    State(host): State<H>,
+    Json(body): Json<RollbackBody>,
+) -> Result<Response> {
+    let repo = repo(&host)?;
+    project_dir(&repo, &body.name)?;
+    if body.request_id.trim().is_empty() {
+        return Err(bad("requestId 必填"));
+    }
+    let gate = publish_gate(&repo, &body.name);
+    let _guard = gate
+        .try_lock()
+        .map_err(|_| conflict(format!("触发器正在发布：{}", body.name)))?;
+
+    // 幂等锚先于版本查找：同一次回滚的重试要回第一次的回执，哪怕之后又发了新版。
+    if let Some(hash) = repo.find_request_id(&body.request_id).map_err(repo_error)? {
+        let status = repo.status().map_err(repo_error)?;
+        return Ok(Json(json!({
+            "committed": true,
+            "pushed": Value::Null,
+            "pushError": Value::Null,
+            "head": short_head(hash),
+            "branch": status.branch,
+            "ahead": status.ahead,
+        }))
+        .into_response());
+    }
+
+    let target = repo
+        .project_history(&body.name)
+        .map_err(repo_error)?
+        .into_iter()
+        .find(|item| item.version == body.to_version)
+        .ok_or_else(|| not_found(format!("没有这个版本：{}", body.to_version)))?;
+    repo.checkout_path(&target.commit, &body.name)
+        .map_err(repo_error)?;
+    publish_locked(repo, &body.name, Some(&body.request_id)).await
+}
+
 // ── 发布 ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
@@ -535,7 +614,21 @@ pub async fn publish<H: Host>(
     Json(body): Json<PublishBody>,
 ) -> Result<Response> {
     let repo = repo(&host)?;
-    let dir = project_dir(&repo, &body.name)?;
+    project_dir(&repo, &body.name)?;
+    let gate = publish_gate(&repo, &body.name);
+    let _guard = gate
+        .try_lock()
+        .map_err(|_| conflict(format!("触发器正在发布：{}", body.name)))?;
+    publish_locked(repo, &body.name, None).await
+}
+
+/// 发布本体：`publish` 与 `rollback` 共用，锁由调用方先取。
+async fn publish_locked(
+    repo: Arc<Repo>,
+    name: &str,
+    request_id: Option<&str>,
+) -> Result<Response> {
+    let dir = project_dir(&repo, name)?;
     if !dir.join("Cargo.toml").is_file() {
         return Ok(unprocessable("check", "缺 Cargo.toml，没法编译".into()));
     }
@@ -547,7 +640,7 @@ pub async fn publish<H: Host>(
         return Ok(unprocessable("index", problem));
     }
 
-    let target_dir = std::env::temp_dir().join("nous-trigger-build").join(&body.name);
+    let target_dir = std::env::temp_dir().join("nous-trigger-build").join(name);
     if let Err(error) = run_cargo("check", &dir, &target_dir).await {
         return Ok(unprocessable("check", error));
     }
@@ -564,7 +657,7 @@ pub async fn publish<H: Host>(
         .unwrap_or("0.1.0");
     // 显式文件清单，不给目录 pathspec：旧仓可能没有 .gitignore，`git add <name>/`
     // 会把 `target/` 一起带进提交。也只 add 这一个项目（不搭车）。
-    let mut paths = project_files(&dir, &body.name);
+    let mut paths = project_files(&dir, name);
     paths.push("index.json".to_string());
     // 重复发布同一条（源码与清单都没变）不该红：没有新提交就如实回执。
     // 只看这清单里的文件 —— 仓里别处的 untracked（比如项目下的 target/）不影响。
@@ -582,8 +675,8 @@ pub async fn publish<H: Host>(
         }))
         .into_response());
     }
-    let message = format!("trigger({}): v{}", body.name, version);
-    let commit = match repo.commit(&paths, &message, None) {
+    let message = format!("trigger({}): v{}", name, version);
+    let commit = match repo.commit(&paths, &message, request_id) {
         Ok(commit) => commit,
         Err(error) => {
             // 这批路径 add 完 staged 没变化时 `git commit` 会把提示写到 stdout，

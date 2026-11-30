@@ -2072,8 +2072,76 @@ adopt 回包里给。归档可恢复，补 `removed_at` 会制造假事实；pur
 
 **破的是谁**：`adopt` 回包多一个 `neighbors` 字段（老客户端按未知字段透传，不破）；
 `tree` 回包多一个 `history` 字段（老客户端按未知字段透传，不破）；没有新端点。
-`Repo` 插件 0.10.0 → 0.11.0（回包新增公开字段，minor）。
+`Repo` 插件 0.11.0（#103 先到）→ 0.12.0（本条，回包新增公开字段，minor）。
 老仓没有历史文件 → 空历史、删除腿零变化。
 
 **反悔点**：若客户端需要「一键恢复」或「跨源按技能名聚合历史」，就单独开一条读端点，
 不要让 tree 越来越胖；若要记录订阅级操作史，另开账本，别把 adopt 的账本撑成审计日志。
+## 2026-11-30 · #103 凭证住进元素页：元数据进 git，值进 `data/credentials.json`
+
+**决定**：凭证是**元素包的一种 `kind`**（`kind:"credential"`），不是新页面也不是新端点。
+① 元数据（`host` / `ckind` / `scope` / `tags`）随着包 JSON 进元素仓，跟版本走、可导出、可回滚；
+② **值只住 `data/credentials.json`**（`$NOUS_DATA` 下，0600，原子写）；元素 JSON 里**永不出现
+`value` 键**（`nous-repo` 的 `put` 深处挡一道，不只靠 routes）；③ `GET /v1/elements*` 对
+credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ckind,host}` —— **状态是内核
+现算的**，不进 JSON；④ 带 `value` 的保存先对 host 做一次 **5s 最小请求**，401/403/超时/证书
+一律 **400 + 原因**、**两份都不落盘**；不带 `value` 的保存只改元数据，值原样留着；⑤ 删包联动删值，
+回执带 `references`（哪些订阅源会跟着 401），**不拦删除**；⑥ `sources.json` 加可选键
+`credential:"<包 id>"`，缺省 = 匿名；注入用临时 `GIT_ASKPASS` / 临时 key 文件 + `GIT_SSH_COMMAND`，
+**值只走 env、不进 argv**；`insecure_tls` 翻成按域 `-c http.<host>/.sslVerify=false`。
+
+**为什么**：
+
+- **元素页是用户已经会操作的地方**：新开「设置 → 凭证」等于让人再学一遍列表/组/包/表单/JSON
+  双视图。凭证与提示词、清单一样是「一份可复用的东西」，形状相同就该住在同一处。
+- **值不能进 git**：元素仓会被导出、会被 `git log` 翻、会被 Desk 整份拉。值进了仓就是永久泄漏。
+  分成两份文件后，「`rg ghp_ elements/` 无命中」是可以写进验收的硬判据。
+- **回包打码 + 状态现算**：客户端拿不到值，「已保存 · 值在内核」才是一句真话；`ready/missing`
+  只能由内核判（值文件归内核），让客户端猜就等于两份真相。
+- **保存前试探**：存一颗「以为能用」的钥匙比不存更坏 —— 401 当场说，比下次 refresh 才红强。
+- **临时文件注入而不是 URL 里塞 token**：URL 会进 `git remote -v`、进 `.git/config`、进日志、
+  进 `ps`。askpass 脚本读 env，用完即删，三条泄漏面一起堵。
+- **缺值 / 缺包 = `auth-failed`**：那是凭证问题，不会自愈；归 `unreachable` 会诱人「等三天」。
+  `#102` 的 `DEAD_STRIKES` 只给网络抖，凭证不给宽限期。
+- **组名 = 域**（demo 形式① 用户已拍板）：用途表达在包的 `tags` 上，不靠组名；组名与 host
+  不一致标 `mismatch`，让用户自己搬，不替他猜。
+
+**破的是谁**：`sources.json` 的一行多一个可选键（老文件照常解析，不迁移）；`/v1/elements*`
+的回包对 credential 包多 `credential` 块与 `fields.value:"***"`、`DELETE` 回执多
+`valueRemoved` / `references`、`resolved` 多 `mismatch` 与 `mismatched` —— 都是**加字段**，
+老客户端把不认识的键透传即可。端点表一条没新增（`capabilities` / `_routes` 快照不变）。
+
+**没有跟的一条**：票面写「自签证书按域信任（credential 包**或**组上一个 `insecure_tls`）」——
+只做了**包上**那一个。理由：信任的对象是那一把钥匙（同一个域下也可以新旧两份凭证，一份走公网
+一份走自签内网），组只是分类格；两处开关等于两处真相。组级若真成刚需，加的是「包没有就取组的」
+一层回落，不是第二张表。
+
+**反悔点**：若「一个凭证给多个域用」成为常态（同一个 token 服务 GitHub 与内网镜像），
+`host` 单值就要变成 `hosts[]`，`groups` 的「组名 = host」校验也得跟着放宽 —— 那是数据形状变更，
+要迁移老包，不是加个开关。若 `data/credentials.json` 需要跨机共享（多台引擎跑同一份配置），
+这份文件的「内核独占、0600」就自相矛盾，届时得换成外部密钥服务（Vault / SOPS）并让
+`Store` 只剩一个适配层 —— 注入路径不必动。若 ssh-key 也要支持 push（现在只给只读用途），
+`GIT_SSH_COMMAND` 之外还要处理 `known_hosts` 的首次确认策略，`BatchMode=yes` 那条要重审。
+
+## 2026-11-30 · #107 发布历史是 git 的投影；回滚是「checkout + 再发布」而不是 revert
+
+**决定**：① `GET /v1/trigger-projects/history?name=` 不建 journal / SQLite —— 每条 = 碰过
+该项目目录的提交，`version` / `summary` 取那一版提交里的 `nous.json`，`time` 是提交时间。
+② `POST …/rollback` 先 `git checkout <commit> -- <name>/`，再走**同一段** publish
+（check → build → index → commit → push）；失败照旧 422 + `stage`，一个字节都没提交。
+③ `requestId` 必填：先查提交 trailer 的 `Request-Id`，同锚重放回第一次的回执、不再落提交。
+④ 发布锁按 `(仓根, 名字)` 分格：同名 409，别的名字 / 别的仓不排队。
+
+**为什么**：历史若另存一份，就必须回答「谁先写、失败了怎么补」—— 而 git 已经回答了。
+回滚不 revert：revert 会抵消旧提交，历史读起来像「从没发过那版」；checkout + 再发布留下
+一条真实的新提交，客户端看到的仍是「发布了一次」。面数据（`order.json` / `categories.json`）
+与内容版本是两码事，回滚只碰项目目录与 `index.json`。
+
+**破的是谁**：两个新端点，谁都不破；`plugin.toml` 0.4.0 → 0.5.0（新公开面，minor）。
+重放回执仍是 `TriggerPublish` 那六格（`committed/pushed/pushError/head/branch/ahead`），
+不额外塞 `version` / `note` —— 「同锚回第一次回执」的形状必须和第一次一样。
+
+**反悔点**：若「重放回第一次回执」需要逐字节相等（现在 `pushed` 只能回 `null`，因为推没推
+不记在提交里），就得把回执也写进提交 trailer 或另存；那会引入一份「回执账本」，先问
+「它比 git 多提供了什么」再动手。若历史要跨版本聚合（同 version 多条压成一条），那是在
+投影层做的事，不要改 git 的口径。

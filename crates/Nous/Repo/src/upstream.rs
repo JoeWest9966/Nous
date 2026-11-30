@@ -102,6 +102,12 @@ pub struct Source {
     /// 客户端下次问 `GET …/upstream/avatar` 还有机会补。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub avatar: Option<String>,
+    /// #103：这一行用哪个凭证包（元素库里 `kind: "credential"` 的包 id）。
+    ///
+    /// **缺省 = 匿名**，行为与加这个键之前逐字一致（老文件不迁移）。值不在
+    /// `sources.json` 里、也不在元素库里：值的家是 `data/credentials.json`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 
 /// 人认的版本：commit 是主键，at 是钉住时刻（ISO-8601）。
@@ -283,6 +289,9 @@ pub struct Upstream {
     /// 头像上游基地址（#101）。`None` = 生产的 `https://github.com`；
     /// 只有测试会注入一个本地假上游（判据不出网）。
     avatar_base: Option<String>,
+    /// #103：元素库根 —— 凭证包的元数据（`ckind` / `host` / `insecure_tls`）在那里。
+    /// `None` = 没装配：带 `credential` 的源会回 `auth-failed`（不猜 ckind）。
+    elements: Option<PathBuf>,
 }
 
 /// 目录名用的短指纹：只做「同址同分支落同一个槽」的去重，不是安全边界。
@@ -363,7 +372,15 @@ fn validate_source(raw: &Source) -> Result<Source> {
             Some(SourceVersion { commit, at: v.at.clone() })
         }
     };
-    Ok(Source { name, url, branch, prefix, version, avatar: raw.avatar.clone() })
+    // #103：`credential` 只是一个**包 id**；存不存在由 refresh 判（缺值 → auth-failed）。
+    let credential = match raw.credential.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        None => None,
+        Some(id) => Some(
+            crate::credentials::clean_id(id)
+                .map_err(|problem| RepoError::BadRequest(format!("{name}: credential {problem}")))?,
+        ),
+    };
+    Ok(Source { name, url, branch, prefix, version, avatar: raw.avatar.clone(), credential })
 }
 
 impl Upstream {
@@ -373,7 +390,7 @@ impl Upstream {
         if !root.is_dir() || !data.is_dir() {
             return Err(RepoError::InvalidPath("私库根与 data 根都必须是目录".into()));
         }
-        Ok(Self { root, data, avatar_base: None })
+        Ok(Self { root, data, avatar_base: None, elements: None })
     }
 
     /// 头像上游基地址（#101）。**只有测试会改**：真机永远是 `https://github.com`。
@@ -381,6 +398,17 @@ impl Upstream {
     pub fn with_avatar_base(mut self, base: Option<String>) -> Self {
         self.avatar_base = base;
         self
+    }
+
+    /// #103：元素库根（凭证包的元数据）。宿主装配时注入，插件不读环境变量。
+    pub fn with_elements_root(mut self, root: Option<PathBuf>) -> Self {
+        self.elements = root;
+        self
+    }
+
+    /// 值文件（`data/credentials.json`）。路径解析只有一处真相（[`Store::at`]）。
+    fn credentials(&self) -> crate::credentials::Store {
+        crate::credentials::Store::at(&self.data)
     }
 
     /// `sources.json` 不存在 = 没订阅任何人（不是错误）；读坏 = 400，不装作空清单。
@@ -525,13 +553,20 @@ impl Upstream {
 
     fn refresh_inner(&self, name: &str) -> Result<String> {
         let source = self.source(name)?;
+        // #103：凭证缺值 / 包不在 / ckind 读不出来 → `auth-failed`（不是 unreachable）。
+        // 匿名源（没写 `credential`）这一句就返回 `None`，行为与以前逐字一致。
+        let auth = self.auth_for(&source)?;
         let dir = self.data.join("upstream").join(&source.name);
         if !dir.join(".git").is_dir() {
             if dir.exists() {
                 fs::remove_dir_all(&dir).map_err(|e| RepoError::Io(e.to_string()))?;
             }
             fs::create_dir_all(dir.parent().unwrap()).map_err(|e| RepoError::Io(e.to_string()))?;
-            git::git_ok(&self.data, &["clone", "--quiet", "--depth=1", "--no-checkout", &source.url, dir.to_str().unwrap()])?;
+            self.git_ok_auth(
+                auth.as_ref(),
+                &self.data,
+                &["clone", "--quiet", "--depth=1", "--no-checkout", &source.url, dir.to_str().unwrap()],
+            )?;
         }
         let branch = {
             let candidates = [source.branch.as_deref(), Some("main"), Some("master")];
@@ -544,7 +579,11 @@ impl Upstream {
             }
             found.ok_or_else(|| RepoError::BadRequest(format!("{}: 镜像里没有可用分支", source.name)))?
         };
-        git::git_ok(&dir, &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
+        self.git_ok_auth(
+            auth.as_ref(),
+            &dir,
+            &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"],
+        )?;
         git::git_ok(&dir, &["checkout", "--quiet", "--force", &branch])?;
         git::git_ok(&dir, &["reset", "--hard", "--quiet", &format!("origin/{branch}")])?;
         self.sparse(&dir, &source)?;
@@ -665,7 +704,8 @@ impl Upstream {
 
     fn check_one(&self, source: &Source) -> Result<CheckCache> {
         let dir = self.mirror(&source.name)?;
-        let raw = git::git_ok(&self.root, &["ls-remote", &source.url])?;
+        let auth = self.auth_for(source)?;
+        let raw = self.git_ok_auth(auth.as_ref(), &self.root, &["ls-remote", &source.url])?;
         let Some(head) = remote_head(&raw, source.branch.as_deref()) else {
             // 远端答了话却一个 ref 都没有：仓被清空 / 被重定向到空仓。
             // 分不出是哪种（git 会自己跟重定向），按票面并进 `repo-gone`；
@@ -684,6 +724,154 @@ impl Upstream {
         fs::write(&path, serde_json::to_string_pretty(&cache).unwrap_or_default())
             .map_err(|e| RepoError::Io(e.to_string()))?;
         Ok(cache)
+    }
+
+    // ------------------------------------------------------------ #103 凭证注入
+
+    /// 一份凭证包的元数据（`elements/packages/<id>.json`）。
+    ///
+    /// 值不在那里（也永远不许在那里）：这里只取 `ckind` / `host` / `insecure_tls` 三格。
+    fn credential_spec(&self, id: &str, source: &str) -> Result<crate::credentials::Spec> {
+        let Some(root) = &self.elements else {
+            return Err(self.auth_error(source, format!("凭证包 {id} 的元数据读不到（没有元素库根）")));
+        };
+        let path = root.join("packages").join(format!("{id}.json"));
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(_) => {
+                return Err(self.auth_error(source, format!("凭证包 {id} 不在元素库里")));
+            }
+        };
+        let value: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| self.auth_error(source, format!("凭证包 {id} 的 JSON 读不出来：{e}")))?;
+        if value.get("kind").and_then(serde_json::Value::as_str) != Some("credential") {
+            return Err(self.auth_error(source, format!("凭证包 {id} 不是 credential（kind 不对）")));
+        }
+        crate::credentials::Spec::from_package(&value).map_err(|problem| {
+            self.auth_error(source, format!("凭证包 {id} 的 {}：{}", problem.field, problem.problem))
+        })
+    }
+
+    /// 带 `credential` 的源 → 注入上下文；匿名源 → `None`（老行为，一个字节都不变）。
+    ///
+    /// 包的**值**缺了、包不在、元数据坏了，一律 `auth-failed`：那是凭证问题，不会自愈。
+    fn auth_for(&self, source: &Source) -> Result<Option<GitAuth>> {
+        let Some(id) = source.credential.as_deref() else { return Ok(None) };
+        let Some(secret) = self.credentials().get(id) else {
+            return Err(self.auth_error(
+                source.name.as_str(),
+                format!("凭证包 {id} 没有值 —— 打开元素页填一次（缺值不是匿名）"),
+            ));
+        };
+        let spec = self.credential_spec(id, &source.name)?;
+        Ok(Some(self.auth_env(&spec, &secret)?))
+    }
+
+    /// 把一份值变成一个「只管这一次 git」的临时候命目录 + 环境变量。
+    ///
+    /// **值不进 argv**：https 走 `GIT_ASKPASS` 脚本（脚本从 env 读），ssh 走临时 key 文件
+    /// （路径进 `GIT_SSH_COMMAND`，key 内容不进去）。Drop 即删。
+    fn auth_env(
+        &self,
+        spec: &crate::credentials::Spec,
+        secret: &serde_json::Value,
+    ) -> Result<GitAuth> {
+        let mut config = Vec::new();
+        if spec.insecure_tls && !spec.host.starts_with("http://") {
+            // 按域信任自签证书：只对这一条 `https://<host>/` 关校验，不是全局关 TLS
+            //（明文 `http://` 的 host 没有证书可关，别写一条没意义的 `-c`）。
+            let host = spec.host.trim_end_matches('/');
+            let base = if host.starts_with("http://") || host.starts_with("https://") {
+                format!("{host}/")
+            } else {
+                format!("https://{host}/")
+            };
+            config.push(format!("http.{base}.sslVerify=false"));
+        }
+        if spec.kind == crate::credentials::CredentialKind::SshKey {
+            let dir = TempFiles::new(&self.data)?;
+            let key = dir.0.join("id_key");
+            let mut text = secret.as_str().unwrap_or_default().to_string();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            fs::write(&key, text).map_err(|e| RepoError::Io(format!("临时 key 写不了：{e}")))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| RepoError::Io(format!("临时 key 权限设不了：{e}")))?;
+            }
+            let known_hosts = dir.0.join("known_hosts");
+            fs::write(&known_hosts, "").map_err(|e| RepoError::Io(e.to_string()))?;
+            let command = format!(
+                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={}",
+                sh_quote(&key.to_string_lossy()),
+                sh_quote(&known_hosts.to_string_lossy()),
+            );
+            return Ok(GitAuth {
+                config,
+                env: vec![("GIT_SSH_COMMAND".to_string(), command)],
+                _dir: Some(dir),
+            });
+        }
+
+        let (username, password) = match spec.kind {
+            crate::credentials::CredentialKind::UserPass => (
+                secret.get("user").and_then(serde_json::Value::as_str).unwrap_or_default(),
+                secret.get("pass").and_then(serde_json::Value::as_str).unwrap_or_default(),
+            ),
+            // GitHub 这一路认任意非空 user + token 当密码；API 源的 token 也走同一个形状。
+            _ => ("x-access-token", secret.as_str().unwrap_or_default()),
+        };
+        let dir = TempFiles::new(&self.data)?;
+        let askpass = dir.0.join("askpass.sh");
+        fs::write(
+            &askpass,
+            "#!/bin/sh\n\
+             # nous credential（每次出网临时生成，用完即删）。\
+             值只从环境变量读，不进 argv、不进日志。\n\
+             case \"$1\" in *ser*|*Ser*) printf '%s\\n' \"$NOUS_GIT_USERNAME\" ;; *) printf '%s\\n' \"$NOUS_GIT_PASSWORD\" ;; esac\n",
+        )
+        .map_err(|e| RepoError::Io(format!("临时 askpass 写不了：{e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700))
+                .map_err(|e| RepoError::Io(format!("临时 askpass 权限设不了：{e}")))?;
+        }
+        Ok(GitAuth {
+            config,
+            env: vec![
+                ("GIT_ASKPASS".to_string(), askpass.to_string_lossy().into_owned()),
+                ("NOUS_GIT_USERNAME".to_string(), username.to_string()),
+                ("NOUS_GIT_PASSWORD".to_string(), password.to_string()),
+            ],
+            _dir: Some(dir),
+        })
+    }
+
+    /// 一次「可能带凭证」的 git 调用：`-c` 配置拼在参数前面，环境变量交给 `git_with`。
+    fn git_ok_auth(&self, auth: Option<&GitAuth>, root: &Path, args: &[&str]) -> Result<String> {
+        let Some(auth) = auth else { return git::git_ok(root, args) };
+        let mut full: Vec<&str> = Vec::with_capacity(auth.config.len() * 2 + args.len());
+        for item in &auth.config {
+            full.push("-c");
+            full.push(item);
+        }
+        full.extend_from_slice(args);
+        git::git_ok_with(root, &full, &auth.env)
+    }
+
+    /// 凭证问题的统一出口：`auth-failed` + 记一次健康证据（不会自愈，一次就判死；
+    /// 成功跑通一次 refresh / check 会 `clear_health` 把它清掉）。
+    fn auth_error(&self, source: &str, message: String) -> RepoError {
+        self.record_failure(source, DeadReason::AuthFailed);
+        RepoError::Upstream {
+            source: source.to_string(),
+            kind: DeadReason::AuthFailed,
+            message
+        }
     }
 
     // ------------------------------------------------------------ #102 死链证据
@@ -728,6 +916,10 @@ impl Upstream {
     /// 把一次失败翻成带 `kind` 的错误，并把证据记下来。
     /// 认得出的只有出网那几种；本地错误（盘满、镜像目录坏了）原样返回，不判死。
     fn note_failure(&self, name: &str, error: RepoError) -> RepoError {
+        // 已经是判过类的（凭证缺值 / 元素库读不到 …）：别再按文案猜一次。
+        if matches!(error, RepoError::Upstream { .. }) {
+            return error;
+        }
         let Some(kind) = classify_failure(&error.to_string()) else { return error };
         self.record_failure(name, kind);
         RepoError::Upstream { source: name.to_string(), kind, message: error.to_string() }
@@ -1504,6 +1696,44 @@ fn mentions_word(text: &str, word: &str) -> bool {
         let after = text[at + word.len()..].chars().next();
         !before.is_some_and(is_word) && !after.is_some_and(is_word)
     })
+}
+
+/// #103：一次出网 git 的凭证上下文。临时文件都在 `data/.auth/` 下，最后一份引用消失即删。
+struct GitAuth {
+    /// 追加给 git 的 `-c` 配置（自签证书按域放行）。
+    config: Vec<String>,
+    env: Vec<(String, String)>,
+    /// 临时目录的所有权：删掉 askpass / key / known_hosts。
+    _dir: Option<TempFiles>,
+}
+
+/// 一个用完即删的目录（不引 `tempfile` 作为运行依赖）。
+struct TempFiles(PathBuf);
+
+impl TempFiles {
+    fn new(data: &Path) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = data.join(".auth").join(format!("p{}-{n}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| RepoError::Io(format!("凭证临时目录建不了：{e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `GIT_SSH_COMMAND` 是 shell 串：路径里有空格 / 引号得先包起来。
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// 出网失败的分类：**只按 git 自己吐出来的那行文本判** —— 那是我们拿得到的唯一证据，

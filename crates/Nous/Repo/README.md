@@ -4,4 +4,9 @@
 
 **什么时候用**：任何要落盘并留下版本记录的技能、模板、扩展或提示词改动。
 
+上游订阅可以引用一个凭证包（`sources.json` 的 `credential` 键，#103）：出网时按包注入 ——
+https 走临时 `GIT_ASKPASS`（值只进 env，不进 argv、不进日志），ssh-key 走临时 key 文件 +
+`GIT_SSH_COMMAND`，自签证书按域 `-c http.<host>/.sslVerify=false`。值本身在 data 根的
+`credentials.json`（0600），元素库只存元数据；缺值 / 缺包一律 `auth-failed`。
+
 **不负责**：不解析配置路径（env 给），也不决定内容长什么样（各插件自己判定）。

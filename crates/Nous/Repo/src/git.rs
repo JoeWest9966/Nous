@@ -10,7 +10,16 @@ use crate::error::{RepoError, Result};
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output> {
-    let output = Command::new("git")
+    git_with(root, args, &[])
+}
+
+/// #103：要往子进程里加环境变量的那些调用（凭证注入的 askpass / ssh key）。
+///
+/// 额外环境由调用方给，**值只能走 env**（不进 argv —— `ps` 里看不见）。
+/// 其余九条环境变量照旧：这条函数是唯一 spawned git 的出口。
+pub(crate) fn git_with(root: &Path, args: &[&str], extra: &[(String, String)]) -> Result<Output> {
+    let mut command = Command::new("git");
+    command
         .args(args)
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -25,14 +34,23 @@ pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output> {
         .env("GIT_AUTHOR_NAME", "nous")
         .env("GIT_AUTHOR_EMAIL", "nous@nous.local")
         .env("GIT_COMMITTER_NAME", "nous")
-        .env("GIT_COMMITTER_EMAIL", "nous@nous.local")
+        .env("GIT_COMMITTER_EMAIL", "nous@nous.local");
+    for (key, value) in extra {
+        command.env(key, value);
+    }
+    let output = command
         .output()
         .map_err(|e| RepoError::Io(format!("git {:?}: {e}", args.first())))?;
     Ok(output)
 }
 
 pub(crate) fn git_ok(root: &Path, args: &[&str]) -> Result<String> {
-    let out = git(root, args)?;
+    git_ok_with(root, args, &[])
+}
+
+/// #103：带凭证环境的一次 git（只用于出网的那几个动作）。
+pub(crate) fn git_ok_with(root: &Path, args: &[&str], extra: &[(String, String)]) -> Result<String> {
+    let out = git_with(root, args, extra)?;
     if !out.status.success() {
         return Err(RepoError::Io(format!(
             "git {} 失败：{}",
@@ -53,6 +71,24 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         )));
     }
     Ok(out.stdout)
+}
+
+/// 把某个目录落回某个提交（#107 回滚的第一步）。只认完整/短 hex 与相对路径，
+/// 不认 `..` / 绝对路径 —— 目录边界由调用方先过 `check_name`，这里再守一道。
+pub fn checkout_path(root: &Path, hash: &str, path: &str) -> Result<()> {
+    let hash = hash.trim();
+    if hash.len() < 4 || hash.len() > 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RepoError::BadRequest(format!("commit 非法：{hash}")));
+    }
+    let path = path.trim().trim_matches('/');
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Err(RepoError::BadRequest(format!("路径非法：{path}")));
+    }
+    git_ok(root, &["checkout", hash, "--", path])?;
+    Ok(())
 }
 
 /// 仓是否配了可用的 push 目标。没有 origin → `Unknown`（wire null）。

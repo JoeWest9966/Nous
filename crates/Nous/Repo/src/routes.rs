@@ -54,6 +54,12 @@ pub trait Host {
         None
     }
 
+    /// #103：元素库根 —— 凭证包的元数据（`ckind` / `host` / `insecure_tls`）在那里。
+    /// `None` = 没装配：带 `credential` 的源回 `auth-failed`（不猜 ckind）。
+    fn elements_root(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// `variants/usage` 的反查：谁在引用这个变体。会话记录归 durable，插件不自己开库。
     fn source_usage(&self, field: &str) -> Result<Value, HttpRefusal>;
 }
@@ -71,6 +77,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn avatar_base(&self) -> Option<String> {
         (**self).avatar_base()
+    }
+    fn elements_root(&self) -> Option<PathBuf> {
+        (**self).elements_root()
     }
     fn source_usage(&self, field: &str) -> Result<Value, HttpRefusal> {
         (**self).source_usage(field)
@@ -480,7 +489,7 @@ fn upstream<H: Host>(host: &H, kind: &str) -> std::result::Result<Upstream, Http
     std::fs::create_dir_all(&data).map_err(|e| HttpRefusal::internal(e.to_string()))?;
     Upstream::open(repo.root(), data)
         .map_err(http)
-        .map(|up| up.with_avatar_base(host.avatar_base()))
+        .map(|up| up.with_avatar_base(host.avatar_base()).with_elements_root(host.elements_root()))
 }
 
 async fn sources<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {

@@ -136,6 +136,8 @@
 | `PUT /v1/trigger-projects/file` | 保存：body `{name, path, text, base}`；`base` 是上次的 etag，不符 → **409**，不落盘。 |
 | `POST /v1/trigger-projects/create` | body `{name, summary, category[]}`；生成骨架，**不提交**（建完是「未发布」）。 |
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）。 |
+| `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
+| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -149,6 +151,9 @@
 - **保存 ≠ 发布**：`PUT file` 只落盘；`POST publish` 才
   `cargo check → cargo build → index.json → commit（只 add 这一个项目 + index.json）→ push`。
   构建在系统临时目录（`${TMPDIR}/nous-trigger-build/<name>`），`target/` 永不进提交。
+- **历史 = 提交的投影，不是账本**：`history` 每个提交一条（没换 version 的提交也出现）；
+  回滚不是 `git revert`，是把旧版源码 checkout 落盘后再正常发布一次，所以历史里多一条
+  新提交，而不是抵消旧提交。排序 / 类别是面数据，与内容版本两码事，回滚不碰。
 - 发布失败停在出错那一步：422 `{error, stage}`，后面的步骤不跑、不提交。push 被拒时提交已在本地，
   回包 `pushed:false` + `pushError`，客户端提示「拉一下再点一次」。
 - 名字 `^[a-z][a-z0-9._-]{2,63}$`，目录名 = `nous.json.name` = 二进制名，**建完不可变**；
@@ -950,7 +955,8 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 #### 上游追踪（#77，`:repo` 恒为 `skills`）
 
 镜像是 `data/upstream/<name>/` 缓存（不进内核库），订阅清单 `sources.json` 在技能私库里，
-`{v, sources:[{name,url,branch?,prefix?,version?,avatar?}]}`，整份替换后走 `/commit` 才进历史。
+`{v, sources:[{name,url,branch?,prefix?,version?,avatar?,credential?}]}`，整份替换后走 `/commit` 才进历史。
+`credential`（#103）是元素库里一个 `kind:"credential"` 包的 id；缺省 = 匿名，见下面「凭证包」。
 `version` 只由 `pin` / `sync` 与首拉基线写，其余动作一律不改。
 `avatar`（#101）是 **owner 名**（文件按 owner 定位 `data/avatars/<owner>.png`），不是路径；
 只有新增的 GitHub 源（`https://github.com/<owner>/<repo>` / `git@github.com:<owner>/<repo>`）
@@ -1039,7 +1045,8 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   **只标红它，同一目录里别的照列**。
 - `repo` 块：`{ root, present, missing, head, branch, remote, dirty, ahead, behind }`。
   私库没装配时 `present:false` 并给 `missing` 一句话：读端点 200 空表，写端点 409。
-- `resolved`：`{ groups: { <组 id>: { <包 id>: { state: "ok" | "missing" } } }, missing: ["<组>/<包>"] }`。
+- `resolved`：`{ groups: { <组 id>: { <包 id>: { state: "ok" | "missing" | "mismatch" } } }, missing: ["<组>/<包>"], mismatched: ["<组>/<包>"] }`。
+  `mismatch` 只对凭证包有意义（组名 ≠ 包 host），见下面「凭证包」。
 - **未知字段原样透传**：只校验 `id` / `name` 必填、`id` 与文件名一致、`packages` / `tags` /
   `body` 的类型；删字段是客户端的活儿，服务端一个键都不删、不补默认值。
 - **`id` 就是文件名**：`[a-z0-9-]`、字母数字开头、最长 64；没有 rename —— 改名 = 新建 + 删旧的。
@@ -1064,6 +1071,56 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   回执：`{ kind, id, locked, changed, etag, commit, pushed, refs, replay }`；
   `changed:false` = 状态本来就对，没写盘、没提交。锁的提交是
   `chore(group): lock <id>` / `chore(group): unlock <id>`。
+
+#### 凭证包（#103）：`kind:"credential"`
+
+凭证是**包的一种 kind**，不是新端点、不是新页面。**元数据进元素库（跟着 git 版本走），
+值进 `data/credentials.json`（0600，内核独占）** —— 元素仓里永远搜不到真值。
+
+```jsonc
+// packages/gh-pat-readonly.json（git 版本化，无密）
+{ "id": "gh-pat-readonly", "name": "只读 PAT", "kind": "credential",
+  "host": "github.com", "ckind": "token", "scope": "contents:read", "tags": ["team"] }
+
+// groups/github-com.json —— 组名即域
+{ "id": "github-com", "name": "github.com", "packages": ["gh-pat-readonly"] }
+
+// data/credentials.json（0600）
+{ "gh-pat-readonly": "ghp_…", "acme-ci": { "user": "ci-bot", "pass": "…" } }
+```
+
+- `ckind ∈ token | ssh-key | userpass | api-key`；`value` 的形状：前三种里的 token / api-key /
+  ssh-key 是**字符串**（ssh-key 必须是含 `PRIVATE KEY` 头的多行私钥，token / api-key 必须单行），
+  `userpass` 是 `{user, pass}`。`host` 只是一个域（可带 `http://` 前缀与端口），不许带路径。
+- **写入照收真值、回读永远打码**：`POST` / `PUT` 的 `fields.value` 是真值；`GET /v1/elements*`
+  对 credential 包的 `fields.value` 一律回 `"***"`（没有值可打时不出这个键）。
+  元素 JSON 里**永不出现 `value` 键** —— `nous-repo` 深处挡一道（带了就 400），不只靠 routes。
+- **保存前试探**（5s）：`POST` / `PUT` 带 `value` 时内核对 `host` 发一次最小请求
+  （token / api-key → `Authorization: Bearer`、userpass → Basic 的 HEAD；ssh-key 只探 `host:22`）。
+  401/403 → `400 {error:"凭证探不通（auth）：…"}`、超时 `timeout`、证书 `tls`、其它 `unreachable`，
+  **不落盘**（元数据与值都不写）。`insecure_tls: true` 只对这一次请求关校验（**开关在包上**，不在组上：信任决定属于那把钥匙 ——
+组只是分类，同一组里可以有一份走得通、一份自签的源；要按组管就是每个包各写一次，不新增第二处真相）。
+  试探是 **host 级**的：能判「这个域要不要认证、值对不对、证书可不可信」，判不了
+  「这个 token 对这个仓有没有权限」（那需要一个仓地址）—— 后者留给第一条订阅的 `refresh`，
+  它会把 `kind:"auth-failed"` 原样回出来。不拿「根路径回 200」冒充「token 能用」。
+  不带 `value` 的 `PUT` 只改元数据，盘上的值原样留着。
+- **状态由内核现算**：credential 包的回包多一块 `credential:{state:"ready"|"missing", ckind, host}`，
+  **不进元素 JSON**（`ready` = 值文件里有这一条）。Desk 只消费它。
+- **值的家是 `$NOUS_DATA/credentials.json`**（没配 `NOUS_DATA` = 写凭证包回 409
+  「没有 data 根」；读旧元素一切照旧）。写入次序是 **试探 → 提交元数据 → 写值**：
+  值文件写失败（盘满）时元数据已经在，包显示 `credential.state:"missing"`
+  —— 宁可少一把钥匙，不要出现「值在、元数据不在」的半成品。
+- **删除联动**：`DELETE` 一份 credential 包时同删值文件里那条，回执多两格
+  `valueRemoved`（bool）与 `references`（`["<源名>…"]`，从技能私库的 `sources.json` 数）。
+  被订阅源引用**不拦**，只把代价摆出来：那些源下次 `refresh` 会 401。
+- **组名 = 域**：`resolved` 对「凭证包的 host ≠ 所在组的 `name`」回
+  `state:"mismatch"` + `groupHost` 与 `packageHost` 两格，并列进 `resolved.mismatched`
+  （`missing` 同款机制，客户端只消费、不自己判）。
+- **订阅源引用**：`sources.json` 那行只加一个可选键 `credential: "<包 id>"`（缺省 = 匿名，
+  老数据不迁移）。`refresh` / `check` 出网时按包注入：https 走临时 `GIT_ASKPASS` 脚本
+  （值只从 env 读，**不进 argv**），ssh-key 走临时 key 文件 + `GIT_SSH_COMMAND`，
+  用完即删；`insecure_tls` 翻成 `-c http.<host>/.sslVerify=false`（按域，不是全局关 TLS）。
+  引用的包**缺值 / 不存在 / ckind 读不出来** 一律 `kind:"auth-failed"`（不是 `unreachable`）。
 
 ### GET /v1/models/elements —— 模型入口组 → 编目
 
