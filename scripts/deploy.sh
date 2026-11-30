@@ -365,9 +365,13 @@ selftest_docs() {
 	sh -c "$(docs_fanout_command "$root" "$src")" || rc=1
 	[ $rc -eq 0 ] || printf '\n✗ 铺文档命令执行失败（连跑两次，第二次必须也成功）\n' >&2
 	# 容错不能变成静默：上面三目录都应该铺成功，一个 docs-warn 都不该出现。
+	# 断言打命中行（判据规矩：不用 grep -c）—— 收集 warn 原文并打印，失败时能看见是哪个目录。
 	local warns
-	warns=$(sh -c "$(docs_fanout_command "$root" "$src")" 2>&1 | grep -c 'docs-warn:' || true)
-	[ "$warns" -eq 0 ] || { printf '\n✗ 铺文档报了 %s 条 docs-warn（应全部成功）\n' "$warns" >&2; rc=1; }
+	warns=$(sh -c "$(docs_fanout_command "$root" "$src")" 2>&1 | grep 'docs-warn:' || true)
+	[ -z "$warns" ] || {
+		printf '\n✗ 铺文档报了 docs-warn（应全部成功），命中行：\n%s\n' "$warns" >&2
+		rc=1
+	}
 
 	for d in "$root"/nous-app-aaaa1111 "$root"/nous-app-bbbb2222 "$root"/nous-app-cccc3333; do
 		for f in Env.md Presets.md; do
