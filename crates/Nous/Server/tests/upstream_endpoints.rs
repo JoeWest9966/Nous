@@ -1232,6 +1232,18 @@ async fn pin_to_missing_tag_400_with_list() {
         sources_before,
         "失败的 pin 不改 sources.json"
     );
+
+    // tag 在清单里但指向别的 commit：同样 400 + 清单（门面不能替锚说谎）。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/upstream/pin",
+        Some(json!({ "name": "skills", "pin": _first, "tag": "v2.4.0" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "tag 指向别的 commit → 400：{body}");
+    assert!(body["problem"].as_str().is_some_and(|p| p.contains("不是这一版")), "{body}");
+    assert!(body["tags"].as_array().is_some_and(|a| !a.is_empty()), "{body}");
 }
 
 #[tokio::test]
@@ -1349,6 +1361,10 @@ async fn check_ls_remote_only() {
         sources_before,
         "check 不动 pin"
     );
+    assert!(
+        !f.data.join("upstream/.health").exists(),
+        "GET check 不写 Health 证据（不落盘）"
+    );
 }
 
 #[tokio::test]
@@ -1364,6 +1380,10 @@ async fn check_unreachable_shape() {
     assert_eq!(body["unreachable"], json!(true), "回 unreachable:true：{body}");
     assert_eq!(body["latest"], Value::Null);
     assert_eq!(body["latest_sha"], Value::Null);
+    assert!(
+        !f.data.join("upstream/.health").exists(),
+        "出网失败也只回 unreachable，不写 Health（不在这条腿上判死）"
+    );
 
     // pin / 锚都没被动过：这只是「没问到」，不在这条腿上判死。
     let (_, sources) = call(&app, "GET", "/v1/repos/skills/sources", None).await;

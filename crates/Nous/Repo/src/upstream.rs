@@ -596,13 +596,9 @@ impl Upstream {
         };
         git::git_ok(&dir, &["fetch", "--quiet", "--prune", "origin", "+refs/heads/*:refs/remotes/origin/*"])?;
         // #104：tag 清单要能离线现查（tags 端点 / 列表的 latest·behind），所以 refresh
-        // 顺手把 tag 也抓到镜像里。`--prune-tags`：上游删了 tag，镜像也要删 —— 否则
-        // `tag_orphan` 永远报不出来。代价是每个 tag 的提交都按 `--depth=1` 浅拉一份；
+        // 顺手把 tag 也抓到镜像里。代价是每个 tag 的提交都按 `--depth=1` 浅拉一份；
         // 不抓的话「无 tag 仓」和「有 tag 仓」在盘上长得一模一样。
-        git::git_ok(
-            &dir,
-            &["fetch", "--quiet", "--depth=1", "--force", "--prune", "origin", "+refs/tags/*:refs/tags/*"],
-        )?;
+        self.fetch_tags(&dir, true)?;
         git::git_ok(&dir, &["checkout", "--quiet", "--force", &branch])?;
         git::git_ok(&dir, &["reset", "--hard", "--quiet", &format!("origin/{branch}")])?;
         self.sparse(&dir, &source)?;
@@ -613,6 +609,18 @@ impl Upstream {
             self.write_version(&source.name, &head, tag.as_deref())?;
         }
         self.head(&dir, &source)
+    }
+
+    /// 从 origin 抓 tag（#104）。**唯一一份参数**：显式 refspec + `--prune` 才会删掉
+    /// 上游已经删了的本地 tag（`--prune-tags` 配默认 refspec 在实测里不生效）。
+    fn fetch_tags(&self, dir: &Path, prune: bool) -> Result<()> {
+        let mut args = vec!["fetch", "--quiet", "--depth=1", "--force"];
+        if prune {
+            args.push("--prune");
+        }
+        args.extend(["origin", "+refs/tags/*:refs/tags/*"]);
+        git::git_ok(dir, &args)?;
+        Ok(())
     }
 
     fn sparse(&self, dir: &Path, source: &Source) -> Result<()> {
@@ -725,10 +733,7 @@ impl Upstream {
         // 再判生死。补完还不存在 / 指向别的 commit 才算用户钉错。
         if let Some(t) = &provided {
             if !tags.iter().any(|row| &row.t == t && row.sha == commit) {
-                let _ = git::git_ok(
-                    &dir,
-                    &["fetch", "--quiet", "--depth=1", "--force", "--prune", "origin", "+refs/tags/*:refs/tags/*"],
-                );
+                let _ = self.fetch_tags(&dir, true);
                 tags = self.mirror_tags(&dir)?;
             }
         }
@@ -739,15 +744,21 @@ impl Upstream {
                 match tags.iter().find(|row| row.t == t).cloned() {
                     Some(row) if row.sha == commit => Some(t),
                     Some(row) => {
-                        return Err(RepoError::BadRequest(format!(
-                            "tag {t} 指向 {}，不是这一版 {commit}",
-                            &row.sha[..row.sha.len().min(7)]
-                        )))
-                    }
-                    None => {
-                        return Err(RepoError::TagMissing {
+                        return Err(RepoError::BadTag {
                             source: source.name.clone(),
                             tag: t,
+                            problem: format!(
+                                "指向 {}，不是这一版 {commit}",
+                                &row.sha[..row.sha.len().min(7)]
+                            ),
+                            tags,
+                        })
+                    }
+                    None => {
+                        return Err(RepoError::BadTag {
+                            source: source.name.clone(),
+                            tag: t,
+                            problem: "不在镜像 tag 清单里（先 refresh 拉一遍清单）".into(),
                             tags,
                         })
                     }
@@ -776,7 +787,7 @@ impl Upstream {
         self.write_pin_journal(
             &dir,
             &PinJournal { version, request_id: request_id.map(str::to_string), receipt: receipt.clone() },
-        );
+        )?;
         Ok(receipt)
     }
 
@@ -801,10 +812,7 @@ impl Upstream {
             }
         }
         // tag 名：镜像可能还没抓这一条，先补一次 tag 清单再试。
-        let _ = git::git_ok(
-            dir,
-            &["fetch", "--quiet", "--depth=1", "--force", "origin", "+refs/tags/*:refs/tags/*"],
-        );
+        let _ = self.fetch_tags(dir, false);
         if let Some(commit) = rev(&raw) {
             return Ok(commit);
         }
@@ -869,16 +877,16 @@ impl Upstream {
 
     /// `GET …/upstream/:id/check`：`git ls-remote --tags` 比对最新 tag，**只查不拉**。
     ///
-    /// **成功路径不落盘**、不动镜像、不动 pin；出网失败回 `unreachable:true`，同时按 #102
-    /// 记一笔 Health 证据（连败计数与 POST check 共用 —— 判死口径只有一份），
-    /// 但这条腿自己不回错、不阻塞 Desk 的定时探测。
-    pub fn check_version(&self, name: &str) -> Result<VersionCheck> {
+    /// **不落盘**（成功失败都不写 cache / Health）、不动镜像、不动 pin；出网失败回
+    /// `unreachable:true`，只影响这一条探测，不在这条腿上判死、不阻塞 Desk 的定时探测。
+    pub fn check_latest(&self, name: &str) -> Result<VersionCheck> {
         let source = self.source(name)?;
         let checked_at = chrono_like_now();
+        // 这条腿是 Desk 的定时探测：**成功失败都不落盘**（不写 check 缓存、不写 Health、
+        // 不清连败计数）。判死证据只归 refresh / POST check —— 一个 GET 不该改任何状态。
         let raw = match git::git_ok(&self.root, &["ls-remote", "--tags", &source.url]) {
             Ok(raw) => raw,
-            Err(error) => {
-                let _ = self.note_failure(&source.name, error);
+            Err(_) => {
                 return Ok(VersionCheck {
                     latest: None,
                     latest_sha: None,
@@ -888,7 +896,6 @@ impl Upstream {
                 });
             }
         };
-        self.clear_health(&source.name);
         let tags = remote_tags(&raw);
         let latest = tags.first().cloned();
         let behind = behind_count(&tags, source.tag.as_deref(), source.version.as_ref().map(|v| v.commit.as_str()));
@@ -907,9 +914,11 @@ impl Upstream {
             .and_then(|text| serde_json::from_str(&text).ok())
     }
 
-    fn write_pin_journal(&self, dir: &Path, journal: &PinJournal) {
-        let body = serde_json::to_string_pretty(journal).unwrap_or_default();
-        let _ = fs::write(dir.join(PIN_FILE), format!("{body}\n"));
+    /// 回执 + 幂等锚落盘。**写失败必须冒出去**：吞掉就等于「变更落了、回执没落」，
+    /// 下一次同 requestId 的重放会重新钉一遍、version 再涨。
+    fn write_pin_journal(&self, dir: &Path, journal: &PinJournal) -> Result<()> {
+        let body = serde_json::to_string_pretty(journal).map_err(|e| RepoError::Io(e.to_string()))?;
+        fs::write(dir.join(PIN_FILE), format!("{body}\n")).map_err(|e| RepoError::Io(e.to_string()))
     }
 
     /// `check` 只问 refs 并写缓存，不下载任何对象、不改镜像文件。
@@ -1271,10 +1280,12 @@ impl Upstream {
                 Vec::new()
             };
             let latest = tags.first().cloned();
-            let tag_orphan = source
-                .tag
-                .as_ref()
-                .is_some_and(|t| !tags.iter().any(|row| &row.t == t));
+            // 门面失效有两种：tag 被删，或 tag 被改指向别的 commit（#104 票面两种都算）。
+            let tag_orphan = source.tag.as_ref().is_some_and(|t| {
+                tags.iter()
+                    .find(|row| &row.t == t)
+                    .is_none_or(|row| Some(row.sha.as_str()) != pinned)
+            });
             let behind = behind_count(&tags, source.tag.as_deref(), pinned);
             let check = if ready { self.check_cache(&source.name) } else { None };
             // 死的是「远端更新」，不是库存：镜像还在就照常报 ready / bytes / entries。

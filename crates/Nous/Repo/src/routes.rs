@@ -575,12 +575,12 @@ async fn tags<H: Host>(
 }
 
 /// `GET …/upstream/:id/check`：轻量探测最新 tag（只 `ls-remote`，不拉不 checkout）。
-async fn check_version<H: Host>(
+async fn check_latest<H: Host>(
     State(host): State<H>,
     AxumPath((kind, id)): AxumPath<(String, String)>,
 ) -> EndpointResult {
     let up = upstream(&host, &kind)?;
-    let check = up.check_version(&id).map_err(http)?;
+    let check = up.check_latest(&id).map_err(http)?;
     Ok(Json(serde_json::to_value(check).unwrap_or(Value::Null)))
 }
 
@@ -763,6 +763,6 @@ where
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/avatar", MODULE, || get(avatar::<H>)),
         // #104：版本管理三个（pin 是放宽，tags 是只读现查，check 是 ls-remote 一条腿）。
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/{id}/tags", MODULE, || get(tags::<H>)),
-        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/{id}/check", MODULE, || get(check_version::<H>)),
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/{id}/check", MODULE, || get(check_latest::<H>)),
     ]
 }

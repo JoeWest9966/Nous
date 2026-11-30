@@ -587,3 +587,17 @@ extension_runtime_endpoints` 单独跑却 3 passed。
 
 **解**：共享缓存跨 worktree 切换后，先 `touch` 改过的源文件（或 `cargo clean -p <crate>`）
 再跑测试；对「改动没生效」先怀疑陈旧产物，再怀疑代码。
+
+## 2026-11-30 · #104 pin / tags / check
+
+**症状**：pin 到一个旧 commit 后，`tree` / `file` / `states` 看到的还是分支最新版；`tag_orphan`
+在上游删 tag 后仍报 false。
+**根因**：pin 把镜像 checkout 成 detached HEAD，但 `refs/heads/<branch>` 还指着最新版，而
+`head()` 优先读分支 ref；`git fetch --tags` 不带显式 refspec + `--prune` 时不会删本地已删的 tag
+（`--prune-tags` 配默认 refspec 实测也不生效）。
+**解**：镜像的「当前那一版」一律 **HEAD 优先**、分支 ref 只当兜底；tag 抓取统一走
+`fetch --depth=1 --force [--prune] origin '+refs/tags/*:refs/tags/*'`（一处参数，refresh 带 prune）。
+
+**症状**：拿 annotated tag 的 sha 去 pin/checkout 失败。
+**根因**：`for-each-ref` 的 `%(objectname)` 对 annotated tag 是 **tag 对象**，不是 commit。
+**解**：按 `%(objecttype)` 取剥壳后的 `%(*objectname)`；`ls-remote` 认 `refs/tags/x^{}` 行。

@@ -668,8 +668,8 @@ fn repo_error(error: nous_repo::RepoError) -> Refusal {
         // #102：上游死链证据（`kind`）只在上游端点上有意义，这里退化成一句人话。
         E::Upstream { message, .. } => Refusal::Internal(message),
         // #104：tag 清单只在上游 pin 上有意义 —— 这里也退化成一句人话。
-        E::TagMissing { source, tag, .. } => {
-            Refusal::BadRequest(format!("{source}: 镜像里没有 tag「{tag}」"))
+        E::BadTag { source, tag, problem, .. } => {
+            Refusal::BadRequest(format!("{source}: tag「{tag}」{problem}"))
         }
         E::LockPoisoned | E::Io(_) => Refusal::Internal(error.to_string()),
     }
