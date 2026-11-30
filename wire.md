@@ -509,6 +509,35 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
   桌面端拿它当插件列表的副标题（`data-manager` 的供应商是 `Data`）。
   没有清单的模块（运行时外挂 / `(待建)`）这里回 `null` —— **不猜**，不用 `Nous` 顶替。
   判据：`crates/Nous/Server/tests/plugin_versions.rs`（遍历 `docs/plugins.md` 的行，不点名模块）。
+- `#113`：顶层另带 `resumeOrphans`（布尔）。**语义是「这个进程会接管孤儿 live 续写」**，不是
+  「这个发行版有这条代码」：只读装配 / `--check` / 没装运行时（provider 与工具表）的进程回
+  `false` —— 那种进程根本起不了轮，报 `true` 就是假话。宿主侧的判定是
+  `Host::resume_orphans()`（= 有装配运行时），客户端不读它也不改变行为（见下一节）。
+
+#### 启动续写：`resumeOrphans`（#113）
+
+引擎重启后自己接着写完上一辈子被打断的那一轮。**没有新端点、没有新 SSE 事件**：
+续写的正文仍走 `message_update`（同一个 `pi.live.generation.message`），收尾仍走
+`message_end`；客户端零改动。
+
+- 判据窗口：**这一轮生成死了多久** —— 锚是 `pi.live.generation.startedAt`（见下一条），
+  距今 ≤ 10 分钟；老文档没有这个键时回退到该会话最新一条 entry 的 `model[].timestamp`。
+  每次启动最多接管 3 条；同一条会话最多接管 **3 次（含第一次接管）**。
+  窗口外 / 超上限 / 次数用满 → 仍按今天的语义补一条 `reason:"abandoned"` 的终态 entry
+  （终态五值不变）。
+- `pi.live.generation.startedAt`（`#113` 新加的键，epoch ms，**加法**）：这一轮**开始生成**
+  的时刻，起轮时写一次。客户端**一律忽略**它（老客户端读到未知键也不会坏）；引擎用它算上面
+  那个窗口，也用它当接管的屏障。缺省（#113 之前写的库）意味着「不知道」，按回退锚算。
+- 续写期间的帧仍是 `message_update`，但变更类型是 `text_delta`（**追加**）：库里的半截正文是
+  `pi.live.generation.message` 的基线，每次 partial 提交都是「基线 + 增量」。客户端**不需要**
+  改代码 —— 关键是它不会收到把正文抹掉再长回来的 `block`。
+- 接管**不写第二条 `pi.user`**：复用原来那条 `input/queued` submission（`submissionId` 不变）
+  与原来那条用户 entry；终态 entry 的 `reason` 是 `done`，`settle_submission` 用原 submission id。
+- 半截回答留在 `pi.live.generation.message`（不落 entry），续写时作为 assistant prefill 交给
+  provider，终态 entry 里是「半截 + 续写」拼起来的全文 —— 历史里仍只有一个 assistant 气泡。
+- 重启点落在「一个字都没生成」（`pi.live` 还不存在）时，接管等于**重跑整轮**：用户会看到
+  等一会儿之后从头吐字（`docs/decisions.md` 2026-11-30 那条的 R9）。
+- 客户端不该把它当开关，也不该据 `resumeOrphans:false` 做降级 —— 它只是自述。
 
 #### POST /v1/sessions/:id/archive
 

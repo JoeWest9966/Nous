@@ -128,6 +128,47 @@ pub struct StreamRequest {
     pub attempt: u64,
     /// 两次 partial 提交至少隔多久。上游 `settings.progress.partialIntervalMs`，默认 100。
     pub interval_ms: u64,
+    /// #113：续写时库里的**半截正文**（`generation.message` 的文本块拼起来的那一段）。
+    ///
+    /// 它决定这一次流的**基线**：每次 partial 都把它拼在正文前面再算 diff，于是提交的 op
+    /// 是 `a`（追加）而不是整块 `s`（替换）。`None` = 普通首轮。
+    pub prefill: Option<String>,
+}
+
+/// 把 `prefix` 拼进这一帧的正文，返回「流自己的块」在合并后的消息里的下标偏移。
+///
+/// 两种形状，都由「流的第一块是不是文本」决定（一旦决定就不再变：块的顺序在一条流里单调）：
+///
+/// - 第一块是文本（绝大多数回答）：**拼进同一块**，偏移 0。这一块已提交的值正好是 `prefix`，
+///   新值是 `prefix + 这一片`，长度对得上 → `Draft::append_text` → `TextDelta` 帧；
+/// - 第一块不是文本（思考先来）：**在 0 号位插一块**半截正文，流自己的块整体后移一格（偏移 1）。
+///   已提交的消息里 0 号位本来就是那块正文，所以这次提交只插尾巴，正文不动。
+///
+/// 返回的偏移必须交给 [`PartialChanges::take`]：攒下来的文本增量与工具参数都是按**流自己的**
+/// 下标记的，合并之后要跟着挪。
+fn attach_prefill(message: &mut Value, prefix: &str) -> usize {
+    if prefix.is_empty() {
+        return 0;
+    }
+    let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    if let Some(first) = blocks.first_mut() {
+        if first.get("type").and_then(Value::as_str) == Some("text") {
+            let text = first
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if let Some(object) = first.as_object_mut() {
+                object.insert("text".to_string(), Value::String(format!("{prefix}{text}")));
+            }
+            return 0;
+        }
+        blocks.insert(0, json!({ "type": "text", "text": prefix }));
+        return 1;
+    }
+    0
 }
 
 /// 把一条 `AssistantMessage` 变成可写的 JSON。上游 `copyJson(partial)`。
@@ -240,7 +281,13 @@ async fn flush(
         return Ok(());
     };
     let mut message = partial;
-    let taken = changes.take(&mut message);
+    // #113：续写的基线。先把它拼进这一帧的正文（偏移交给 `take`），diff 才是「半截 →
+    // 半截 + 续写」——`a` 而不是 `s`。**顺序不能换**：偏移取决于拼接后的块形状。
+    let offset = match &request.prefill {
+        Some(prefix) => attach_prefill(&mut message, prefix),
+        None => 0,
+    };
+    let taken = changes.take(&mut message, offset);
     if let Some(timeline) = timeline {
         timeline.record(Beat::PartialStart);
     }
@@ -372,6 +419,7 @@ pub async fn classify(
         let poll_at_ms = now_ms + poll_at.max(1);
         let generation = super::live::LiveGeneration {
             attempt: request.attempt,
+            started_at: None,
             message: None,
             retry: None,
             deferred: Some(Deferred { poll_at: poll_at_ms }),
@@ -396,6 +444,7 @@ pub async fn classify(
         let at_ms = now_ms + request.retry.delay_for(request.attempt);
         let generation = super::live::LiveGeneration {
             attempt: request.attempt,
+            started_at: None,
             message: None,
             retry: Some(Retry { at: at_ms, error: error.clone() }),
             deferred: None,

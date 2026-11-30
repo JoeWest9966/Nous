@@ -90,7 +90,11 @@ fn fixture(tag: &str, templates: &[(&str, &str)]) -> Fixture {
         Arc::new(move |actor: &Actor| -> Arc<dyn nous_sessions::turn::TurnDriver> {
             Arc::new(nous_sessions::turn::HarnessTurnDriver::new(
                 d.clone(),
-                nous_sessions::turn::TurnRuntime { providers: provider.clone(), tools: tools.clone() },
+                nous_sessions::turn::TurnRuntime {
+                    providers: provider.clone(),
+                    tools: tools.clone(),
+                    clock: nous_server::clock::system_clock(),
+                },
             ).with_actor(actor.clone()))
         })
     };

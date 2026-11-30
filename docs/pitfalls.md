@@ -644,3 +644,23 @@ cargo 的 mtime 判据认为源码没变。之前 touch 过的文件下一次 rs
 
 **解**：判绿之前先看日志里有没有 `Checking` 你改的那个 crate；要强制重编就在
 rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` 再跑 cargo。
+## 2026-11-30 · #113 快照 500 `delta replay is not wired`
+**症状**：`interval_ms` 改成 100ms 后，页面一重连就 500（轮次本身跑得好好的）。
+**根因**：`snapshot` 读 `pi.live` 走旧引擎的只读投影 `latest_base_content`，它只认 base、见 delta 就报错。
+**解**：`pi.live` 按 seq 重放 delta（`replayed_content`）；旧引擎文档仍「delta 一律报错」。
+
+## 2026-11-30 · #113 节拍调到 100ms 也没用：表是冻结的
+**症状**：节拍已是 100，慢流跑完，`pi.live.generation.message` 一个字节都没有。
+**根因**：驱动器给了 `ManualClock::new(0)`，生产路径没人 `advance`，`wait_until` 永不返回。
+**解**：时钟由组装根注入（`TurnRuntime.clock`，生产实现只在 `Server/src/clock.rs`）。
+
+## 2026-12-01 · #113 续写中途再崩，半截原文永久丢了
+**症状**：接管续写时 sse 的正文先被抹掉再长回来；中途再崩，库里 `generation.message` 只剩续写片段。
+**根因**：`flush` 的 diff 是「半截 → 续写」，长度对不上 → 整块 `s`（替换）而不是 `a`（追加）。
+**解**：起轮把半截写成 live 的**基线**（`pi.live.generation.message`），流的每片都拼在它后面再算 diff。
+
+## 2026-12-01 · #113 deploy-check 判据 16 空转
+**症状**：`DELTAS=0` 也绿、`grep -c` 帧数「有帧」就绿，重跑整轮同样绿。
+**根因**：断言只数个数、验有无，不验内容；0 与「没判」长得一样。
+**解**：`DELTAS>0` 才继续（否则 bad + skip 后续），帧数打命中行，正文必须以快照里的半截开头。
+**代价**：探针会话跑完留在库里（名字带 `deploy-check-113`），不自动 purge —— 撕原件要先进归档。
