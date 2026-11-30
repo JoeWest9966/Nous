@@ -226,14 +226,32 @@ else
 	skip 'current 产物不存在'
 fi
 
+# 判据 2c 收尾只做了 `systemctl restart`（排队，不等监听）。不等它真的接上手就 curl，
+# 拿到的是「连接拒绝」→ 判据 16 会被误判成 SKIP（2026-12-01 在 j1900 实测：直接从 13/0 变成
+# 「绿 13 / 红 0 / SKIP 4 + 判据 16 SKIP」）。所以这里先把「服务起来了」等出来，
+# 等不到就是**真的红**，不是 SKIP —— SKIP 打印不是通过。
+wait_api() {
+	local i
+	for i in $(seq 1 30); do
+		api /v1/device >/dev/null 2>&1 && return 0
+		sleep 2
+	done
+	return 1
+}
+
 step '判据 16（#113）：生成中途重启 → 接管孤儿 live，字接着跳'
+if ! wait_api; then
+	bad '判据 2c 之后服务 60 秒内没接上 /v1/device（不是「没装 #113」，是本轮服务没起来）'
+fi
 # 票面要求：#113 的验收形态就是这一条 —— 真起一轮生成、生成中途 systemctl restart、
 # 重连 SSE 之后 partial 还在跳、entries 里没有 reason:"abandoned"、submission 最终 done。
 # 探针会话是**新建的一次性会话**（不碰线上会话记录；只读那条红线说的是读，不是不许建）。
 # 它跑完留在库里（名字带 deploy-check-113），不自动 purge —— 撕原件要先进归档，
 # 不该由验收脚本顺手做。
 CAP=$(api /v1/capabilities 2>/dev/null || true)
-if ! printf '%s' "$CAP" | jq -e '.resumeOrphans == true' >/dev/null 2>&1; then
+if [ -z "$CAP" ]; then
+	bad 'GET /v1/capabilities 拿不到回包（服务没接上，判据无法成立）'
+elif ! printf '%s' "$CAP" | jq -e '.resumeOrphans == true' >/dev/null 2>&1; then
 	skip "capabilities.resumeOrphans != true（产物没有 #113，或本进程没装运行时）"
 else
 	PROBE=$(curl -fsS --max-time 5 "${CURL_AUTH[@]}" -H 'content-type: application/json' \
