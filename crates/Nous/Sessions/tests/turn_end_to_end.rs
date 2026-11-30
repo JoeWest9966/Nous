@@ -24,6 +24,24 @@ fn event_payloads(events: &[nous_wire::RemoteEvent]) -> Vec<Value> {
         .collect()
 }
 
+/// 生产路径的投影：`CommitObserver → project::events`。partial 的 `message_update` 只从这里出，
+/// 轮次自己的 sink 只看得到终态那次提交（它拿到的是 `committed.publication` 的 Entry 部分）。
+struct ProjectingObserver(tokio::sync::mpsc::UnboundedSender<nous_wire::RemoteEvent>);
+
+impl pi_durable::session::CommitObserver for ProjectingObserver {
+    fn advance(
+        &self,
+        publication: &pi_durable::session::CommitPublication,
+        _context: &pi_durable::session::publish::Context,
+    ) {
+        for event in nous_sessions::project::events(publication).unwrap_or_default() {
+            let _ = self.0.send(event);
+        }
+    }
+
+    fn end(&self, _end: &pi_durable::session::publish::WatchEnd) {}
+}
+
 fn temp_db(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "nous-sessions-{tag}-{}-{:?}.sqlite",
@@ -423,4 +441,145 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
             assert!(!key.contains("actor"), "帧协议字段不许带 actor：{payload}");
         }
     }
+}
+
+/// #113 的前置改动：**中途要有断点**。
+///
+/// 判据形态是「物理上真的落库了」而不是「代码里有那行」：
+/// 慢流跑着的过程中反复读 `pi.live`（另一个读口，不是轮次自己的状态），必须读到过
+/// `generation.message`；同时 SSE 上必须出现过 `message_update`（那条帧的唯一来源就是
+/// 一次 partial 提交 → 投影）。
+///
+/// 反证：把 `interval_ms` 换回 `u64::MAX`（或把时钟换回冻结的 `ManualClock`），
+/// 两条断言都会红 —— 这正是 #113 之前「重启后库里没有半截文本」的样子。
+#[tokio::test]
+async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_commit() {
+    let path = temp_db("partial-turn");
+    // 真观察者：生产路径里 partial 的帧来自 CommitObserver → project，而不是轮次的 sink。
+    // 只靠 sink 断「有 message_update」会漏掉 partial 那一路（sink 只看终态那次提交）。
+    let registry = pi_durable::session::ObserverRegistry::new();
+    let session = Arc::new(Session::with_observers(
+        Storage::open(&path).unwrap(),
+        registry.clone(),
+    ));
+    session
+        .commit(
+            vec![StorageWrite::Conversation(json!({ "id": 1 }))],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let submitted = pi_durable::session::commands::submit_message(
+        &session,
+        pi_durable::session::commands::SubmitRequest {
+            conversation: 1,
+            content: json!("write a long answer"),
+            request_id: Some("partial-req".into()),
+        },
+        &Actor::system("nous-app"),
+    )
+    .await
+    .unwrap();
+
+    let (sse_tx, mut sse_rx) = tokio::sync::mpsc::unbounded_channel::<nous_wire::RemoteEvent>();
+    registry.attach(Arc::new(ProjectingObserver(sse_tx.clone())));
+    let sink = Arc::new({
+        let sse_tx = sse_tx.clone();
+        move |event: &nous_wire::RemoteEvent| {
+            let _ = sse_tx.send(event.clone());
+        }
+    }) as Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>;
+
+    let provider = FauxProvider::new(
+        FauxScript::new()
+            .with_text("word ".repeat(120))
+            .with_tokens_per_second(120.0),
+    );
+    // 这条判据要的是「真表在走」：默认 100ms 节拍 × 真时钟。
+    let runtime = TurnRuntime {
+        providers: provider.clone(),
+        tools: Arc::new(BTreeMap::new()),
+    };
+    let driver = HarnessTurnDriver::new(session.clone(), runtime).with_event_sink(sink);
+
+    // 另一个读口：轮次在写，这里在读同一份库。
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let session = session.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut seen = false;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok(Some(doc)) = session.snapshot(100).await {
+                    let partial = doc
+                        .value
+                        .get("generation")
+                        .and_then(|generation| generation.get("message"))
+                        .is_some_and(|message| !message.is_null());
+                    seen |= partial;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            seen
+        })
+    };
+
+    driver
+        .run(TurnRequest {
+            conversation: 1,
+            submission: submitted.submission_id,
+            entry_id: 400,
+            live: 100,
+            model: provider.default_model().clone(),
+            context: Context::new(Vec::new()),
+            attempt: 1,
+        })
+        .await
+        .expect("一轮跑完");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let partial_landed = watcher.await.unwrap();
+    assert!(
+        partial_landed,
+        "生成中途库里必须有过 pi.live.generation.message（否则重启没有断点可续）"
+    );
+
+    let mut updates = 0usize;
+    while let Ok(event) = sse_rx.try_recv() {
+        if event.type_tag() == Some("message_update") {
+            updates += 1;
+        }
+    }
+    assert!(updates > 0, "partial 落库必须投影成 message_update 帧");
+
+    drop(session);
+    let storage = Storage::open_read_only(&path).unwrap();
+    let live = storage
+        .materialize(100, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .expect("live 文档在");
+    assert!(
+        live.value.get("generation").is_none(),
+        "终态提交之后 generation 要清掉：{:?}",
+        live.value
+    );
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 1,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let assistants: Vec<_> = entries
+        .items
+        .iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 1, "partial 不落 entry：一轮仍只有一条终态");
+    assert_eq!(assistants[0]["reason"], json!("done"));
 }

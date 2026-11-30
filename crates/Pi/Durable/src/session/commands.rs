@@ -394,16 +394,78 @@ fn live_task_ids(storage: &Storage, conversation: Id) -> Result<Vec<Id>, Command
         .collect()
 }
 
-/// 启动扫描：整机崩 / 重启留下的孤儿补一条 `abandoned`（spec ch7）。
+/// 接管窗口：断点（该会话最新一条 entry 的时间戳）距今超过它就是「上一辈子的事了」，
+/// 按 `abandoned` 定稿。与「卡住 10 分钟」同口径（`DataManager/health.rs` 的 `STUCK_MS`）：
+/// 太短 —— 一次慢重启（换盘、等网络）就把本可以续写的半截答案定稿成废弃；
+/// 太长 —— 用户早就忘掉那次提问了，引擎却在开机时替它打字（还会白烧一次 provider 调用）。
+pub const TAKEOVER_WINDOW_MS: u64 = 10 * 60 * 1000;
+
+/// 每次启动最多接管几条。超出的仍走 `abandoned`：启动时同时轰 N 个 provider 请求
+/// 会把「开机」变成「开机 + 并发跑满」的雪崩（`docs/decisions.md` 2026-11-28 的 R7）。
+pub const TAKEOVER_LIMIT: usize = 3;
+
+/// 同一个会话最多接管几次（`generation.attempt` 就是那个计数器：接管时写回 `attempt + 1`）。
+/// 到 3 还断，说明这一轮**每次续写都崩在同一点**（毒会话）—— 定稿 `abandoned`，
+/// 否则每次开机都拿它去撞一次 provider。
+pub const TAKEOVER_MAX_ATTEMPTS: u64 = 3;
+
+/// 一条「该接管」的断点。**只描述，不落 entry、不清 `generation`** —— 续写要 provider、
+/// 要工具表，那是 app 层的事（kernel 零进程、零网络）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeoverPlan {
+    pub conversation: Id,
+    /// 原来那条 `input/queued` submission：续写复用它，`submissionId` 不变。
+    pub submission: Id,
+    /// `pi.live` 的文档 id（一个字都没生成时是新铸的，由轮次自己建文档）。
+    pub live: Id,
+    /// 终态 assistant entry 的 id。**现铸**，不是 `entry_id + 2` 那套隐式算术（R2）。
+    pub entry_id: Id,
+    /// 库里的半截回答（`pi.live.generation.message`）。`None` = 一个字都没生成（重跑整轮）。
+    pub partial: Option<Value>,
+    /// 原来那次的 attempt；续写用 `attempt + 1`。
+    pub attempt: u64,
+}
+
+/// 一次启动扫描的账。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScanOutcome {
+    /// 这次补写了几条 `abandoned` 终态。
+    pub abandoned: usize,
+    /// 这次该接管的断点（窗口内、未超上限、不是毒会话）。
+    pub takeover: Vec<TakeoverPlan>,
+}
+
+/// 启动扫描：整机崩 / 重启留下的孤儿。
 ///
-/// **幂等**：先写终态 entry（first-wins），再清 `pi.live.generation`；下次启动看不到
-/// 有正文无终态的 live，就不会再补。连重启三次只多一条。
+/// 两条分支（#113）：
+///
+/// 1. **窗口内 + 未超上限 + 不是毒会话** → 只出 [`TakeoverPlan`]（不改 entry、不清
+///    `generation`，把 live 原样留给续写那一轮）；顺手把 `generation.attempt` 写回
+///    `attempt + 1` 当防抖计数器（这是唯一的写，且**不动半截回答**）。
+/// 2. 其余 → 保持今天的语义：补一条 `reason:"abandoned"` 的终态 entry 并清 `generation`。
+///
+/// **幂等**：分支 2 先写终态 entry（first-wins）再清 `generation`，下次启动看不到
+/// 「有正文无终态」的 live，就不会再补。连重启三次只多一条。
+/// 分支 1 不写 entry，所以同一份断点会被**下一次启动**再看一次 —— 那正是 `attempt`
+/// 计数器存在的理由（到 [`TAKEOVER_MAX_ATTEMPTS`] 就转成 abandoned）。
+///
 /// 进程熔断**不调这里** —— 那是 `extension_crash`，两件事（S6）。
-pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
+///
+/// ## 一条额外的收敛：状态 D
+///
+/// 「终态 entry 已落库、submission 还 `queued`」（重启落在两次提交之间）在库里长得像
+/// 正常会话（有 `reason` 就跳过），今天永远不会被修。这里**只补一次 `settle_submission`**：
+/// 不重跑、不写第二条 entry。它自己会加锁（不可重入），所以放在放锁之后做。
+pub async fn scan_orphans(
+    session: &Session,
+    now_ms: u64,
+    window_ms: u64,
+    takeover_limit: usize,
+) -> Result<ScanOutcome, CommandError> {
     // 启动一次的扫描上限。撞到上限必须打印 —— 否则「重启三次只多一条」在长会话上是假绿。
     const SCAN_LIMIT: usize = 10_000;
     let mut guard = session.storage.lock().await;
-    let (writes, count) = {
+    let (writes, abandoned, takeover, settles) = {
         let storage = storage_mut(&mut guard)?;
         let conversations = storage
             .scan_conversations(
@@ -422,10 +484,20 @@ pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
             );
         }
         let mut writes = Vec::new();
-        let mut count = 0usize;
+        let mut abandoned = 0usize;
+        let mut takeover: Vec<TakeoverPlan> = Vec::new();
+        let mut settles: Vec<(Id, Id)> = Vec::new();
         for conversation in conversations.items {
             let conversation_id = id_of(&conversation)?;
-            if terminal_entry(storage, conversation_id)?.is_some() {
+            // 候选的另一半：还没收敛的 input submission（没有它就没有「要续的那一轮」）。
+            let pending = pending_input_submission(storage, conversation_id)?;
+            if let Some(terminal) = terminal_entry(storage, conversation_id)? {
+                // 状态 D：终态已经落了，只差把 submission 收口。
+                if let (Some(entry), Some(submission)) = (terminal.terminal_entry, pending) {
+                    if terminal_reason(storage, conversation_id)?.as_deref() == Some("done") {
+                        settles.push((submission, entry));
+                    }
+                }
                 continue;
             }
             let documents = storage
@@ -444,6 +516,17 @@ pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
                     "pi-durable: 启动扫描被 {SCAN_LIMIT} 份 pi.live 文档截断，会话 {conversation_id} 可能漏了孤儿"
                 );
             }
+            // 断点的时间锚只能是墙钟：`documents.created_at` 是提交 seq（不是时间）。
+            // 唯一带 epoch ms 的是 entry 的 `model[].timestamp`。查询只在**有未收敛
+            // submission** 时做，所以不是每个会话都多一次扫描。
+            let anchor = match pending {
+                Some(_) => Some(entry_time_anchor(storage, conversation_id)?),
+                None => None,
+            };
+            let in_window =
+                anchor.is_some_and(|(latest, _)| window_allows(latest, now_ms, window_ms));
+            let mut taken = false;
+            let mut live_seen = false;
             for record in documents.items {
                 let document_id = id_of(&record)?;
                 let Some(doc) = storage.materialize(document_id, crate::DocumentPoint::Current)?
@@ -455,6 +538,32 @@ pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
                     continue;
                 };
                 if message.is_null() {
+                    continue;
+                }
+                live_seen = true;
+                let attempt = doc
+                    .value
+                    .get("generation")
+                    .and_then(|generation| generation.get("attempt"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                if !taken
+                    && in_window
+                    && attempt < TAKEOVER_MAX_ATTEMPTS
+                    && takeover.len() < takeover_limit
+                {
+                    taken = true;
+                    takeover.push(TakeoverPlan {
+                        conversation: conversation_id,
+                        submission: pending.expect("checked above"),
+                        live: document_id,
+                        entry_id: storage.mint_id()?,
+                        partial: Some(message.clone()),
+                        attempt,
+                    });
+                    if let Some(write) = attempt_bump(&doc, attempt)? {
+                        writes.push(write);
+                    }
                     continue;
                 }
                 let entry_id = storage.mint_id()?;
@@ -469,15 +578,134 @@ pub async fn scan_orphans(session: &Session) -> Result<usize, CommandError> {
                 if let Some(write) = clear {
                     writes.push(write);
                 }
-                count += 1;
+                abandoned += 1;
+            }
+            // 世界 B：一个字都没生成（`pi.live` 还不存在）。续写 = 重跑整轮（R9）。
+            // 判据是「有未收敛的 submission，且这个会话还没有任何 assistant entry」。
+            if !live_seen && !taken && in_window && takeover.len() < takeover_limit {
+                let has_assistant = anchor.is_some_and(|(_, has_assistant)| has_assistant);
+                if !has_assistant {
+                    takeover.push(TakeoverPlan {
+                        conversation: conversation_id,
+                        submission: pending.expect("checked above"),
+                        live: storage.mint_id()?,
+                        entry_id: storage.mint_id()?,
+                        partial: None,
+                        attempt: 1,
+                    });
+                }
             }
         }
-        (writes, count)
+        (writes, abandoned, takeover, settles)
     };
     if !writes.is_empty() {
         commit_and_publish(session, &mut guard, writes).await?;
     }
-    Ok(count)
+    drop(guard);
+    // 状态 D 的收敛：`settle_submission` 自己加锁（不可重入），所以只能在放锁之后。
+    for (submission, answer) in settles {
+        settle_submission(session, submission, answer).await?;
+    }
+    Ok(ScanOutcome {
+        abandoned,
+        takeover,
+    })
+}
+
+/// 这个会话**有没有未收敛的 input submission**，有就给出它的 id。
+///
+/// 与 [`has_pending_submission`] 同一条判据，但**不自己加锁**（R4：`scan_orphans` 已经
+/// 持着那把不可重入的锁，调那个函数会当场挂住）。
+fn pending_input_submission(
+    storage: &Storage,
+    conversation: Id,
+) -> Result<Option<Id>, CommandError> {
+    for record in storage.submissions(conversation)? {
+        if record.get("type").and_then(Value::as_str) != Some("input") {
+            continue;
+        }
+        if matches!(
+            record.get("status").and_then(Value::as_str),
+            Some("queued") | Some("placed")
+        ) {
+            return id_of(&record).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// 最新一条 entry 的时间戳（epoch ms）+ 这个会话有没有 `pi.assistant` entry。
+///
+/// 一次 `scan_entries` 取两件事：断点锚（`model[0].timestamp`）与「世界 B」的判据。
+/// **不能用 `transcript::entries_in`**：它自己会加锁（R4）。
+fn entry_time_anchor(
+    storage: &Storage,
+    conversation: Id,
+) -> Result<(Option<u64>, bool), CommandError> {
+    let page = storage
+        .scan_entries(
+            &crate::EntryQuery {
+                conversation_id: conversation,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: Some(crate::storage::cursor::ScanOrder::Descending),
+            },
+            10_000,
+            None,
+        )?
+        .map_err(|refusal| CommandError::BadRequest(refusal.to_string()))?;
+    let latest = page.items.iter().find_map(|entry| {
+        entry
+            .get("model")
+            .and_then(Value::as_array)
+            .and_then(|models| models.last())
+            .and_then(|model| model.get("timestamp"))
+            .and_then(Value::as_u64)
+    });
+    let has_assistant = page
+        .items
+        .iter()
+        .any(|entry| entry.get("kind").and_then(Value::as_str) == Some("pi.assistant"));
+    Ok((latest, has_assistant))
+}
+
+/// 窗口判定：**没有时间锚就不接管**（判不了的事按今天的 `abandoned` 走，不猜）。
+fn window_allows(latest_ms: Option<u64>, now_ms: u64, window_ms: u64) -> bool {
+    match latest_ms {
+        Some(latest) => now_ms.saturating_sub(latest) <= window_ms,
+        None => false,
+    }
+}
+
+/// 接管前把 `generation.attempt + 1` 写回 live —— 防抖计数器（不动 `message`）。
+fn attempt_bump(
+    doc: &crate::StoredDocument,
+    attempt: u64,
+) -> Result<Option<StorageWrite>, CommandError> {
+    let Some(generation) = doc.value.get("generation") else {
+        return Ok(None);
+    };
+    let mut next: crate::harness::live::LiveGeneration =
+        serde_json::from_value(generation.clone())
+            .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+    next.attempt = attempt.saturating_add(1);
+    let write = crate::harness::generation::generation_change(
+        doc.record.get("id").and_then(Value::as_i64).unwrap_or_default(),
+        doc,
+        Some(&next),
+    )
+    .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+    Ok(Some(write))
+}
+
+/// 终态 entry 的 `reason`（只有 `done` 才补 settle：别的原因可能本来就没答上）。
+fn terminal_reason(
+    storage: &Storage,
+    conversation: Id,
+) -> Result<Option<String>, CommandError> {
+    Ok(storage
+        .terminal_entry_in(conversation)?
+        .and_then(|record| record.get("reason").and_then(Value::as_str).map(str::to_string)))
 }
 
 /// `POST /v1/sessions/:id/fork` 的入参。`at == None` 表示从最后一条 entry 分叉。

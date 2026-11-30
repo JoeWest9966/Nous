@@ -15,6 +15,7 @@ use pi_durable::actor::Actor;
 use pi_durable::session::commands::{
     abort, configure_session, fork, mark_read, purge_session, read_selection, rename_session,
     scan_orphans, set_pin, set_selection, submit_message, unread_map, CommandError,
+    TAKEOVER_WINDOW_MS,
     ConfigResult, ForkRequest, PinOutcome, PinRequest, PurgeResult, SelectionResult,
     SubmitRequest,
     archive_conversation, list_archives, restore_conversation, ArchiveResult, RestoreResult,
@@ -274,7 +275,12 @@ impl CommandSource for DurableCommands {
     }
 
     async fn reclaim_orphans(&self) -> Result<usize> {
-        scan_orphans(&self.session).await.map_err(command_error)
+        // #113 的接缝：扫描已能出接管清单，窗口/上限从组装根注入是下一步（trait 加
+        // `takeover_orphans`）。这一版先按今天的语义只报 abandoned（上限 0 = 不接管）。
+        let outcome = scan_orphans(&self.session, 0, TAKEOVER_WINDOW_MS, 0)
+            .await
+            .map_err(command_error)?;
+        Ok(outcome.abandoned)
     }
 
     async fn fork(&self, session: i64, at: Option<i64>, name: Option<String>) -> Result<ForkResult> {
