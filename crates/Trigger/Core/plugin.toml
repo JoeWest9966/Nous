@@ -1,7 +1,8 @@
 name = "Trigger_Core"
 vendor = "Trigger"
-version = "0.5.0"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8；
+version = "0.5.1"     # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8；
                       # 0.5.0：工程面新增 GET history / POST rollback（端点契约 = minor）；
+                      # 0.5.1：#113 评审收口 —— TurnRequest 多了 prefill 字段（本模块构造点跟着改）
                       # 0.4.0：GET /v1/triggers 删掉写死 null 的死字段 root
                       # 0.1.0 → 0.2.0：换供应商（Nous → Trigger）+ 全名改 Trigger_Core（身份变更 = minor）
 layer = "app"         # 必须 == docs/plugins.md 的 layer 列

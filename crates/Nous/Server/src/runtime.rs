@@ -270,8 +270,12 @@ fn assemble_in(
     // 不经全局/线程局部。#51 的 provider 工厂语义原样保留：factory 每次现造脚本，
     // 连发多条消息都是同一句固定回复，不是一次性队列。
     let driver_actor = actor.clone();
+    // 生产时钟**唯一**的实现（`crates/Nous/Server/src/clock.rs`）；sessions 只消费注入的
+    // `Clock`，自己不实现（`scripts/check-dispatcher-clock.sh` 钉着这一点）。
+    let driver_clock = crate::clock::system_clock();
     let make_driver = Arc::new({
         let providers = faux_or_offline.clone();
+        let clock = driver_clock.clone();
         move |sink: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>| {
             Arc::new(
                 HarnessTurnDriver::new(
@@ -279,6 +283,7 @@ fn assemble_in(
                     TurnRuntime {
                         providers: providers.clone(),
                         tools: driver_tools.clone(),
+                        clock: clock.clone(),
                     },
                 )
                 .with_actor(driver_actor.clone())
@@ -307,7 +312,12 @@ pub fn assemble_with_provider(
     session: Arc<pi_durable::session::Session>,
 ) -> AssembledRuntime {
     let registry = ProviderRegistry::default();
-    let runtime = TurnRuntime { providers, tools };
+    let runtime = TurnRuntime {
+        providers,
+        tools,
+        // 判据也用生产那份时钟：partial 的节拍要真的走（虚拟表会让「星在跳」永远不发生）。
+        clock: crate::clock::system_clock(),
+    };
     let tool_names = runtime.tools.keys().cloned().collect();
     let watcher = Arc::new(AbortWatcher::new(nous_sessions::turn::abort_token(&session)));
     AssembledRuntime {

@@ -346,9 +346,9 @@ async fn run() -> Result<(), RunError> {
     //
     // #113：这次扫描回两样 —— 补了几条 `abandoned`、该接管哪些断点。时间从组装根注入
     // （kernel 不读墙钟）；接管本身在 `assemble` 之后（它要 provider 与工具表）。
-    let orphan_scan = state
-        .reclaim_orphans(nous_server::clock::system_clock().now_ms())
-        .await?;
+    // 这一毫秒也当接管屏障的锚（`startedAt >= 它` = 这一轮已经落过第一次提交）。
+    let scan_now_ms = nous_server::clock::system_clock().now_ms();
+    let orphan_scan = state.reclaim_orphans(scan_now_ms).await?;
     if orphan_scan.abandoned > 0 || !orphan_scan.takeover.is_empty() {
         eprintln!(
             "nous-server: 启动扫描：abandoned {} 条，待接管 {} 条",
@@ -378,8 +378,16 @@ async fn run() -> Result<(), RunError> {
     };
     // #113：把上一辈子断在半轮的生成接着写完。
     // 位置是被逼的：续写要 driver / provider / 工具表（`assemble` 之后才有），
-    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁，先接管、后点火才不会交错。
-    nous_server::resume::resume_orphans(&state, orphan_scan.takeover).await;
+    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁。
+    //
+    // 「先接管、后点火」不是靠这里的**调用顺序**成立的（`resume_orphans` 内部是 `spawn`）：
+    // 每条接管返回前都等到了这一轮的第一次提交（屏障在 `nous_sessions::commands::resume_orphan`
+    // 的 `wait_for_first_commit`）。它只保证写者被拿过一次，不保证这一轮跑完（那要等 provider）。
+    let resumed =
+        nous_server::resume::resume_orphans(&state, orphan_scan.takeover, scan_now_ms).await;
+    if resumed > 0 {
+        eprintln!("nous-server: 已接管 {resumed} 条断点（起轮提交已落库）");
+    }
 
     // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.
     let state = assemble_extensions(state);
