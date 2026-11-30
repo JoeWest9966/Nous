@@ -656,3 +656,17 @@ rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` �
 **解**：先问一句 `git cat-file -e <hash>:<name>`（再配 `rev-parse --verify <hash>^{commit}`
 挡掉 tag/树），两条都过才 checkout；`filesChanged` 用 checkout 之后的 `status --porcelain`
 收，别拿 `git show --name-only` 猜。
+
+## 2026-12-06 · `filesChanged` 用事后 `git status` 收 = 两头都漏
+
+**症状**：回滚到旧版之后盘上仍留着新版独有的已跟踪文件（`git checkout <hash> -- <path>`
+只写目标提交里有的路径，不删多出来的）；回滚前就脏、又被 checkout 覆盖掉的路径在回执里
+看不见（事后 status 里它们已经跟目标提交一致）。
+
+**根因**：把「这次动了什么」当成「现在跟 HEAD 差在哪」来算 —— 两件事在 checkout 之后就分叉了。
+
+**解**：动手**之前**算一次 `git diff --name-only <hash> -- <name>/`（含将被覆盖的脏路径），
+checkout 之后把 `ls-tree <hash>` 与 `ls-tree HEAD` 的**集合差**（HEAD 多出来的已跟踪文件）
+从盘上删掉，两半并起来才是 `filesChanged`。全程只走 git 的已跟踪面，不扫目录 → 未跟踪草稿
+碰不到。注意别用 `git diff <hash> HEAD` 当集合差：它把「两边都有但内容不同」也算进来，
+按它删就把回滚做成了删除。

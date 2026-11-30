@@ -988,16 +988,26 @@ dev 的 `nous-ext-probe` 是场景判据，复用同一批真动作（manifest �
   `pushed` 三态 `true | false | null`，推送失败不能报 true；pathspec 防搭车。
 - `GET /v1/repos/:repo/history?name=&limit=` → `{items:[{hash, at, actor, message}]}`，是私库 git 历史，
   与 `#60` 的引擎内 `revisions` 不同，不许混。
-  #116 起每条还带 `version?` / `summary?`：读**该提交里**的 `<name>/nous.json`，清单有这两个键才出现，
-  缺省整个键省略（老客户端不受影响）。
+  #116 起每条还带 `version?` / `summary?`：读**该提交里**的 `<name>/nous.json`，清单里
+  **有这两个键才出现**（键存在且是字符串就原样带，空串也带），缺键整个键省略（老客户端不受影响）。
 - `POST /v1/repos/:repo/{archive,restore,purge}` `{name, requestId}` → `{commit, pushed}`。
 - `POST /v1/repos/extend/rollback` `{name, hash}` → `{name, hash, head, filesChanged:[path]}`：
   `git checkout <hash> -- <name>/` 后**停在盘上** —— 不 commit、不 push、HEAD 不变（与
   `/v1/presets/:section/:name/rollback`、`/v1/trigger-projects/rollback` 相反，那两个是
   checkout + 同段发布；扩展这边等用户再点 `POST /v1/extensions/publish`，同「保存 ≠ 发布」）。
-  `hash` 必须是 `[0-9a-f]+` 否则 **400**；不存在 → **404 `该版本不存在`**；
-  `:repo` 不是 `extend` → **404 `该仓不支持回滚`**；同名 unit 正在发布 → **409**（不当成功）。
-  `filesChanged` 是 `git status --porcelain -- <name>/` 收到的相对仓根路径，供确认层/回滚后清单用。
+  `hash` 必须是 `[0-9a-f]+`（**只认小写十六进制**）否则 **400**；
+  提交不存在、或那条提交里没有 `<name>/` → **404 `该版本不存在`**（文案逐字，不带 hash）；
+  `:repo` 不是 `extend`（含未知仓名）→ **404 `该仓不支持回滚`**；
+  仓写锁被占（有发布在飞）→ **409**，不当成功、也不排队等（锁是**整仓**粒度：扩展的发布
+  一次提交所有 pending unit，见 `docs/decisions.md` 2026-12-06 那条）。
+  `head` 是**回滚之后** HEAD 的**全 sha**（40 位，与 `GET /v1/repos/:repo/status` 的 `head`
+  同口径，不截短）；回滚不移动 HEAD，所以它就是回滚前的那个值 —— 带上它是让客户端不必再拉
+  一次 `status` 就能说「HEAD 没动」。
+  `filesChanged` 是**这次回滚实际动到的路径**（相对仓根，已排序去重），不是事后 `git status`
+  的快照：① `git checkout <hash> -- <name>/` 之前的工作树 vs 目标提交的差异（含**回滚前就脏、
+  被这次 checkout 覆盖掉的路径**）；② 目标提交里没有、HEAD 里有的**已跟踪**文件 —— 这些会被
+  从盘上删掉（`git checkout` 只写目标提交里有的路径，不删多出来的），删掉的路径也进这个集合。
+  **未跟踪文件一律不碰**（用户的草稿，确认层已经点名它们）。
   幂等天然（同一 hash checkout 两次结果相同），**不**收 `requestId`。
 
 #### 变体（#76，只给 `skills` / `extend`）
