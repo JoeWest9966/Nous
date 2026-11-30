@@ -545,6 +545,190 @@ async fn publish_reports_the_failing_stage() {
     assert!(!head_files.contains("broken-build"), "失败不许提交：{head_files}");
 }
 
+// ── 发布锁（#109）：同名进行中 409 + `stage:"lock"`，失败后立刻能重试 ──────────
+
+/// 同步地打一次 publish —— 给 `spawn_blocking` 用（`call()` 是 async，阻塞线程上
+/// 要跑它就得有自己的一次性 runtime）。
+fn publish_blocking(root: &Path, name: &str) -> (StatusCode, Value) {
+    let app = app_with(root);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": name })),
+    ))
+}
+
+/// `cargo` 真起跑了吗 —— 它一启动就会建 `${TMPDIR}/nous-trigger-build/<name>`。
+/// 这是「已经进到 check 阶段」的诚实信号（票面验收第 1 条要的正是这个时刻）。
+fn cargo_started(name: &str) -> bool {
+    std::env::temp_dir()
+        .join("nous-trigger-build")
+        .join(name)
+        .is_dir()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn publish_in_flight_is_409_with_lock_stage_and_the_first_one_still_commits() {
+    let (_tmp, root) = fixture();
+    project(&root, "busy-trigger");
+    // 上一次跑留下的 target 会让「cargo 起跑」的判据一开始就为真 —— 先清掉。
+    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("nous-trigger-build").join("busy-trigger"));
+
+    let first = {
+        let root = root.clone();
+        tokio::task::spawn_blocking(move || publish_blocking(&root, "busy-trigger"))
+    };
+    // 等到「cargo 已经起跑」为止：票面验收第 1 条要的是**check 阶段**打第二次，
+    // 不是「锁刚拿到、cargo 还没起」。轮询而不是固定 sleep，慢机器上也不会假绿。
+    let mut waited = 0;
+    while !cargo_started("busy-trigger") {
+        assert!(waited < 20_000, "第一次发布没进到 cargo check 阶段（等了 {waited}ms）");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        waited += 10;
+    }
+
+    let app = app_with(&root);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": "busy-trigger" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "同名发布中必须 409：{body}");
+    assert_eq!(body["stage"], json!("lock"), "409 要带 stage=lock：{body}");
+    assert!(
+        body["error"].as_str().unwrap_or_default().contains("正在发布"),
+        "409 的 error 要说人话：{body}"
+    );
+
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "被挡的那次不许影响第一次：{body}");
+    assert_eq!(body["committed"], json!(true), "{body}");
+
+    // 票面验收第 3 条：两次发布后只有一条新提交。
+    assert_eq!(
+        git(&root, &["rev-list", "--count", "HEAD"]),
+        "2",
+        "init + 一次发布（第二次根本没进 cargo / commit）"
+    );
+    let subjects = git(&root, &["log", "--pretty=%s"]);
+    assert_eq!(
+        subjects.lines().filter(|line| line.contains("busy-trigger")).count(),
+        1,
+        "只该有一条 trigger(busy-trigger) 提交：{subjects}"
+    );
+
+    // 跑完锁要放掉，不然这个触发器再也发不出去。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": "busy-trigger" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "跑完该能再发（幂等 200）：{body}");
+    assert_eq!(body["committed"], json!(false), "没改动就不落新提交：{body}");
+}
+
+#[tokio::test]
+async fn failed_publish_releases_the_lock_so_retry_is_not_409() {
+    let (_tmp, root) = fixture();
+    std::fs::create_dir_all(root.join("broken-lock/src")).unwrap();
+    std::fs::write(root.join("broken-lock/nous.json"), manifest("broken-lock")).unwrap();
+    std::fs::write(
+        root.join("broken-lock/Cargo.toml"),
+        "[package]\nname = \"broken-lock\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("broken-lock/src/main.rs"),
+        "fn main() { let _ = missing_symbol; }\n",
+    )
+    .unwrap();
+    let app = app_with(&root);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": "broken-lock" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["stage"], json!("check"), "{body}");
+
+    // 票面验收第 2 条：立刻再试 → 不 409，还是同一个 check 失败（锁已释放）。
+    let (again, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": "broken-lock" })),
+    )
+    .await;
+    assert_eq!(
+        again,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "锁已释放，不该 409：{body}"
+    );
+    assert_eq!(body["stage"], json!("check"), "{body}");
+}
+
+#[tokio::test]
+async fn different_trigger_names_do_not_block_each_other() {
+    let (_tmp, root) = fixture();
+    // a 编得很慢（build.rs 睡 2s），b 应该照样能发出去 —— 锁只锁同名。
+    std::fs::create_dir_all(root.join("slow-a/src")).unwrap();
+    std::fs::write(root.join("slow-a/nous.json"), manifest("slow-a")).unwrap();
+    std::fs::write(
+        root.join("slow-a/Cargo.toml"),
+        "[package]\nname = \"slow-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("slow-a/src/main.rs"),
+        "fn main() { println!(\"{{\\\"fire\\\":false}}\"); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("slow-a/build.rs"),
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(2)); }\n",
+    )
+    .unwrap();
+    project(&root, "quick-b");
+
+    let app = app_with(&root);
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            call(
+                &app,
+                "POST",
+                "/v1/trigger-projects/publish",
+                Some(json!({ "name": "slow-a" })),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/publish",
+        Some(json!({ "name": "quick-b" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "别的名字不许被挡：{body}");
+    assert_eq!(body["committed"], json!(true), "{body}");
+    let (status, body) = first.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "慢的那次照常完成：{body}");
+}
+
 // ── 排序（/v1/trigger-projects/order）──────────────────────────────────
 
 fn names_of(body: &Value) -> Vec<String> {
