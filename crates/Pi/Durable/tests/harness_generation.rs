@@ -144,6 +144,7 @@ fn request(interval_ms: u64) -> StreamRequest {
         conversation: CONVERSATION,
         attempt: 1,
         interval_ms,
+        prefill: None,
     }
 }
 

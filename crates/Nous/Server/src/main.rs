@@ -325,7 +325,19 @@ async fn run() -> Result<(), RunError> {
     // 整机崩 / 重启留下的孤儿：启动扫一次，补一条 `abandoned`。幂等（连重启三次只多一条），
     // 进程熔断不走这里（那是 `extension_crash`）。**走 `state` 已经持有的那个写者** ——
     // 另开 `Session` 就是第二条写通道（`#38` 收尾，2026-11-18）。
-    state.reclaim_orphans().await?;
+    //
+    // #113：这次扫描回两样 —— 补了几条 `abandoned`、该接管哪些断点。时间从组装根注入
+    // （kernel 不读墙钟）；接管本身在 `assemble` 之后（它要 provider 与工具表）。
+    // 这一毫秒也当接管屏障的锚（`startedAt >= 它` = 这一轮已经落过第一次提交）。
+    let scan_now_ms = nous_server::clock::system_clock().now_ms();
+    let orphan_scan = state.reclaim_orphans(scan_now_ms).await?;
+    if orphan_scan.abandoned > 0 || !orphan_scan.takeover.is_empty() {
+        eprintln!(
+            "nous-server: 启动扫描：abandoned {} 条，待接管 {} 条",
+            orphan_scan.abandoned,
+            orphan_scan.takeover.len()
+        );
+    }
 
     // 组装根：这里构造 provider / tool 两张注册表，交给 sessions 的轮次驱动器。
     // 只装配、不绑定监听；真轮次由命令层构造 TurnRequest 时调用 driver.run。
@@ -346,6 +358,19 @@ async fn run() -> Result<(), RunError> {
     } else {
         state
     };
+    // #113：把上一辈子断在半轮的生成接着写完。
+    // 位置是被逼的：续写要 driver / provider / 工具表（`assemble` 之后才有），
+    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁。
+    //
+    // 「先接管、后点火」不是靠这里的**调用顺序**成立的（`resume_orphans` 内部是 `spawn`）：
+    // 每条接管返回前都等到了这一轮的第一次提交（屏障在 `nous_sessions::commands::resume_orphan`
+    // 的 `wait_for_first_commit`）。它只保证写者被拿过一次，不保证这一轮跑完（那要等 provider）。
+    let resumed =
+        nous_server::resume::resume_orphans(&state, orphan_scan.takeover, scan_now_ms).await;
+    if resumed > 0 {
+        eprintln!("nous-server: 已接管 {resumed} 条断点（起轮提交已落库）");
+    }
+
     // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.
     let state = assemble_extensions(state);
 

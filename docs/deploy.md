@@ -122,6 +122,12 @@ ssh j1900 sudo -n curl -s -H "authorization: Bearer $(sudo cat /etc/nous/token)"
 `--wait=300` 是判据 2c 的真等待：改坏库版本后服务必须 `failed`/`exit-code`，300 秒后
 `NRestarts` 不涨。回读 `/v1/device` **必须带 token**：无/错 token 都是 401（`/health` 不存在，别拿它当探针）。
 
+判据 16（#113，重启续写）会**真的起一轮生成再 `systemctl restart`**：它新建一条一次性探针会话
+（名字带 `deploy-check-113`，跑完留在库里，不自动 purge），要一个能长时间吐字的真 provider；
+没有模型 / 探针起不了轮时它打 `SKIP` 而不是绿。**这条判据 2026-11-30 交付时还没在 j1900 上跑过**
+（那台机器没有从开发机直连的凭据），第一次跑请连 `journalctl -u nous-app -n 50` 一起看：
+启动日志里应该有一行 `启动扫描：… 待接管 1 条`，紧接着是 `接管会话 N 的断点：…`。
+
 ## 2 · 升级 / 幂等
 
 同 sha 再跑一次是**零副作用**：`/opt/nous-app` 树和 `current` 指向都不变（判据 3）。

@@ -1,6 +1,6 @@
 name = "Sessions"
 vendor = "Nous"
-version = "0.9.0"  # #99 模块全名 sessions → Sessions（身份变更，minor）；/v1/sessions* 十七端点搬进本插件（自带 handler + Host trait）= 新公开面，minor
+version = "0.11.0"  # #99 全名 sessions → Sessions、十七端点搬进本插件（minor）；#113 起轮先建 pi.live、partial 节拍 100ms（开始发 message_update 帧）、trait 加 takeover_orphans（minor）；0.11.0 #113 评审收口：resume_orphan 起轮入口（新公开面 minor）、TurnRuntime.clock 必填、续写基线
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-sessions"
 

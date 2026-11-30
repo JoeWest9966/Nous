@@ -495,7 +495,7 @@ fn _constructed_toolcall_deltas_are_the_parser_increments_not_sliced_text() {
             partial: empty_partial(),
         });
         let mut message = base["generation"]["message"].clone();
-        let taken = changes.take(&mut message);
+        let taken = changes.take(&mut message, 0);
         let mut draft = Draft::new(&base, Revision::new(1));
         changes
             .commit(&mut draft, &[Seg::key("generation")], &mut message, taken)
