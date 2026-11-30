@@ -498,12 +498,16 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
             .with_text("word ".repeat(120))
             .with_tokens_per_second(120.0),
     );
-    // 这条判据要的是「真表在走」：默认 100ms 节拍 × 真时钟。
+    // 这条判据要的是「真表在走」：真时钟 × 节拍（判据里调短到 50ms ——
+    // `with_partial_interval_ms` 与 `with_clock` 就是给判据用的两个旋钮，生产不调）。
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools: Arc::new(BTreeMap::new()),
     };
-    let driver = HarnessTurnDriver::new(session.clone(), runtime).with_event_sink(sink);
+    let driver = HarnessTurnDriver::new(session.clone(), runtime)
+        .with_partial_interval_ms(50)
+        .with_clock(Arc::new(nous_sessions::turn::WallClock))
+        .with_event_sink(sink);
 
     // 另一个读口：轮次在写，这里在读同一份库。
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
