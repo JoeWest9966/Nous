@@ -91,6 +91,45 @@ pub fn checkout_path(root: &Path, hash: &str, path: &str) -> Result<()> {
     Ok(())
 }
 
+/// #112：盘上文件的 git blob 指纹，按给定相对路径的顺序返回。
+
+///
+/// `hash-object --stdin-paths` 算的是 git blob sha，与 `ls-tree` 的 HEAD 指纹同口径，
+/// 因此两边逐路径比较即可判断文件级差异；不写索引、不建缓存。
+pub(crate) fn hash_object_paths(root: &Path, paths: &[String]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args(["hash-object", "--stdin-paths"])
+        .current_dir(root)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| RepoError::Io(format!("git hash-object: {e}")))?;
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().ok_or_else(|| RepoError::Io("git hash-object 没有 stdin".into()))?;
+        for path in paths {
+            writeln!(stdin, "{path}").map_err(|e| RepoError::Io(e.to_string()))?;
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| RepoError::Io(e.to_string()))?;
+    if !out.status.success() {
+        return Err(RepoError::Io(format!(
+            "git hash-object 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
 /// 仓是否配了可用的 push 目标。没有 origin → `Unknown`（wire null）。
 pub fn has_push_target(root: &Path) -> bool {
     git_ok(root, &["remote"])

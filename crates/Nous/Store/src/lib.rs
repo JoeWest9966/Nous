@@ -60,6 +60,17 @@ pub struct Store {
 }
 
 impl Store {
+    /// 只读打开（不迁移、不建库）：给 #110 这类只读反查用。
+    ///
+    /// 没有库时返回错误，不悄悄造一份空的；调用方把「没装配」当空表处理。
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            path.as_ref(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(Self { conn })
+    }
+
     /// 打开（不存在就建），设好这条连接自己的 pragma，然后把迁移推到 [`CURRENT_VERSION`]。
     ///
     /// **不复用 durable 的连接，也不复用它的 pragma**：两个进程级的库各有各的假设，
