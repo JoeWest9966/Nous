@@ -203,7 +203,6 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["POST /v1/trigger-projects/test"], "{paths:?}");
     }
-    }
 
     /// 归属只有一个模块名（规则 12），且是 URL 之外的另一套写法。
     #[test]
