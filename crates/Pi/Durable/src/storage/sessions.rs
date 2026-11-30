@@ -22,8 +22,14 @@
 //!
 //! ## delta 不静默忽略
 //!
-//! 一份文档最新一条 revision 如果是 `delta`，说明有人写过增量 —— 本层还不会重放（12c），
-//! 于是**明确失败**（[`StorageError::UndecodedDelta`]），不拿旧 base 冒充当前值。
+//! 一份**旧引擎**文档最新一条 revision 如果是 `delta`，说明有人写过增量 —— 这些文档
+//! （名字 / 模型）没有重放规则（12c），于是**明确失败**（[`StorageError::UndecodedDelta`]），
+//! 不拿旧 base 冒充当前值。
+//!
+//! 例外只有一处，而且是必须的：`pi.live` 是**我们自己**写的文档，`#113` 之后 partial 就是
+//! delta（`generation.message` 每 100ms 一个增量）。SSE 快照要从它里取 `generation.message`
+//! —— 不重放的话，客户端在生成中途**重连就 500**（`delta replay is not wired`）。
+//! 重放用的是同一个 `pi_chord` 编解码：写的人与读的人是同一份实现，不是两套约定。
 
 use std::collections::BTreeMap;
 
@@ -244,7 +250,7 @@ pub fn render_live_message(store: &ImportedStore, conversation_id: i64) -> Resul
         if kind != LIVE_DOCUMENT_KIND || integer(row, "owner_id")? != conversation_id {
             continue;
         }
-        let Some(content) = latest_base_content(store, integer(row, "id")?)? else {
+        let Some(content) = replayed_content(store, integer(row, "id")?)? else {
             continue;
         };
         let message = content
@@ -259,7 +265,7 @@ pub fn render_live_message(store: &ImportedStore, conversation_id: i64) -> Resul
 }
 
 /// 旧引擎的 `names` 表：会话 id → 名字，外加同一份文档里的置顶 id 顺序、归档墓碑与 #72 模板。
-fn legacy_session_state(
+pub(crate) fn legacy_session_state(
     store: &ImportedStore,
 ) -> Result<(BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>)> {
     let mut names = BTreeMap::new();
@@ -342,9 +348,54 @@ fn agent_state(store: &ImportedStore, conversation_id: i64) -> Result<AgentState
     Ok(AgentState::default())
 }
 
-/// 一篇文档最新一条 `base` revision 的内容。
+/// 一份**由我们自己的写者写出来的**文档的当前值：最新 base + 它之后的 delta，按 seq
+/// 升序逐个重放。
 ///
-/// 最新 revision 是 `delta` 时**明确失败**；没有 revision 时返回 `None`（文档还没写过值）。
+/// 与 [`latest_base_content`] 的分工：那个读的是旧引擎文档（最新一条是 delta 就一律当脏数据
+/// 报错）；这个读 `pi.live`（partial 就是 delta）。链首不是 base（没有 base 可重放）仍然报错
+/// —— 那是坏库，不是空值。
+///
+/// **已知代价**：这里为了重放把**整张 `document_revisions`** 走一遍再筛本文档（`render_live_message`
+/// 的循环里每份 live 文档一次）。partial 100ms 一条之后，快照成本是 O(文档 × revision)。
+/// 今天一次重连只算一次，够用；要优化就按 `document_id` 把过滤下推到 SQL，再只重放最后一段
+/// （`docs/decisions.md` 2026-12-01 那条的「已知代价」与反悔点）。
+fn replayed_content(store: &ImportedStore, document_id: i64) -> Result<Option<Value>> {
+    let mut revisions: Vec<(i64, String, String)> = Vec::new();
+    for row in &store.document_revisions {
+        if integer(row, "document_id")? != document_id {
+            continue;
+        }
+        revisions.push((
+            integer(row, "seq")?,
+            text(row, "kind")?.to_string(),
+            text(row, "content")?.to_string(),
+        ));
+    }
+    revisions.sort_by_key(|(seq, _, _)| *seq);
+    let mut value: Option<Value> = None;
+    for (_, kind, content) in revisions {
+        if kind == "base" {
+            value = Some(serde_json::from_str(&content)?);
+            continue;
+        }
+        let Some(current) = value.as_mut() else {
+            return Err(StorageError::UndecodedDelta { document_id });
+        };
+        let wire: Vec<Value> = serde_json::from_str(&content)?;
+        let mut decoder = pi_chord::delta::codec::Decoder::new();
+        let ops = decoder
+            .decode(&wire)
+            .map_err(|error| StorageError::Shape(format!("delta decode: {error:?}")))?;
+        pi_chord::delta::apply::apply_in_place(current, &ops)
+            .map_err(|error| StorageError::Shape(format!("delta apply: {error:?}")))?;
+    }
+    Ok(value)
+}
+
+/// 一篇**旧引擎**文档最新一条 `base` revision 的内容。
+///
+/// 最新 revision 是 `delta` 时**明确失败**（不拿旧 base 冒充当前值）；没有 revision 时返回
+/// `None`（文档还没写过值）。我们自己写的文档（`pi.live`）不要走这里 —— 见 [`replayed_content`]。
 pub(crate) fn latest_base_content(store: &ImportedStore, document_id: i64) -> Result<Option<Value>> {
     let mut newest: Option<(i64, &str, &str)> = None;
     for row in &store.document_revisions {
@@ -530,6 +581,70 @@ mod tests {
                 ]),
             ],
         }
+    }
+
+    /// #113：`pi.live` 的 partial 是 delta。SSE 快照要读得出**当前**消息，
+    /// 否则客户端在生成中途一重连就是 500（这条判据就是那个洞的反证）。
+    #[test]
+    fn a_live_document_replays_its_partial_deltas_instead_of_failing() {
+        let base = json!({ "generation": { "attempt": 1 } });
+        let partial = json!({
+            "role": "assistant",
+            "content": [{ "type": "text", "text": "half" }],
+            "stopReason": "pending"
+        });
+        // 用**写者那一套**编码（同一个 Encoder），不手抄 wire op 的元组形状。
+        let revision = pi_chord::delta::Revision::new(1);
+        let mut draft = pi_chord::delta::draft::Draft::new(&base, revision);
+        draft
+            .set(
+                &[pi_chord::delta::Seg::key("generation"), pi_chord::delta::Seg::key("message")],
+                partial.clone(),
+            )
+            .unwrap();
+        let ops = pi_chord::delta::codec::Encoder::new()
+            .encode(&draft.prepare(revision).unwrap().into_ops());
+
+        let store = ImportedStore {
+            schema_version: 1,
+            next_id: "14".into(),
+            next_seq: 3,
+            record_ids: vec![],
+            conversations: vec![],
+            entries: vec![],
+            tasks: vec![],
+            submissions: vec![],
+            documents: vec![row(vec![
+                ("id", Cell::Integer(13)),
+                ("kind", Cell::Text("\"pi.live\"".into())),
+                ("family", Cell::Integer(0)),
+                ("key_value", Cell::Text("\"\"".into())),
+                ("scope_kind", Cell::Text("conversation".into())),
+                ("owner_id", Cell::Integer(1)),
+                ("created_at", Cell::Integer(1)),
+                ("retired_at", Cell::Null),
+                ("record", Cell::Text("{\"id\":13}".into())),
+            ])],
+            document_revisions: vec![
+                row(vec![
+                    ("document_id", Cell::Integer(13)),
+                    ("seq", Cell::Integer(1)),
+                    ("kind", Cell::Text("base".into())),
+                    ("version", Cell::Integer(1)),
+                    ("content", Cell::Text(base.to_string())),
+                ]),
+                row(vec![
+                    ("document_id", Cell::Integer(13)),
+                    ("seq", Cell::Integer(2)),
+                    ("kind", Cell::Text("delta".into())),
+                    ("version", Cell::Integer(2)),
+                    ("content", Cell::Text(serde_json::to_string(&ops).unwrap())),
+                ]),
+            ],
+        };
+
+        let message = render_live_message(&store, 1).expect("delta 要能重放");
+        assert_eq!(message, Some(partial), "读回来必须是 base+delta 的当前值");
     }
 
     #[test]

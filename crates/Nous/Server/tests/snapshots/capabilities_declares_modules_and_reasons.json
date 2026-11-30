@@ -2,12 +2,12 @@
   "contract": 1,
   "server": {
     "name": "nous",
-    "version": "0.1.45"
+    "version": "0.1.46"
   },
   "modules": [
     {
       "name": "Sessions",
-      "version": "0.9.0",
+      "version": "0.11.0",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -302,7 +302,7 @@
     },
     {
       "name": "Device",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -347,18 +347,20 @@
     },
     {
       "name": "Extend",
-      "version": "0.10.0",
+      "version": "0.13.0",
       "kind": "编译期",
       "layer": "app",
       "required": false,
       "crate": "`library-extend`",
       "vendor": "Library",
-      "description": "已落地（#17–#37，#81 解冻：真清单 / 熔断 / 热重载，#84 补管理面）；自带 15 条 `/v1/extensions*` 端点（扩展管理面 + 编辑页 4 条走 `nous_repo::entries`）；`ext-host` 行是它后续的重划",
+      "description": "已落地（#17–#37，#81 解冻：真清单 / 熔断 / 热重载，#84 补管理面，#110 补引用扫描，#111 只读探针，#112 draft 文件差异）；自带 17 条 `/v1/extensions*` 端点（清单/重载 2 + 引用扫描 1 + 探针 1 + 管理面 9 + 编辑页 4；编辑页走 `nous_repo::entries`；#111 探针端点判定在 `src/probe.rs`）；`ext-host` 行是它后续的重划",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
         "GET /v1/extensions",
+        "GET /v1/extensions/refs",
         "POST /v1/extensions/reload",
+        "POST /v1/extensions/probe",
         "GET /v1/extensions/files",
         "GET /v1/extensions/file",
         "PUT /v1/extensions/file",
@@ -430,5 +432,6 @@
       "base": "http://127.0.0.1:4789",
       "enabled": true
     }
-  ]
+  ],
+  "resumeOrphans": false
 }

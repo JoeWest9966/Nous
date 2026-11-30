@@ -24,7 +24,6 @@
 
 use std::io::Write;
 use std::sync::Arc;
-use std::path::Path;
 use std::process::ExitCode;
 
 use axum::Router;
@@ -36,27 +35,10 @@ use nous_server::refusal::{decide_refusal, EXIT_ERROR, EXIT_REFUSED};
 #[allow(unused_imports)]
 use refusal::REFUSAL_REASONS;
 
+use std::path::Path;
+
 const DEFAULT_ADDR: &str = "127.0.0.1:4789";
 const DEFAULT_DB: &str = "./nous.db";
-
-/// 插件库路径（启动与 `--triggers` 共用这一份推导，不许两处漂移）：
-/// `NOUS_PLUGINS_DB` 显式给；缺省和 `NOUS_DB` 同目录（systemd 的 WorkingDirectory 是
-/// /srv/nous/work，落 cwd 会把数据写到工作目录而不是数据目录）。
-///
-/// **名字跟所有者走，不跟第一个用户走**：这张库归 `nous-store`（插件侧），触发器只是它
-/// 第一个住户；叫 `nous-triggers.db` 的话第二个住户落地就得再改一次名（改数据文件名 =
-/// 迁移）。所以环境变量与文件名同字：`NOUS_PLUGINS_DB` / `nous-plugins.db`。
-fn plugins_db_path(db: &str) -> String {
-    std::env::var("NOUS_PLUGINS_DB").unwrap_or_else(|_| {
-        Path::new(db)
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-            .join("nous-plugins.db")
-            .to_string_lossy()
-            .into_owned()
-    })
-}
 
 /// #81: 扩展运行时装配。源码根走 #63 的 NOUS_EXTEND (一处解析),
 /// 产物根与源码根并列 (ext-probe 沙盒形状: exts/ 与 artifacts/ 同级).
@@ -262,7 +244,7 @@ async fn run() -> Result<(), RunError> {
             // #58：观测读口的 CLI 出口。与 `GET /v1/triggers` **同一个函数、同一份序列化**
             // （判据 4：不许另写一份 SQL）。库路径与启动同一套规则（同一个函数）。
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
-            let plugins_db = plugins_db_path(&db);
+            let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
             let store = nous_store::Store::open(&plugins_db)
                 .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
             let definitions = trigger_core::TriggerRuntime::open_definitions_only(&store)?;
@@ -343,7 +325,19 @@ async fn run() -> Result<(), RunError> {
     // 整机崩 / 重启留下的孤儿：启动扫一次，补一条 `abandoned`。幂等（连重启三次只多一条），
     // 进程熔断不走这里（那是 `extension_crash`）。**走 `state` 已经持有的那个写者** ——
     // 另开 `Session` 就是第二条写通道（`#38` 收尾，2026-11-18）。
-    state.reclaim_orphans().await?;
+    //
+    // #113：这次扫描回两样 —— 补了几条 `abandoned`、该接管哪些断点。时间从组装根注入
+    // （kernel 不读墙钟）；接管本身在 `assemble` 之后（它要 provider 与工具表）。
+    // 这一毫秒也当接管屏障的锚（`startedAt >= 它` = 这一轮已经落过第一次提交）。
+    let scan_now_ms = nous_server::clock::system_clock().now_ms();
+    let orphan_scan = state.reclaim_orphans(scan_now_ms).await?;
+    if orphan_scan.abandoned > 0 || !orphan_scan.takeover.is_empty() {
+        eprintln!(
+            "nous-server: 启动扫描：abandoned {} 条，待接管 {} 条",
+            orphan_scan.abandoned,
+            orphan_scan.takeover.len()
+        );
+    }
 
     // 组装根：这里构造 provider / tool 两张注册表，交给 sessions 的轮次驱动器。
     // 只装配、不绑定监听；真轮次由命令层构造 TurnRequest 时调用 driver.run。
@@ -364,6 +358,19 @@ async fn run() -> Result<(), RunError> {
     } else {
         state
     };
+    // #113：把上一辈子断在半轮的生成接着写完。
+    // 位置是被逼的：续写要 driver / provider / 工具表（`assemble` 之后才有），
+    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁。
+    //
+    // 「先接管、后点火」不是靠这里的**调用顺序**成立的（`resume_orphans` 内部是 `spawn`）：
+    // 每条接管返回前都等到了这一轮的第一次提交（屏障在 `nous_sessions::commands::resume_orphan`
+    // 的 `wait_for_first_commit`）。它只保证写者被拿过一次，不保证这一轮跑完（那要等 provider）。
+    let resumed =
+        nous_server::resume::resume_orphans(&state, orphan_scan.takeover, scan_now_ms).await;
+    if resumed > 0 {
+        eprintln!("nous-server: 已接管 {resumed} 条断点（起轮提交已落库）");
+    }
+
     // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.
     let state = assemble_extensions(state);
 
@@ -371,7 +378,9 @@ async fn run() -> Result<(), RunError> {
     // 点火走的是上面那条同一个 Session。路径推导和 `--triggers` 共用一个函数
     // （`plugins_db_path`）—— 两处各推一次就会分叉：CLI 读 A 库、服务写 B 库，
     // 「同一个读口」就只剩函数名相同了。
-    let plugins_db = plugins_db_path(&db);
+    let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
+    // #110：只读 refs 也走同一份路径推导，不另开第二份环境变量读取。
+    let state = state.with_plugins_db(&plugins_db);
     let trigger_store = nous_store::Store::open(&plugins_db)
         .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
     // #60：模板面 = 模板私库根（NOUS_PRESETS）+ 同一份插件库（修订表）+ 三个外部名册根。

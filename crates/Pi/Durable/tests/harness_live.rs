@@ -46,6 +46,7 @@ fn everything() -> LiveState {
         }),
         generation: Some(LiveGeneration {
             attempt: 2,
+            started_at: Some(1_700_000_000_000),
             message: Some(json!({"role": "assistant", "content": []})),
             retry: Some(Retry {
                 at: 1_700_000_000_000,
@@ -115,6 +116,7 @@ fn live_state_serializes_the_field_names_upstream_uses() {
             },
             "generation": {
                 "attempt": 2,
+                "startedAt": 1_700_000_000_000_i64,
                 "message": {"role": "assistant", "content": []},
                 "retry": {"at": 1_700_000_000_000_i64, "error": "rate limited"},
                 "deferred": {"pollAt": 1_700_000_001_000_i64},
@@ -197,6 +199,23 @@ fn a_live_state_round_trips() {
     let encoded = serde_json::to_value(&value).unwrap();
     let decoded: LiveState = serde_json::from_value(encoded).expect("能反序列化");
     assert_eq!(decoded, value);
+}
+
+/// #113 的加法键：老文档（没有 `startedAt`）照样读得出来 —— 缺省不是坏数据。
+///
+/// 这条钉的是「接管窗口的回退路径」：读不到就只能用 entry 时间戳算「死了多久」。
+#[test]
+fn a_generation_without_started_at_still_parses() {
+    let decoded: LiveState = serde_json::from_value(json!({
+        "generation": {"attempt": 1, "message": {"role": "assistant", "content": []}}
+    }))
+    .expect("老文档要能读");
+    let generation = decoded.generation.expect("generation 在");
+    assert_eq!(generation.attempt, 1);
+    assert_eq!(
+        generation.started_at, None,
+        "缺省 = 不知道，接管窗口回退到 entry 时间"
+    );
 }
 
 /// 三种状态拼写与上游一致。

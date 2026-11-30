@@ -95,6 +95,7 @@ fn fixture(tag: &str) -> Fixture {
                     nous_sessions::turn::TurnRuntime {
                         providers: provider.clone(),
                         tools: tools.clone(),
+                        clock: nous_server::clock::system_clock(),
                     },
                 )
                 .with_actor(actor.clone()),

@@ -2436,3 +2436,202 @@ string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 
 **反悔点**：① 若试跑开始被用来跑「带网络 / 带凭据」的产物，那就得换成真隔离（uid + 命名
 空间），不是再加环境变量；② 若 60s 不够（大依赖首次编译），应该让调用方先 `publish` 一次
 把依赖烘进 `target/`，而不是把上限抬到和 `BUILD_TIMEOUT` 一样 —— 试跑的语义是「快反馈」。
+
+## 2026-12-06 探针判定只落一处（#111）
+
+**决定**：`POST /v1/extensions/probe` 的五步判定放在 `library-extend/src/probe.rs`，
+端点自己不判任何一步（只做 HTTP 分类：注册表里没有 → 404、legacy-js → 422）。
+dev 的 `nous-ext-probe` 是**场景判据**（每个 EX-nn 一个 case），它复用同一批真动作
+（`LoadedManifest::load` / `Runtime::start_one` / `call_tool` / `kill_process`），
+但**不调用**这个五步合成 —— 那个合成是端点的产品行为，不是判据场景；仓库里也
+没有 `Runtime::probe_once` 这种东西（之前这条文档写错了，已改）。判定的唯一性靠
+「五步只写在 probe.rs、每一步都调真动作」，不靠 dev 与 app 互相 import。
+
+**为什么**：
+
+- 层规矩：dev 不进产品产物，app 不能依赖 dev；判定若住在 dev 里，产物要么缺它要么破层。
+- 一步一真动作：`probe.rs` 直接调 `LoadedManifest::load` / `Runtime::start_one_staged` /
+  `Runtime::probe_section` / `Runtime::kill_process`，没有第二份状态机。
+- 阶段由类型给出：`start_one_staged` 返回 `(LoadStage, ExtError)`，探针不靠
+  「错误文案里有没有 handshake / protocol」反推 step。
+- invoke 打的是**清单里真有的东西**：工具名不在清单契约里（`nous.json` 只声明
+  sections / handles），硬编码 `echo` 是撞运气。所以 invoke = 向清单声明的**第一个
+  section** 发一次真帧；清单没有 sections 时这一步红，并如实写「没有可发起的调用」。
+- teardown 是真判据：装载成功后先记 pid，kill 后再读 `/proc/<pid>` 确认进程真退了
+  —— 不是「kill 后 `pid_of` 变 None」那种恒真判据（同步 kill 之后它必为 None）。
+- 只读靠 `RuntimeConfig::db = None`（探针 runtime 不接审计库），不是靠 handler 不写库：
+  即便以后有人给 runtime 加写入口，探针这条路径仍然没库可写。
+- 30s 是**一份全局 deadline**：握手与 invoke 都从同一个 deadline 里取剩余时间，
+  不是每步各给 30s（那会变成最坏 60s+）。
+- 坏清单不是 404：停在 `manifest` 步红（`200 {ok:false}`）；只有名字不在注册表才 404
+  （`ext_known`，与 refs 同口径），legacy 是 422。
+
+**反悔点**：若探针要跑「正常服务里那个扩展进程」而不是独立只读进程，得先解决
+「探针 teardown 不能杀掉在线进程」这个矛盾；那时改成只读投影现有 pid 的观测，
+不要在同一个 runtime 里既探又杀。若扩展协议以后在握手时自报工具名，invoke 可以
+从 tool 改成第一个工具；在那之前用 section 是唯一不猜的调用。
+
+## 2026-12-06 · #112 draft 的基准与成本：已发布 = 推上去的快照，内容指纹保留但批量算
+
+**决定**：① `draft` 的基准是**发布端点推上去的那个快照**：私库的上游跟踪引用
+（`@{upstream}`，退到 `refs/remotes/origin/{main,master}`），完全没远端的本地单用户仓
+才退到 HEAD。不是无条件拿 HEAD —— install / uninstall / 本地 commit 都会推进 HEAD，
+那会把「还没发布」算成「已发布」。② 仍然比**内容指纹**（每文件 blob sha），不只比
+路径集合：同路径改正文也是「一处待发布」，只比路径集合会把它静默算成 0，那是判据失真。
+③ 为了不「每文件两个 git 子进程」，一次 `GET /v1/extensions` 把 on 档位的名字收齐后
+批量算：一次 `ls-tree -r` + 一次 `hash-object --stdin-paths`（固定两个子进程，
+不随条目数增长）。④ 文件集合与 `/files` 共用一个遍历（`entries::walk`），
+超过 200 文件上限时结果里如实带 `truncated`（draft 是下限），不静默截断。
+
+**为什么**：
+
+- 「已发布」在发布流里的唯一事实是它 push 成功的那条 ref；commit 本身不是发布。
+- 内容指纹是发现「改了正文」的唯一准确方式（`git status` 会看索引区，且不能按条目切片）。
+- 子进程数按「每次 GET」收敛，而不是按条目：条目数增长不该让清单端点线性变慢。
+- 截断静默 = 用户以为「只剩这些」，实际是「只数了这些」；`truncated` 把这个假话拆掉。
+
+**破的是谁**：`GET /v1/extensions` 的 `draft` 数值在「有远端且推过」的仓里会变小
+（未推送的本地提交不再算已发布）—— 这是修正，不是破契约；`GET /v1/extensions/files`
+多一个可选 `truncated` 字段（仅 true 时出现），老客户端忽略即可。`Extend` 0.12.0 → 0.13.0。
+
+**反悔点**：若以后发布改成「只写本地不推」（离线模式成为常态），基准要跟着发布流改，
+别在这里硬编码 upstream；若 `hash-object --stdin-paths` 在超大仓上仍嫌慢，
+可加一份只读缓存（但必须先有第二写者签字，见 `docs/storage.md`）。
+
+## 2026-12-06 · #110 引用扫描：名字只认一处注册表，触发器只扫 params，会话只看生效值
+
+**决定**：① `ext_known` 只走 `AdminStore::known`（core ∪ 启用中 ∪ 删除名单 ∪ 垃圾站），
+不再从 env 二次推一个私库根、也不拿 `runtime.items()` 拼第二套口径。② 触发器引用只扫
+`spec.params` 的**字符串值**（含嵌套），不扫 `spec_version` / `schedule` / `on`：
+后三者是封闭数字 / cron / 事件 slug，与扩展名碰巧相同不是引用。③ 会话引用只看
+`settings.extensions`（生效值），不回落会话记录顶层的 `extensions`（建会话时的请求值）。
+
+**为什么**：三处「看起来也一样」的口径正是漂移的温床；引用扫描误报会让人不敢卸载，
+漏报会让人卸掉还在用的东西 —— 两边都得按同一个注册表和同一份生效值说话。
+
+**反悔点**：若触发器以后支持在 `on` 或新字段里写扩展名（协议扩展），把那个字段加进
+`params_reference` 的白名单，别重新退回「递归整份 spec」。
+
+**破的是谁**：`GET /v1/extensions/refs` 在「触发器只有 on 同名」时不再误报（少一条引用）；
+其余形状不变。
+## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
+
+**决定**：引擎重启后，把上一辈子断在半轮的生成**接着写完**，形状是：
+
+1. **durable 只出计划**（`scan_orphans` → `ScanOutcome { abandoned, takeover }`）。窗口内
+   （该会话最新 entry 的时间戳距今 ≤ `TAKEOVER_WINDOW_MS` = 10 分钟）+ 本次启动未超
+   `TAKEOVER_LIMIT` = 3 + `generation.attempt < TAKEOVER_MAX_ATTEMPTS` = 3 → 一条
+   `TakeoverPlan`，**不写 entry、不清 `generation`**；其余保持今天的 `abandoned`。
+   时间从参数注入（kernel 不读墙钟），窗口取值与「卡住 10 分钟」同口径（`STUCK_MS`）。
+2. **半截回答留在 `pi.live.generation.message`，作为 assistant prefill 交给 provider**；
+   终态 entry（`reason:"done"`）里是「半截 + 续写」拼成的一条消息，历史里仍只有一个
+   assistant 气泡。**不选「半截先落成一条无 reason 的 `pi.assistant` entry 再重跑」** ——
+   那会让桌面端出现两个气泡（协议里没有按 `submissionId` 合并这回事，加那条等于偷偷扩协议）。
+3. **不写第二条 `pi.user`**，**复用原来那条 `input/queued` submission**，终态用原 submission
+   做的 `settle_submission`。id（终态 entry / live）**现铸**（`Storage::mint_id`），
+   不复用 `entry_id+2/+3` 那套隐式算术 —— 那套的 +4/+5 早被两次 `pi.system` 注入用了。
+4. **状态 D**（终态 entry 已落库、submission 还 `queued`：重启卡在两次提交之间）只补一次
+   `settle_submission`，不重跑、不写第二条 entry。
+5. 能力位 `GET /v1/capabilities.resumeOrphans` 的语义是「**这个进程**会接管」，判据是
+   `Host::resume_orphans()` = 有装配运行时；只读装配 / `--check` 回 `false`（不说假话）。
+6. **防守抖计数器**：接管时把 `generation.attempt + 1` 写回 live。同一份断点续到第 3 次还断
+   （毒会话：每次都崩在同一点）就转成 `abandoned` —— 否则每次开机都拿它撞一次 provider。
+
+**为什么**：demo 01-A 要的是「重启之后字接着跳」。而今天（#113 之前）**库里根本没有半截文本**：
+`turn.rs` 用 `interval_ms = u64::MAX` 关掉了 partial，`pi.live` 只在终态那次提交里建，
+半截回答只活在进程内存里。所以这一票先补地基（起轮先建 `pi.live`、partial 节拍 100ms、
+换掉那块冻结的 `ManualClock`），再谈接管。
+
+**R1（反悔点，写死）**：把半截文本当 assistant prefill 塞回 `context.messages`，「模型接着写」
+只在部分 provider / 部分模型上成立。若某个 provider 不吃 prefill（把前半段重写一遍），
+`merge_prefill` 已经有一道防线：新正文以半截开头时**用它的全文、不叠两遍**；
+再不行（重写的内容与半截不一致）就**退化成「整轮重生成并覆盖 live」**，客户端会看到字闪一下。
+**不许静默拼接两段** —— 那会造出读起来通顺但语义断掉的回答。
+
+**R9（反悔点，写死）**：世界 B（`pi.live` 还不存在 = 一个字都没生成）的「续写」等于**重跑整轮**，
+用户看到的是「等一会儿之后从头吐字」。这是**允许但不完美**的语义，不是 bug；
+所以判据不许把「无缝」当成对所有重启都成立。`pi.live` 存在且 `generation.message` 非空
+才是「从断点续」。世界 B 目前没有防抖计数器（没有 live 可写 attempt）：如果将来出现
+「每个 provider 请求都会带崩进程」的毒库，得把计数搬到 submission 记录上（那是新的一张列，
+先改 `wire.md` 与 `docs/storage.md`，别在 scan 里偷偷加）。
+
+**R7（位置是硬的）**：接管必须在 `assemble` 之后（要 driver / provider / 工具表）、
+dispatcher 之前（两者抢同一把 `Session` 写锁）。上限 3 条也是为了启动时的 provider 并发冲击。
+
+**顺带修掉的一个洞**：SSE 快照读 `pi.live` 走的是旧引擎读法（只认 base），最新一条是 delta
+就 500（`delta replay is not wired`）。#113 之后 partial 就是 delta，于是「生成中途重连」必然
+500 —— 所以 `render_live_message` 改走 `replayed_content`（同一套 `pi_chord` 编解码按 seq
+重放）。旧引擎文档（名字 / 模型）仍保持「delta 一律报错」的 12c 规矩。
+
+**破的是谁**：`scan_orphans` 签名（durable 内部 API）、`CommandSource` 两条 trait 方法、
+`TurnRequest` 多一个 `prefill` 字段；`GET /v1/capabilities` 多一个顶层布尔（加法）。
+**不加新端点、不加 SSE 事件、不加产品 env 旋钮**（窗口 / 上限是 `pub const`，判据直接传参）。
+
+**反悔条件**：① 若真机上发现 provider 大面积不吃 prefill（字频繁闪），把 `merge_prefill` 的
+第一分支改成「整轮重生成 + 覆盖 live」并在 `wire.md` 说明语义变化；② 若 10 分钟窗口在
+「换盘 / 慢重启」上误杀（用户抱怨续写太容易放弃），改 `TAKEOVER_WINDOW_MS` 一个常量，
+不要加 env；③ 若某天要「多设备同库」并发接管，先解决「谁有资格写这一轮」，那是锁的问题，
+不是把 `TAKEOVER_LIMIT` 调大的问题。
+
+## 2026-12-01 · #113 评审收口：续写基线、窗口锚、接管入口与三条退化路径
+
+**决定**（逐条对应 `notes/review-kernel.md` 的编号）：
+
+1. **续写不许把 live 覆盖成只剩片段（spec (c) 第一条）**。起轮第一步 `seed_live` 把库里的
+   半截正文写成 `pi.live.generation.message` 的**基线**（归一成一条文本块），`StreamRequest`
+   带着这段正文，`generation::attach_prefill` 把它拼进每一帧再算 diff —— 于是这次提交是
+   `a`（追加）→ `text_delta` 帧，而不是整块 `s`（替换）→ `Block` 帧。终态 entry 仍是
+   「半截 + 续写」一条消息（`merge_prefill`）。判据两条：`turn_resume_orphans.rs` 的
+   「第一帧不是抹掉 0 号块的 block」+「续写中途崩溃后库里正文仍以半截开头」。
+2. **不许静默拼接（R1）**。`turn.rs` 的 prefill **解析失败改成显式失败**：这一轮按「无法续写」
+   收敛（`start_turn` 的失败路径把 submission 判 `unanswered`），不再悄悄退化成「首轮重跑」。
+   `merge_prefill` 的重写判定看**输出开头**（前 24 字等于半截开头 = provider 回显了 prefill
+   或自己重写了一遍）→ **整轮用它的全文（replacement）+ `eprintln!` 留一行**。
+   **偏离评审字面的一处**（写清楚，别装作照办了）：评审说「provider 输出**没有**以半截开头
+   时必须走整轮重写」，但那种输出通常就是**正常的续写**（真的吃掉 prefill 的 provider 只回
+   后半段）；照字面做会把半截从历史里删掉 —— 那正是第 1 条要修的病。所以：以半截开头 → 整轮
+   重写；不以半截开头 → 接着写，且这条不是「在这里拼两段」，而是流那侧基线的终态镜像
+   （客户端在 SSE 上看到的就是追加）。**反悔点**：若真机上观察到「provider 不吃 prefill、
+   重写内容开头又恰好与半截不同」造成的双段，判据得加一条（比较长度/整体相似度）或改成
+   整轮重写并接受丢半截 —— 那时先改 `wire.md` 的语义说明，再改 `merge_prefill`。
+3. **世界 B 不看 assistant 历史**。`scan_orphans` 去掉 `!has_assistant` 那道判据：有历史轮次、
+   submission 还是 `queued`、没有终态 entry 的会话现在**接管 = 重跑整轮**（`partial: None`）。
+   终态已落库的仍走状态 D 的 `settle_submission`（两条互斥，不可能悬在 `queued`）。
+4. **接管窗口的锚 = 这一轮死了多久**。`pi.live.generation` 加**加法字段** `startedAt`（epoch ms，
+   camelCase，`Option` + `default`，老文档缺省不报错）：起轮时写一次，`scan_orphans` 用它算窗口；
+   没有这个键（#113 之前写的 live）才回退到 entry 时间戳。`wire.md` 的启动续写一节已补。
+5. **接管次数上限 = 3 次（含第一次接管）**。`generation.attempt` 从 1 起、每次接管 +1，所以
+   「已接管 k 次」= `attempt == 1 + k`；判据从 `attempt < 3`（只能续 2 次）改成
+   `attempt <= TAKEOVER_MAX_ATTEMPTS`，判据 `takeovers_are_capped_at_three_then_the_orphan_is_abandoned`。
+6. **R7 的屏障是真的**：`resume_orphan` 返回前等 `generation.startedAt >= 扫描时刻`（= 这一轮的
+   第一次提交落库，5 秒超时）。它保证「扫描 → 起轮」不与 dispatcher 点火交错；**不保证**这一轮
+   跑完（那要等 provider，启动不可能等）。`main.rs` / `resume.rs` 的说法照这条改。
+7. **续写入口归位 sessions（票面第 2 条的偏离收口）**：`nous_sessions::commands::resume_orphan`
+   起轮（`TurnRequest` / `attempt + 1` / prefill / 失败收敛都在会话这一层），server 的
+   `resume.rs` 只逐条调它 —— 因为起轮必须要 `TurnDriver`、provider 与工具表，而那些东西
+   `assemble` 之后才存在，durable 不该知道它们；**改的是「谁写这个函数」，不是语义**。
+   `Session` 的公开面没动（`tests/session.rs` 钉的那六个 `pub async fn` 一个没加）。
+8. **时钟只留一份**：删掉 `turn.rs` 的 `WallClock`（逐字抄了 `SystemClock`），
+   `TurnRuntime` 加必填的 `clock` 字段，生产实现唯一在 `crates/Nous/Server/src/clock.rs`
+   （`scripts/check-dispatcher-clock.sh` 钉着）。sessions 的判据用一个十行夹具时钟，
+   不构成第二份生产实现。必填而不是「有默认值」：默认值一旦是冻结的虚拟表，partial 就永不出帧。
+
+**已知代价（写清，别装作没有）**：
+
+- `replayed_content` 对每份 live 文档**全量重扫** `document_revisions`（`render_live_message`
+  的循环里），partial 100ms/条之后快照是 O(文档 × revision)。今天可接受（一次重连一次）；
+  **反悔点**：给它加一条「按 `document_id` 过滤下推到 SQL + 只重放最后一段」的优化，
+  判据用「同一份库的 snapshot 延迟」而不是「代码里有没有那个循环」。
+- `scripts/deploy-check.sh` 的判据 16 每次在线上库**新建探针会话、不 purge**：它跑完留着
+  （名字带 `deploy-check-113`），因为撕原件要先进归档，验收脚本不该顺手做。**反悔点**：
+  要清就单独一条运维步骤（`POST /v1/sessions/:id/archive` 再 purge），别塞进判据。
+- 接管窗口与「卡住 10 分钟」（`Data/DataManager/src/health.rs` 的 `STUCK_MS`）口径相同但
+  **不能共享常量**：kernel 不许依赖 app 层。两处各一个 `10 * 60 * 1000`，改一个必须手改另一个；
+  **反悔点**：真出现漂移时用脚本比两处字面量（不是在 kernel 里开一条到 app 的依赖）。
+
+**破的是谁**：`TurnRuntime` 多一个必填 `clock` 字段（内部 API，构造点五处）、
+`StreamRequest` 多一个 `prefill` 字段、`PartialChanges::take/commit` 多一个偏移量、
+`nous_sessions::commands::resume_orphan` 新公开面、`scan_orphans` 的窗口锚换源。
+**不加新端点、不加 SSE 事件、不加产品 env 旋钮；协议侧只有 `pi.live.generation.startedAt`
+一个加法键（老桌面端忽略）。**
+

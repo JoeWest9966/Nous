@@ -121,7 +121,7 @@ fn stream_text(chunks: &[&str]) -> (Vec<Vec<Op>>, String, usize) {
         text.push_str(chunk);
         message["content"][0]["text"] = json!(text);
         let mut draft = draft_of(&committed);
-        let taken = changes.take(&mut message);
+        let taken = changes.take(&mut message, 0);
         changes
             .commit(&mut draft, &[], &mut message, taken)
             .expect("提交能写");
@@ -194,7 +194,7 @@ fn dropping_the_append_plan_is_caught_by_the_ledger_not_by_the_bytes() {
         text.push_str(chunk);
         message["content"][0]["text"] = json!(text);
         let mut draft = draft_of(&committed);
-        let taken = PartialChanges::new().take(&mut message); // 计划照生成，但下面不用它
+        let taken = PartialChanges::new().take(&mut message, 0); // 计划照生成，但下面不用它
         let _ = taken;
         draft
             .set(&[Seg::key("message")], message.clone())
@@ -234,7 +234,7 @@ fn a_block_end_drops_the_pending_delta() {
         content: "ab".to_string(),
         partial: empty_partial(),
     });
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     assert!(
         taken.tool_calls.is_empty(),
         "`text_end` 之后不该还留着增量"
@@ -261,7 +261,7 @@ fn a_streamed_tool_call_commits_its_argument_changes() {
     for piece in ["{\"path\":", "\"/tmp/a\"", ",\"depth\":", "3}"] {
         changes.observe(&toolcall_delta(1, piece));
         let mut draft = draft_of(&committed);
-        let taken = changes.take(&mut message);
+        let taken = changes.take(&mut message, 0);
         assert_eq!(
             message["content"][1]["arguments"],
             json!({}),
@@ -295,7 +295,7 @@ fn a_tracked_tool_call_falls_back_to_its_snapshot_when_its_block_is_gone() {
     changes.observe(&toolcall_delta(1, "\"/tmp/a\"}"));
     // 第一次提交：文档里还没有 message，块是新的，参数从改动写起。
     let mut first = draft_of(&json!({}));
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     changes.commit(&mut first, &[], &mut message, taken).unwrap();
     let committed = replayed(&json!({}), &ops_of(first));
     assert_eq!(
@@ -308,7 +308,7 @@ fn a_tracked_tool_call_falls_back_to_its_snapshot_when_its_block_is_gone() {
     message["content"][1]["arguments"] = json!({"path": "/tmp/a", "depth": 3});
     changes.observe(&toolcall_delta(1, ""));
     let mut second = draft_of(&reset);
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     assert!(taken.tool_calls.contains_key(&1), "它还在跟踪");
     changes.commit(&mut second, &[], &mut message, taken).unwrap();
     let after = replayed(&reset, &ops_of(second));
@@ -320,7 +320,7 @@ fn a_tracked_tool_call_falls_back_to_its_snapshot_when_its_block_is_gone() {
 
     // 跟踪已经停掉：再喂片段也不会被记下来。
     changes.observe(&toolcall_delta(1, ",\"x\":1}"));
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     assert!(
         taken.tool_calls.is_empty(),
         "快照兜底之后要停止跟踪这次调用"
@@ -337,7 +337,7 @@ fn arguments_that_are_not_an_object_stop_the_tracking() {
         partial: empty_partial(),
     });
     changes.observe(&toolcall_delta(1, "[1,2]"));
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     assert!(
         taken.tool_calls.is_empty(),
         "数组根不该被当成参数改动记下来"
@@ -357,14 +357,14 @@ fn partial_changes_restores_what_a_failed_commit_took() {
     changes.observe(&toolcall_delta(1, "\"/tmp/a\""));
 
     // 第一次提交失败（模拟：取走之后没有提交）。
-    let failed = changes.take(&mut message);
+    let failed = changes.take(&mut message, 0);
     assert_eq!(failed.tool_calls[&1].changes.len(), 2, "两片 → 两条改动");
     changes.restore(failed);
 
     // 再喂一片，下一次提交必须把失败那批也带上，且顺序不变。
     changes.observe(&toolcall_delta(1, ",\"depth\":3}"));
     let mut draft = draft_of(&json!({}));
-    let taken = changes.take(&mut message);
+    let taken = changes.take(&mut message, 0);
     assert_eq!(
         taken.tool_calls[&1].changes.len(),
         3,

@@ -115,6 +115,14 @@ impl Drop for GateGuard<'_> {
     }
 }
 
+/// 一次装载失败发生在哪一段：探针靠阶段定 `step`（manifest 之后的 spawn / handshake），
+/// 不从 `ExtError` 的文案里反推字眼。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStage {
+    Spawn,
+    Handshake,
+}
+
 /// 运行时。
 pub struct Runtime {
     pub config: RuntimeConfig,
@@ -287,8 +295,18 @@ impl Runtime {
 
     /// 装载一个扩展：校验产物 → 代读内容 → spawn → 握手 → 装名牌。
     pub fn start_one(&self, loaded: LoadedManifest) -> ExtResult<()> {
+        self.start_one_staged(loaded).map_err(|(_, error)| error)
+    }
+
+    /// 同 [`Runtime::start_one`]，但失败时带**阶段**：探针靠它定 `step`，
+    /// 不从错误文案里反推 `handshake` / `protocol` 之类的字眼。
+    pub fn start_one_staged(
+        &self,
+        loaded: LoadedManifest,
+    ) -> std::result::Result<(), (LoadStage, ExtError)> {
         let name = loaded.manifest.name.clone();
-        let artifact = manifest::resolve_artifact(&self.config, &loaded.manifest)?;
+        let artifact = manifest::resolve_artifact(&self.config, &loaded.manifest)
+            .map_err(|error| (LoadStage::Spawn, error))?;
 
         // 缺句柄 ⇒ 拒载并指名（EX-02）。
         let delivery = handle::deliver(
@@ -296,7 +314,7 @@ impl Runtime {
             &self.config.handles,
             self.config.limits.handle_bytes,
         )
-        .map_err(ExtError::MissingHandle)?;
+        .map_err(|error| (LoadStage::Spawn, ExtError::MissingHandle(error)))?;
         for note in &delivery.diagnostics {
             eprintln!("nous-ext: {name}: {note}");
         }
@@ -310,7 +328,9 @@ impl Runtime {
             );
         }
 
-        let process = self.spawn_one(&loaded, &artifact, &delivery.handles)?;
+        let process = self
+            .spawn_one(&loaded, &artifact, &delivery.handles)
+            .map_err(|error| (LoadStage::Spawn, error))?;
         let names = process
             .handshake(
                 PROTOCOL,
@@ -320,7 +340,7 @@ impl Runtime {
             )
             .map_err(|error| {
                 process.kill();
-                error
+                (LoadStage::Handshake, error)
             })?;
 
         // 名牌冲突：后装载的拒载并指名双方，先装的照常工作（EX-59）。
@@ -331,11 +351,14 @@ impl Runtime {
             .install(&name, &names, false)
         {
             process.kill();
-            return Err(ExtError::NameplateConflict {
-                name: conflict.name,
-                winner: conflict.winner,
-                loser: conflict.loser,
-            });
+            return Err((
+                LoadStage::Handshake,
+                ExtError::NameplateConflict {
+                    name: conflict.name,
+                    winner: conflict.winner,
+                    loser: conflict.loser,
+                },
+            ));
         }
 
         let mut extension = Extension {
@@ -673,6 +696,28 @@ impl Runtime {
         ext.process = Some(process.clone());
         ext.nameplates = names;
         Ok(process)
+    }
+
+    /// 探针用的一次真调用：向**清单声明的第一个 section** 发一帧，共用调用方的 deadline。
+    ///
+    /// 清单里没有 sections 时回明确错误（工具名不在契约里 —— 清单只声明
+    /// sections / handles，宿主无从知道扩展有哪些工具名）。
+    pub fn probe_section(
+        &self,
+        name: &str,
+        cwd: &str,
+        deadline: Instant,
+    ) -> ExtResult<Vec<Value>> {
+        let section = self
+            .manifest_of(name)
+            .and_then(|manifest| manifest.sections.first().map(|section| section.key.clone()))
+            .ok_or_else(|| ExtError::HardLimit {
+                class: FailureClass::Error,
+                detail: "清单没有声明 sections".to_string(),
+            })?;
+        let _ = section;
+        let process = self.ensure_process(name)?;
+        self.call_section(name, &process, 0, cwd, &[], deadline)
     }
 
     fn call_section(

@@ -122,6 +122,36 @@ pub fn usage(store: &ImportedStore, field: &str) -> Result<Value> {
     Ok(Value::Object(map))
 }
 
+/// #110：只读扫 active 会话的 `settings.extensions` 生效值（不回落请求值）。
+///
+/// 归档 / 真删的会话不算引用；`extensions` 只能加不能减，库里存的就是生效值，
+/// 所以这里不猜请求里勾了什么。`name` / `detail` 只给展示层用。
+pub fn ext_refs(store: &ImportedStore, name: &str) -> Result<Vec<(String, String)>> {
+    let (names, _, archived, _) = super::sessions::legacy_session_state(store)?;
+    let mut refs = Vec::new();
+    for row in &store.conversations {
+        let id = integer(row, "id")?;
+        if archived.contains_key(&id) {
+            continue;
+        }
+        let record = record_of(row)?;
+        // 只看生效值（`settings.extensions`）：会话记录顶层的 `extensions` 是
+        // 建会话时的请求值，不是「现在生效」的那份，不能拿来当引用依据。
+        let used = record
+            .get("settings")
+            .and_then(|settings| settings.get("extensions"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(name)));
+        if !used {
+            continue;
+        }
+        let title = names.get(&id).cloned().unwrap_or_default();
+        let detail = format!("会话 {id} · {title}");
+        refs.push((title, detail));
+    }
+    Ok(refs)
+}
+
 /// 会话名住在 `qrd3wh.sessions.names`（见 `sessions.rs` 的导入期说明）；本库自己的会话
 /// 记录不重复存名字。`updatedAt` 旧库无来源，诚实给 `null`。
 fn legacy_name_and_time(store: &ImportedStore, id: i64) -> Result<(String, Value)> {
@@ -192,5 +222,80 @@ mod tests {
     fn contains_fold_is_case_insensitive() {
         assert!(contains_fold("HeLLo 世界", "hello"));
         assert!(!contains_fold("HeLLo 世界", "world"));
+    }
+
+    /// #110：只看生效值（settings.extensions），不管会话记录顶层的请求字段；
+    /// 归档墓碑里的会话不算引用。
+    #[test]
+    fn ext_refs_reads_effective_extensions_and_skips_archived_sessions() {
+        use pi_chord::sqlite::{SqliteRow, SqliteValue as Cell};
+        fn row(pairs: Vec<(&str, Cell)>) -> SqliteRow {
+            pairs.into_iter().map(|(key, value)| (key.to_string(), value)).collect()
+        }
+        let store = ImportedStore {
+            schema_version: 1,
+            next_id: "9".into(),
+            next_seq: 1,
+            record_ids: vec![],
+            conversations: vec![
+                row(vec![
+                    ("id", Cell::Integer(1)),
+                    ("owner_conversation_id", Cell::Integer(0)),
+                    ("owner_task_id", Cell::Integer(0)),
+                    ("record", Cell::Text(
+                        r#"{"id":1,"extensions":[],"settings":{"extensions":["alpha","nous"]}}"#.into()
+                    )),
+                ]),
+                row(vec![
+                    ("id", Cell::Integer(2)),
+                    ("owner_conversation_id", Cell::Integer(0)),
+                    ("owner_task_id", Cell::Integer(0)),
+                    ("record", Cell::Text(
+                        r#"{"id":2,"settings":{"extensions":["alpha"]}}"#.into()
+                    )),
+                ]),
+                // 顶层 `extensions` 是请求值：没人把它当生效值。
+                row(vec![
+                    ("id", Cell::Integer(3)),
+                    ("owner_conversation_id", Cell::Integer(0)),
+                    ("owner_task_id", Cell::Integer(0)),
+                    ("record", Cell::Text(
+                        r#"{"id":3,"extensions":["ghost"]}"#.into()
+                    )),
+                ]),
+            ],
+            entries: vec![],
+            tasks: vec![],
+            submissions: vec![],
+            documents: vec![row(vec![
+                ("id", Cell::Integer(3)),
+                ("kind", Cell::Text("\"qrd3wh.sessions\"".into())),
+                ("family", Cell::Integer(0)),
+                ("key_value", Cell::Text("\"\"".into())),
+                ("scope_kind", Cell::Text("session".into())),
+                ("owner_id", Cell::Integer(0)),
+                ("created_at", Cell::Integer(1)),
+                ("retired_at", Cell::Null),
+                ("record", Cell::Text(r#"{"id":3}"#.into())),
+            ])],
+            document_revisions: vec![row(vec![
+                ("document_id", Cell::Integer(3)),
+                ("seq", Cell::Integer(1)),
+                ("kind", Cell::Text("base".into())),
+                ("version", Cell::Integer(1)),
+                ("content", Cell::Text(
+                    r#"{"names":{"1":"早会","2":"归档会"},"archived":{"2":{"at":1,"gen":"g","purged":false}}}"#.into()
+                )),
+            ])],
+        };
+        let refs = ext_refs(&store, "alpha").unwrap();
+        assert_eq!(refs.len(), 1, "归档的 2 不算：{refs:?}");
+        assert_eq!(refs[0].0, "早会");
+        assert!(ext_refs(&store, "nous").unwrap().len() == 1, "core 扩展也能查到");
+        assert!(ext_refs(&store, "nobody").unwrap().is_empty());
+        assert!(
+            ext_refs(&store, "ghost").unwrap().is_empty(),
+            "顶层 extensions 是请求值，不算引用"
+        );
     }
 }

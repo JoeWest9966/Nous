@@ -13,6 +13,7 @@ version = "0.10.0"    # 插件自己的版本（semver，独立演进；docs/plu
                       #        （#117）。按规则 8「一张票动到几件，按最大的那条涨一次」：这几条
                       #        都是 minor，合流成 0.6.0 → 0.8.0，不连涨。
                       # 0.6.0：发布/回滚进行中回 409 带 stage="lock"（回包形状变化 = minor，#109）
+                      # 0.6.1：#113 评审收口 —— TurnRequest 多了 prefill 字段（本模块构造点跟着改）
                       # 0.5.0：工程面新增 GET history / POST rollback（端点契约 = minor）；
                       # 0.4.0：GET /v1/triggers 删掉写死 null 的死字段 root
                       # 0.1.0 → 0.2.0：换供应商（Nous → Trigger）+ 全名改 Trigger_Core（身份变更 = minor）

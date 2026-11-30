@@ -25,7 +25,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.13.0"
+   "version": "0.14.0"
   },
   {
    "name": "Dispatcher",
@@ -40,7 +40,7 @@
   {
    "name": "Extend",
    "crate": "library-extend",
-   "version": "0.10.0"
+   "version": "0.13.0"
   },
   {
    "name": "Extend-Probe",
@@ -100,7 +100,7 @@
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.9.0"
+   "version": "0.11.0"
   },
   {
    "name": "Skill",
@@ -150,7 +150,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.3.0"
+   "version": "0.4.2"
   },
   {
    "name": "env",

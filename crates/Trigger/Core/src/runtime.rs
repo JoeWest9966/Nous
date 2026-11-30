@@ -516,5 +516,7 @@ async fn submission_to_turn(
         ),
         context: pi_ai::Context::new(Vec::new()),
         attempt: 1,
+        // #113：触发器点火起的是**首轮**，没有半截回答可接。
+        prefill: None,
     })
 }
