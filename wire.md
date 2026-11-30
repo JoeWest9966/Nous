@@ -1104,10 +1104,10 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   值文件写失败（盘满）时元数据已经在，包显示 `credential.state:"missing"`
   —— 宁可少一把钥匙，不要出现「值在、元数据不在」的半成品。
 - **删除联动**：`DELETE` 一份 credential 包时同删值文件里那条，回执多两格
-  `{ valueRemoved: bool, references: ["<源名>…"] }`（引用清单从技能私库的 `sources.json` 数）。
+  `valueRemoved`（bool）与 `references`（`["<源名>…"]`，从技能私库的 `sources.json` 数）。
   被订阅源引用**不拦**，只把代价摆出来：那些源下次 `refresh` 会 401。
 - **组名 = 域**：`resolved` 对「凭证包的 host ≠ 所在组的 `name`」回
-  `state:"mismatch"` + `{groupHost, packageHost}`，并列进 `resolved.mismatched`
+  `state:"mismatch"` + `groupHost` 与 `packageHost` 两格，并列进 `resolved.mismatched`
   （`missing` 同款机制，客户端只消费、不自己判）。
 - **订阅源引用**：`sources.json` 那行只加一个可选键 `credential: "<包 id>"`（缺省 = 匿名，
   老数据不迁移）。`refresh` / `check` 出网时按包注入：https 走临时 `GIT_ASKPASS` 脚本
