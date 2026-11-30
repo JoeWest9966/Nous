@@ -1,6 +1,6 @@
 {
  "release": "0.1.45",
- "generatedAt": "2026-11-30T09:16:41Z",
+ "generatedAt": "2026-11-30T11:31:32Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -80,7 +80,7 @@
   {
    "name": "Repo",
    "crate": "nous-repo",
-   "version": "0.14.0"
+   "version": "0.15.0"
   },
   {
    "name": "Routes",
@@ -125,7 +125,7 @@
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.6.0"
+   "version": "0.7.0"
   },
   {
    "name": "Wire",

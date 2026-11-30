@@ -605,6 +605,49 @@ pub async fn rollback<H: Host>(
     publish_locked(repo, &body.name, Some(&body.request_id)).await
 }
 
+// ── 草稿清单校验（#115）────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct ValidateBody {
+    /// 草稿准备存进去的那个目录名（`name ≠ 目录名` 就是拿它比的）。
+    name: String,
+    /// 没保存的 `nous.json` 草稿。可以是对象，也可以是**原文**（JSON 字符串）——
+    /// 编辑器手里本来就是一段文本，行号只能从原文里数；给了原文就按原文的行号。
+    manifest: Value,
+}
+
+/// `POST /v1/trigger-projects/validate`：body 里的**草稿**过一遍发布闸的判据，一次回全部问题。
+///
+/// 与 `POST /publish` 同一条路径拓扑，但**不读盘、不碰 git、不编译**：毫秒级，编辑器
+/// 每敲一下都能问。判据就是 `nous_repo::manifest_issues`（发布闸读同一份），不另造一套。
+///
+/// 回包 `{ok, issues:[{field, problem, line}]}`：`ok` = 没有问题；`line` 是草稿文本里的行号
+/// （1 起；没给原文时一律 1，不假装知道）。`manifest` 不是对象 → 400。
+pub async fn validate<H: Host>(Json(body): Json<ValidateBody>) -> Result<Json<Value>> {
+    let (manifest, text) = match &body.manifest {
+        Value::String(text) => {
+            let value: Value = serde_json::from_str(text)
+                .map_err(|error| bad(format!("manifest 不是合法 JSON：{error}")))?;
+            (value, Some(text.as_str()))
+        }
+        other => (other.clone(), None),
+    };
+    if !manifest.is_object() {
+        return Err(bad("manifest 必须是对象"));
+    }
+    let issues: Vec<Value> = nous_repo::manifest_issues(&body.name, &manifest, text)
+        .into_iter()
+        .map(|issue| {
+            json!({
+                "field": issue.field,
+                "problem": issue.problem,
+                "line": issue.line,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "ok": issues.is_empty(), "issues": issues })))
+}
+
 // ── 发布 ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
