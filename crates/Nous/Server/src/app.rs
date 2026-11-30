@@ -36,6 +36,8 @@ pub struct AppState {
     triggers: Option<trigger_core::TriggerRuntime>,
     /// #77：镜像缓存根（`data/upstream/<name>/`）。`None` = 没有 data 根，上游路由如实报错。
     upstream_data: Option<std::path::PathBuf>,
+    /// #101：头像上游基地址。`None` = 生产的 `https://github.com`；测试注入本地假上游。
+    avatar_base: Option<String>,
     /// #75：四套私库（presets / skills / prompts / extend）的读写与发布面。
     repos: std::collections::BTreeMap<String, std::sync::Arc<nous_repo::Repo>>,
     /// #76：变体绑定表路径（skills / extend）。
@@ -80,6 +82,7 @@ impl AppState {
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
             upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),
             presets: None,
@@ -112,6 +115,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: Some(sources),
             stats: self.stats.clone(),
@@ -161,6 +165,7 @@ impl AppState {
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
             upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),
             presets: None,
@@ -218,6 +223,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -270,6 +276,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -312,6 +319,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -366,6 +374,7 @@ impl AppState {
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(), presets: self.presets.clone(),
             stats: self.stats.clone(), ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(), combo_action: self.combo_action.clone(),
@@ -406,6 +415,34 @@ impl AppState {
         self.upstream_data.clone()
     }
 
+    /// #101：头像上游基地址；`None` = 生产的 `https://github.com`。
+    pub fn avatar_base(&self) -> Option<String> {
+        self.avatar_base.clone()
+    }
+
+    /// #101：测试注入头像上游基地址（只用于进程内 Router 测试；真机不改）。
+    pub fn with_avatar_base_for_test(self: Arc<Self>, base: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
+            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
+            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            injected_models: self.injected_models,
+            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
+            origin: self.origin.clone(), triggers: self.triggers.clone(),
+            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
+            avatar_base: Some(base.into()),
+            variant_tables: self.variant_tables.clone(),
+            presets: self.presets.clone(),
+            stats: self.stats.clone(),
+            combos: self.combos.clone(),
+            combo_action: self.combo_action.clone(),
+            module_toggles: self.module_toggles.clone(),
+            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            ext: self.ext.clone(),
+            ext_admin: self.ext_admin.clone(),
+        })
+    }
+
     /// #77：测试注入 data 根（只用于进程内 Router 测试）。
     pub fn with_upstream_data_for_test(self: Arc<Self>, data: impl AsRef<std::path::Path>) -> Arc<Self> {
         Arc::new(Self {
@@ -416,6 +453,7 @@ impl AppState {
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: self.repos.clone(), upstream_data: Some(data.as_ref().to_path_buf()),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -439,6 +477,7 @@ impl AppState {
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: crate::repos::from_path(kind, root.as_ref()),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -467,6 +506,7 @@ impl AppState {
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: self.repos.clone(), upstream_data: self.upstream_data.clone(), variant_tables: tables,
+            avatar_base: self.avatar_base.clone(),
             presets: self.presets.clone(), stats: self.stats.clone(), ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(),
@@ -496,6 +536,7 @@ impl AppState {
             triggers: Some(triggers),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -532,6 +573,7 @@ impl AppState {
             triggers: self.triggers.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -567,6 +609,7 @@ impl AppState {
             triggers: self.triggers.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: self.stats.clone(),
@@ -617,6 +660,7 @@ impl AppState {
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             ext: Some(runtime),
             ext_admin: self.ext_admin.clone(),
@@ -641,6 +685,7 @@ impl AppState {
             runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
             origin: self.origin.clone(), triggers: self.triggers.clone(),
             repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(), stats: self.stats.clone(),
             ext: self.ext.clone(),
@@ -683,6 +728,7 @@ impl AppState {
             ext_admin: self.ext_admin.clone(),
             repos: self.repos.clone(),
             upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
             variant_tables: self.variant_tables.clone(),
             presets: self.presets.clone(),
             stats: Some(runtime),

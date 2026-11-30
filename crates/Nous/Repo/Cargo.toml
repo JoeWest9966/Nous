@@ -12,6 +12,9 @@ nous-routes = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+# #101：头像取图（超时 / 跟随 302）。只有 `upstream` 的头像路径会出网。
+reqwest = { workspace = true }
+
 # 端点住在本 crate（Magento 2「模块自带 controller」）：`/v1/repos/*` 的 30 条。
 axum = { workspace = true }
 

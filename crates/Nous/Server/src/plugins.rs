@@ -268,6 +268,10 @@ impl nous_repo::routes::Host for AppState {
         AppState::upstream_data(self)
     }
 
+    fn avatar_base(&self) -> Option<String> {
+        AppState::avatar_base(self)
+    }
+
     fn source_usage(&self, field: &str) -> Result<serde_json::Value, nous_routes::HttpRefusal> {
         self.source().usage(field).map_err(refusal)
     }

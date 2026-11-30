@@ -93,6 +93,13 @@ pub struct Source {
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<SourceVersion>,
+    /// #101：这一行有没有头像。值就是 **owner 名**（文件按 owner 定位
+    /// `data/avatars/<owner>.png`），不存路径 —— 换缓存目录不用改表。
+    ///
+    /// 老文件没有这个键：`#[serde(default)]` 照样反序列化。取图失败不写键，
+    /// 客户端下次问 `GET …/upstream/avatar` 还有机会补。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
 }
 
 /// 人认的版本：commit 是主键，at 是钉住时刻（ISO-8601）。
@@ -235,6 +242,9 @@ pub struct Upstream {
     root: PathBuf,
     /// `data/upstream/<name>/` 镜像根：缓存，删了下次 refresh 重建。
     data: PathBuf,
+    /// 头像上游基地址（#101）。`None` = 生产的 `https://github.com`；
+    /// 只有测试会注入一个本地假上游（判据不出网）。
+    avatar_base: Option<String>,
 }
 
 /// 目录名用的短指纹：只做「同址同分支落同一个槽」的去重，不是安全边界。
@@ -315,7 +325,7 @@ fn validate_source(raw: &Source) -> Result<Source> {
             Some(SourceVersion { commit, at: v.at.clone() })
         }
     };
-    Ok(Source { name, url, branch, prefix, version })
+    Ok(Source { name, url, branch, prefix, version, avatar: raw.avatar.clone() })
 }
 
 impl Upstream {
@@ -325,7 +335,14 @@ impl Upstream {
         if !root.is_dir() || !data.is_dir() {
             return Err(RepoError::InvalidPath("私库根与 data 根都必须是目录".into()));
         }
-        Ok(Self { root, data })
+        Ok(Self { root, data, avatar_base: None })
+    }
+
+    /// 头像上游基地址（#101）。**只有测试会改**：真机永远是 `https://github.com`。
+    #[doc(hidden)]
+    pub fn with_avatar_base(mut self, base: Option<String>) -> Self {
+        self.avatar_base = base;
+        self
     }
 
     /// `sources.json` 不存在 = 没订阅任何人（不是错误）；读坏 = 400，不装作空清单。
@@ -358,6 +375,9 @@ impl Upstream {
     }
 
     /// 整份替换。写盘不提交：加一个上游也是内容，得走 `/commit` 才进历史。
+    ///
+    /// **不联网**（头像在 [`Self::subscribe`] 里取）：内部写者（`write_version` / pin /
+    /// 首拉基线）也走这条。
     pub fn write_sources(&self, sources: &[Source]) -> Result<Vec<Source>> {
         let sources: Vec<Source> = sources.iter().map(validate_source).collect::<Result<_>>()?;
         Self::check_duplicates(&sources)?;
@@ -368,6 +388,60 @@ impl Upstream {
         fs::write(&tmp, format!("{body}\n")).map_err(|e| RepoError::Io(e.to_string()))?;
         fs::rename(&tmp, &path).map_err(|e| RepoError::Io(e.to_string()))?;
         Ok(sources)
+    }
+
+    /// `POST …/sources` 的写入口：整份替换 + **新增的 GitHub 源顺手取 owner 头像**。
+    ///
+    /// 已存在同名源不动（也不出网）：连 `avatar` 都听盘上的，不听这次提交的 ——
+    /// 客户端没有理由改写这一格，而它决定的是头像端点认不认这个 owner。
+    /// 新增的源取图失败**不算错误** —— 订阅照常成功，只是没有 `avatar` 键。
+    ///
+    /// 为什么不在 [`Self::write_sources`] 里：那条路是纯盘面（`write_version` 等内部
+    /// 写者也走它），而取图是 IO；出网只发生在这一个入口。
+    pub async fn subscribe(&self, sources: &[Source]) -> Result<Vec<Source>> {
+        let existing = self.sources()?;
+        let mut next = Vec::with_capacity(sources.len());
+        for raw in sources {
+            let mut source = validate_source(raw)?;
+            match existing.iter().find(|s| s.name == source.name) {
+                Some(old) => source.avatar = old.avatar.clone(),
+                None => {
+                    // 新增的源：这一格只由「真的取到了」写，提交里自带的值不作数。
+                    source.avatar = crate::avatar::owner_from_url(&source.url);
+                    if let Some(owner) = source.avatar.clone() {
+                        if crate::avatar::bytes(&self.data, self.avatar_base.as_deref(), &owner)
+                            .await
+                            .is_none()
+                        {
+                            source.avatar = None;
+                        }
+                    }
+                }
+            }
+            next.push(source);
+        }
+        self.write_sources(&next)
+    }
+
+    /// `GET …/upstream/avatar?owner=`：#101 的头像字节。
+    ///
+    /// 三道门，各自一个状态码：owner 不合法 → 400；订阅表里**没有**这个 owner 的
+    /// GitHub 源（内网源也在这一档）→ 404；缓存没有又取不到 → 404。
+    /// 有缓存就不出网，同一个 owner 反复 GET 回的是同一份字节。
+    pub async fn avatar(&self, owner: &str) -> Result<Vec<u8>> {
+        let owner = crate::avatar::clean_owner(owner)?;
+        let subscribed = self.sources()?.iter().any(|s| {
+            crate::avatar::owner_from_url(&s.url)
+                .is_some_and(|o| o.eq_ignore_ascii_case(owner))
+        });
+        if !subscribed {
+            return Err(RepoError::NotFound(format!(
+                "{owner}: 订阅表里没有这个 GitHub 源（内网源没有头像）"
+            )));
+        }
+        crate::avatar::bytes(&self.data, self.avatar_base.as_deref(), owner)
+            .await
+            .ok_or_else(|| RepoError::NotFound(format!("{owner}: 取不到头像（上游 404 或超时）")))
     }
 
     fn check_duplicates(sources: &[Source]) -> Result<()> {

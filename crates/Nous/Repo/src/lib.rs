@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod avatar;
 mod entries;
 mod error;
 mod files;

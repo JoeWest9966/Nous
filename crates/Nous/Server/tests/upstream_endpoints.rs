@@ -750,3 +750,282 @@ async fn orphan_states_are_listed_not_dropped() {
         .find(|r| r["name"] == json!("keeper")).unwrap().clone();
     assert_ne!(keeper["remote"], json!("orphan"), "重新订阅后不是孤儿：{keeper}");
 }
+// ---------------------------------------------------------------- #101 订阅源头像
+
+/// 一个本地假头像上游：`GET /<owner>.png?size=64` 回固定字节（或 404），并记命中次数。
+struct MockAvatar {
+    url: String,
+    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockAvatar {
+    fn serving(bytes: &'static [u8]) -> Self {
+        Self::with_body(Some(bytes))
+    }
+
+    fn missing() -> Self {
+        Self::with_body(None)
+    }
+
+    fn with_body(body: Option<&'static [u8]>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split(' ')
+                    .nth(1)
+                    .unwrap_or_default();
+                let response = match body {
+                    Some(bytes) if path.contains(".png") => {
+                        let mut head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        )
+                        .into_bytes();
+                        head.extend_from_slice(bytes);
+                        head
+                    }
+                    _ => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = stream.write_all(&response);
+            }
+        });
+        Self {
+            url: format!("http://{addr}"),
+            hits,
+        }
+    }
+
+    fn hits(&self) -> usize {
+        self.hits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// 真 PNG 头（89 50 4E 47 ...）：判据只比字节，不校验完整图像。
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+
+impl Fixture {
+    fn app_with_avatar(&self, base: &str) -> axum::Router {
+        let state = AppState::with_source(common::FakeSource::two_sessions())
+            .with_repos_for_test("skills", &self.root)
+            .with_upstream_data_for_test(&self.data)
+            .with_avatar_base_for_test(base);
+        router(state)
+    }
+
+    /// 直接落一份 `sources.json`（不经过 POST）：模拟「老文件 / 头像还没补」。
+    fn seed_sources(&self, sources: Value) {
+        let doc = json!({ "v": 1, "sources": sources });
+        fs::write(
+            self.root.join("sources.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn github_source(url: &str) -> Value {
+        json!({ "name": "skills", "url": url, "branch": "main" })
+    }
+}
+
+async fn call_raw(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+#[tokio::test]
+async fn sources_json_gains_avatar_key() {
+    let f = Fixture::new();
+    let mock = MockAvatar::serving(PNG);
+    let app = f.app_with_avatar(&mock.url);
+    let url = "https://github.com/mattpocock/skills";
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/sources",
+        Some(json!({ "sources": [Fixture::github_source(url)] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "订阅成功：{body}");
+    assert_eq!(
+        body["sources"][0]["avatar"],
+        json!("mattpocock"),
+        "订阅回包带 avatar：{body}"
+    );
+    assert_eq!(mock.hits(), 1, "新增的 GitHub 源取一次图");
+
+    let disk: Value =
+        serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
+    assert_eq!(
+        disk["sources"][0]["avatar"],
+        json!("mattpocock"),
+        "sources.json 落 avatar 键：{disk}"
+    );
+    assert!(
+        f.data.join("avatars/mattpocock.png").is_file(),
+        "data/avatars/<owner>.png 要有图"
+    );
+    assert_eq!(
+        fs::read(f.data.join("avatars/mattpocock.png")).unwrap(),
+        PNG
+    );
+
+    // 再订阅一个内网地址：不取图、不写键，但订阅照常成功。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/repos/skills/sources",
+        Some(json!({ "sources": [
+            Fixture::github_source(url),
+            json!({ "name": "other", "url": "http://192.168.1.7/other.git", "branch": "main" }),
+        ] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "内网源也订得进去：{body}");
+    assert_eq!(
+        body["sources"][1].get("avatar"),
+        None,
+        "内网源没有 avatar 键：{body}"
+    );
+    assert_eq!(mock.hits(), 1, "内网源不出网");
+}
+
+#[tokio::test]
+async fn avatar_cached_hit_does_not_touch_upstream() {
+    let f = Fixture::new();
+    let mock = MockAvatar::serving(PNG);
+    let app = f.app_with_avatar(&mock.url);
+    let url = "https://github.com/obaiz/skills.git";
+    call(
+        &app,
+        "POST",
+        "/v1/repos/skills/sources",
+        Some(json!({ "sources": [Fixture::github_source(url)] })),
+    )
+    .await;
+
+    let (status, headers, bytes) =
+        call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=obaiz").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["content-type"].to_str().unwrap(), "image/png");
+    assert_eq!(headers["cache-control"].to_str().unwrap(), "max-age=604800");
+    assert_eq!(bytes, PNG);
+
+    let (_, _, again) = call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=obaiz").await;
+    assert_eq!(again, PNG, "同 owner 幂等：回同一份字节");
+    assert_eq!(mock.hits(), 1, "缓存命中不再出网（订阅时取过一次）");
+}
+
+#[tokio::test]
+async fn avatar_fetch_and_cache() {
+    let f = Fixture::new();
+    let mock = MockAvatar::serving(PNG);
+    // 老文件：有 GitHub 源、还没有 avatar 键，盘上也没有缓存。
+    f.seed_sources(json!([Fixture::github_source(
+        "https://github.com/foo/bar"
+    )]));
+    let app = f.app_with_avatar(&mock.url);
+    assert_eq!(mock.hits(), 0, "seed 不动网");
+
+    let (status, _, bytes) = call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=foo").await;
+    assert_eq!(status, StatusCode::OK, "缺缓存时补一次");
+    assert_eq!(bytes, PNG);
+    assert_eq!(mock.hits(), 1);
+
+    let (_, _, again) = call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=foo").await;
+    assert_eq!(again, PNG);
+    assert_eq!(mock.hits(), 1, "取到即落缓存，第二次不再出网");
+    assert!(f.data.join("avatars/foo.png").is_file());
+}
+
+#[tokio::test]
+async fn avatar_missing_404() {
+    let f = Fixture::new();
+    let mock = MockAvatar::missing();
+    f.seed_sources(json!([Fixture::github_source(
+        "https://github.com/ghost/repo"
+    )]));
+    let app = f.app_with_avatar(&mock.url);
+
+    let (status, _, _) = call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=ghost").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "取不到头像回 404（不是 500）"
+    );
+    assert!(
+        !f.data.join("avatars/ghost.png").exists(),
+        "空响应不许落半张图"
+    );
+}
+
+#[tokio::test]
+async fn avatar_bad_owner_400() {
+    let f = Fixture::new();
+    let mock = MockAvatar::serving(PNG);
+    let app = f.app_with_avatar(&mock.url);
+    for owner in ["", "../../etc/passwd", "a/b", "a.b", "-owner"] {
+        let uri = format!("/v1/repos/skills/upstream/avatar?owner={owner}");
+        let (status, _, _) = call_raw(&app, &uri).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{owner:?} 必须 400（SSRF 白名单）"
+        );
+    }
+    // 订阅表里没有这个合法 owner（内网源）：404，不是 400。
+    f.seed_sources(json!([Fixture::github_source("http://192.168.1.7/x.git")]));
+    let (status, _, _) = call_raw(&app, "/v1/repos/skills/upstream/avatar?owner=nobody").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "没订阅这个 GitHub 源 → 404");
+    assert_eq!(mock.hits(), 0, "不在订阅表就不该出网");
+}
+
+#[tokio::test]
+async fn old_sources_without_avatar_still_parses() {
+    let f = Fixture::new();
+    // 老文件：没有 avatar 键。GET 照常透传（不凭空补 None，也不报错）。
+    f.seed_sources(
+        json!([{ "name": "skills", "url": "https://github.com/old/repo", "branch": "main" }]),
+    );
+    let mock = MockAvatar::serving(PNG);
+    let app = f.app_with_avatar(&mock.url);
+
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "没有 avatar 键的旧文件照样解析：{body}"
+    );
+    assert_eq!(body["sources"][0]["name"], json!("skills"));
+    assert!(
+        body["sources"][0].get("avatar").is_none(),
+        "没写过的键不凭空出现：{body}"
+    );
+    assert_eq!(mock.hits(), 0, "读 sources 不出网");
+}

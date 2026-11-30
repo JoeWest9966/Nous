@@ -72,6 +72,7 @@ impl Fixture {
             branch: Some("main".into()),
             prefix: None,
             version: None,
+            avatar: None,
         }])
         .unwrap();
         up
@@ -358,6 +359,7 @@ fn dead_marked_after_gone_and_other_sources_still_fine() {
         branch: Some("main".into()),
         prefix: None,
         version: None,
+        avatar: None,
     });
     up.write_sources(&sources).unwrap();
     up.refresh("skills").unwrap();
