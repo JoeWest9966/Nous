@@ -822,3 +822,175 @@ async fn broken_order_file_falls_back_to_names() {
     assert_eq!(status, StatusCode::OK, "排序表坏了也要 200：{body}");
     assert_eq!(names_of(&body), vec!["alpha", "beta"]);
 }
+
+// ── #115：草稿清单校验（毫秒级，不读盘、不编译） ──────────────────────
+
+/// 一份「五个毛病同框」的草稿：`summary` 缺、`name` ≠ 目录名、`params[0].type` 不认识、
+/// `params[1].default` 与 type 打架、顶层多一个 `retries`。行号是手数的。
+const DRAFT: &str = r#"{
+  "name": "other-name",
+  "version": "0.1.13",
+  "category": ["事件"],
+  "params": [
+    {
+      "name": "mode",
+      "type": "enum"
+    },
+    {
+      "name": "max_events",
+      "type": "number",
+      "default": "10"
+    }
+  ],
+  "retries": 3
+}
+"#;
+
+#[tokio::test]
+async fn validate_returns_every_issue_of_a_draft_at_once() {
+    let (_tmp, root) = fixture();
+    let app = app_with(&root);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/validate",
+        Some(json!({ "name": "repo-watch", "manifest": DRAFT })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "validate 是只读的，200：{body}");
+    assert_eq!(body["ok"], json!(false), "{body}");
+    let issues = body["issues"].as_array().expect("issues 必须是数组");
+    let fields: Vec<&str> = issues.iter().map(|i| i["field"].as_str().unwrap()).collect();
+    assert_eq!(
+        fields,
+        vec!["summary", "name", "params[0].type", "params[1].default", "retries"],
+        "一次回全部问题，不是遇到第一个就停：{body}"
+    );
+    // 行号对上草稿文本（1 起）；缺字段退到它所属的对象（顶层 → 1）。
+    let line = |field: &str| {
+        issues
+            .iter()
+            .find(|i| i["field"] == json!(field))
+            .map(|i| i["line"].as_u64().unwrap())
+            .unwrap_or(0)
+    };
+    assert_eq!(line("summary"), 1, "{body}");
+    assert_eq!(line("name"), 2, "{body}");
+    assert_eq!(line("params[0].type"), 8, "{body}");
+    assert_eq!(line("params[1].default"), 13, "{body}");
+    assert_eq!(line("retries"), 16, "{body}");
+    assert!(issues.iter().all(|i| i["problem"].as_str().is_some_and(|p| !p.is_empty())));
+}
+
+#[tokio::test]
+async fn validate_reads_the_draft_not_the_disk() {
+    let (_tmp, root) = fixture();
+    // 盘上是一份干净的清单；body 里的是另一份（名字还故意不同）。
+    project(&root, "repo-watch");
+    let before = std::fs::read_to_string(root.join("repo-watch/nous.json")).unwrap();
+    // 这份 fixture 本身就让工作树脏（项目目录未跟踪）；判的是**前后不变**，不是「干净」。
+    let status_before = git(&root, &["status", "--porcelain"]);
+    let app = app_with(&root);
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/validate",
+        Some(json!({ "name": "repo-watch", "manifest": DRAFT })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(false), "盘上干净、草稿坏了 → 必须说草稿坏：{body}");
+    let fields: Vec<&str> = body["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["field"].as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"retries"), "{body}");
+    // 只读：盘上一个字节没变，也没有新提交。
+    assert_eq!(
+        std::fs::read_to_string(root.join("repo-watch/nous.json")).unwrap(),
+        before,
+        "validate 不许写盘"
+    );
+    assert_eq!(
+        git(&root, &["status", "--porcelain"]),
+        status_before,
+        "validate 不许动工作树"
+    );
+}
+
+/// 草稿可以是**还没建**的项目：不读盘、不要求骨架（`Cargo.toml` / `src/main.rs`），
+/// 也不要求目录存在 —— 建之前就该能问「这份清单行不行」。
+#[tokio::test]
+async fn validate_accepts_a_draft_for_a_project_that_does_not_exist_yet() {
+    let (_tmp, root) = fixture();
+    let app = app_with(&root);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/validate",
+        Some(json!({
+            "name": "brand-new",
+            "manifest": {
+                "name": "brand-new",
+                "version": "0.1.0",
+                "summary": "还没建的项目",
+                "category": [],
+                "params": [{ "name": "at", "type": "epoch", "required": true }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ok"], json!(true), "{body}");
+    assert_eq!(body["issues"], json!([]), "{body}");
+    assert!(!root.join("brand-new").exists(), "validate 不许建目录");
+}
+
+/// 未知字段原样透传：body 多带的键不吃 400，`manifest` 里的未知顶层键变成一条 issue。
+#[tokio::test]
+async fn validate_tolerates_unknown_body_keys() {
+    let (_tmp, root) = fixture();
+    let app = app_with(&root);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/validate",
+        Some(json!({
+            "name": "alpha",
+            "manifest": {
+                "name": "alpha",
+                "version": "0.1.0",
+                "summary": "x",
+                "category": [],
+                "retries": 3
+            },
+            "requestId": "ignored-by-validate",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "未知 body 键不拦：{body}");
+    assert_eq!(body["ok"], json!(false), "{body}");
+    let issues = body["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 1, "{body}");
+    assert_eq!(issues[0]["field"], json!("retries"));
+    assert!(issues[0]["line"].as_u64().unwrap() >= 1);
+}
+
+/// `manifest` 不是对象 / 不是 JSON 形状 → 400 + `{error}`（不是 500，也不是空 issues）。
+#[tokio::test]
+async fn validate_rejects_a_manifest_that_is_not_an_object() {
+    let (_tmp, root) = fixture();
+    let app = app_with(&root);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/trigger-projects/validate",
+        Some(json!({ "name": "alpha", "manifest": [1, 2, 3] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].is_string(), "{body}");
+}

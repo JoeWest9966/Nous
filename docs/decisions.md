@@ -2264,3 +2264,41 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 `publish_gate` 换成 job 表里的 `running` 行；不要在这条同步端点上叠 SSE。若同一触发器
 要允许**排队**（点两次等于发两次），把 409 换成队列 + 请求体带 `requestId` 幂等锚，
 那是另一个端点（发布现在**没有**锚，回滚有）。
+
+## 2026-12-04 · #115 草稿清单校验：判据单一来源 `manifest_issues`，端点只做投影
+
+**前提**：发布闸 `nous_repo::validate_manifest` 已经是触发器清单的唯一判据（`wire.md` 169 行），
+但它只回**第一句** `Option<(field, problem)>`，且读盘 —— 编辑器要的是「没保存的草稿，
+一次回全部问题，每条带行号」。Desk 半边已选 C（行内气泡 + 头部计数，见 NousDesk
+`demo/trigger-validate/`）。
+
+**决定**：
+① 判据抽成 `nous_repo::manifest_issues(dir_name, manifest, text) -> Vec<ManifestIssue>`，
+**一次算全部问题**（不是遇到第一个就停），每条带 `line`。`validate_manifest` 改成取这份的
+第一句（`field：problem` 形状不变），发布闸行为一个字没改 —— 「编辑器说行，发布就必须行」
+靠的是两处**同一份函数**，不是两份长得像的判据。
+② 行号来自 `text`（草稿原文），做法是顺着 JSON 文本单遍扫描、每个键/数组元素记起始行；
+缺字段定位不到自己那一行，退到它所属对象（顶层 → 第 1 行）。行号**不参与判据**：文本与
+`manifest` 对不上时最坏只是行号不准，不会多报/少报一条问题。
+③ 新端点 `POST /v1/trigger-projects/validate`，body `{name, manifest}`，与 `publish` 平级
+（同款路径拓扑）。`manifest` 收对象或原文 JSON 字符串：编辑器手里本来就是一段文本，
+**给了原文才数得出行号**；给对象时行号一律 1，不假装知道。**不读盘、不碰 git、不编译**。
+④ 补上票面点名而原来缺的两条：`params[i].default` 与 `type` 打架（epoch/number/boolean/
+string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 这类「参数写成顶层键」）。
+⑤ 编译诊断**不进** validate：`cargo check` 10–90s 付不起「保存前」的延迟；执行层由 #108
+沙箱试跑覆盖。三层阶梯写进 `wire.md`：validate（毫秒）→ test（秒级）→ publish（分钟级）。
+
+**为什么**：
+- 抽出函数而不是在 handler 里重写一套：票面点名「判据单一来源」，两套判据漂移就是
+  编辑器放行、发布 422 的那种最难查的 bug。
+- 端点收 `manifest` 而不是 `{name, path}`（读盘版）：草稿的意义就是「盘上还没有」。
+  与 presets 的 `POST /validate`（body `{spec}`）同一模式。
+- `ok` = `issues` 为空（与 presets 的 `ok` 同义），不另造 `valid`。
+
+**破的是谁**：只增不改。`validate_manifest` 的回包形状不变（仍是 `field：problem`），
+只是判据里多了「default 打架 / 未知顶层键」两条 —— 原来能过的坏清单现在会被拦，
+这正是票面点名的缺口。`Trigger_Core` 0.6.0 → **0.7.0**（新端点 = minor）；
+`Repo` 0.14.0 → **0.15.0**（公开 API 新增 `manifest_issues` / `ManifestIssue` = minor）。
+
+**反悔点**：若编辑器要「按字段给出修复动作」（quick fix），那是 `issues[]` 加 `fix` 对象，
+不是客户端猜；若要校验 `Cargo.toml` / 源码，那是 test 阶梯（#108），别塞进 validate。
