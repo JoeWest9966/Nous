@@ -1,6 +1,6 @@
 name = "Repo"
 vendor = "Nous"
-version = "0.14.0"  # #104 版本管理（pin 放宽到任意 tag/commit、sources 可选 tag 键、列表加 cur/latest/behind/tag_orphan、新增 GET …/upstream/:id/{tags,check}）叠加在 #105/#106 之上（既有端点行为扩展 + 新端点，minor）；前一档 0.13.0 = #105 license 判定 + adopt 拷 LICENSE；0.12.0 = #106 adopt neighbors + tree history；0.11.0 = #103 credential 注入；0.10.0 = #101 头像端点 + sources avatar；0.9.0 = #100 上游 purge + states orphan；0.8.0 = #99 模块改名 Repo + /v1/repos/* 搬进本插件
+version = "0.14.1"  # #104 版本管理（pin 放宽到任意 tag/commit、sources 可选 tag 键、列表加 cur/latest/behind/tag_orphan、新增 GET …/upstream/:id/{tags,check}）叠加在 #105/#106 之上（既有端点行为扩展 + 新端点，minor）；前一档 0.13.0 = #105 license 判定 + adopt 拷 LICENSE；0.12.0 = #106 adopt neighbors + tree history；0.11.0 = #103 credential 注入；0.10.0 = #101 头像端点 + sources avatar；0.9.0 = #100 上游 purge + states orphan；0.8.0 = #99 模块改名 Repo + /v1/repos/* 搬进本插件；0.14.1 = #120 views 的测试夹具 git 走生产出口（实现修正，不再多一个进程创建点）
 layer = "platform"
 crate = "nous-repo"
 
