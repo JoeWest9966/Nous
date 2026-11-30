@@ -570,10 +570,12 @@ pub async fn list<H: Host>(State(host): State<H>) -> std::result::Result<Json<Va
     Ok(Json(report))
 }
 
-/// `?limit=` 的查询参数：默认 50（票面值），上限 1000（`ENTRIES_MAX_LIMIT` 同一档）。
+/// `?limit=&since=` 的查询参数：`limit` 默认 50（票面值），上限 1000（`ENTRIES_MAX_LIMIT` 同一档）；
+/// `since` 是 `fire_at` 游标（#114）—— 翻更早的账靠它，不是 offset。
 #[derive(Debug, Deserialize)]
 pub struct FiresQuery {
     limit: Option<i64>,
+    since: Option<i64>,
 }
 
 impl FiresQuery {
@@ -582,23 +584,31 @@ impl FiresQuery {
             .unwrap_or(DEFAULT_FIRE_HISTORY_LIMIT)
             .clamp(1, ENTRIES_MAX_LIMIT as i64)
     }
+
+    /// 游标原样透传：`None` = 从头拉（老端点语义）；给了就**严格小于**它。
+    /// 负数也不拦：它是 `fire_at`，不是下标 —— 负值只会翻到空页，不会伤库。
+    fn since(&self) -> Option<i64> {
+        self.since
+    }
 }
 
 /// `?limit=` 的默认值与上限（票面 50；上限与 entries 同一档：`ENTRIES_MAX_LIMIT`）。
 const DEFAULT_FIRE_HISTORY_LIMIT: i64 = 50;
 
-/// `GET /v1/triggers/:code/fires`：这个触发器最近的账，时间倒序（#58）。
+/// `GET /v1/triggers/:code/fires?limit=&since=`：这个触发器最近的账，时间倒序（#58）。
+/// #114 在**同一路径**上扩了三件事：每条账带 `firedBy` / `event` / `params`（+ 截断标记），
+/// 回包并进 `counts`（省一次往返），`since` 当 `fire_at` 游标翻页。
 /// 不存在的触发器 → 404 + `{error}`（不许空 200），判据 6。
 pub async fn fires<H: Host>(
     State(host): State<H>,
     Path(code): Path<String>,
-    Query(limit): Query<FiresQuery>,
+    Query(query): Query<FiresQuery>,
 ) -> std::result::Result<Json<Value>, HttpRefusal> {
     let Some(runtime) = host.triggers_runtime() else {
         return Err(HttpRefusal::conflict("triggers not configured"));
     };
     let store = runtime.store.lock().await;
-    let history = fire_history(&store, &runtime.definitions(), &code, limit.limit())?;
+    let history = fire_history(&store, &runtime.definitions(), &code, query.limit(), query.since())?;
     Ok(Json(history))
 }
 

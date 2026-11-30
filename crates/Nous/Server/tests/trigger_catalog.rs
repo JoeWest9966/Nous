@@ -158,7 +158,7 @@ async fn archive_hides_from_list_but_keeps_fires_and_restore_brings_it_back() {
     // 一笔账（不点火；直接走 store 的记账 API，账是 archive 判据的素材）。
     {
         let store = store(&fixture);
-        store.record_fire("nightly_digest", 7_000, None).unwrap();
+        store.record_fire("nightly_digest", 7_000, &nous_store::FireRecord::default()).unwrap();
     }
 
     let (status, body) = call(&fixture.app, "POST", "/v1/triggers/nightly_digest/archive", json!({})).await;
