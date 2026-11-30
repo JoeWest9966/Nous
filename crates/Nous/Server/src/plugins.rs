@@ -122,6 +122,44 @@ impl library_extend::routes::Host for AppState {
     > {
         self.source().usage("extensions").map_err(refusal)
     }
+
+    fn ext_known(&self, name: &str) -> bool {
+        if let Some(admin) = self.ext_admin() {
+            return admin.known(name);
+        }
+        // 没显式装管理面时按 env 解析出的私库根只读扫一遍（测试路由 / 只读部署）。
+        // AdminStore::new 不建目录、不写盘，只保存根路径。
+        let trash = nous_env::EXTEND.resolve().parent().unwrap_or(std::path::Path::new("."))
+            .join("extend-trash");
+        let admin = library_extend::AdminStore::new(nous_env::EXTEND.resolve(), trash);
+        admin.known(name)
+            || self.ext().is_some_and(|runtime| {
+                runtime.items().iter().any(|item| item["name"] == name)
+            })
+    }
+
+    fn ext_trigger_refs(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Vec<(String, String)>, nous_routes::HttpRefusal> {
+        let Some(path) = self.plugins_db() else { return Ok(Vec::new()) };
+        // 每次请求现开一个只读 Store：#110 零写入，也不抢 TriggerRuntime 的连接。
+        let store = match nous_store::Store::open_read_only(path) {
+            Ok(store) => store,
+            // 库还没建（测试路由 / 新部署）就是没有引用，不是 500。
+            Err(_) => return Ok(Vec::new()),
+        };
+        store.trigger_ext_refs(name).map_err(|error| {
+            refusal(crate::ServerError::Internal(format!("trigger refs {name}: {error}")))
+        })
+    }
+
+    fn ext_session_refs(
+        &self,
+        name: &str,
+    ) -> std::result::Result<Vec<(String, String)>, nous_routes::HttpRefusal> {
+        self.source().ext_refs(name).map_err(refusal)
+    }
 }
 
 /// `triggers` 插件的两条宿主能力 —— 也就是搬走之后 `server` 还欠它的全部东西。

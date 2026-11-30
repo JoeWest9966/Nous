@@ -1,4 +1,4 @@
-//! 本插件自己的端点：`/v1/extensions*` 那 15 条。
+//! 本插件自己的端点：`/v1/extensions*` 那 16 条。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -55,6 +55,17 @@ pub trait Host {
 
     /// `?usage=1`：谁在用这个扩展（#85）。会话记录归 durable，插件不自己开库。
     fn ext_usage(&self) -> std::result::Result<Value, HttpRefusal>;
+
+    /// #110：名字在不在注册表里（core / 启用中 / 已卸载 / 归档物都算）。
+    /// 未知名字才 404；插件不认识盘面细节，只问宿主一句 yes/no。
+    fn ext_known(&self, name: &str) -> bool;
+
+    /// #110：触发器规则里谁还在引用这个扩展（store 只读）。
+    /// 未装配 store 就回空表，不把「没装配」伪装成 404。
+    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal>;
+
+    /// #110：active 会话里谁还在用这个扩展（durable 只读，按生效值）。
+    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal>;
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -70,6 +81,15 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn ext_usage(&self) -> std::result::Result<Value, HttpRefusal> {
         (**self).ext_usage()
+    }
+    fn ext_known(&self, name: &str) -> bool {
+        (**self).ext_known(name)
+    }
+    fn ext_trigger_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+        (**self).ext_trigger_refs(name)
+    }
+    fn ext_session_refs(&self, name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+        (**self).ext_session_refs(name)
     }
 }
 
@@ -212,6 +232,27 @@ async fn extensions<H: Host>(
     }
     let items = host.ext_runtime().map(|runtime| runtime.items());
     Ok(Json(json!({ "items": items.unwrap_or_default() })))
+}
+
+/// `GET /v1/extensions/refs?name=`（#110）：只读合流两个 store 的反查。
+///
+/// 名字合法（在注册表里）才查；没人用回空数组，不是 404。
+/// 同一条扩展在触发器规则与 active 会话里都出现时，两条都列（各自是独立的引用）。
+async fn refs<H: Host>(
+    State(host): State<H>,
+    Query(query): Query<NameQuery>,
+) -> EndpointResult {
+    if !host.ext_known(&query.name) {
+        return Err(HttpRefusal::not_found(format!("扩展不存在：{}", query.name)));
+    }
+    let mut refs = Vec::new();
+    for (name, detail) in host.ext_trigger_refs(&query.name)? {
+        refs.push(json!({ "kind": "trigger", "name": name, "detail": detail }));
+    }
+    for (name, detail) in host.ext_session_refs(&query.name)? {
+        refs.push(json!({ "kind": "session", "name": name, "detail": detail }));
+    }
+    Ok(Json(json!({ "refs": refs })))
 }
 
 /// `POST /v1/extensions/reload`：按盘上现状重装所有已装载扩展（#81）。
@@ -399,13 +440,14 @@ const LABEL: &str = "扩展";
 /// 发布时的默认文案（与旧面板逐字一致）。
 const DEFAULT_MESSAGE: &str = "extend: 更新扩展仓库";
 
-/// 这 15 条端点的声明（`server` 只做遍历 → mount → 收集）。
+/// 这 16 条端点的声明（`server` 只做遍历 → mount → 收集）。
 pub fn routes<H>() -> Vec<nous_routes::Route<H>>
 where
     H: Host + Clone + Send + Sync + 'static,
 {
     vec![
         nous_routes::Route::new("GET", "/v1/extensions", MODULE, || get(extensions::<H>)),
+        nous_routes::Route::new("GET", "/v1/extensions/refs", MODULE, || get(refs::<H>)),
         nous_routes::Route::new("POST", "/v1/extensions/reload", MODULE, || post(reload::<H>)),
         nous_routes::Route::new("GET", "/v1/extensions/files", MODULE, || get(files::<H>)),
         nous_routes::Route::new("GET", "/v1/extensions/file", MODULE, || get(file::<H>)),
@@ -462,12 +504,21 @@ mod tests {
         fn ext_usage(&self) -> std::result::Result<Value, HttpRefusal> {
             Ok(json!({}))
         }
+        fn ext_known(&self, _name: &str) -> bool {
+            false
+        }
+        fn ext_trigger_refs(&self, _name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+            Ok(Vec::new())
+        }
+        fn ext_session_refs(&self, _name: &str) -> std::result::Result<Vec<(String, String)>, HttpRefusal> {
+            Ok(Vec::new())
+        }
     }
 
     #[test]
-    fn declarations_are_the_fifteen_extensions_endpoints() {
+    fn declarations_are_the_sixteen_extensions_endpoints() {
         let declared = routes::<Bare>();
-        assert_eq!(declared.len(), 15);
+        assert_eq!(declared.len(), 16);
         for route in &declared {
             assert!(
                 route.path().starts_with("/v1/extensions"),
@@ -484,6 +535,7 @@ mod tests {
         pairs.sort();
         assert!(pairs.contains(&("GET", "/v1/extensions/file")));
         assert!(pairs.contains(&("PUT", "/v1/extensions/file")));
+        assert!(pairs.contains(&("GET", "/v1/extensions/refs")));
     }
 
     #[test]

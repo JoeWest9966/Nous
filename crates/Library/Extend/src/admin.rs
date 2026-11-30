@@ -98,6 +98,20 @@ impl AdminStore {
         deleted_names(&self.root)
     }
 
+    /// #110：名字在不在注册表里 —— 启用中目录 / 删除名单 / 垃圾站 / 内置都算。
+    /// 只读，不因为查询建目录；refs 的 404 只认这个口径。
+    pub fn known(&self, name: &str) -> bool {
+        if CORE_EXTENSIONS.contains(&name) || self.deleted().iter().any(|item| item == name) {
+            return true;
+        }
+        if scan_active(&self.root).iter().any(|(dir, _)| {
+            dir.file_name().is_some_and(|part| part.to_string_lossy() == name)
+        }) {
+            return true;
+        }
+        self.trash_items().iter().any(|item| item["name"] == name)
+    }
+
     pub fn categories(&self) -> Vec<String> {
         read_string_array(&self.categories_path())
     }
