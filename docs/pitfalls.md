@@ -690,3 +690,14 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：两条管道各起一个读任务（`AsyncReadExt::read_to_end`），`child` 留在手里 `wait()`；
 超时才 `start_kill()` + `wait()`。顺带解决「产物读 stdin 到 EOF 而父进程等它退出」的死锁
 —— 写完 stdin 立刻 `drop`。
+
+## 2026-12-01 · 三个 `*check` 开关一起传，`--doc-check` 被静默跳过
+
+**症状**：`plugin-versions.py --check --doc-check --json-check` 报 `mismatched=0`，可单跑
+`--doc-check` 立刻三条红（Server / Tools / Trigger_Core 的提交数与推出全对不上）。
+
+**根因**：`main()` 里 `--json-check` 分支在 `--doc-check` 之前就 `return 0`，一条命令传三个
+开关时只有第一个生效 —— 这正是 `AGENTS.md` 说的「空跑的绿比红更危险」。
+
+**解**：三个开关并进同一段分支，各自累加 `bad` 再统一汇总（不再各自 `return`）；
+负向哨兵两条：改文档表一格、改 `plugin-versions.json` 一格，都必须变红。
