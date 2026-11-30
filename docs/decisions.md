@@ -2222,7 +2222,9 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 **反悔点**：若要更准的 SPDX（`GPL-2.0-or-later`、双协议），得在判定里加全文结构解析，
 而不是继续加字符串；若 `LICENSE.upstream` 将来要进 `nous.json` 元数据，先确认 Desk 的包
 读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
-不要偷偷在现有 `adopt` 里改语义。## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
+不要偷偷在现有 `adopt` 里改语义。
+
+## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
 
 **决定**：引擎重启后，把上一辈子断在半轮的生成**接着写完**，形状是：
 
@@ -2280,3 +2282,65 @@ dispatcher 之前（两者抢同一把 `Session` 写锁）。上限 3 条也是�
 「换盘 / 慢重启」上误杀（用户抱怨续写太容易放弃），改 `TAKEOVER_WINDOW_MS` 一个常量，
 不要加 env；③ 若某天要「多设备同库」并发接管，先解决「谁有资格写这一轮」，那是锁的问题，
 不是把 `TAKEOVER_LIMIT` 调大的问题。
+
+## 2026-12-01 · #113 评审收口：续写基线、窗口锚、接管入口与三条退化路径
+
+**决定**（逐条对应 `notes/review-kernel.md` 的编号）：
+
+1. **续写不许把 live 覆盖成只剩片段（spec (c) 第一条）**。起轮第一步 `seed_live` 把库里的
+   半截正文写成 `pi.live.generation.message` 的**基线**（归一成一条文本块），`StreamRequest`
+   带着这段正文，`generation::attach_prefill` 把它拼进每一帧再算 diff —— 于是这次提交是
+   `a`（追加）→ `text_delta` 帧，而不是整块 `s`（替换）→ `Block` 帧。终态 entry 仍是
+   「半截 + 续写」一条消息（`merge_prefill`）。判据两条：`turn_resume_orphans.rs` 的
+   「第一帧不是抹掉 0 号块的 block」+「续写中途崩溃后库里正文仍以半截开头」。
+2. **不许静默拼接（R1）**。`turn.rs` 的 prefill **解析失败改成显式失败**：这一轮按「无法续写」
+   收敛（`start_turn` 的失败路径把 submission 判 `unanswered`），不再悄悄退化成「首轮重跑」。
+   `merge_prefill` 的重写判定看**输出开头**（前 24 字等于半截开头 = provider 回显了 prefill
+   或自己重写了一遍）→ **整轮用它的全文（replacement）+ `eprintln!` 留一行**。
+   **偏离评审字面的一处**（写清楚，别装作照办了）：评审说「provider 输出**没有**以半截开头
+   时必须走整轮重写」，但那种输出通常就是**正常的续写**（真的吃掉 prefill 的 provider 只回
+   后半段）；照字面做会把半截从历史里删掉 —— 那正是第 1 条要修的病。所以：以半截开头 → 整轮
+   重写；不以半截开头 → 接着写，且这条不是「在这里拼两段」，而是流那侧基线的终态镜像
+   （客户端在 SSE 上看到的就是追加）。**反悔点**：若真机上观察到「provider 不吃 prefill、
+   重写内容开头又恰好与半截不同」造成的双段，判据得加一条（比较长度/整体相似度）或改成
+   整轮重写并接受丢半截 —— 那时先改 `wire.md` 的语义说明，再改 `merge_prefill`。
+3. **世界 B 不看 assistant 历史**。`scan_orphans` 去掉 `!has_assistant` 那道判据：有历史轮次、
+   submission 还是 `queued`、没有终态 entry 的会话现在**接管 = 重跑整轮**（`partial: None`）。
+   终态已落库的仍走状态 D 的 `settle_submission`（两条互斥，不可能悬在 `queued`）。
+4. **接管窗口的锚 = 这一轮死了多久**。`pi.live.generation` 加**加法字段** `startedAt`（epoch ms，
+   camelCase，`Option` + `default`，老文档缺省不报错）：起轮时写一次，`scan_orphans` 用它算窗口；
+   没有这个键（#113 之前写的 live）才回退到 entry 时间戳。`wire.md` 的启动续写一节已补。
+5. **接管次数上限 = 3 次（含第一次接管）**。`generation.attempt` 从 1 起、每次接管 +1，所以
+   「已接管 k 次」= `attempt == 1 + k`；判据从 `attempt < 3`（只能续 2 次）改成
+   `attempt <= TAKEOVER_MAX_ATTEMPTS`，判据 `takeovers_are_capped_at_three_then_the_orphan_is_abandoned`。
+6. **R7 的屏障是真的**：`resume_orphan` 返回前等 `generation.startedAt >= 扫描时刻`（= 这一轮的
+   第一次提交落库，5 秒超时）。它保证「扫描 → 起轮」不与 dispatcher 点火交错；**不保证**这一轮
+   跑完（那要等 provider，启动不可能等）。`main.rs` / `resume.rs` 的说法照这条改。
+7. **续写入口归位 sessions（票面第 2 条的偏离收口）**：`nous_sessions::commands::resume_orphan`
+   起轮（`TurnRequest` / `attempt + 1` / prefill / 失败收敛都在会话这一层），server 的
+   `resume.rs` 只逐条调它 —— 因为起轮必须要 `TurnDriver`、provider 与工具表，而那些东西
+   `assemble` 之后才存在，durable 不该知道它们；**改的是「谁写这个函数」，不是语义**。
+   `Session` 的公开面没动（`tests/session.rs` 钉的那六个 `pub async fn` 一个没加）。
+8. **时钟只留一份**：删掉 `turn.rs` 的 `WallClock`（逐字抄了 `SystemClock`），
+   `TurnRuntime` 加必填的 `clock` 字段，生产实现唯一在 `crates/Nous/Server/src/clock.rs`
+   （`scripts/check-dispatcher-clock.sh` 钉着）。sessions 的判据用一个十行夹具时钟，
+   不构成第二份生产实现。必填而不是「有默认值」：默认值一旦是冻结的虚拟表，partial 就永不出帧。
+
+**已知代价（写清，别装作没有）**：
+
+- `replayed_content` 对每份 live 文档**全量重扫** `document_revisions`（`render_live_message`
+  的循环里），partial 100ms/条之后快照是 O(文档 × revision)。今天可接受（一次重连一次）；
+  **反悔点**：给它加一条「按 `document_id` 过滤下推到 SQL + 只重放最后一段」的优化，
+  判据用「同一份库的 snapshot 延迟」而不是「代码里有没有那个循环」。
+- `scripts/deploy-check.sh` 的判据 16 每次在线上库**新建探针会话、不 purge**：它跑完留着
+  （名字带 `deploy-check-113`），因为撕原件要先进归档，验收脚本不该顺手做。**反悔点**：
+  要清就单独一条运维步骤（`POST /v1/sessions/:id/archive` 再 purge），别塞进判据。
+- 接管窗口与「卡住 10 分钟」（`Data/DataManager/src/health.rs` 的 `STUCK_MS`）口径相同但
+  **不能共享常量**：kernel 不许依赖 app 层。两处各一个 `10 * 60 * 1000`，改一个必须手改另一个；
+  **反悔点**：真出现漂移时用脚本比两处字面量（不是在 kernel 里开一条到 app 的依赖）。
+
+**破的是谁**：`TurnRuntime` 多一个必填 `clock` 字段（内部 API，构造点五处）、
+`StreamRequest` 多一个 `prefill` 字段、`PartialChanges::take/commit` 多一个偏移量、
+`nous_sessions::commands::resume_orphan` 新公开面、`scan_orphans` 的窗口锚换源。
+**不加新端点、不加 SSE 事件、不加产品 env 旋钮；协议侧只有 `pi.live.generation.startedAt`
+一个加法键（老桌面端忽略）。**
