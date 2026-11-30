@@ -521,7 +521,27 @@ async fn avatar<H: Host>(
 async fn overview<H: Host>(State(host): State<H>, AxumPath(kind): AxumPath<String>) -> EndpointResult {
     let up = upstream(&host, &kind)?;
     let (sources, errors) = up.status_with_errors();
-    Ok(Json(json!({ "sources": sources, "errors": errors })))
+    let rows: Vec<Value> = sources
+        .iter()
+        .map(upstream_row)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|e| HttpRefusal::internal(e.to_string()))?;
+    Ok(Json(json!({ "sources": rows, "errors": errors })))
+}
+
+/// #105：概览每行都显式带 `license`（`null` = 老数据没判过）+ 有文件时的 `license_file`。
+///
+/// `Source` 自己的 serde 对这两个键是 `skip_serializing_if = None`（`sources.json`
+/// 里老数据保持缺键），而回包需要 `license: null` 这一语义 —— 所以在这一层补。
+fn upstream_row(row: &crate::UpstreamStatus) -> std::result::Result<Value, serde_json::Error> {
+    let mut value = serde_json::to_value(row)?;
+    if let Some(map) = value.as_object_mut() {
+        map.insert("license".into(), json!(row.source.license));
+        if let Some(file) = &row.source.license_file {
+            map.insert("license_file".into(), json!(file));
+        }
+    }
+    Ok(value)
 }
 
 async fn refresh<H: Host>(

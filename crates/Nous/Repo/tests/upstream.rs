@@ -74,6 +74,8 @@ impl Fixture {
             version: None,
             avatar: None,
             credential: None,
+            license: None,
+            license_file: None,
         }])
         .unwrap();
         up
@@ -362,6 +364,8 @@ fn dead_marked_after_gone_and_other_sources_still_fine() {
         version: None,
         avatar: None,
         credential: None,
+        license: None,
+        license_file: None,
     });
     up.write_sources(&sources).unwrap();
     up.refresh("skills").unwrap();
