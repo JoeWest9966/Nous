@@ -420,7 +420,11 @@ impl TurnDriver for HarnessTurnDriver {
             });
         }
         writes.push(pi_durable::StorageWrite::Entry(final_entry.clone()));
-        if live_existed && !live_snapshot.value.get("generation").map_or(true, serde_json::Value::is_null)
+        if live_existed
+            && live_snapshot
+                .value
+                .get("generation")
+                .is_some_and(|generation| !generation.is_null())
         {
             // 只在真有 `generation` 时才写一条清除：空 ops 的 delta 也会长一条 revision，
             // 而短答案（一帧 partial 都没落）每轮都白长一条 —— 那是 storage 的账，不是语义。
