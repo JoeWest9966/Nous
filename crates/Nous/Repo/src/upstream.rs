@@ -786,21 +786,35 @@ impl Upstream {
             self.sparse(&dir, &source)?;
             checked_out = true;
         }
-        self.write_version(&source.name, &commit, resolved_tag.as_deref())?;
-        let version = journal.map(|j| j.version).unwrap_or(0) + 1;
+        let version = journal.as_ref().map(|j| j.version).unwrap_or(0) + 1;
         let receipt = PinReceipt {
             name: source.name.clone(),
             pin: commit.clone(),
-            commit,
-            tag: resolved_tag,
+            commit: commit.clone(),
+            tag: resolved_tag.clone(),
             version,
             checked_out,
             request_id: request_id.map(str::to_string),
         };
-        self.write_pin_journal(
-            &dir,
-            &PinJournal { version, request_id: request_id.map(str::to_string), receipt: receipt.clone() },
-        )?;
+        // 盘上「幂等回执」的规矩（wire「幂等回执的提交边界」）：回执先就位，再改变更；
+        // 变更失败就把回执退回上一份（没有上一份就删掉），盘面/锚都不变，重放当全新请求。
+        let next = PinJournal {
+            version,
+            request_id: request_id.map(str::to_string),
+            receipt: receipt.clone(),
+        };
+        self.write_pin_journal(&dir, &next)?;
+        if let Err(error) = self.write_version(&source.name, &commit, resolved_tag.as_deref()) {
+            match &journal {
+                Some(previous) => {
+                    let _ = self.write_pin_journal(&dir, previous);
+                }
+                None => {
+                    let _ = fs::remove_file(dir.join(PIN_FILE));
+                }
+            }
+            return Err(error);
+        }
         Ok(receipt)
     }
 
@@ -1297,7 +1311,8 @@ impl Upstream {
             let tag_orphan = source.tag.as_ref().is_some_and(|t| {
                 tags.iter()
                     .find(|row| &row.t == t)
-                    .is_none_or(|row| Some(row.sha.as_str()) != pinned)
+                    // 老数据可能存的是短 sha：锚是前缀也算同一版。
+                    .is_none_or(|row| !anchor_matches(&row.sha, pinned))
             });
             let behind = behind_count(&tags, source.tag.as_deref(), pinned);
             let check = if ready { self.check_cache(&source.name) } else { None };
@@ -1785,11 +1800,17 @@ fn remote_tags(raw: &str) -> Vec<Tag> {
 fn behind_count(tags: &[Tag], cur: Option<&str>, cur_sha: Option<&str>) -> u64 {
     let Some(cur_sha) = cur_sha else { return 0 };
     for (index, tag) in tags.iter().enumerate() {
-        if cur.is_some_and(|name| name == tag.t) || tag.sha == cur_sha {
+        if cur.is_some_and(|name| name == tag.t) || anchor_matches(&tag.sha, Some(cur_sha)) {
             return index as u64;
         }
     }
     0
+}
+
+/// 锚对上一版 tag 没有：tag 的 sha 是完整 40 位，老数据里的锚可能是 7-39 位前缀。
+fn anchor_matches(tag_sha: &str, anchor: Option<&str>) -> bool {
+    let Some(anchor) = anchor else { return false };
+    tag_sha == anchor || tag_sha.starts_with(anchor)
 }
 
 /// 版本号的自然序（`v1.10.0` > `v1.9.0`）：数字段按数值比，其余按字节比。
@@ -1918,7 +1939,9 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{behind_count, classify_failure, natural_cmp, remote_tags, DeadReason, Tag};
+    use super::{
+        anchor_matches, behind_count, classify_failure, natural_cmp, remote_tags, DeadReason, Tag,
+    };
 
     /// 分类只认 git 吐出来的原文：这些串是实测敲出来的（见 坑.md）。
     #[test]
@@ -1989,6 +2012,17 @@ mod tests {
         assert_eq!(behind_count(&tags, None, Some("b")), 1, "只认锚也能算");
         assert_eq!(behind_count(&tags, Some("v9.9.9"), Some("z")), 0, "对不上 = 0（算不出来）");
         assert_eq!(behind_count(&tags, None, None), 0, "没钉过 = 0");
+        // 老数据存短 sha：锚是 tag 完整 sha 的前缀也算同一版。
+        assert_eq!(behind_count(&tags, None, Some("c0")), 0, "短锚 c0 对不上 c");
+        assert_eq!(behind_count(&tags, None, Some("b")), 1, "短锚 b 命中 v2.0.0");
+    }
+
+    #[test]
+    fn short_anchor_matches_tag_sha_prefix() {
+        assert!(anchor_matches("abcdef0123", Some("abcdef0")));
+        assert!(anchor_matches("abcdef0123", Some("abcdef0123")));
+        assert!(!anchor_matches("abcdef0123", Some("bcdef01")));
+        assert!(!anchor_matches("abcdef0123", None));
     }
 
     #[test]

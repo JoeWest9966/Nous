@@ -2064,9 +2064,10 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 **checkout 到目标 commit**（`checked_out` 回执诚实报有没有动），`version` 是每条订阅自己的
 幂等序号（`data/upstream/<name>/.git/nous-pin.json`），同一个 `requestId` 重放回第一次的
 回执、序号不涨、盘一个字节不碰。④ tag 清单只有一处：**镜像里的 `for-each-ref refs/tags`**
-（`refresh` 用 `fetch --tags --prune-tags` 维护），按版本号自然序新→旧；列表的
+（`refresh` 用显式 refspec `fetch --depth=1 --force --prune origin '+refs/tags/*:refs/tags/*'` 维护；`--prune-tags` 配默认 refspec 在实机不生效），按版本号自然序新→旧；列表的
+`tag_orphan` 两种失效都算（tag 被删 **或** 改指向别的 commit，锚还在）；
 `latest` / `behind` 也只读镜像（打开面板不联网）。⑤ 新的轻量 `check` 只 `ls-remote --tags`，
-**不落盘、不动镜像、不动 pin**；出网失败回 200 `unreachable:true`，Health 只记证据不在这条腿判死。
+**不落盘、不动镜像、不动 pin**（成功失败都不写 cache / Health；判死证据只归 refresh 与 POST check）；出网失败回 200 `unreachable:true`。
 
 **为什么**：
 
@@ -2094,3 +2095,8 @@ GitHub 白名单（字母/数字/连字符 ≤39），只拼 `https://github.com
 commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；另开 `…/commits`，形状单独定。
 ③ 幂等序号若以后要跨 purge 存活，把 journal 移到 `data/upstream/.pins/<name>.json`
 （与 #102 的 `.health/` 同款），代价是「镜像没了却回执说钉过」的错位要单独处理。
+
+**#104 补记（评审自纠）**：pin 的幂等回执按 wire「幂等回执的提交边界」写 —— **回执先就位，
+再改 `sources.json`**；后者失败就把旧回执放回（没有就删），锚与盘面都不变，重放当全新请求。
+两个文件不能同一事务，崩溃窗口仍在（回执落了、sources 没落），所以不把这条当“原子”宣传。
+锚允许 7-39 位前缀：`tag_orphan` / `behind` 与 tag 的完整 sha 比对用前缀匹配（老数据不迁移）。

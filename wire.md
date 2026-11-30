@@ -964,7 +964,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `pinned` / `cur_sha` 是认的 commit（同一件事，新老字段并存）；`cur` 是钉的 tag（无 → null）；
   `latest` / `latest_sha` 是**镜像 tag 清单**里最新的那一条（只读盘、不联网；没 tag / 没镜像 →
   null），`behind` = 认的这一版后面还有几个 tag（0 = 最新或算不出来）；`tag_orphan` = 钉的 tag
-  已经不在上游清单里（锚还在）。`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
+  已经不在上游清单里（锚还在）**或**还在但已改指向别的 commit。`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
   `drift` = 镜像 HEAD ≠ `pinned`，或镜像工作区有手改（认的版本与看到的不是一版）。
   没有 check 过就 `newer:false`，打开面板不联网。
 
@@ -972,11 +972,12 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   `repo-gone`（404 / not found、或远端答话但一个 ref 都没有 = 仓被清空 / 重定向到空仓）/ `auth-failed`（401/403、ssh 拒认）/ `unreachable`
   （超时 / DNS / 连不上）/ `moved`（410）。判据只有一份：`refresh` / `check` 实际出网后
   git 吐出来的错误分类，本地错误（盘满、镜像目录坏了）**不标**；`unreachable` 要连续
-  `DEAD_STRIKES`（=3）次才升级，成功一次（refresh 或 check）就把计数清零。证据落在
+  `DEAD_STRIKES`（=3）次才升级，成功一次（`refresh` 或 **POST** `check`）就把计数清零；
+  `GET …/upstream/:id/check` 是只读探测，成功失败都不改写 Health（一个 GET 不改任何状态）。证据落在
   `data/upstream/.health/<name>.json`（镜像目录之外 —— 首拉就失败时镜像根本不存在）。
   镜像还在（`mirror:ready`）的源标 dead **只报不降级**：`tree` / `file` / `adopt` 照常。
 - `POST /v1/repos/:repo/upstream/{refresh,pin,check,sync}`：
-  `refresh` 只拉不改 `pinned`（顺带抓 tag：`fetch --tags --prune-tags`，镜像里的 tag 清单要能离线现查）；
+  `refresh` 只拉不改 `pinned`（顺带抓 tag：`fetch --depth=1 --force --prune origin '+refs/tags/*:refs/tags/*'`，镜像里的 tag 清单要能离线现查；无 tag 仓会退回非深度补一次）；
   `pin {name, pin?|commit?, tag?, requestId?}` 是日常唯一写 `version` 的入口：
   `pin`（老客户端写 `commit`，两个都收）是任意 7-40 位 commit sha，缺省 = 镜像 HEAD；
   `tag` 可选，必须在镜像 tag 清单里且必须指向这一版（否则 400，回包带 `{tag,tags:[{t,sha,date}]}`）；
