@@ -56,30 +56,13 @@ pub fn split_value(fields: Value) -> (Value, Option<Value>) {
 }
 
 /// 凭证包的 `host` / `ckind` / `insecure_tls`（写前试探、上游注入都用这一份）。
+///
+/// 解析规矩只有一份（`nous_repo::credentials::Spec::from_package`），这里只把它的
+/// `SpecProblem` 翻成元素库的 400 `{field, problem}`。
 pub fn credential_spec(fields: &Value) -> Result<nous_repo::credentials::Spec> {
-    let host = fields
-        .get("host")
-        .and_then(Value::as_str)
-        .ok_or_else(|| RepoError::Validation {
-            field: "host".into(),
-            problem: "凭证包必须写 host（组名即 host，如 github.com）".into(),
-        })
-        .and_then(|host| {
-            nous_repo::credentials::clean_host(host).map_err(|problem| RepoError::Validation {
-                field: "host".into(),
-                problem,
-            })
-        })?;
-    let kind = fields
-        .get("ckind")
-        .and_then(Value::as_str)
-        .and_then(nous_repo::credentials::CredentialKind::parse)
-        .ok_or_else(|| RepoError::Validation {
-            field: "ckind".into(),
-            problem: "凭证包必须写 ckind（token / ssh-key / userpass / api-key）".into(),
-        })?;
-    let insecure_tls = fields.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
-    Ok(nous_repo::credentials::Spec { host, kind, insecure_tls })
+    nous_repo::credentials::Spec::from_package(fields).map_err(|problem| {
+        RepoError::Validation { field: problem.field.into(), problem: problem.problem }
+    })
 }
 
 /// id 最长 64（与旧面板 `ID_RE` 同一个数）。

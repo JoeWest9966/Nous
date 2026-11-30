@@ -156,13 +156,13 @@ fn decorate(mut item: Value, present: Option<&std::collections::BTreeSet<String>
     }
     let id = item.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     let ready = present.is_some_and(|ids| ids.contains(&id));
-    if ready {
-        if let Some(object) = item.get_mut("fields").and_then(Value::as_object_mut) {
-            object.insert(
-                crate::VALUE_FIELD.to_string(),
-                Value::String(nous_repo::credentials::MASK.into()),
-            );
-        }
+    // **一律打码**：有值没值都回 `***`（`ready/missing` 由 `credential.state` 说）。
+    // 没有值却回 `***` 也一样安全 —— 写回时那个哨兵被当成「别动值」（见 `put_element`）。
+    if let Some(object) = item.get_mut("fields").and_then(Value::as_object_mut) {
+        object.insert(
+            crate::VALUE_FIELD.to_string(),
+            Value::String(nous_repo::credentials::MASK.into()),
+        );
     }
     let fields = item.get("fields").cloned().unwrap_or(Value::Null);
     item["credential"] = json!({
@@ -204,6 +204,9 @@ async fn put_element<H: Host + Clone + Send + Sync + 'static>(
     request_id: Option<&str>,
 ) -> std::result::Result<crate::PutOutcome, HttpRefusal> {
     let (fields, value) = crate::split_value(fields);
+    // `***` 是回包里那个哨兵：Desk 的 JSON 视图整份回写时带的就是它，不能把它当真值
+    // 去试探 / 去覆盖（否则「打开看一眼再保存」就会把钥匙弄丢）。
+    let value = value.filter(|value| value.as_str() != Some(nous_repo::credentials::MASK));
     if kind != Kind::Packages || !crate::is_credential(&fields) {
         return crate::put(repo, kind, id, fields, base, request_id).map_err(http);
     }

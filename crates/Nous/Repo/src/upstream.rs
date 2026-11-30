@@ -709,29 +709,9 @@ impl Upstream {
         if value.get("kind").and_then(serde_json::Value::as_str) != Some("credential") {
             return Err(self.auth_error(source, format!("凭证包 {id} 不是 credential（kind 不对）")));
         }
-        let host = value
-            .get("host")
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| self.auth_error(source, format!("凭证包 {id} 缺 host")))
-            .and_then(|host| {
-                crate::credentials::clean_host(host)
-                    .map_err(|problem| self.auth_error(source, format!("凭证包 {id}: {problem}")))
-            })?;
-        let kind = value
-            .get("ckind")
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::credentials::CredentialKind::parse)
-            .ok_or_else(|| {
-                self.auth_error(
-                    source,
-                    format!("凭证包 {id} 的 ckind 不合法（token / ssh-key / userpass / api-key）"),
-                )
-            })?;
-        let insecure_tls = value
-            .get("insecure_tls")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        Ok(crate::credentials::Spec { host, kind, insecure_tls })
+        crate::credentials::Spec::from_package(&value).map_err(|problem| {
+            self.auth_error(source, format!("凭证包 {id} 的 {}：{}", problem.field, problem.problem))
+        })
     }
 
     /// 带 `credential` 的源 → 注入上下文；匿名源 → `None`（老行为，一个字节都不变）。

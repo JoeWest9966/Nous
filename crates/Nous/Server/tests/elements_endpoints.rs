@@ -614,6 +614,19 @@ async fn credential_value_is_masked_and_never_lands_in_the_elements_repo() {
         .unwrap();
     assert_eq!(package["fields"]["value"], json!("***"), "{package}");
     assert_eq!(package["credential"]["state"], json!("ready"), "{package}");
+
+    // JSON 视图整份回写（字段里带着 `***`）：哨兵不算真值 —— 不试探、不覆盖。
+    let (status, echoed) = call(
+        &app,
+        "PUT",
+        "/v1/elements/packages/gh-pat",
+        Some(json!({ "fields": got["fields"].clone() })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "整份回写 200：{echoed}");
+    assert_eq!(f.credentials()["gh-pat"], json!("ghp_supersecret"), "回写不许换掉钥匙");
+    let (_, again) = call(&app, "GET", "/v1/elements/packages/gh-pat", None).await;
+    assert_eq!(again["credential"]["state"], json!("ready"), "{again}");
 }
 
 #[tokio::test]
@@ -677,7 +690,7 @@ async fn a_credential_without_a_value_is_missing_and_can_be_filled_later() {
     assert_eq!(status, StatusCode::CREATED, "{receipt}");
     let (_, got) = call(&app, "GET", "/v1/elements/packages/later", None).await;
     assert_eq!(got["credential"]["state"], json!("missing"), "{got}");
-    assert!(got["fields"].get("value").is_none(), "没值就别画 ***：{got}");
+    assert_eq!(got["fields"]["value"], json!("***"), "没值也一律打码：{got}");
 
     // 补值（PUT 带 value）：探通就落值文件，元数据更新。
     let host = probe_server(200);

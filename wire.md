@@ -1086,7 +1086,8 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 - **保存前试探**（5s）：`POST` / `PUT` 带 `value` 时内核对 `host` 发一次最小请求
   （token / api-key → `Authorization: Bearer`、userpass → Basic 的 HEAD；ssh-key 只探 `host:22`）。
   401/403 → `400 {error:"凭证探不通（auth）：…"}`、超时 `timeout`、证书 `tls`、其它 `unreachable`，
-  **不落盘**（元数据与值都不写）。`insecure_tls: true` 只对这一次请求关校验。
+  **不落盘**（元数据与值都不写）。`insecure_tls: true` 只对这一次请求关校验（**开关在包上**，不在组上：信任决定属于那把钥匙 ——
+组只是分类，同一组里可以有一份走得通、一份自签的源；要按组管就是每个包各写一次，不新增第二处真相）。
   试探是 **host 级**的：能判「这个域要不要认证、值对不对、证书可不可信」，判不了
   「这个 token 对这个仓有没有权限」（那需要一个仓地址）—— 后者留给第一条订阅的 `refresh`，
   它会把 `kind:"auth-failed"` 原样回出来。不拿「根路径回 200」冒充「token 能用」。

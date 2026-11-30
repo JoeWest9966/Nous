@@ -12,6 +12,10 @@
 //!
 //! 本模块不认识元素库：包元数据由调用方（`element-core` / [`crate::Upstream`]）读出来，
 //! 这里只收 [`Spec`]（host + ckind + insecure_tls）。
+//!
+//! **为什么住在 `nous-repo`**：它和 [`crate::avatar`] 是同一个形状 —— data 根下的缓存 /
+//! 密件，服务的是同一件事（出网与 git 面）。放进 `element-core` 会让「注入凭证」反向
+//! 依赖 UI 插件，放进 `nous-env` 会把 IO / 网络塞进只认路径的契约层。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -46,9 +50,6 @@ pub enum CredentialKind {
 }
 
 impl CredentialKind {
-    pub const ALL: [CredentialKind; 4] =
-        [Self::Token, Self::SshKey, Self::UserPass, Self::ApiKey];
-
     /// 只认这四个字面量；别的一律不猜（`HTTPS` / `ssh_key` 都是 400）。
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
@@ -57,15 +58,6 @@ impl CredentialKind {
             "userpass" => Some(Self::UserPass),
             "api-key" => Some(Self::ApiKey),
             _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Token => "token",
-            Self::SshKey => "ssh-key",
-            Self::UserPass => "userpass",
-            Self::ApiKey => "api-key",
         }
     }
 
@@ -94,6 +86,40 @@ pub struct Spec {
     pub kind: CredentialKind,
     /// 按域信任自签证书（不是全局关 TLS）。
     pub insecure_tls: bool,
+}
+
+/// 一份凭证包元数据里某格不合法：`field` 是 JSON 里的键（给 400 的 `{field, problem}`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpecProblem {
+    pub field: &'static str,
+    pub problem: String,
+}
+
+impl Spec {
+    /// 从元素包 JSON 里取那三格。**唯一一处**解析规矩 —— `element-core`（写前校验）
+    /// 与 `nous-repo`（出网注入）都走它，不各抄一份。
+    pub fn from_package(fields: &Value) -> std::result::Result<Self, SpecProblem> {
+        let host = fields
+            .get("host")
+            .and_then(Value::as_str)
+            .ok_or_else(|| SpecProblem {
+                field: "host",
+                problem: "凭证包必须写 host（组名即 host，如 github.com）".into(),
+            })
+            .and_then(|host| {
+                clean_host(host).map_err(|problem| SpecProblem { field: "host", problem })
+            })?;
+        let kind = fields
+            .get("ckind")
+            .and_then(Value::as_str)
+            .and_then(CredentialKind::parse)
+            .ok_or_else(|| SpecProblem {
+                field: "ckind",
+                problem: "凭证包必须写 ckind（token / ssh-key / userpass / api-key）".into(),
+            })?;
+        let insecure_tls = fields.get("insecure_tls").and_then(Value::as_bool).unwrap_or(false);
+        Ok(Self { host, kind, insecure_tls })
+    }
 }
 
 /// host 的校验：非空、无空白、无路径、无 `@`。

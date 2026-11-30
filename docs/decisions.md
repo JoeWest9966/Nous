@@ -2088,6 +2088,11 @@ credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ck
 `valueRemoved` / `references`、`resolved` 多 `mismatch` 与 `mismatched` —— 都是**加字段**，
 老客户端把不认识的键透传即可。端点表一条没新增（`capabilities` / `_routes` 快照不变）。
 
+**没有跟的一条**：票面写「自签证书按域信任（credential 包**或**组上一个 `insecure_tls`）」——
+只做了**包上**那一个。理由：信任的对象是那一把钥匙（同一个域下也可以新旧两份凭证，一份走公网
+一份走自签内网），组只是分类格；两处开关等于两处真相。组级若真成刚需，加的是「包没有就取组的」
+一层回落，不是第二张表。
+
 **反悔点**：若「一个凭证给多个域用」成为常态（同一个 token 服务 GitHub 与内网镜像），
 `host` 单值就要变成 `hosts[]`，`groups` 的「组名 = host」校验也得跟着放宽 —— 那是数据形状变更，
 要迁移老包，不是加个开关。若 `data/credentials.json` 需要跨机共享（多台引擎跑同一份配置），
