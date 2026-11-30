@@ -363,7 +363,9 @@ PROBE
 				# 那段时间库里一条 `text_delta` 都没有（2026-12-01 j1900 连跑三次都是这样）。
 				SSE0=/tmp/nous-113-pre.log
 				: > "$SSE0"
-				curl -sS -N --max-time 150 "${CURL_AUTH[@]}" \
+				# `--max-time` 必须**长于**下面等正文的窗口（150 秒 vs 300 秒那次：
+				# curl 先退场，后面一直在读一个死文件，锚永远是空的 —— 2026-12-01 实测）。
+				curl -sS -N --max-time 420 "${CURL_AUTH[@]}" \
 					"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE0" 2>/dev/null &
 				SSE0_PID=$!
 				for _ in $(seq 1 150); do
