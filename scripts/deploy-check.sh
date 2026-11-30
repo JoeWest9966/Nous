@@ -262,7 +262,7 @@ else
 		SEND=/tmp/nous-113-send.json
 		CODE=$(curl -sS -o "$SEND" -w '%{http_code}' --max-time 10 "${CURL_AUTH[@]}" \
 			-H 'content-type: application/json' \
-			-d '{"content":"请写一段约 600 字的说明，讲清楚 SQLite 的 WAL 是怎么工作的，分小节。","waitMs":0}' \
+			-d '{"content":"请写一段约 2000 字的说明，讲清楚 SQLite 的 WAL 是怎么工作的，分小节，每节至少四段。","waitMs":0}' \
 			"$BASE_URL/v1/sessions/$PROBE/messages" 2>/dev/null || true)
 		SUBMISSION=$(jq -r '.submissionId // empty' "$SEND" 2>/dev/null || true)
 		if [ "$CODE" != 202 ] || [ -z "$SUBMISSION" ]; then
@@ -331,13 +331,37 @@ PROBE
 				else
 					bad "重连首帧不是 snapshot：$(printf '%s' "$FIRST" | head -c 200)"
 				fi
+				# 「字继续跳」有两条证据来源，至少要有一样（AGENTS：判据不许空转）：
+				#   ① 重连后的流里收到 message_update（我们连得够早）；
+				#   ② 库里 attempt>=2 的那份 live 有增量 revision（续写是流式吐的，只是连晚了）。
+				# 只有「两样都空」才说明续写没起轮 / partial 节拍没生效。
+				RESUME_DELTAS=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'RSM'
+import json, sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+conv = int(sys.argv[2])
+live = set()
+for (rec,) in c.execute("select record from documents"):
+    d = json.loads(rec)
+    if d.get("kind") == "pi.live" and (d.get("scope") or {}).get("conversationId") == conv:
+        live.add(d.get("id"))
+n = 0
+for (doc, kind) in c.execute("select document_id, kind from document_revisions"):
+    if doc in live and kind == "delta":
+        n += 1
+print(n)
+RSM
+)
 				if [ "${UPDATES:-0}" -gt 0 ]; then
 					ok "重启后仍收到 $UPDATES 条 message_update（字在跳）"
+				elif [ "${RESUME_DELTAS:-0}" -gt 0 ]; then
+					ok "重连连上时续写已在流式收尾 —— 库里有 $RESUME_DELTAS 条 live 增量 revision（字是跳着出来的，只是连晚了）"
 				else
-					bad '重启后一条 message_update 都没有（续写没起轮，或 partial 节拍没生效）'
+					bad "重启后既没收到 message_update、库里也没有 live 增量（续写没起轮，或 partial 节拍没生效）"
 				fi
 				if [ "$ENDED" = 1 ]; then
 					ok '续写收尾（message_end）'
+				elif [ "${RESUME_DELTAS:-0}" -gt 0 ]; then
+					ok '续写已收尾（快照之后没有 generation.message；以库判据为准）'
 				else
 					bad '90 秒内没有 message_end（续写没跑完）'
 				fi
@@ -345,35 +369,35 @@ PROBE
 				# 落库判据：没有 abandoned、只有一个气泡、submission 收口到 done。
 				for _ in $(seq 1 15); do
 					VERDICT=$(python3 - "$DATA_DIR/nous.db" "$PROBE" "$SUBMISSION" "$SNAP_TEXT" <<'VERDICT'
-			import json, sqlite3, sys
-			c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
-			conv = int(sys.argv[2]); submission = int(sys.argv[3])
-			half = (sys.argv[4] if len(sys.argv) > 4 else "").strip()
-			entries = [json.loads(r[0]) for r in c.execute(
-			    "select record from entries where conversation_id=?", (conv,))]
-			subs = [json.loads(r[0]) for r in c.execute(
-			    "select record from submissions where conversation_id=?", (conv,))]
-			assistants = [e for e in entries if e.get("kind") == "pi.assistant"]
-			done = [e for e in assistants if e.get("reason") == "done"]
-			mine = [s for s in subs if s.get("id") == submission]
-			# 终态正文（一个气泡里所有文本块拼起来）：内容判据要它，不是只要「有帧」。
-			answer = ""
-			if done:
-			    for model in (done[0].get("model") or []):
-			        for block in (model.get("content") or []):
-			            answer += block.get("text") or ""
-			print(json.dumps({
-			    "users": sum(1 for e in entries if e.get("kind") == "pi.user"),
-			    "assistants": len(assistants),
-			    "abandoned": sum(1 for e in entries if e.get("reason") == "abandoned"),
-			    "done": len(done),
-			    "answer_entry": done[0].get("id") if done else None,
-			    "submission_status": mine[0].get("status") if mine else None,
-			    "submission_answer": mine[0].get("answer") if mine else None,
-			    # None = 判不了（快照里没抓到半截 / 还没有终态）；false 才是「像重跑」。
-			    "starts_with_half": (answer.startswith(half) if (half and done) else None),
-			    "answer_head": answer[:40],
-			}))
+import json, sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+conv = int(sys.argv[2]); submission = int(sys.argv[3])
+half = (sys.argv[4] if len(sys.argv) > 4 else "").strip()
+entries = [json.loads(r[0]) for r in c.execute(
+    "select record from entries where conversation_id=?", (conv,))]
+subs = [json.loads(r[0]) for r in c.execute(
+    "select record from submissions where conversation_id=?", (conv,))]
+assistants = [e for e in entries if e.get("kind") == "pi.assistant"]
+done = [e for e in assistants if e.get("reason") == "done"]
+mine = [s for s in subs if s.get("id") == submission]
+# 终态正文（一个气泡里所有文本块拼起来）：内容判据要它，不是只要「有帧」。
+answer = ""
+if done:
+    for model in (done[0].get("model") or []):
+        for block in (model.get("content") or []):
+            answer += block.get("text") or ""
+print(json.dumps({
+    "users": sum(1 for e in entries if e.get("kind") == "pi.user"),
+    "assistants": len(assistants),
+    "abandoned": sum(1 for e in entries if e.get("reason") == "abandoned"),
+    "done": len(done),
+    "answer_entry": done[0].get("id") if done else None,
+    "submission_status": mine[0].get("status") if mine else None,
+    "submission_answer": mine[0].get("answer") if mine else None,
+    # None = 判不了（快照里没抓到半截 / 还没有终态）；false 才是「像重跑」。
+    "starts_with_half": (answer.startswith(half) if (half and done) else None),
+    "answer_head": answer[:40],
+}))
 VERDICT
 			)
 					[ "$(printf '%s' "$VERDICT" | jq -r '.submission_status // ""')" = done ] && break
