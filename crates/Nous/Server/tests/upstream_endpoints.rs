@@ -1379,3 +1379,180 @@ async fn adopt_history_and_purge_removal_over_http() {
     assert!(!f.root.join("adopt_history.json").exists(), "账本不在用户仓");
     assert!(f.data.join("adopt_history.json").is_file(), "账本在 data 根");
 }
+
+// ---------------------------------------------------------------- #105 License 识别
+
+const MIT_LICENSE: &str = "MIT License\n\nCopyright (c) 2026 someone\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n";
+
+/// #105：clone（首拉 refresh）时看一眼根目录 → `sources.json` 落 `license`，
+/// 概览每行显式透传（Desk 确认层亮一行用）。
+#[tokio::test]
+async fn clone_detects_mit_license() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("LICENSE", MIT_LICENSE);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    let on_disk: Value = serde_json::from_str(&fs::read_to_string(f.root.join("sources.json")).unwrap()).unwrap();
+    assert_eq!(on_disk["sources"][0]["license"], json!("MIT"), "sources.json 落判定：{on_disk}");
+    assert_eq!(on_disk["sources"][0]["license_file"], json!("LICENSE"), "认得出也记文件名：{on_disk}");
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["license"], json!("MIT"), "概览每行透传 license：{row}");
+    assert_eq!(row["license_file"], json!("LICENSE"));
+
+    let (_, doc) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert_eq!(doc["sources"][0]["license"], json!("MIT"), "sources 文档也透传：{doc}");
+}
+
+/// #105：根目录没有 LICENSE → `none`；有文件但认不出 → `custom` + 文件名。
+#[tokio::test]
+async fn clone_detects_missing_license() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["license"], json!("none"), "没文件 → none（不是 null）：{row}");
+    assert!(row.get("license_file").is_none(), "没文件就没有 license_file：{row}");
+
+    // 同名**目录**不是声明：`git show HEAD:LICENSE` 对树也成功，别把它当文件读。
+    f.commit("LICENSE/notes.md", "这不是协议正文\n");
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["license"], json!("none"), "目录 LICENSE 不是声明：{row}");
+    assert!(row.get("license_file").is_none(), "目录不算 license_file：{row}");
+}
+
+/// #105：有声明但认不出协议 → `custom`，文件名照记。
+#[tokio::test]
+async fn unrecognized_license() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("COPYING", "All rights reserved. Contact the author before redistribution.\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["license"], json!("custom"), "有文件但不是常见协议：{row}");
+    assert_eq!(row["license_file"], json!("COPYING"));
+}
+
+/// #105：每次 refresh 重判（上游可能换协议），不是只判首拉那一次。
+#[tokio::test]
+async fn refresh_rejudges_license() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("LICENSE", MIT_LICENSE);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (_, first) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    assert_eq!(first["sources"][0]["license"], json!("MIT"));
+
+    f.commit("LICENSE", "Apache License\nVersion 2.0, January 2004\n");
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (_, second) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    assert_eq!(second["sources"][0]["license"], json!("Apache-2.0"), "refresh 重判：{second}");
+
+    // 上游删掉 LICENSE → 下次 refresh 回到 none，license_file 一起清掉。
+    git(&f.upstream, &["rm", "-q", "LICENSE"]);
+    git(&f.upstream, &["commit", "-qm", "drop license"]);
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (_, third) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    assert_eq!(third["sources"][0]["license"], json!("none"), "删了就是 none：{third}");
+    assert!(third["sources"][0].get("license_file").is_none(), "license_file 跟着消失：{third}");
+}
+
+/// #105：adopt 才构成再分发 —— 有声明就随包拷一份 `LICENSE.upstream`；`none` 不拷也不拦。
+#[tokio::test]
+async fn adopt_copies_license_upstream() {
+    // 有 MIT：技能目录旁多一份内容一致的文件。
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("LICENSE", MIT_LICENSE);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (status, adopted) = call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "adopt 200：{adopted}");
+    let copied = f.root.join("demo/LICENSE.upstream");
+    assert!(copied.is_file(), "有声明就必须拷：{}", copied.display());
+    assert_eq!(fs::read_to_string(&copied).unwrap(), MIT_LICENSE, "内容与上游一致");
+    assert!(!adopted["files"].as_array().unwrap().iter().any(|p| p == "LICENSE.upstream"),
+        "LICENSE.upstream 是伴随文件，不进文件清单：{adopted}");
+
+    // 没声明：照常导入，不拷、不拦。
+    let g = Fixture::new();
+    g.commit("plain/SKILL.md", "---\nname: plain\ndescription: p\n---\nbody\n");
+    let app = g.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&g.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (status, adopted) = call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "plain" }))).await;
+    assert_eq!(status, StatusCode::OK, "none 不拦导入：{adopted}");
+    assert!(!g.root.join("plain/LICENSE.upstream").exists(), "none → 没有 LICENSE.upstream");
+}
+
+/// #105：老 `sources.json`（没有 license 键）不被读端点改写，回包 `license: null`，行为同现状。
+#[tokio::test]
+async fn old_sources_without_license_key_unchanged() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("LICENSE", MIT_LICENSE);
+    f.seed_sources(json!([Fixture::github_source(&f.upstream.to_string_lossy())]));
+    let app = f.app();
+
+    let before = fs::metadata(f.root.join("sources.json")).unwrap().modified().unwrap();
+    let (_, overview) = call(&app, "GET", "/v1/repos/skills/upstream", None).await;
+    let row = &overview["sources"][0];
+    assert_eq!(row["license"], Value::Null, "老数据没有键 → 回包 null：{row}");
+    assert!(row.get("license_file").is_none());
+    let (_, doc) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert!(doc["sources"][0].get("license").is_none(), "读端点不凭空补键：{doc}");
+    assert_eq!(fs::metadata(f.root.join("sources.json")).unwrap().modified().unwrap(), before,
+        "只读端点不许重写 sources.json");
+
+    // 老数据 adopt 照旧：没有 license_file 就没有可拷的东西，但导入不坏。
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let (status, adopted) = call(&app, "POST", "/v1/repos/skills/upstream/adopt",
+        Some(json!({ "name": "skills", "path": "demo" }))).await;
+    assert_eq!(status, StatusCode::OK, "老数据照样导入：{adopted}");
+    assert_eq!(fs::read_to_string(f.root.join("demo/SKILL.md")).unwrap().contains("body"), true);
+}
+
+/// #105：判定只由 refresh 写 —— 客户端整份提交时不能伪造 verdict（否则能左右 adopt 拷什么）。
+#[tokio::test]
+async fn sources_post_cannot_forge_license() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    let (status, body) = call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [{
+            "name": "skills", "url": f.upstream.to_string_lossy(), "branch": "main",
+            "license": "MIT", "license_file": "LICENSE"
+        }] }))).await;
+    assert_eq!(status, StatusCode::OK, "sources 200：{body}");
+    let (_, doc) = call(&app, "GET", "/v1/repos/skills/sources", None).await;
+    assert!(doc["sources"][0].get("license").is_none(), "没判过就不许带 verdict：{doc}");
+    assert!(doc["sources"][0].get("license_file").is_none(), "没判过就不许带文件名：{doc}");
+}

@@ -955,16 +955,23 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 #### 上游追踪（#77，`:repo` 恒为 `skills`）
 
 镜像是 `data/upstream/<name>/` 缓存（不进内核库），订阅清单 `sources.json` 在技能私库里，
-`{v, sources:[{name,url,branch?,prefix?,version?,avatar?,credential?}]}`，整份替换后走 `/commit` 才进历史。
+`{v, sources:[{name,url,branch?,prefix?,version?,avatar?,credential?,license?,license_file?}]}`，整份替换后走 `/commit` 才进历史。
 `credential`（#103）是元素库里一个 `kind:"credential"` 包的 id；缺省 = 匿名，见下面「凭证包」。
 `version` 只由 `pin` / `sync` 与首拉基线写，其余动作一律不改。
 `avatar`（#101）是 **owner 名**（文件按 owner 定位 `data/avatars/<owner>.png`），不是路径；
 只有新增的 GitHub 源（`https://github.com/<owner>/<repo>` / `git@github.com:<owner>/<repo>`）
 取图成功才写，取不到不写键（订阅照常成功）。
+`license` / `license_file`（#105）由**每次 refresh** 重判：只看镜像 HEAD 根目录的
+`LICENSE` / `LICENSE.*` / `COPYING` / `COPYING.*`（不区分大小写，不落工作树），
+值是 `MIT` / `Apache-2.0` / `GPL-3.0` / `GPL-2.0` / `AGPL-3.0` / `LGPL-*` / `MPL-2.0` /
+`BSD-2-Clause` / `BSD-3-Clause` / `custom`（有文件但认不出）/ `none`（看过、没文件）。
+（只认 spec 列的五个家族：MIT / Apache / GNU GPL 系 / Mozilla / BSD；ISC / Unlicense 等一律 `custom`。）
+`license_file` 是有文件时的文件名。**缺键 = 老数据没判过**（读端点不补键、不迁移）。
 
 - `GET/POST /v1/repos/:repo/sources` → `{v, sources:[...]}`；GET 只读盘上正文，POST 整份替换（写盘不提交）。
-- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries,dead,dead_reason}], errors}`。
-  `pinned` 是认的 commit；`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
+- `GET /v1/repos/:repo/upstream` → `{sources:[{...,mirror,mirrorHead,pinned,newer,drift,bytes,entries,dead,dead_reason,license,license_file?}], errors}`。
+  `license` **每行显式出现**（老数据没判过 = `null`，判过没文件 = `"none"`）；
+  `license_file` 只在有文件时出现。`pinned` 是认的 commit；`newer` = 远端 HEAD ≠ `pinned`（上次 check 的缓存）；
   `drift` = 镜像 HEAD ≠ `pinned`，或镜像工作区有手改（认的版本与看到的不是一版）。
   没有 check 过就 `newer:false`，打开面板不联网。
 
@@ -999,6 +1006,9 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   #106：`adopt` 回包多 `neighbors:[{skill,present}]` —— 正文里按词边界提到的同仓其它技能
   （`grill` 不命中 `grilling` / `grill-based`），`present` = 用户技能仓里已有一条同名目录。
   只报不代做，批量导入由客户端逐条走这条腿；`copy` 不扫邻居（`neighbors:[]`）。
+  **#105 版权伴随文件**：`adopt` 时若 `license != "none"` 且有 `license_file`，把上游那份声明
+  原样拷到技能目录旁 `LICENSE.upstream`（内容逐字节一致，**不进** `nous.json`、不进文件清单）；
+  `none` 不拷也不拦（提示归 Desk 确认层），`custom` 照拷。
 - `GET /v1/repos/:repo/upstream/states` → `{skills:[{name,source,path,local,remote}]}`：
   列表行挂 chip 的唯一依据；只列**导入过**的技能（`nous.json` 里有 `upstream` 脚标）。
   `local ∈ same|drift|unknown`（本地 vs 镜像那一版；`same` 还要求本地没有上游之外的文件）。

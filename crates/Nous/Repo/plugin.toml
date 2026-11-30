@@ -1,6 +1,6 @@
 name = "Repo"
 vendor = "Nous"
-version = "0.12.0"  # #106 adopt 回包多 neighbors + tree 回包多 history（既有端点的行为扩展，minor；无新端点）；前一档 0.11.0 = #103 sources 行多可选 credential 键 + refresh/check 按包注入凭证；再往前 0.10.0 = #101 头像端点 + sources 可选 avatar 键；0.9.0 = #100 上游 purge + states.remote 的 orphan；0.8.0 = #99 模块改名 Repo + /v1/repos/* 搬进本插件
+version = "0.13.0"  # #105 sources 行多 license / license_file 可选键 + refresh 每次重判 + adopt 拷 LICENSE.upstream + 概览透传（既有端点的行为扩展，minor）；前一档 0.12.0 = #106 adopt 回包多 neighbors + tree 回包多 history；再往前 0.11.0 = #103 sources 行多可选 credential 键 + refresh/check 按包注入凭证；0.10.0 = #101 头像端点 + sources 可选 avatar 键；0.9.0 = #100 上游 purge + states.remote 的 orphan；0.8.0 = #99 模块改名 Repo + /v1/repos/* 搬进本插件
 layer = "platform"
 crate = "nous-repo"
 

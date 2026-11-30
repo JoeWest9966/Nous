@@ -2145,3 +2145,34 @@ credential 包的 `value` 一律回 `"***"`，并多一块 `credential:{state,ck
 不记在提交里），就得把回执也写进提交 trailer 或另存；那会引入一份「回执账本」，先问
 「它比 git 多提供了什么」再动手。若历史要跨版本聚合（同 version 多条压成一条），那是在
 投影层做的事，不要改 git 的口径。
+
+## 2026-11-30 · #105 License 识别：只在 refresh 判一次、只给 adopt 拷声明
+
+**决定**：① 判定发生在 `refresh` 的 checkout 之后，**每次 refresh 重判**（上游可能换协议），
+结果写 `sources.json` 的可选键 `license` / `license_file`；缺键 = 老数据没判过（读端点不补键、
+不迁移）。② 只看 **git HEAD 根树**里的 `LICENSE` / `LICENSE.*` / `COPYING` / `COPYING.*`
+（不区分大小写）—— 镜像开了 sparse checkout，根目录文件本来就不落工作树。③ 文件头扫前 8KB，
+只认五个常见家族（MIT / Apache / GNU GPL 系 / Mozilla / BSD），认不出回 `custom`；没有文件回 `none`。
+④ `adopt` 时 `license != "none"` 且有 `license_file`，把那份声明逐字节拷成
+`packages/<skill>/LICENSE.upstream`；不写进 `nous.json`、不进 `AdoptResult.files`
+（伴随文件，引擎 read 包时不解析）。上游那个 commit 里已经取不到文件 → 跳过；
+但**写盘失败要报错**，不静默少一份声明（MIT 的硬要求）。⑤ 概览每行显式回 `license`（老数据 `null`、
+判过没文件 `"none"`）+ 有文件时的 `license_file` —— `Source` 自己的 serde 对这两个键
+仍是 `skip_serializing_if = None`，`null` 在 routes 那一层补。
+
+**为什么**：
+
+- 只有 **adopt（拷进用户元素仓）** 构成再分发；订阅 / 钉版本（镜像在 `data/upstream`，不进
+  用户 git 仓）不构成。所以识别只服务 adopt 这一步，面积极小 —— 不拦、不判合规、不解析全文。
+- 每次 refresh 重判而不在读取时现算：`sources.json` 是订阅的身份，判过的结论要能离线看；
+  现算会把「打开面板」变成读盘 + git 操作（现在概览只读盘不联网）。
+- 只认文件头常见串：这是给 Desk 确认层亮一行提示，不是律师。认不出给 `custom` 比硬猜诚实。
+- `none` 不拷也不拦：内核不是执法的，「自行确认」的黄字归 Desk 确认层。
+
+**破的是谁**：`sources.json` 一行多两个可选键（老文件 `#[serde(default)]` 照样解析）；
+概览回包多两个字段（老客户端忽略未知键）。不加端点，`plugin.toml` 版本不变。
+
+**反悔点**：若要更准的 SPDX（`GPL-2.0-or-later`、双协议），得在判定里加全文结构解析，
+而不是继续加字符串；若 `LICENSE.upstream` 将来要进 `nous.json` 元数据，先确认 Desk 的包
+读取不会把它当正文；若要拦住 `none` 的 adopt，那是产品决策（内核加 `allow_none` 入参），
+不要偷偷在现有 `adopt` 里改语义。
