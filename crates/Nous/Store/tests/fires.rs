@@ -427,6 +427,42 @@ fn params_larger_than_4kb_are_truncated_on_the_way_in() {
 }
 
 #[test]
+fn an_event_larger_than_4kb_is_truncated_too() {
+    // #114 的票面：事件本身也可能很大 —— event 与 params 各有各的 4KB 上限，
+    // `params_truncated` 是「任一被截」，不是「params 被截」。
+    let (_dir, store) = open();
+    let huge_event = format!("{{\"kind\":\"event\",\"body\":\"{}\"}}", "e".repeat(8 * 1024));
+    store
+        .record_fire(
+            "nightly_digest",
+            101,
+            &nous_store::FireRecord {
+                note: None,
+                fired_by: Some("webhook:github"),
+                event: Some(&huge_event),
+                params: Some(r#"{"repo":"nous"}"#),
+            },
+        )
+        .expect("fire");
+
+    let row = store.fire("nightly_digest", 101).expect("read").expect("行");
+    let stored_event = row.event.expect("event");
+    assert!(
+        stored_event.len() <= nous_store::fires::PARAMS_MAX_BYTES,
+        "event 落库长度 {} 超过 {} 字节上限",
+        stored_event.len(),
+        nous_store::fires::PARAMS_MAX_BYTES
+    );
+    assert!(huge_event.starts_with(&stored_event), "截断只许砍尾巴，不许改写正文");
+    assert!(row.params_truncated, "event 被截了也要说：标记是「任一被截」");
+    assert_eq!(
+        row.params.as_deref(),
+        Some(r#"{"repo":"nous"}"#),
+        "params 自己没超上限就不许动它"
+    );
+}
+
+#[test]
 fn params_exactly_at_the_limit_are_not_marked_truncated() {
     // 边界：恰好 4KB 不算超（严格大于才截），免得「刚好够」被当成坏账。
     let (_dir, store) = open();

@@ -701,3 +701,15 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 
 **解**：三个开关并进同一段分支，各自累加 `bad` 再统一汇总（不再各自 `return`）；
 负向哨兵两条：改文档表一格、改 `plugin-versions.json` 一格，都必须变红。
+
+## 2026-12-04 · `rbuild.sh` 跑 `cargo check/test` 一点输出都没有（不是绿）
+
+**症状**：`/opt/_wf/rbuild.sh <仓> <名> check --workspace` 立刻返回、stdout/stderr 全空；
+看起来像「没事可做所以绿了」，其实连 `cargo check --bogus-flag` 的报错也吞了。
+
+**根因**：那台机器上 ssh 非交互会话里子进程的 stderr 不回到本地（`sh -c 'echo e >&2'`
+也看不见）；cargo 的进度、warning、error 全在 stderr，于是「空输出」被误读成成功。
+
+**解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
+（`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
+`'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。

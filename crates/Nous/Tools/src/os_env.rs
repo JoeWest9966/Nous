@@ -523,9 +523,17 @@ pub async fn run_capture_async_with(
         Err(_) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
+            // 两个 drain 任务拥有管道读端：子进程的孙进程继承了写端时，它们不会自己结束。
+            // 早退必须先 abort 再等（等是为了让任务真的收掉，不是挂在这里）。
+            abort_drains(stdout_task, stderr_task).await;
             return Err(format!("命令 {cmd} 超时（{} 秒）", timeout.as_secs()));
         }
-        Ok(Err(error)) => return Err(format!("命令 {cmd} 等不到：{error}")),
+        Ok(Err(error)) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            abort_drains(stdout_task, stderr_task).await;
+            return Err(format!("命令 {cmd} 等不到：{error}"));
+        }
         Ok(Ok(status)) => status,
     };
     let stdout = stdout_task.await.unwrap_or_default();
@@ -537,6 +545,20 @@ pub async fn run_capture_async_with(
         stdout: crate::output_decode::decode_output(&output.stdout),
         stderr: String::from_utf8_lossy(&output.stderr).to_string(),
     })
+}
+
+/// 早退时收掉两个管道读任务：`abort` 之后再 `await`，任务才算真的结束。
+///
+/// 只 `await` 不 `abort` 会在「孙进程继承了 stdout/stderr」时挂到管道关闭；
+/// 只 `abort` 不 `await` 则把 JoinHandle 丢给 runtime（任务泄漏）。
+async fn abort_drains<T: Send + 'static>(
+    stdout_task: tokio::task::JoinHandle<T>,
+    stderr_task: tokio::task::JoinHandle<T>,
+) {
+    stdout_task.abort();
+    stderr_task.abort();
+    let _ = stdout_task.await;
+    let _ = stderr_task.await;
 }
 
 /// `run_quick` 的阻塞版：给**不在 async 上下文**里的调用方用（目前只有
@@ -1461,5 +1483,43 @@ fn resolve_timeout(timeout: Option<f64>) -> Result<Option<std::time::Duration>, 
             }
             Ok(Some(std::time::Duration::from_secs_f64(secs)))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 早退必须 abort 两个 drain 任务：`pending` 的读者永远不会自己结束，
+    /// 只 `await` 不 `abort` 就会挂死（外层 timeout 在这里是判据，不是保险）。
+    #[tokio::test]
+    async fn aborting_drains_ends_pending_readers() {
+        let stdout = tokio::spawn(std::future::pending::<Vec<u8>>());
+        let stderr = tokio::spawn(std::future::pending::<Vec<u8>>());
+        tokio::time::timeout(Duration::from_secs(1), abort_drains(stdout, stderr))
+            .await
+            .expect("abort 之后任务必须结束");
+    }
+
+    /// 超时路径要连孙进程占着的管道一起收掉：子 shell 把 stdout 继承给它后台的 `sleep`，
+    /// 光 kill 子进程不会关管道；函数必须在租约内返回，不挂在 drain 上。
+    #[tokio::test]
+    async fn a_timed_out_command_does_not_wait_for_a_grandchild_holding_the_pipe() {
+        let captured = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_capture_async_with(
+                "sh",
+                &["-c", "sleep 5 & sleep 5"],
+                None,
+                Duration::from_millis(200),
+                None,
+                &[],
+            ),
+        )
+        .await
+        .expect("超时必须自己返回，不许挂在 drain 上");
+        let error = captured.expect_err("200ms 不可能跑完 5s 的 sleep");
+        assert!(error.contains("超时"), "{error}");
     }
 }

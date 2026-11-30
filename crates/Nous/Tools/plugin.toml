@@ -1,6 +1,7 @@
 name = "Tools"
 vendor = "Nous"
-version = "0.3.4"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.3.5"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                   # 0.3.5：run_capture_async_with 早退（超时 / wait 失败）先 abort 再等两个 drain 任务，修任务泄漏
                    # 0.3.3 → 0.3.4：run_capture_async_with（喂 stdin + 逐条 env 的执行面入口，#108）
 layer = "platform"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-tools"

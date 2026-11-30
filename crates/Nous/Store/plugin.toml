@@ -1,6 +1,7 @@
 name = "Store"
 vendor = "Nous"
-version = "0.3.1"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.3.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                      # 0.3.2：event 也按 4KB 截断（params_truncated = 任一被截），修 #114 落库面（patch）
                       # 0.3.1：fires 补 fired_by/event/params 三列 + since 游标（内部实现，patch）
 layer = "platform"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-store"

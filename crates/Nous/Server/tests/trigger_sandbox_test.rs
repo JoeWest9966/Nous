@@ -168,6 +168,62 @@ async fn runs_the_workspace_version_and_writes_nothing_back() {
     );
 }
 
+/// 判据 1b：项目属于 cargo workspace（`version.workspace = true`）时也要跑得起来。
+///
+/// 只复制项目目录的那种沙箱会在这里假红：`cargo` 找不到根 `Cargo.toml` / 兄弟成员。
+/// 试跑必须把项目所在的 workspace 一起带进临时目录（发布走的是真 workspace，能过）。
+#[tokio::test]
+async fn a_workspace_inheriting_project_runs_with_its_workspace() {
+    let (_tmp, root) = fixture();
+    // 触发器私库根就是一个 workspace；成员是它下面的项目。
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+resolver = "2"
+members = ["ws-trigger"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("ws-trigger/src")).unwrap();
+    std::fs::write(
+        root.join("ws-trigger/Cargo.toml"),
+        r#"[package]
+name = "ws-trigger"
+version.workspace = true
+edition.workspace = true
+"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("ws-trigger/nous.json"), manifest("ws-trigger") + "\n").unwrap();
+    std::fs::write(
+        root.join("ws-trigger/src/main.rs"),
+        "fn main() { println!(\"{{\\\"fire\\\":true,\\\"reason\\\":\\\"workspace-inherit\\\"}}\"); }\n",
+    )
+    .unwrap();
+    commit_project(&root, "ws-trigger");
+    let head_before = git(&root, &["rev-parse", "HEAD"]);
+    let app = app_with(&root);
+
+    let (status, body) = test_call(
+        &app,
+        json!({ "name": "ws-trigger", "event": {"type": "git.push"}, "params": {} }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "试跑要 200：{body}");
+    assert_eq!(body["ok"], json!(true), "workspace 继承也要编得过：{body}");
+    assert_eq!(body["result"]["reason"], json!("workspace-inherit"), "{body}");
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), head_before, "试跑不许落提交");
+    assert!(
+        !root.join("Cargo.lock").exists(),
+        "cargo 写的 Cargo.lock 必须落在沙箱里，不许碰真 workspace"
+    );
+    assert_eq!(git(&root, &["status", "--porcelain"]).trim(), "", "试跑不许碰工作区");
+}
+
 /// 判据 2：假事件 + 参数真的喂进了 stdin（一行 JSON：`{event, params}`）。
 #[tokio::test]
 async fn feeds_the_event_and_params_on_stdin() {

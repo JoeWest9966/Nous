@@ -240,6 +240,36 @@ pub struct ManifestIssue {
     pub line: usize,
 }
 
+/// 参数声明的封闭词表（`nous.json` 的 `params[].type`）。
+///
+/// **唯一来源**：发布闸（本文件）、`validate` 端点、`affected` 判据都读这一份；
+/// 再加类型只改这里，别在别的 crate 里重新抄一遍六个字符串。
+pub const PARAM_TYPES: [&str; 6] = ["epoch", "number", "string", "text", "boolean", "select"];
+
+/// 一个值跟参数类型对不对得上（`epoch` 只认非负整数秒、`select` 只认字符串、其余按 JSON 类型）。
+///
+/// `kind` 不在 [`PARAM_TYPES`] 里时**不猜**：返回 `true`，让清单判据单独报「类型不认识」。
+/// `affected`（组合传的值）与发布闸（`default`）因此共用同一套口径，不会一边说行一边说坏。
+pub fn param_value_ok(kind: &str, value: &serde_json::Value) -> bool {
+    match kind {
+        "epoch" => value.as_i64().is_some_and(|seconds| seconds >= 0),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "select" | "string" | "text" => value.is_string(),
+        _ => true,
+    }
+}
+
+/// 这一类型要什么样的值（人话，给错误串拼句子用；判据本身在 [`param_value_ok`]）。
+pub fn param_expectation(kind: &str) -> &'static str {
+    match kind {
+        "epoch" => "得是 UTC 秒（正整数）",
+        "number" => "得是数字",
+        "boolean" => "得是 true / false",
+        _ => "得是字符串",
+    }
+}
+
 /// 清单判据的**唯一来源**：一次回全部问题，不是遇到第一个就停。
 ///
 /// `dir_name` 是「目录名」（发布时是项目目录，编辑器草稿是它准备存进去的那个目录名）；
@@ -251,7 +281,6 @@ pub fn manifest_issues(
     manifest: &serde_json::Value,
     text: Option<&str>,
 ) -> Vec<ManifestIssue> {
-    const TYPES: [&str; 6] = ["epoch", "number", "string", "text", "boolean", "select"];
     let locator = Locator::new(text);
     let mut issues: Vec<ManifestIssue> = Vec::new();
     let Some(object) = manifest.as_object() else {
@@ -303,7 +332,7 @@ pub fn manifest_issues(
                         line: at("name"),
                     });
                 }
-                if !TYPES.contains(&kind) {
+                if !PARAM_TYPES.contains(&kind) {
                     issues.push(ManifestIssue {
                         field: format!("params[{i}].type"),
                         problem: format!("不认识：{kind}"),
@@ -351,20 +380,11 @@ pub fn manifest_issues(
     issues
 }
 
-/// `default` 与 `type` 打架：只判能一句话说清的五种，认不出来不猜。
+/// `default` 与 `type` 打架：类型判定走 [`param_value_ok`]（与 `affected` 同一份）。
 fn default_conflict(kind: &str, default: Option<&serde_json::Value>) -> Option<String> {
     let default = default?;
-    let ok = match kind {
-        // `epoch` 是 UTC 秒：只认整数（`1800000060.5` 不是秒）。
-        "epoch" => default.as_i64().is_some(),
-        "number" => default.is_number(),
-        "boolean" => default.is_boolean(),
-        "string" | "text" => default.is_string(),
-        // `select` 的默认值必须是选项之一（词表本身在 options 那一栏判）。
-        "select" => default.is_string(),
-        _ => true,
-    };
-    if ok {
+    // `epoch` 是 UTC 秒：非负整数（`1800000060.5` / `-1` 都不是秒）。
+    if param_value_ok(kind, default) {
         return None;
     }
     let got = match default {

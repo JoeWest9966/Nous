@@ -218,6 +218,58 @@ async fn http_fire_returns_200_and_writes_ledger_and_two_entries() {
 }
 
 
+/// #114 的生产路径判据：`POST /v1/triggers/:code/fire` 收到的 `event` / `params`
+/// 真的落进账本（不是只有测试里的 `fire_with` 会记）。
+#[tokio::test]
+async fn http_fire_records_the_body_event_and_params() {
+    let fixture = fixture("http-input", &[("nightly", "hello {{code}}")]);
+    create(&fixture, definition("nightly_digest", "nightly", PRESET_ALLOW, r#"{"kind":"new"}"#, "serial", None)).await;
+    std::env::set_var("NOUS_DB", &fixture.durable_db);
+    let runtime = TriggerRuntime::new(
+        nous_store::Store::open(&fixture.trigger_db).unwrap(),
+        fixture.durable.clone(),
+        Arc::new(|_: &str| Some("hello {{code}}".to_string())),
+        None,
+        None,
+        fixture.durable_db.clone(),
+    )
+    .unwrap();
+    let app = router(fixture.state.clone().with_triggers(runtime));
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/triggers/nightly_digest/fire")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "event": {"type": "git.push", "repo": "nous"},
+                        "params": {"repo": "nous", "mode": "fast"},
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "POST fire 200");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["status"], json!("fired"), "{body}");
+
+    let fires = fixture.runtime.store.lock().await.fires().unwrap();
+    assert_eq!(fires.len(), 1, "fires 多一行");
+    let row = &fires[0];
+    assert_eq!(row.fired_by.as_deref(), Some("local"), "手动点火的 actor 也要落：{row:?}");
+    let event = row.event.as_deref().expect("event 落库");
+    assert!(event.contains("git.push"), "事件原样落（一行 JSON）：{event}");
+    let params = row.params.as_deref().expect("params 落库");
+    assert!(params.contains("\"mode\":\"fast\""), "参数原样落：{params}");
+    assert!(!row.params_truncated, "没超 4KB 不许标截断");
+}
+
 #[tokio::test]
 async fn serial_policy_skips_when_the_target_has_a_live_task() {
     let fixture = fixture("serial", &[("nightly", "hello")]);
