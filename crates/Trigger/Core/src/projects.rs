@@ -758,6 +758,8 @@ pub async fn test<H: Host>(
         "result": result,
         "elapsedMs": elapsed_ms,
     })))
+}
+
 // ── 草稿清单校验（#115）────────────────────────────────────────────
 
 #[derive(Debug, Deserialize)]
