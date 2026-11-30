@@ -10,9 +10,6 @@
 
 use serde_json::{json, Value};
 
-/// 参数声明的封闭词表（与 `nous_repo::manifest_issues` 的 `TYPES` 同一套）。
-const TYPES: [&str; 6] = ["epoch", "number", "string", "text", "boolean", "select"];
-
 /// 一条参数声明。只取判定要用的四格：名字 / 类型 / 必填 / 选项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDecl {
@@ -77,22 +74,14 @@ impl Schema {
 
 /// 一个参数值跟声明对不对得上。`None` = 合格。
 ///
-/// 六种类型的判定与 `nous_repo::manifest_issues` 的 `default` 判据同一套口径
-/// （`epoch` 只认整数、`select` 只认非空字符串、其余按 JSON 类型）。
+/// **类型词表与判定都不在本文件**：`nous_repo::PARAM_TYPES` / `param_value_ok` 是唯一来源
+/// （发布闸判 `default`、`validate` 报类型、这里判组合传的值，三处同一套口径）。
+/// 封闭词表之外的 `type` 不猜：清单判据会单独报它（`params[i].type 不认识`）。
 fn value_problem(param: &ParamDecl, value: &Value) -> Option<&'static str> {
-    // 封闭词表之外的 `type` 不猜：清单判据会单独报它（`params[i].type 不认识`）。
-    if !TYPES.contains(&param.kind.as_str()) {
+    if !nous_repo::PARAM_TYPES.contains(&param.kind.as_str()) {
         return None;
     }
-    let ok = match param.kind.as_str() {
-        "epoch" => value.as_i64().is_some_and(|seconds| seconds >= 0),
-        "number" => value.is_number(),
-        "boolean" => value.is_boolean(),
-        "select" | "string" | "text" => value.is_string(),
-        // `TYPES` 已挡在上面；这里的兜底只为 match 完备。
-        _ => true,
-    };
-    if ok {
+    if nous_repo::param_value_ok(&param.kind, value) {
         return None;
     }
     Some("类型对不上")
@@ -181,15 +170,6 @@ pub fn affected(combos: &[Value], code: &str, before: &Schema, after: &Schema) -
         .collect();
     out.sort_by(|a, b| a.combo.cmp(&b.combo));
     out
-}
-
-/// 从「组合回包」里挑出钉着 `code` 的那些名字（只用来判「有没有人钉着」，不缓存）。
-pub fn pinned_by<'a>(combos: &'a [Value], code: &str) -> Vec<&'a str> {
-    combos
-        .iter()
-        .filter(|combo| combo.get("trigger").and_then(Value::as_str) == Some(code))
-        .filter_map(|combo| combo.get("name").and_then(Value::as_str))
-        .collect()
 }
 
 #[cfg(test)]
@@ -296,17 +276,6 @@ mod tests {
         assert!(Schema::parse(Some(&Value::Null)).unwrap().params.is_empty());
     }
 
-    /// 正向面：谁钉着这个触发器（`preflight` 用它说「没人钉着它」时不算空跑）。
-    #[test]
-    fn pinned_by_lists_the_combo_names_in_order() {
-        let combos = vec![
-            combo("morning", "daily-digest", json!({})),
-            combo("other", "weekly-digest", json!({})),
-            combo("evening", "daily-digest", json!({})),
-        ];
-        assert_eq!(pinned_by(&combos, "daily-digest"), vec!["morning", "evening"]);
-    }
-
     /// 两边都没声明的参数不算「这次变化弄坏的」——那是组合自己本来就有的毛病。
     #[test]
     fn a_param_nobody_declares_is_not_this_change_s_fault() {
@@ -316,10 +285,10 @@ mod tests {
         assert!(affected(&combos, "daily-digest", &before, &after).is_empty());
     }
 
-    /// `TYPES` 是封闭词表：判据里认不出的类型不猜（与清单判据同一套）。
+    /// 类型词表是封闭的（`nous_repo::PARAM_TYPES`）：判据里认不出的类型不猜。
     #[test]
     fn unknown_types_are_not_guessed() {
-        assert!(TYPES.contains(&"epoch"));
+        assert!(nous_repo::PARAM_TYPES.contains(&"epoch"));
         let before = schema(json!([{ "name": "x", "type": "weird" }]));
         let after = schema(json!([{ "name": "x", "type": "weird" }]));
         let combos = vec![combo("morning", "daily-digest", json!({ "x": [1, 2] }))];

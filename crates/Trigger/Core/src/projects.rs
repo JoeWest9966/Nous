@@ -1,4 +1,4 @@
-//! 触发器项目面：`/v1/trigger-projects*` 那 18 条端点。
+//! 触发器项目面：`/v1/trigger-projects*` 那 20 条端点。
 //!
 //! 搬自 `server/src/trigger_projects.rs`，一行逻辑没改。每个触发器项目是仓里一个
 //! 目录（`nous.json` + `Cargo.toml` + `src/main.rs`），「发布」= cargo check → cargo
@@ -632,9 +632,7 @@ fn affected_between<H: Host>(
     let Some(combos) = combos_roster(host)? else {
         return Ok(Value::Null);
     };
-    let empty = crate::affected::Schema::default();
     let before = before.unwrap_or_else(|| after.clone());
-    let _ = &empty;
     Ok(Value::Array(
         crate::affected::affected(&combos, code, &before, after)
             .iter()
@@ -846,11 +844,28 @@ pub async fn test<H: Host>(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    let staged = sandbox.join(&body.name);
-    if let Err(error) = copy_project(&dir, &staged) {
-        let _ = std::fs::remove_dir_all(&sandbox);
-        return Err(internal(format!("建试跑沙箱失败：{error}")));
-    }
+    //
+    // 项目若是某个 cargo workspace 的成员（`version.workspace = true` / 相对路径依赖），
+    // 只复制项目目录会让 `cargo` 找不到根 `Cargo.toml` 与兄弟成员 —— 发布能过、试跑假红。
+    // 所以按项目所在的 workspace 整棵复制（同样跳过 target/.git/隐藏项），并保留相对布局。
+    let staged = match cargo_workspace_root(&dir) {
+        Some(workspace) if workspace != dir => {
+            let staged_root = sandbox.join("workspace");
+            if let Err(error) = copy_project(&workspace, &staged_root) {
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(internal(format!("建试跑沙箱失败：{error}")));
+            }
+            staged_root.join(dir.strip_prefix(&workspace).unwrap_or(Path::new(&body.name)))
+        }
+        _ => {
+            let staged = sandbox.join(&body.name);
+            if let Err(error) = copy_project(&dir, &staged) {
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(internal(format!("建试跑沙箱失败：{error}")));
+            }
+            staged
+        }
+    };
     let db = sandbox.join("nous.db").to_string_lossy().to_string();
     let plugins_db = sandbox.join("nous-plugins.db").to_string_lossy().to_string();
     let scratch = sandbox.to_string_lossy().to_string();
@@ -1160,9 +1175,29 @@ async fn run_cargo(
     ))
 }
 
-/// 把项目目录**原样**复制到沙箱（跳过 `target` / `.git` / 隐藏项 —— 与提交面同一套跳法）。
+/// 项目所在 cargo workspace 的根（往上找第一个带 `[workspace]` 表的 `Cargo.toml`）。
+///
+/// 只扫 `[workspace]` 这一行（不做 TOML 解析）：够用来判「这个项目是不是 workspace 成员」，
+/// 而试跑只需要知道从哪一层开始整棵带进沙箱。项目自己就是 workspace（`[workspace]` 在
+/// 自己的 `Cargo.toml` 里）时返回项目目录本身。
+fn cargo_workspace_root(dir: &Path) -> Option<PathBuf> {
+    for ancestor in dir.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
+        if text.lines().any(|line| line.trim() == "[workspace]") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// 把目录**原样**复制到沙箱（跳过 `target` / `.git` / 隐藏项 —— 与提交面同一套跳法）。
 ///
 /// 只给试跑用：复制出来的那一份才是 `cargo` 的 `current_dir`，工作区一个字节都不会被碰。
+/// 项目属于 workspace 时，`from` 是 workspace 根（见 [`cargo_workspace_root`]），
+/// 否则就是项目目录本身。
 fn copy_project(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -1628,7 +1663,9 @@ pub async fn put_order<H: Host>(
 }
 
 fn catalog_value(repo: &Repo) -> Result<Value> {
-    // 词表 / 类别端点回的是同一份清单投影（不带库里那两格：它们只要名字与类别）。
+    // 词表 / 类别端点回的是同一份清单投影。这里**没查库**（`list_value` 传空表）：
+    // 所以每条卡片的 `templateRef` / `firesAllowedBy` 恒为 `null` / `[]` ——
+    // 不是「没有引用面」，而是这两个端点只要名字与类别，不去开库。
     let value = list_value(repo, &BTreeMap::new())?;
     Ok(json!({
         "catalog": value.get("triggers").cloned().unwrap_or(json!([])),

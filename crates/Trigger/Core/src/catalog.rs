@@ -612,16 +612,43 @@ pub async fn fires<H: Host>(
     Ok(Json(history))
 }
 
+/// `POST /v1/triggers/:code/fire` 的可选 body（#114）：这次点火的假事件与参数。
+///
+/// 两样都原样落账本（`event` / `params`），不解释语义；缺省 / `null` = 没有。
+/// 其它未知键按 `wire.md` 忽略（传输层不做 `deny_unknown_fields`）。
+#[derive(Debug, Default, Deserialize)]
+struct FireBody {
+    #[serde(default)]
+    event: Option<Value>,
+    #[serde(default)]
+    params: Option<Value>,
+}
+
 /// `POST /v1/triggers/:code/fire`：手动点火。actor 从 token 派生（#50），现为 system。
+///
+/// #114：body 里带的 `event` / `params` 走 `TriggerRuntime::fire_with` 落进账本 ——
+/// 真实点火路径（这条与将来的 webhook / tick）都从同一个六步通道进去，不另开写口。
 pub async fn fire<H: Host>(
     State(host): State<H>,
     Path(code): Path<String>,
+    body: axum::body::Bytes,
 ) -> std::result::Result<Json<Value>, HttpRefusal> {
     let Some(runtime) = host.triggers_runtime() else {
         return Err(HttpRefusal::conflict("triggers not configured"));
     };
+    let body = if body.is_empty() {
+        FireBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|error| bad(format!("fire body: {error}")))?
+    };
+    let event = body.event.filter(|value| !value.is_null()).map(|value| value.to_string());
+    let params = body.params.filter(|value| !value.is_null()).map(|value| value.to_string());
     let actor = Actor::system("local");
     let now_ms = now_ms();
-    let outcome = runtime.fire(&code, &actor, now_ms).await?;
+    let input = crate::runtime::FireInput {
+        event: event.as_deref(),
+        params: params.as_deref(),
+    };
+    let outcome = runtime.fire_with(&code, &actor, now_ms, &input).await?;
     Ok(Json(serde_json::to_value(&outcome).unwrap_or(Value::Null)))
 }

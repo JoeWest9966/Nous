@@ -92,11 +92,12 @@ impl FireState {
     }
 }
 
-/// `params` 的落库上限（字节）：4 KB。
+/// `event` / `params` 的落库上限（字节）：4 KB —— **两列各算各的**。
 ///
 /// 为什么截：一条大 webhook 的 body 可以几百 KB，账本是排障用的索引，不是请求体存档 ——
 /// 一条撑爆账本会让「翻一页」变成「拉一个附件」。超了砍尾巴（只砍，不改写），
-/// 并在同一行上留 [`Fire::params_truncated`]，读的人不会把半份 JSON 当全文。
+/// 并在同一行上留 [`Fire::params_truncated`]（任一列被截就是 `true`），
+/// 读的人不会把半份 JSON 当全文。
 pub const PARAMS_MAX_BYTES: usize = 4096;
 
 /// 一行 `fires`。
@@ -115,7 +116,8 @@ pub struct Fire {
     pub event: Option<String>,
     /// #114：收到的参数 JSON 原文，落库前截到 [`PARAMS_MAX_BYTES`]。
     pub params: Option<String>,
-    /// #114：`params` 落库时被截断过。**`false` 不等于「没参数」** —— 那看 `params` 是不是 `None`。
+    /// #114：`event` / `params` **任一**落库时被截断过（两列各有各的 4KB 上限）。
+    /// **`false` 不等于「没参数」** —— 那看 `params` 是不是 `None`。
     pub params_truncated: bool,
 }
 
@@ -136,21 +138,23 @@ impl<'a> FireRecord<'a> {
     }
 }
 
-/// 把 `params` 截到上限。返回 (落库正文, 是否截过)。
+/// 把一列文本截到上限。返回 (落库正文, 是否截过)。
 ///
 /// 按**字节**截（票面写的 4KB），不按字符 —— 上限是「别让账本变成附件库」，
 /// 不是「保证截断后仍是合法 UTF-8 的整字符」。所以先 `is_char_boundary` 往回退一格，
 /// 免得切在汉字中间造出半份 UTF-8（SQLite 的 TEXT 存得下，读出来是乱码）。
-fn clamp_params(params: Option<&str>) -> (Option<String>, bool) {
-    let Some(params) = params else { return (None, false) };
-    if params.len() <= PARAMS_MAX_BYTES {
-        return (Some(params.to_string()), false);
+///
+/// `event` 与 `params` 共用这一份：两列各有各的 4KB 上限，刻度与算法不许各写一套。
+fn clamp_field(value: Option<&str>) -> (Option<String>, bool) {
+    let Some(value) = value else { return (None, false) };
+    if value.len() <= PARAMS_MAX_BYTES {
+        return (Some(value.to_string()), false);
     }
     let mut end = PARAMS_MAX_BYTES;
-    while end > 0 && !params.is_char_boundary(end) {
+    while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
-    (Some(params[..end].to_string()), true)
+    (Some(value[..end].to_string()), true)
 }
 
 /// 一个触发器的账面统计（#58）：`GROUP BY state` 的结果。
@@ -253,10 +257,12 @@ impl Store {
     /// **① 必须在 ② 前面**：先记账再提交，崩在中间最多是「重放一次」；
     /// 反过来会留下「durable 有 entry、Nous 不知道谁触发的」。
     ///
-    /// `params` 超过 [`PARAMS_MAX_BYTES`] 就在**这里**截断（写入路径上，不是读的时候），
-    /// 同一次插入把 `params_truncated` 落成 1 —— 截断与标记不可能对不上。
+    /// `event` / `params` 超过 [`PARAMS_MAX_BYTES`] 就在**这里**截断（写入路径上，不是读的时候），
+    /// 同一次插入把 `params_truncated` 落成 1（任一列被截）—— 截断与标记不可能对不上。
     pub fn record_fire(&self, code: &str, fire_at: i64, record: &FireRecord<'_>) -> Result<Inserted> {
-        let (params, truncated) = clamp_params(record.params);
+        let (event, event_truncated) = clamp_field(record.event);
+        let (params, params_truncated) = clamp_field(record.params);
+        let truncated = event_truncated || params_truncated;
         let changed = self.conn.execute(
             "INSERT INTO fires
                  (trigger_code, fire_at, state, request_id, note, fired_by, event, params, params_truncated)
@@ -268,7 +274,7 @@ impl Store {
                 request_id(code, fire_at),
                 record.note,
                 record.fired_by,
-                record.event,
+                event,
                 params,
                 i64::from(truncated),
             ],

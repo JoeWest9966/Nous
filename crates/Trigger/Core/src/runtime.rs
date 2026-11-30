@@ -327,6 +327,8 @@ pub async fn fire_state(store: &tokio::sync::Mutex<TriggerStore>, code: &str, no
 /// #117：正向引用面两格 —— `templateRef`（`{kind, ref}`）与 `firesAllowedBy`
 /// （`["<kind>:<id>", …]`，顺序即库里的顺序）。两者都从**定义行**读，不从盘上猜。
 pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
+    // 引用面两格来自同一份解析：`reference_json` 会把定义反序列化一次，别拿两格调两次。
+    let (template_ref, fires_allowed_by) = reference_json(row);
     json!({
         "code": row.code,
         "name": row.name,
@@ -334,8 +336,8 @@ pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
         "nextFireAt": row.next_fire_at,
         "version": row.version,
         "spec": serde_json::from_str::<Value>(&row.spec).unwrap_or(Value::Null),
-        "templateRef": reference_json(row).0,
-        "firesAllowedBy": reference_json(row).1,
+        "templateRef": template_ref,
+        "firesAllowedBy": fires_allowed_by,
     })
 }
 

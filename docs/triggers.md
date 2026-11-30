@@ -112,8 +112,9 @@ fires.mark_done(...)?;
 
 - `fired_by` 是 actor 的 id 原样（`webhook:github` / `tick:09:00` / 用户 id），不拼 kind ——
   kind 的三值语义记在 durable 的 entry 上，账本再拼一份就是第二份真相。
-- `event` / `params` 存 JSON 原文，账本**不解释**它们；`params` 落库前截到 4KB，
-  同一行留 `params_truncated` —— 账本是排障索引，不是请求体存档。
+- `event` / `params` 存 JSON 原文，账本**不解释**它们；两列**各有各的** 4KB 上限
+  （事件本身也可能很大），落库前截断，同一行留 `params_truncated`（任一被截 = `true`）——
+  账本是排障索引，不是请求体存档。
 - 补列之前的老行三列为 `null`（"当时没记"），**不回填**。唯一键 `(code, fire_at)` 一个字没动。
 
 ## 7 边界与待定

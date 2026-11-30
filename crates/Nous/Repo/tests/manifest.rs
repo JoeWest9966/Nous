@@ -172,3 +172,30 @@ fn publish_gate_still_requires_the_skeleton() {
     );
     assert_eq!(validate_manifest(&dir), None, "干净清单不该有第一句");
 }
+
+/// 类型判据只有一处（`PARAM_TYPES` / `param_value_ok`）：`epoch` 是**非负**整数秒。
+/// 发布闸判 `default`，`affected` 判组合传的值 —— 两边都得说「-1 / 浮点都不是 epoch 秒」。
+#[test]
+fn epoch_defaults_must_be_non_negative_integers() {
+    let manifest = json!({
+        "name": "repo-watch",
+        "version": "0.1.0",
+        "summary": "x",
+        "category": [],
+        "params": [
+            { "name": "at", "type": "epoch", "default": -1 },
+            { "name": "exact", "type": "epoch", "default": 1_800_000_060.5 },
+            { "name": "ok", "type": "epoch", "default": 1_800_000_060 }
+        ]
+    });
+    let issues = manifest_issues("repo-watch", &manifest, None);
+    let fields: Vec<&str> = issues.iter().map(|issue| issue.field.as_str()).collect();
+    assert_eq!(fields, vec!["params[0].default", "params[1].default"], "{issues:#?}");
+    assert!(
+        nous_repo::PARAM_TYPES.contains(&"epoch"),
+        "词表只有一处，`affected` 读的就是它"
+    );
+    assert!(nous_repo::param_value_ok("epoch", &json!(1_800_000_060)));
+    assert!(!nous_repo::param_value_ok("epoch", &json!(-1)));
+    assert!(!nous_repo::param_value_ok("epoch", &json!(1_800_000_060.5)));
+}

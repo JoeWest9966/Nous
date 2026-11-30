@@ -2279,7 +2279,9 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
   读的是 slug，不是 kind 前缀。
 - **`event` / `params` 存 JSON 原文，不解析。** 账本只负责记。存原文意味着我们哪天改了
   解析规则，历史账不会被读成另一个意思。
-- **4KB 截断在写入路径上（`record_fire` 里），不在读的时候。** 截断与 `params_truncated`
+- **4KB 截断在写入路径上（`record_fire` 里），不在读的时候。** `event` 与 `params` 两列
+  **各算各的**（票面：事件本身可能很大），`params_truncated` 是「任一被截」—— 字段名不改，
+  只是语义扩到两列；截断与标记
   同一次 INSERT 落盘，两者不可能对不上；反过来（读时截）会让「库里多大」和「回包多大」
   变成两个数，备份也照样被撑大。按字节截、退到 `char_boundary` —— 上限是「别让账本变成
   附件库」，不是「保证截断后是合法 JSON」。
@@ -2295,6 +2297,12 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 所以 `Trigger_Core` 涨 minor（0.6.0 → 0.7.0）；`Store` 只是内部签名与列（0.3.0 → 0.3.1）。
 客户端（NousDesk `feat/trigger-history`）按「老引擎回 null 字段照收」写的，所以旧引擎配新
 客户端仍然能画；新引擎配旧客户端时旧客户端忽略未知键 —— 两个方向都不用改客户端。
+
+**#114 review 补的两件（同一票的收尾）**：① `POST /v1/triggers/{code}/fire` 收可选 body
+`{event, params}` 并走 `fire_with` 落账（请求契约扩展 = minor，`Trigger_Core` 0.9.0 →
+**0.10.0**）—— 真实点火路径（这条与将来的 webhook / tick）必须记 actor 与收到的参数，
+不许只有测试里的 `fire_with` 会记。② `event` 与 `params` 各有各的 4KB 上限、
+`params_truncated` = **任一被截**（字段名不改，`Store` 0.3.1 → **0.3.2**）：事件本身也可能很大。
 
 **反悔点**：如果以后要给 `params` 存**完整**正文（比如「点这一行重放那次 webhook」），
 4KB 上限就得挪到一张单独的 `fire_payloads` 表、账本只留摘要与长度 —— 不要在 `fires` 上加
@@ -2312,8 +2320,11 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 **决定**：
 ① 判据抽成 `nous_repo::manifest_issues(dir_name, manifest, text) -> Vec<ManifestIssue>`，
 **一次算全部问题**（不是遇到第一个就停），每条带 `line`。`validate_manifest` 改成取这份的
-第一句（`field：problem` 形状不变），发布闸行为一个字没改 —— 「编辑器说行，发布就必须行」
-靠的是两处**同一份函数**，不是两份长得像的判据。
+第一句（`field：problem` 形状不变）—— 「编辑器说行，发布就必须行」靠的是两处**同一份函数**，
+不是两份长得像的判据。**发布闸行为是有意收紧的**：判据里新增了「未知顶层键 / `default` 与
+`type` 打架 / `category` 必须全字符串」三条，原来能过的坏清单现在会被拦（这正是票面点名的
+缺口）。反悔点：若某条新判据在真实清单上误伤，先改 `manifest_issues` 那一处（validate 与发布
+同时松），不许在发布侧单开豁免；若只是想「警告不拦」，那要新增 `warnings[]`，不是把判据删掉。
 ② 行号来自 `text`（草稿原文），做法是顺着 JSON 文本单遍扫描、每个键/数组元素记起始行；
 缺字段定位不到自己那一行，退到它所属对象（顶层 → 第 1 行）。行号**不参与判据**：文本与
 `manifest` 对不上时最坏只是行号不准，不会多报/少报一条问题。
@@ -2398,6 +2409,9 @@ string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 
 … --target-dir ${TMPDIR}/nous-trigger-build/<name>`。复制出来的就是**当前工作区**的内容
 （不是 HEAD），所以「跑工作区版」成立；而 `cargo` 写的 `Cargo.lock`、`build.rs` 落的东西
 全落在拷贝里，工作区一个字节不被碰（票面第 3 条「不落盘」）。
+**项目属于 cargo workspace 时按 workspace 整棵复制**（往上找第一个带 `[workspace]` 的
+`Cargo.toml`，保留相对布局）：`version.workspace = true` / 相对路径依赖需要根清单与兄弟成员，
+只复制项目目录会让发布能过、试跑假红。复制仍是「当前工作区」的内容，不是 HEAD。
 ② **不做「上次 publish 的产物 + 覆盖源码重跑」**：那条路要复刻 cargo 的增量指纹，
 源码路径一变就得重编，反而更慢、更脆；`cargo run` 自己就只重编本地 crate，依赖产物靠
 共享 `--target-dir` 复用（几秒）。工作区版编译的**唯一**保证来自「拷贝里就是工作区源码」。
