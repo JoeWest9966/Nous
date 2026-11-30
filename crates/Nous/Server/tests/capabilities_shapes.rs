@@ -439,7 +439,14 @@ async fn capabilities_declares_modules_and_reasons() {
             ("modules", is_array),
             ("runtime", |v| v.is_object()),
             ("services", is_array),
+            // #113：接管孤儿 live 续写的能力位。测试 router 没有装配运行时 → false。
+            ("resumeOrphans", is_bool),
         ],
+    );
+    assert_eq!(
+        body["resumeOrphans"],
+        json!(false),
+        "没有装配运行时的进程不许报『会接管』（那是假话）"
     );
     let services = body["services"].as_array().unwrap();
     let engine = services

@@ -226,6 +226,133 @@ else
 	skip 'current 产物不存在'
 fi
 
+step '判据 16（#113）：生成中途重启 → 接管孤儿 live，字接着跳'
+# 票面要求：#113 的验收形态就是这一条 —— 真起一轮生成、生成中途 systemctl restart、
+# 重连 SSE 之后 partial 还在跳、entries 里没有 reason:"abandoned"、submission 最终 done。
+# 探针会话是**新建的一次性会话**（不碰线上会话记录；只读那条红线说的是读，不是不许建）。
+# 它跑完留在库里（名字带 deploy-check-113），不自动 purge —— 撕原件要先进归档，
+# 不该由验收脚本顺手做。
+CAP=$(api /v1/capabilities 2>/dev/null || true)
+if ! printf '%s' "$CAP" | jq -e '.resumeOrphans == true' >/dev/null 2>&1; then
+	skip "capabilities.resumeOrphans != true（产物没有 #113，或本进程没装运行时）"
+else
+	PROBE=$(curl -fsS --max-time 5 "${CURL_AUTH[@]}" -H 'content-type: application/json' \
+		-d '{"name":"deploy-check-113 resume probe"}' "$BASE_URL/v1/sessions" 2>/dev/null | jq -r '.id // empty')
+	if [ -z "$PROBE" ]; then
+		bad 'POST /v1/sessions 没回 id（探针会话建不出来）'
+	else
+		SEND=/tmp/nous-113-send.json
+		CODE=$(curl -sS -o "$SEND" -w '%{http_code}' --max-time 10 "${CURL_AUTH[@]}" \
+			-H 'content-type: application/json' \
+			-d '{"content":"请写一段约 600 字的说明，讲清楚 SQLite 的 WAL 是怎么工作的，分小节。","waitMs":0}' \
+			"$BASE_URL/v1/sessions/$PROBE/messages" 2>/dev/null || true)
+		SUBMISSION=$(jq -r '.submissionId // empty' "$SEND" 2>/dev/null || true)
+		if [ "$CODE" != 202 ] || [ -z "$SUBMISSION" ]; then
+			skip "探针会话起不了轮（HTTP $CODE，多半是没配模型）：$(head -c 200 "$SEND" 2>/dev/null || true)"
+		else
+			# 先让它真的吐出几个 partial（#113 之后 partial 是 100ms 一个 delta）。
+			sleep 3
+			DELTAS=$(python3 - "$DATA_DIR/nous.db" "$PROBE" <<'PROBE'
+import json, sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+want = int(sys.argv[2])
+live = set()
+for (rec,) in c.execute("select record from documents"):
+    d = json.loads(rec)
+    if d.get("kind") == "pi.live" and (d.get("scope") or {}).get("conversationId") == want:
+        live.add(d.get("id"))
+print(sum(1 for (doc, kind) in c.execute("select document_id, kind from document_revisions")
+          if doc in live and kind == "delta"))
+PROBE
+)
+			printf '  重启前 pi.live 的 delta 数：%s（>0 = 中途真的有断点）\n' "${DELTAS:-0}"
+
+			# 生成中途重启 —— 这就是被验的那件事。
+			systemctl restart nous-app || true
+			for _ in $(seq 1 30); do
+				# 带钥匙探活（j1900 绑非回环，裸请求本来就该 401）。
+				[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "${CURL_AUTH[@]}" "$BASE_URL/v1/device" 2>/dev/null)" = 200 ] && break
+				sleep 1
+			done
+
+			# 重连 SSE：首帧必须是 snapshot（让客户端先接上），之后 partial 继续跳。
+			SSE=/tmp/nous-113-sse.log
+			: > "$SSE"
+			curl -sS -N --max-time 120 "${CURL_AUTH[@]}" \
+				"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE" 2>/dev/null &
+			SSE_PID=$!
+			ENDED=0
+			for _ in $(seq 1 90); do
+				grep -q '"message_end"' "$SSE" 2>/dev/null && { ENDED=1; break; }
+				sleep 1
+			done
+			kill "$SSE_PID" 2>/dev/null || true
+			FIRST=$(grep -m1 '^data: ' "$SSE" 2>/dev/null || true)
+			UPDATES=$(grep -c '"type":"message_update"' "$SSE" 2>/dev/null || true)
+			if printf '%s' "$FIRST" | grep -q '"snapshot"'; then
+				ok '重连首帧是 snapshot（快照能重放 pi.live 的 delta）'
+			else
+				bad "重连首帧不是 snapshot：$(printf '%s' "$FIRST" | head -c 200)"
+			fi
+			if [ "${UPDATES:-0}" -gt 0 ]; then
+				ok "重启后仍收到 $UPDATES 条 message_update（字在跳）"
+			else
+				bad '重启后一条 message_update 都没有（续写没起轮，或 partial 节拍没生效）'
+			fi
+			if [ "$ENDED" = 1 ]; then
+				ok '续写收尾（message_end）'
+			else
+				bad '90 秒内没有 message_end（续写没跑完）'
+			fi
+
+			# 落库判据：没有 abandoned、只有一个气泡、submission 收口到 done。
+			for _ in $(seq 1 15); do
+				VERDICT=$(python3 - "$DATA_DIR/nous.db" "$PROBE" "$SUBMISSION" <<'VERDICT'
+import json, sqlite3, sys
+c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
+conv = int(sys.argv[2]); submission = int(sys.argv[3])
+entries = [json.loads(r[0]) for r in c.execute(
+    "select record from entries where conversation_id=?", (conv,))]
+subs = [json.loads(r[0]) for r in c.execute(
+    "select record from submissions where conversation_id=?", (conv,))]
+assistants = [e for e in entries if e.get("kind") == "pi.assistant"]
+done = [e for e in assistants if e.get("reason") == "done"]
+mine = [s for s in subs if s.get("id") == submission]
+print(json.dumps({
+    "users": sum(1 for e in entries if e.get("kind") == "pi.user"),
+    "assistants": len(assistants),
+    "abandoned": sum(1 for e in entries if e.get("reason") == "abandoned"),
+    "done": len(done),
+    "answer_entry": done[0].get("id") if done else None,
+    "submission_status": mine[0].get("status") if mine else None,
+    "submission_answer": mine[0].get("answer") if mine else None,
+}))
+VERDICT
+)
+				[ "$(printf '%s' "$VERDICT" | jq -r '.submission_status // ""')" = done ] && break
+				sleep 1
+			done
+			if [ "$(printf '%s' "$VERDICT" | jq -r '.abandoned // -1')" = 0 ]; then
+				ok '没有 reason:"abandoned" 条目（这批孤儿是被接管，不是被定稿）'
+			else
+				bad "entries 里有 abandoned：$VERDICT"
+			fi
+			if [ "$(printf '%s' "$VERDICT" | jq -r '[.assistants, .done, .users] | @tsv')" = "$(printf '1\t1\t1')" ]; then
+				ok '一个气泡：pi.user 1 条 / pi.assistant 1 条且 reason=done（没写第二条用户消息）'
+			else
+				bad "entry 账不对（assistants/done/users）：$VERDICT"
+			fi
+			if [ "$(printf '%s' "$VERDICT" | jq -r '.submission_status')" = done ] \
+			   && [ "$(printf '%s' "$VERDICT" | jq -r '.submission_answer')" = "$(printf '%s' "$VERDICT" | jq -r '.answer_entry')" ]; then
+				ok "原 submission $SUBMISSION 收口成 done，answer 指向那条 entry"
+			else
+				bad "submission 没收敛（仍 queued 就是没续写）：$VERDICT"
+			fi
+			rm -f "$SEND" "$SSE"
+		fi
+	fi
+fi
+
 step '判据 10：删 WorkingDirectory → refuse: workdir-missing（人工哨兵）'
 skip '需临时改 unit 并重启真服务；由人按 scripts/deploy-check.sh 注释里的步骤做，避免脚本在验收中把服务长期拉停'
 

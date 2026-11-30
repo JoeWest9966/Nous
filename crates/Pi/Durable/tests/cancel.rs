@@ -6,7 +6,8 @@
 use pi_chord::context::with_cancel;
 use pi_chord::sqlite::SqliteExecutor;
 use pi_durable::session::commands::{
-    abort, cancel, scan_orphans, CancelOutcome, CancelRequest, CommandError,
+    abort, cancel, scan_orphans, CancelOutcome, CancelRequest, CommandError, TAKEOVER_LIMIT,
+    TAKEOVER_MAX_ATTEMPTS, TAKEOVER_WINDOW_MS,
 };
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::types::TerminalReason;
@@ -231,7 +232,10 @@ async fn startup_scan_adds_exactly_one_abandoned_and_stays_idempotent() {
     for round in 0..3 {
         let session = Session::open(&path).unwrap();
         let started = std::time::Instant::now();
-        let count = scan_orphans(&session).await.expect("扫描成功");
+        let outcome = scan_orphans(&session, 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        .await
+        .expect("扫描成功");
+    let count = outcome.abandoned;
         eprintln!("启动扫描（第 {} 轮）耗时 {:?}", round + 1, started.elapsed());
         assert_eq!(count, if round == 0 { 1 } else { 0 }, "只有第一次补一条");
         session.close().await.unwrap();
@@ -404,4 +408,260 @@ async fn terminal_lookup_uses_the_index_not_a_scan() {
         "终态查找必须走索引：{text}");
     assert!(!text.contains("SCAN entries"), "不许整表扫：{text}");
     let _ = std::fs::remove_file(&path);
+}
+
+// ── #113：启动扫描的两条分支（接管 vs abandoned）──────────────────────────────
+
+/// 「生成中途」的库状态（世界 C）：一条带墙钟的 `pi.user`、一条 `input/queued`
+/// submission、一份 live（`generation.message` = 半截文本）。这就是 #113 之后
+/// 一次真重启能看到的形状。
+async fn seed_midturn(tag: &str, attempt: u64, ts: u64) -> std::path::PathBuf {
+    let path = temp_db(tag);
+    {
+        let session = Session::open(&path).unwrap();
+        session
+            .commit(
+                vec![
+                    StorageWrite::Conversation(json!({ "id": 1 })),
+                    StorageWrite::Entry(json!({
+                        "id": 9,
+                        "conversationId": 1,
+                        "kind": "pi.user",
+                        "model": [{ "role": "user", "content": "写一半", "timestamp": ts }],
+                    })),
+                    StorageWrite::Submission(json!({
+                        "id": 30,
+                        "conversationId": 1,
+                        "type": "input",
+                        "status": "queued",
+                    })),
+                    StorageWrite::DocumentCreate {
+                        id: 100,
+                        record: pi_durable::harness::generation::live_record(100, 1),
+                        content: DocumentContent::Base {
+                            version: 1,
+                            value: json!({
+                                "generation": {
+                                    "attempt": attempt,
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": [{ "type": "text", "text": "half" }],
+                                        "stopReason": "pending"
+                                    }
+                                }
+                            }),
+                        },
+                    },
+                ],
+                CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    }
+    path
+}
+
+fn read_live(path: &std::path::Path) -> Value {
+    let storage = Storage::open_read_only(path).unwrap();
+    storage
+        .materialize(100, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .expect("live 文档在")
+        .value
+}
+
+fn assistant_entries(path: &std::path::Path) -> Vec<Value> {
+    let storage = Storage::open_read_only(path).unwrap();
+    storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 1,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect()
+}
+
+/// 窗口内：只出接管计划，**不写 entry、不清 generation**，半截回答原样留在库里。
+#[tokio::test]
+async fn an_orphan_inside_the_window_is_planned_for_takeover_and_keeps_its_partial() {
+    let ts = 1_000_000u64;
+    let path = seed_midturn("takeover-window", 1, ts).await;
+    let session = Session::open(&path).unwrap();
+    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        .await
+        .expect("扫描成功");
+    assert_eq!(outcome.abandoned, 0, "窗口内不许定稿成 abandoned：{outcome:?}");
+    assert_eq!(outcome.takeover.len(), 1, "窗口内必须给出接管计划：{outcome:?}");
+    let plan = &outcome.takeover[0];
+    assert_eq!(plan.conversation, 1);
+    assert_eq!(plan.submission, 30, "复用原来那条 submission");
+    assert_eq!(plan.live, 100);
+    assert_eq!(plan.attempt, 1);
+    assert_eq!(
+        plan.partial.as_ref().unwrap()["content"][0]["text"],
+        json!("half"),
+        "半截回答要原样交给续写"
+    );
+    assert!(plan.entry_id > 100, "终态 entry 的 id 是现铸的：{}", plan.entry_id);
+    session.close().await.unwrap();
+
+    let live = read_live(&path);
+    assert_eq!(
+        live["generation"]["message"]["content"][0]["text"],
+        json!("half"),
+        "接管不清 generation：{live}"
+    );
+    assert_eq!(
+        live["generation"]["attempt"],
+        json!(2),
+        "接管把 attempt+1 写回当防抖计数器：{live}"
+    );
+    assert!(
+        assistant_entries(&path).is_empty(),
+        "接管不许写终态 entry（那会把半截定稿成一条历史）"
+    );
+}
+
+/// 窗口外：保持今天的语义（一条 `abandoned` + 清 generation）。
+#[tokio::test]
+async fn an_orphan_outside_the_window_is_still_abandoned() {
+    let ts = 1_000_000u64;
+    let path = seed_midturn("takeover-stale", 1, ts).await;
+    let session = Session::open(&path).unwrap();
+    let outcome = scan_orphans(
+        &session,
+        ts + TAKEOVER_WINDOW_MS + 1,
+        TAKEOVER_WINDOW_MS,
+        TAKEOVER_LIMIT,
+    )
+    .await
+    .expect("扫描成功");
+    assert_eq!(outcome.abandoned, 1, "{outcome:?}");
+    assert!(outcome.takeover.is_empty());
+    session.close().await.unwrap();
+
+    assert!(
+        read_live(&path).get("generation").is_none(),
+        "abandoned 要清 generation"
+    );
+    let assistants = assistant_entries(&path);
+    assert_eq!(assistants.len(), 1);
+    assert_eq!(assistants[0]["reason"], json!("abandoned"));
+}
+
+/// 毒会话：同一份断点已经续了 3 次（`generation.attempt` 就是计数器）→ 定稿 abandoned。
+#[tokio::test]
+async fn a_poison_orphan_at_the_attempt_cap_is_abandoned() {
+    let ts = 1_000_000u64;
+    let path = seed_midturn("takeover-poison", TAKEOVER_MAX_ATTEMPTS, ts).await;
+    let session = Session::open(&path).unwrap();
+    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        .await
+        .expect("扫描成功");
+    assert_eq!(outcome.abandoned, 1, "{outcome:?}");
+    assert!(outcome.takeover.is_empty(), "到上限就不该再接管");
+    session.close().await.unwrap();
+    assert_eq!(assistant_entries(&path)[0]["reason"], json!("abandoned"));
+}
+
+/// 世界 B：一个字都没生成（`pi.live` 还不存在）→ 续写 = 重跑整轮（partial 缺席）。
+#[tokio::test]
+async fn an_orphan_without_any_live_document_is_planned_as_a_whole_rerun() {
+    let ts = 1_000_000u64;
+    let path = temp_db("takeover-world-b");
+    {
+        let session = Session::open(&path).unwrap();
+        session
+            .commit(
+                vec![
+                    StorageWrite::Conversation(json!({ "id": 1 })),
+                    StorageWrite::Entry(json!({
+                        "id": 9,
+                        "conversationId": 1,
+                        "kind": "pi.user",
+                        "model": [{ "role": "user", "content": "还没开始", "timestamp": ts }],
+                    })),
+                    StorageWrite::Submission(json!({
+                        "id": 30, "conversationId": 1, "type": "input", "status": "queued",
+                    })),
+                ],
+                CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    }
+    let session = Session::open(&path).unwrap();
+    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        .await
+        .expect("扫描成功");
+    assert_eq!(outcome.abandoned, 0, "{outcome:?}");
+    assert_eq!(outcome.takeover.len(), 1, "{outcome:?}");
+    let plan = &outcome.takeover[0];
+    assert_eq!(plan.submission, 30);
+    assert!(plan.partial.is_none(), "没有半截回答：整轮重跑");
+    assert!(plan.live > 30, "live id 是现铸的（{}）", plan.live);
+    assert_eq!(plan.entry_id, plan.live + 1, "两个 id 各自现铸，不走 +2/+3 那套算术");
+    session.close().await.unwrap();
+}
+
+/// 状态 D：终态 entry 已落库、submission 还 `queued`（重启落在两次提交之间）——
+/// **只补 settle_submission**，不重跑、不写第二条 entry。
+#[tokio::test]
+async fn a_done_entry_with_a_queued_submission_is_settled_not_replayed() {
+    let path = temp_db("settle-state-d");
+    {
+        let session = Session::open(&path).unwrap();
+        session
+            .commit(
+                vec![
+                    StorageWrite::Conversation(json!({ "id": 1 })),
+                    StorageWrite::Entry(json!({
+                        "id": 9, "conversationId": 1, "kind": "pi.user",
+                        "model": [{ "role": "user", "content": "问", "timestamp": 1_000 }],
+                    })),
+                    StorageWrite::Entry(json!({
+                        "id": 11, "conversationId": 1, "kind": "pi.assistant",
+                        "model": [{ "role": "assistant", "content": [{ "type": "text", "text": "答" }] }],
+                        "reason": "done",
+                    })),
+                    StorageWrite::Submission(json!({
+                        "id": 30, "conversationId": 1, "type": "input", "status": "queued",
+                    })),
+                ],
+                CommitOptions::default(),
+            )
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+    }
+    let session = Session::open(&path).unwrap();
+    let outcome = scan_orphans(&session, 2_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        .await
+        .expect("扫描成功");
+    assert_eq!(outcome.abandoned, 0);
+    assert!(outcome.takeover.is_empty(), "D 状态不许重跑：{outcome:?}");
+    session.close().await.unwrap();
+
+    let storage = Storage::open_read_only(&path).unwrap();
+    let submission = storage
+        .submissions(1)
+        .unwrap()
+        .into_iter()
+        .find(|record| record["id"] == json!(30))
+        .expect("submission 在");
+    assert_eq!(submission["status"], json!("done"), "{submission}");
+    assert_eq!(submission["answer"], json!(11), "收口到那条终态 entry：{submission}");
+    assert_eq!(assistant_entries(&path).len(), 1, "不重跑、不写第二条 entry");
 }

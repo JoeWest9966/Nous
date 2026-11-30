@@ -622,3 +622,28 @@ Repo 提交没进 git log。
 **症状**：拿 annotated tag 的 sha 去 pin/checkout 失败。
 **根因**：`for-each-ref` 的 `%(objectname)` 对 annotated tag 是 **tag 对象**，不是 commit。
 **解**：按 `%(objecttype)` 取剥壳后的 `%(*objectname)`；`ls-remote` 认 `refs/tags/x^{}` 行。
+## 2026-11-30 · #113 partial 落库了，SSE 快照却 500：`delta replay is not wired`
+
+**症状**：把 `interval_ms` 从 `u64::MAX` 改成 100ms 之后，页面一重连就 500：
+`render live message: document 13 has a delta as its newest revision; delta replay is not wired`。
+轮次本身跑得好好的（`message_update` 帧也在发）。
+
+**根因**：SSE 的 `snapshot` 读 `pi.live` 走的是**旧引擎**那条只读投影（`storage/sessions.rs`
+的 `latest_base_content`），它只认 base、见到 delta 就明确报错（「不拿旧 base 冒充当前值」）。
+之前没人踩到，是因为 partial 从来没落过库（`u64::MAX` 把节拍关了）。
+
+**解**：`pi.live` 是我们自己写的文档 → 读它时**按 seq 重放 delta**（`replayed_content`，
+同一套 `pi_chord` 编解码）；旧引擎文档（名字 / 模型）仍保持「delta 一律报错」的规矩。
+判据 `a_live_document_replays_its_partial_deltas_instead_of_failing`。
+
+## 2026-11-30 · #113 节拍改成 100ms 也没用：表是冻结的
+
+**症状**：`interval_ms` 已经是 100，慢流跑完，`pi.live` 里 `generation.message` 一个字节都没有。
+
+**根因**：驱动器给 `stream_response` 的时钟是 `ManualClock::new(0)` —— 虚拟时钟只在
+`advance()` 时前进，而生产路径没人 `advance` 它，于是 `wait_until(deadline)` 永不返回，
+`flush` 一次也不会跑。虚拟时钟下「0 + u64::MAX 不溢出」那条老坑把这件事一起盖住了。
+
+**解**：`HarnessTurnDriver` 默认真时钟（`WallClock`），判据可 `with_clock` 换虚拟时钟。
+**规则**：把某个定时器「调快」之前先确认它挂在真表上 —— 节拍是常量 + 时钟两件事，
+只改常量等于没改。
