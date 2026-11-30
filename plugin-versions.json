@@ -1,6 +1,6 @@
 {
- "release": "0.1.45",
- "generatedAt": "2026-11-30T17:49:17Z",
+ "release": "0.1.46",
+ "generatedAt": "2026-11-30T19:10:07Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -110,7 +110,7 @@
   {
    "name": "Store",
    "crate": "nous-store",
-   "version": "0.3.2"
+   "version": "0.3.4"
   },
   {
    "name": "Telemetry",

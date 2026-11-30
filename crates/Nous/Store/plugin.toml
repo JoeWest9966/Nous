@@ -1,6 +1,9 @@
 name = "Store"
 vendor = "Nous"
-version = "0.3.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.3.4"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                      # 0.3.4：合并 trigger-suite 与 main —— 两侧各自把「自己那一个 patch」记在
+                      #        0.3.2 上（#114 落库面 / #110 trigger_ext_refs），合流后是两个 patch，
+                      #        按规则 8 分档各涨一次（考古结论也是 0.3.4）
                       # 0.3.2：event 也按 4KB 截断（params_truncated = 任一被截），修 #114 落库面（patch）；
                       #        #110 只读 trigger_ext_refs 引用扫描入同档（patch）
                       # 0.3.1：fires 补 fired_by/event/params 三列 + since 游标（内部实现，patch）
