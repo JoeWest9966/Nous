@@ -2802,6 +2802,29 @@ body 是那句人话（「这条技能在当前上游版本里不存在（可能
 
 **反悔点**：Desk 若开始把 `path-gone` 当「上游整仓死了」用，立刻收回 —— 整仓死链那条腿是
 `dead_reason`（502 / 概览的 `dead:true`）。这两个 kind 不许合并。
+
+**#123 review 补充（K1/K2/K5/K8/K9，同一条票）**：
+
+- **K1 额度与序号同一把锁**：原实现的 `total_bytes()` 在 `seq` 锁外算，两个并发上传各自读到
+  「还剩 12 MB」都能过闸。现在 `ResourceStore` 用一把 `Mutex<Reservation>` 同时护
+  「已占字节 / 件数 / 将发的 id」：算预留 → 判字节/件数闸 → 占额度 → 铸 id 全在锁内；
+  落盘 IO 在锁外，失败要 `release()` 还回额度。判据是多线程并发哨兵（8 个 2 MB 并发打
+  511 MB 已占用的库，最多成功 1 条），不是串行过闸。反悔点：若将来把索引搬进 `nous.db`
+  并用 SQLite 事务做闸，这把进程内锁就该删，别留两道账。
+- **K2 件数上限 5000**：小文件再多也有 inode / `read_dir` 成本，与字节上限同档 413；边界
+  「正好 N 件允许、N+1 拒」钉在单测里。反悔点：若真出现「 millions of tiny attachments 」
+  的使用形态，改上限要连带改 `wire.md` 的边界段。
+- **K5 时钟注入**：`createdAt` 走 `Host::now_ms()`（与 `/v1/device` 的 `startedAt` 同一装配根），
+  app 层 plugin 不再自己读 `SystemTime::now()`。反悔点：若哪个只读装配的 Host 实现给不出时钟，
+  就由那个 Host 自己决定回退值，不把读墙钟写回插件。
+- **K8 `AppState::rebuild`**：20 处 `with_*` 的整份字段复制收成一处私有 `rebuild()`，`Mutex`
+  字段取锁 clone 内容（不是 clone 句柄）。反悔点：若新增字段需要在不同 `with_*` 里做不同的
+  跨字段联动，就别塞进 rebuild 的默认 clone，显式在闭包里写。
+- **K9 加法键不升 minor**：规则 8 原文是「端点契约（新增 / 改形状 / 改状态码 / 改字段名）、
+  `capability` 或 `layer` 改名、删端点 → minor；只改内部实现 / 日志 / 性能 / 错误文案 /
+  README / 测试 → patch」。`resources` 是 capabilities 顶层新增的加法键，既有端点路径、
+  字段、状态码一个没改，也没有 capability 改名，所以 Device / Server 都按 patch（0.14.1 /
+  0.6.3）。反悔点：若以后给这个键加子端点或改 `upload` 字段名/语义，那才是改形状 → minor。
 ## 2026-12-09 · #129 真装配的 `GET /v1/models` 从**已绑定供应商运行时**投影
 
 **选了什么**：真装配（`NOUS_PROVIDER` 不是 `faux`）下，`items[]` 的唯一来源是
