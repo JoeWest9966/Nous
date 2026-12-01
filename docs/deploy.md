@@ -131,6 +131,11 @@ ssh j1900 sudo -n curl -s -H "authorization: Bearer $(sudo cat /etc/nous/token)"
 ## 2 · 升级 / 幂等
 
 同 sha 再跑一次是**零副作用**：`/opt/nous-app` 树和 `current` 指向都不变（判据 3）。
+
+「已部署」是**四样都对**才成立（#121；`deploy.sh` 的 `idempotent_command`，自测同一份字符串）：
+`current` 指到本次 `nous-app-<sha8>-<target>/`、目录里有可执行产物、**没有 `.failed` 戳**、
+盘上 unit 与本地 `deploy/nous-app.service` 逐字节一致。只看目录名不够 —— 同 sha 重部署会
+**复用**已有目录（`install -d` 不改 mtime），目录名对得上而内容可能是上一版或刚回退的那版。
 不同 sha 走升级：
 
 1. `stop nous-app`
@@ -142,8 +147,14 @@ ssh j1900 sudo -n curl -s -H "authorization: Bearer $(sudo cat /etc/nous/token)"
 4. 新版本目录 → `ln -sfn current` → unit 快照 → `start`
 5. 健康检查里一旦看到 `refuse:`（journal 或响应），**立即**回退，不等 6 次
 
-版本目录与备份各留 2 份（判据 13）。回退 = `current` 指回上一版 + 恢复快照 + 恢复对应
-unit + `restart`；只换 binary 不换库会 `SchemaTooNew` → 78。回退也起不来就**停在 failed**，
+版本目录与备份各留 2 份（判据 13）。回退 = `current` 指回上一版 + 恢复**这次部署之前**的库
++ 恢复上一条 unit 快照 + `restart`；只换 binary 不换库会 `SchemaTooNew` → 78。
+
+「上一版」由 **manifest 链**决定，不按目录 mtime（#121）：本次 manifest 的 `predecessor` 指向
+上一份，那份的 `binary_sha8`+`target` 就是该回去的目录；库用本次 manifest 自己那份
+`nous-<ts>.db`（它写于 `install` **之前**，正是这次动手前的现场）；unit 快照按名字（=时间戳）
+倒序挑第一份不是本次 `$TS` 的。回退完给失败的那版目录留 `.failed` 戳 —— 同 sha 再来一次时
+幂等判据不许跳过它。回退也起不来就**停在 failed**，
 把 `journalctl -u nous-app -n 200` 落到
 `/var/lib/nous/backups/failed-<ts>.log`，不再回退第二层。
 
@@ -152,7 +163,8 @@ unit + `restart`；只换 binary 不换库会 `SchemaTooNew` → 78。回退也�
 ```sh
 ssh j1900 sudo -n ls -1d /opt/nous-app/nous-app-*/nous-app
 ssh j1900 sudo -n ls -1t /var/lib/nous/backups/*.json
-# 按上一版目录改 current 软链，按 nous-<ts>.json 的 predecessor 恢复对应 nous-<ts>.db 与 unit，再 restart
+# 演练口径与脚本一致（#121）：上一版 = 最新 manifest 的 predecessor 里那个 binary_sha8/target；
+# 库 = 最新那份 manifest 自己同名的 nous-<ts>.db；unit = nous-app.service.* 里第一份不是本次 $TS 的。
 ```
 
 ## 3 · 已完成的切换：`127.0.0.1` → `0.0.0.0:4789`（2026-11-18 做完，留作记录）

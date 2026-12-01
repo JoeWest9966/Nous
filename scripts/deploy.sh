@@ -44,6 +44,8 @@ usage() {
   scripts/deploy.sh --selftest-prune         prune 选择逻辑自测（本地临时目录，不碰远端）
   scripts/deploy.sh --selftest-gate          闸门用哪个产物自测（同上）
   scripts/deploy.sh --selftest-docs          文档铺到历史版本目录自测（同上）
+  scripts/deploy.sh --selftest-rollback      回退目标 + 幂等判据自测（同上，不碰远端）
+  scripts/deploy.sh --selftest-rollback      回退目标 + 幂等判据自测（同上，不碰远端）
 EOF
 }
 
@@ -103,6 +105,78 @@ preflight_remote() {
 }
 
 unit_sha() { sha256sum "$UNIT_SRC" | awk '{print $1}'; }
+
+# ── 下面四段是「字符串生成器」：远端跑的和 `--selftest-rollback` 在本地临时目录上跑的
+#    是**同一个字符串**（与 `prune_command` / `docs_fanout_command` 同一路数）。
+#    这样自测断言的是真代码，不是复制粘贴的另一份。
+
+# 切链：先写 `current.tmp` 再 `mv -Tf`（原子替换；直接 ln -sfn 有半秒窗口暴露半成品）。
+# 走位置参数（`sh -c "<这份脚本>" _ <root> <target>`）：路径里带引号/空格也不会拼错，
+# 也不再需要把值先 q_ 一遍嵌进字符串里。
+switch_current_command() {
+	cat <<'EOS'
+set -e
+root=$1; target=$2
+ln -sfn "$target" "$root/current.tmp"
+mv -Tf "$root/current.tmp" "$root/current"
+EOS
+}
+
+# 回退目标是**哪一版**：按 manifest 链读，不按目录 mtime（#121 判据 ①）。
+# 目录 mtime 只在「真是这次装上去的」时才是部署顺序：同 sha 重部署时 `install -d`
+# 复用的是已存在的旧目录，mtime 不动 —— 那时按 mtime 取「第二个」可能取到刚失败的
+# 那一版本身（j1900 2026-12-01 实测：回退把 current 指回了刚红的那一版，幂等检查随后
+# 因为「current 的目录名 == 本次 BIN_NAME」认定「已部署」，exit 0，实际线上是坏产物）。
+#
+# manifest 是部署顺序的唯一记账：失败那次的 manifest 写于 install **之前**，它的
+# `binary_sha8` 是新产物、`predecessor` 指向上一份 manifest —— 上一份的 `binary_sha8`
+# + `target` 就是「该回去的那一版」。没有 manifest（首次升级/手工现场）才退回 mtime 的第二个。
+prev_version_command() {
+	cat <<'EOS'
+set -e
+root=$1; backups=$2
+newest=$(ls -1t "$backups"/nous-*.json 2>/dev/null | head -1 || true)
+if [ -n "$newest" ]; then
+  prev=$(jq -r '.predecessor // "null"' "$newest" 2>/dev/null || echo null)
+  if [ "$prev" != null ] && [ -f "$backups/$prev" ]; then
+    sha=$(jq -r '.binary_sha8' "$backups/$prev"); tgt=$(jq -r '.target' "$backups/$prev")
+    d="$root/nous-app-$sha-$tgt"
+    if [ -d "$d" ]; then printf '%s\n' "$d"; exit 0; fi
+  fi
+fi
+ls -1dt "$root"/nous-app-*/ 2>/dev/null | sed 's#/$##' | sed -n '2p'
+EOS
+}
+
+# 幂等判据（#121 判据 ②）：四样都对才算「已经部署过」——
+#   current 指向本次 BIN_NAME 的**那个目录** / 目录里有可执行产物 / 没有 .failed 标记 /
+#   unit 文件与本地源码逐字节一致。输出 `yes` / `no`（调用方只认这两个词）。
+# 原来只比「current 的目录名」和 unit 两样：目录名可以相同而内容是上一版（同 sha 复用目录），
+# 于是「exit 0 同 sha 幂等」但线上不是这东西。
+# `.failed`：回退时给失败的那版目录留戳，同 sha 再来一次时不许被当成「已部署」。
+idempotent_command() {
+	cat <<'EOS'
+set -e
+root=$1; name=$2; want_unit=$3; unit_dst=$4
+cur=$(readlink "$root/current" 2>/dev/null || true)
+[ "$cur" = "$root/$name" ] || { echo no; exit 0; }
+[ -x "$root/$name/nous-app" ] || { echo no; exit 0; }
+if [ -e "$root/$name/.failed" ]; then echo no; exit 0; fi
+r=$(sha256sum "$unit_dst" 2>/dev/null | awk '{print $1}')
+if [ "$r" = "$want_unit" ]; then echo yes; else echo no; fi
+EOS
+}
+
+# 失败戳：谁红就在谁的版本目录里留一行（回退之后同 sha 重跑必须重新装、不许幂等跳过）。
+mark_failed_command() { printf 'install -d -m 0755 "$1" && : > "$1/.failed"' >/dev/null; cat <<'EOS'
+set -e
+install -d -m 0755 "$1" && : > "$1/.failed"
+EOS
+}
+clear_failed_command() { cat <<'EOS'
+rm -f "$1/.failed"
+EOS
+}
 
 build_binary() {
 	if [ -n "${NOUS_APP_BIN:-}" ]; then
@@ -340,6 +414,98 @@ docs_fanout_command() {
 		"$root" "$src"
 }
 
+# #121：回退目标 + 幂等判据自测（本地临时目录，不碰远端）。
+# 两个现场都是 j1900 2026-12-01 那次真事儿的形状：
+#   ① 同 sha 重部署 → `install -d` 复用旧目录、mtime 不动 → 目录 mtime 顺序 ≠ 部署顺序。
+#      按 mtime 取「第二个」会取到刚红的那一版自己；按 manifest 链取才是上一版。
+#   ② 回退之后，失败那版目录还在盘上（同 sha 同名）：下一次同 sha 部署不许被幂等判据跳过。
+selftest_rollback() {
+	local tmp rc=0 root backups unit_dst got
+	tmp=$(mktemp -d) || return 1
+	root=$tmp/opt-nous-app
+	backups=$tmp/backups
+	unit_dst=$tmp/nous-app.service
+	mkdir -p "$root/nous-app-aaaa1111-x86_64-unknown-linux-musl" \
+		"$root/nous-app-bbbb2222-x86_64-unknown-linux-musl" \
+		"$root/nous-app-cccc3333-x86_64-unknown-linux-musl" "$backups"
+
+	# 三个版本目录的 mtime **故意与部署顺序相反**：cccc3333 最新（就是这次要装的），
+	# aaaa1111 最旧。按 mtime 取「第二个」会拿到 bbbb2222 —— 只有当 bbbb2222 真是
+	# 上一版时才对；下面 manifest 链说上一版是 aaaa1111（bbbb2222 是更早的、已被回退跳过的一版）。
+	touch -t 202601010101 "$root/nous-app-aaaa1111-x86_64-unknown-linux-musl"
+	touch -t 202601020202 "$root/nous-app-bbbb2222-x86_64-unknown-linux-musl"
+	touch -t 202601030303 "$root/nous-app-cccc3333-x86_64-unknown-linux-musl"
+	for d in "$root"/nous-app-*; do : >"$d/nous-app"; chmod +x "$d/nous-app"; done
+	ln -sfn "$root/nous-app-cccc3333-x86_64-unknown-linux-musl" "$root/current"
+
+	# manifest 链：c(本次，失败) → predecessor=b（上一版是 a，b 指向 a）
+	# 特意让 predecessor 指向 a，而 mtime 第二新是 b —— 两者分叉，正是要断言的地方。
+	printf '{"binary_sha8":"aaaa1111","target":"x86_64-unknown-linux-musl","predecessor":null}\n' >"$backups/nous-20260101T000000Z.json"
+	printf '{"binary_sha8":"bbbb2222","target":"x86_64-unknown-linux-musl","predecessor":"nous-20260101T000000Z.json"}\n' >"$backups/nous-20260102T000000Z.json"
+	printf '{"binary_sha8":"cccc3333","target":"x86_64-unknown-linux-musl","predecessor":"nous-20260101T000000Z.json"}\n' >"$backups/nous-20260103T000000Z.json"
+	# 三份 manifest 的 mtime 显式钉成**过去的**、递增的三个时刻：`printf` 出来的三份会在
+	# 同一秒里，`ls -1t` 的「最新」就成了不确定的（第一版自测就是这么跳的 —— 谁最后写谁新，
+	# 再被 touch 成过去的时间反而最旧）。自测不能依赖墙钟。
+	touch -t 202501010101 "$backups/nous-20260101T000000Z.json"
+	touch -t 202501020202 "$backups/nous-20260102T000000Z.json"
+	touch -t 202501030303 "$backups/nous-20260103T000000Z.json"
+
+	# ① 回退目标 = manifest 链给的 aaaa1111（不是 mtime 第二新的 bbbb2222）。
+	got=$(sh -c "$(prev_version_command)" _ "$root" "$backups" 2>/dev/null || true)
+	if [ "${got##*/}" != "nous-app-aaaa1111-x86_64-unknown-linux-musl" ]; then
+		printf '\n✗ 回退目标错了：期望 nous-app-aaaa1111-…（manifest 链），实得「%s」（mtime 会给出 bbbb2222）\n' "$got" >&2
+		rc=1
+	fi
+
+	# ② 切链：current 指到 aaaa1111，且 current 是**指向目录**的链接（不是裸文件）。
+	sh -c "$(switch_current_command)" _ "$root" "$root/nous-app-aaaa1111-x86_64-unknown-linux-musl" || rc=1
+	[ "$(readlink "$root/current")" = "$root/nous-app-aaaa1111-x86_64-unknown-linux-musl" ] \
+		|| { printf '\n✗ 回退后 current 没指到上一版（→ %s）\n' "$(readlink "$root/current")" >&2; rc=1; }
+	[ -d "$root/current" ] || { printf '\n✗ current 不是指向目录的链接（ExecStart 会 203/EXEC）\n' >&2; rc=1; }
+
+	# ③ 幂等判据的四个面。unit 文件先写好再算 sha：判定比对的是**盘上**那份 unit。
+	printf 'unit-v1\n' >"$unit_dst"
+	local usha
+	usha=$(sha256sum "$unit_dst" | awk '{print $1}')
+	# (a) 同 sha 再部署：current 已指到 cccc3333、unit 一致、没有失败戳 → yes
+	ln -sfn "$root/nous-app-cccc3333-x86_64-unknown-linux-musl" "$root/current"
+	check_idem() { sh -c "$(idempotent_command)" _ "$root" "$1" "$2" "$unit_dst" 2>/dev/null || true; }
+	if [ "$(check_idem nous-app-cccc3333-x86_64-unknown-linux-musl "$usha")" != yes ]; then
+		printf '\n✗ 幂等判据：同 sha + unit 一致 + 无失败戳应为 yes\n' >&2
+		rc=1
+	fi
+	# (b) 回退给失败目录留戳之后，同 sha 再来一次必须是 no（不许「幂等」跳过坏产物）。
+	sh -c "$(mark_failed_command)" _ "$root/nous-app-cccc3333-x86_64-unknown-linux-musl" || rc=1
+	if [ "$(check_idem nous-app-cccc3333-x86_64-unknown-linux-musl "$usha")" != no ]; then
+		printf '\n✗ 幂等判据：有 .failed 戳却仍判「已部署」（同 sha 会跳过坏产物）\n' >&2
+		rc=1
+	fi
+	# (c) 戳清掉 → 回到 yes（幂等不能永久锁死：修好后同 sha 必须能收尾）。
+	sh -c "$(clear_failed_command)" _ "$root/nous-app-cccc3333-x86_64-unknown-linux-musl" || rc=1
+	if [ "$(check_idem nous-app-cccc3333-x86_64-unknown-linux-musl "$usha")" != yes ]; then
+		printf '\n✗ 幂等判据：清掉 .failed 后应为 yes\n' >&2
+		rc=1
+	fi
+	# (d) unit 变了 → no（只改 unit 不许被当成「已部署」）。
+	printf 'unit-v2\n' >"$unit_dst"
+	if [ "$(check_idem nous-app-cccc3333-x86_64-unknown-linux-musl "$usha")" != no ]; then
+		printf '\n✗ 幂等判据：unit 已变却仍判「已部署」（改了 unit 会被静默跳过）\n' >&2
+		rc=1
+	fi
+	# (e) current 指向别的目录 → no（目录名不同不再靠「名字相等」蒙对）。
+	ln -sfn "$root/nous-app-bbbb2222-x86_64-unknown-linux-musl" "$root/current"
+	if [ "$(check_idem nous-app-cccc3333-x86_64-unknown-linux-musl "$usha")" != no ]; then
+		printf '\n✗ 幂等判据：current 指着别的目录却判「已部署」\n' >&2
+		rc=1
+	fi
+
+	rm -rf "$tmp"
+	if [ $rc -eq 0 ]; then
+		printf 'rollback: 目标取 manifest 链（%s）/ current 切到上一版 / 幂等四样（含 .failed 戳）\n' "aaaa1111"
+	fi
+	return $rc
+}
+
 # #119：文档要铺到盘上**每个**版本目录，不只是 current —— 否则回滚到上一版，
 # `GET /v1/plugins/{name}/readme` 就是 404（上一版的 docs 是它部署时的旧版，或者干脆没有）。
 # 判据：三个版本目录各拿到一份、旧名文件不被删（overlay 而非替换）、
@@ -441,35 +607,45 @@ health_check() {
 
 # 回退：current 指回上一版；有 manifest 就恢复快照与 unit；restart。
 rollback() {
-	local ts=$1 out rc=0 prev manifest
-	# 按**时间**倒序取上一版，不能按名字排序：版本名里是 sha8，字母序和部署顺序毫无关系
-	# （j1900 实测：回退把 current 指回了刚刚失败的那个版本，因为它的 sha8 恰好排第二）。
-	prev=$(rs_out sh -c "ls -1dt $REMOTE_ROOT/nous-app-*/ 2>/dev/null | sed 's#/\$##' | sed -n '2p'" 2>/dev/null || true)
+	local ts=$1 out rc=0 prev manifest restore_db snapshot
+	# 回退目标是**manifest 链**给的（`prev_version_command`，自测跑同一份字符串）：
+	# 目录 mtime 在同 sha 复用时不再等于部署顺序（`install -d` 复用旧目录、mtime 不动），
+	# 按 mtime 取「第二个」可能正好取到刚红的那一版自己 —— 2026-12-01 j1900 实测。
+	prev=$(rs_out sh -c "$(prev_version_command)" _ "$REMOTE_ROOT" "$DATA_DIR/backups" 2>/dev/null || true)
 	if [ -z "$prev" ]; then
 		info "没有上一版可切，停在 failed"
 		rs systemctl stop nous-app >/dev/null 2>&1 || true
 		return 1
 	fi
-	manifest=$(rs_out sh -c "ls -1t /var/lib/nous/backups/*.json 2>/dev/null | sed -n '2p'" 2>/dev/null || true)
+	# 库回到「这次部署之前」的现场：本次 manifest（写于 install 之前）自己那份 db。
+	# 以前取的是「第二新的 manifest + 它的 predecessor」—— 那是往回退两档，等于把库
+	# 退回上上次部署前，和产物（上一版）对不上。取本次那份才对得上。
+	manifest=$(rs_out sh -c "ls -1t $DATA_DIR/backups/nous-*.json 2>/dev/null | head -1" 2>/dev/null || true)
+	restore_db=""
+	if [ -n "$manifest" ]; then
+		case "$manifest" in
+		*.json) restore_db=${manifest%.json}.db ;;
+		esac
+	fi
+	# 单元快照按部署时间戳命名：要的是**上一次**的那份，所以按名字（=时间）倒序挑
+	# 第一份不是本次 $ts 的 —— 别按「第二新」，两者在并发/重跑时会分叉。
+	snapshot=$(rs_out sh -c "ls -1t '$REMOTE_ROOT'/nous-app.service.* 2>/dev/null | grep -v '\.$ts\$' | head -1" 2>/dev/null || true)
 	info "回退到 ${prev##*/}"
+	# 切链走 `switch_current_command`（自测跑同一份字符串）；失败就不动库与 unit。
+	out=$(rs sh -c "$(switch_current_command)" _ "$REMOTE_ROOT" "$prev" 2>&1) || rc=$?
+	[ $rc -eq 0 ] || { info "回退切链失败：$out"; return 1; }
 	out=$(rs sh -c "set -e
-ln -sfn '$prev' '$REMOTE_ROOT/current.tmp'
-mv -Tf '$REMOTE_ROOT/current.tmp' '$REMOTE_ROOT/current'
-if [ -n '$manifest' ] && [ -f '$manifest' ]; then
-  m=\$(cat '$manifest')
-  b=\$(printf '%s' \"\$m\" | jq -r .predecessor)
-  if [ \"\$b\" != null ] && [ -f '/var/lib/nous/backups/\$b' ]; then
-    cp '/var/lib/nous/backups/\$b' /var/lib/nous/nous.db.tmp
-    mv -f /var/lib/nous/nous.db.tmp /var/lib/nous/nous.db
-  fi
+if [ -n '$restore_db' ] && [ -f '$restore_db' ]; then
+  cp '$restore_db' /var/lib/nous/nous.db.tmp
+  mv -f /var/lib/nous/nous.db.tmp /var/lib/nous/nous.db
 fi
-# 单元快照按部署时间戳命名：回退时恢复上一次部署留下的 unit（带 78 语义）。
-snapshot=\$(ls -1t '$REMOTE_ROOT'/nous-app.service.* 2>/dev/null | sed -n '2p')
-if [ -n "\$snapshot" ] && [ -f "\$snapshot" ]; then
-  cp "\$snapshot" '$UNIT_DST'
+if [ -n '$snapshot' ] && [ -f '$snapshot' ]; then
+  cp '$snapshot' '$UNIT_DST'
 fi
 systemctl daemon-reload
 systemctl restart nous-app" 2>&1) || rc=$?
+	# 失败的那版目录留戳：同 sha 重跑时不许被幂等判据当成「已部署」（#121 判据 ②）。
+	rs sh -c "$(mark_failed_command)" _ "$REMOTE_ROOT/$BIN_NAME" >/dev/null 2>&1 || true
 	[ $rc -eq 0 ] || { info "回退启动失败：$out"; return 1; }
 	# 回退后做一次轻量健康检查；失败就停在 failed，不回退第二层。
 	local j
@@ -554,16 +730,16 @@ do_deploy() {
 	local_checks
 	preflight_remote
 	build_binary
-	# 幂等：同 sha 且 current 已指过去 → 零副作用（数据/产物树都不动）。
-	local cur unit_remote
-	cur=$(rs_out readlink /opt/nous-app/current 2>/dev/null || true)
-	# 幂等判据是「产物 + 单元」两样都一样，**不是只看产物**：
-	# 只改 unit（例如把监听从回环改成 0.0.0.0、把 RestartPreventExitStatus 加上）时，
-	# 二进制 sha 不变，只看二进制就会静默什么都不做 —— 实测踩到：改了 unit 跑 deploy，
-	# 它说「同 sha 已部署」然后退出，远端还是老 unit。
-	unit_remote=$(rs_out sha256sum "$UNIT_DST" 2>/dev/null | awk '{print $1}' || true)
-	if [ "${cur##*/}" = "$BIN_NAME" ] && [ "$unit_remote" = "$(unit_sha)" ]; then
-		info "同 sha（$BIN_SHA）且 unit 未变，current 不变（幂等）"
+	# 幂等（#121）：**四样**都对才跳过 —— current 指到本次目录、目录里有可执行产物、
+	# 没有 `.failed` 戳、unit 与本地源码逐字节一致。判定在远端跑同一段字符串
+	# （`idempotent_command`，`--selftest-rollback` 跑的是同一份），不在本地拼。
+	#
+	# 以前只比「current 的**目录名**」和 unit：同 sha 重部署时目录是复用的，目录名对得上
+	# 而内容可能是上一版/刚回退过的那版 —— 于是「同 sha 幂等」exit 0，线上却不是这东西。
+	# unit 也必须比：只改 unit（监听改 0.0.0.0、加 RestartPreventExitStatus）时二进制 sha 不变，
+	# 只看二进制会静默什么都不做（实测踩到：说「同 sha 已部署」，远端还是老 unit）。
+	if [ "$(rs_out sh -c "$(idempotent_command)" _ "$REMOTE_ROOT" "$BIN_NAME" "$(unit_sha)" "$UNIT_DST" 2>/dev/null || true)" = yes ]; then
+		info "同 sha（$BIN_SHA）、unit 未变、无失败戳，current 已指向 $BIN_NAME（幂等）"
 		exit 0
 	fi
 	remote_state
@@ -665,6 +841,7 @@ while [ $# -gt 0 ]; do
 	--selftest-prune) MODE=selftest-prune ;;
 	--selftest-gate) MODE=selftest-gate ;;
 	--selftest-docs) MODE=selftest-docs ;;
+	--selftest-rollback) MODE=selftest-rollback ;;
 	-h|--help) usage; exit 0 ;;
 	*) die "未知参数：$1（--help 看用法）" ;;
 	esac
@@ -675,6 +852,8 @@ case "$MODE" in
 selftest-prune) selftest_prune; exit $? ;;
 selftest-gate) selftest_gate; exit $? ;;
 selftest-docs) selftest_docs; exit $? ;;
+selftest-rollback) selftest_rollback; exit $? ;;
+selftest-rollback) selftest_rollback; exit $? ;;
 deploy) do_deploy ;;
 uninstall) do_uninstall ;;
 purge) do_purge ;;
