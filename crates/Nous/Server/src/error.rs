@@ -30,6 +30,8 @@ pub enum ServerError {
     Locked(String),
     /// 没有任何可用资源（#70：一个模型来源都没有），503。
     ServiceUnavailable(String),
+    /// HTTP 413：请求体太大（#123 附件上限）。400 是「请求不对」，413 是「对但太大」。
+    TooLarge(String),
     Internal(String),
 }
 
@@ -45,6 +47,7 @@ impl ServerError {
             ServerError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             ServerError::Locked(_) => StatusCode::LOCKED,
             ServerError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ServerError::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             ServerError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -59,6 +62,7 @@ impl ServerError {
             | ServerError::PreconditionFailed(message)
             | ServerError::Locked(message)
             | ServerError::ServiceUnavailable(message)
+            | ServerError::TooLarge(message)
             | ServerError::Internal(message) => message,
             ServerError::Validation { .. } => "内容闸未过",
         }
@@ -104,6 +108,7 @@ impl From<nous_sessions::SessionError> for ServerError {
             E::PreconditionFailed(m) => ServerError::PreconditionFailed(m),
             E::Locked(m) => ServerError::Locked(m),
             E::ServiceUnavailable(m) => ServerError::ServiceUnavailable(m),
+            E::TooLarge(m) => ServerError::TooLarge(m),
             E::Internal(m) => ServerError::Internal(m),
         }
     }

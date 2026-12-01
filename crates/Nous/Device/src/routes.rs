@@ -182,6 +182,15 @@ pub trait Host {
     /// 语义是「本进程有这个能力」，不是「这个发行版有这段代码」：只读装配 / `--check` /
     /// 没装运行时（provider 与工具表）的进程根本起不了轮，返回 `true` 就是假话。
     fn resume_orphans(&self) -> bool;
+
+    // —— 能力自述（#123） ——
+
+    /// 这个进程收不收附件上传（`capabilities.resources.upload`）。
+    ///
+    /// 与 [`Host::resume_orphans`] 同一口径：语义是「**本进程**能做」，不是「这个发行版有
+    /// 这段代码」。没有装配附件存储（只读装配 / 没有 data 根）时 `/v1/resources` 回 503，
+    /// 这里报 `true` 就是假话。
+    fn resources_upload(&self) -> bool;
 }
 
 impl<T: Host + ?Sized> Host for Arc<T> {
@@ -247,6 +256,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn resume_orphans(&self) -> bool {
         (**self).resume_orphans()
+    }
+    fn resources_upload(&self) -> bool {
+        (**self).resources_upload()
     }
 }
 
@@ -464,6 +476,9 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
     // #113：接管孤儿 live 续写的能力位。语义钉在 `wire.md` 那一节：**这个进程**会不会接管
     // （有装配运行时的进程才会 —— 没有 runtime 根本起不了轮）。老桌面端忽略这个键。
     body["resumeOrphans"] = json!(host.resume_orphans());
+    // #123：附件上传能力位（**加法键**，老桌面端忽略它；Desk#73 读 `extra.resources.upload`）。
+    // 形状钉在 `wire.md`：`{"resources": {"upload": bool}}`。
+    body["resources"] = json!({ "upload": host.resources_upload() });
     Json(body)
 }
 
