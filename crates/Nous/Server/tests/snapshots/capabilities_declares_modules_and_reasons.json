@@ -53,7 +53,7 @@
     },
     {
       "name": "Repo",
-      "version": "0.16.0",
+      "version": "0.17.0",
       "kind": "编译期",
       "layer": "platform",
       "required": true,
@@ -92,6 +92,7 @@
         "GET /v1/repos/:repo/upstream/tree",
         "GET /v1/repos/:repo/upstream/file",
         "GET /v1/repos/:repo/upstream/files",
+        "GET /v1/repos/:repo/upstream/diff",
         "POST /v1/repos/:repo/upstream/preview",
         "GET /v1/repos/:repo/upstream/states",
         "POST /v1/repos/:repo/upstream/copy",

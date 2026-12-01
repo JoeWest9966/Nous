@@ -1213,6 +1213,15 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
   `state ∈ same|diff|missing`，按 git blob sha 比本地正文。
+- `GET /v1/repos/:repo/upstream/diff?name=&from=&to=` → `{name, from:{ref,sha}, to:{ref,sha},
+  summary:{files,added,deleted}, files:[{path,state,from_path?,added?,deleted?,binary?}], truncated}`（#125）：
+  **版本间**差异，只读 `data/upstream/<name>/` 镜像的 git 对象（`rev-parse` 解析 ref + `git diff
+  --numstat/--name-status`），**纯只读、不出网**（不 fetch / 不 clone）。`from` / `to` 是镜像里真实存在的
+  tag / 短 sha / 完整 sha / 分支名（`to` 缺省 = 镜像 HEAD）；`state ∈ added|deleted|modified|renamed`
+  （`renamed` 带 `from_path`），二进制 `binary:true` 且**不带** `added`/`deleted`（`--numstat` 的 `-` 是
+  「没行数」，不是 0）。镜像不存在 → **404**「先 refresh」；`from`/`to` 解析不出 → **400 + 现有 tag 清单**
+  （与 pin 400 同口径）；`from == to` → `files:[]` + summary 全 0（不是错误）；条目 > 500 → 截到 500、
+  `truncated:true`（`summary` 仍是全量总数）。
 - `POST /v1/repos/:repo/upstream/{copy,adopt}` `{name,path,to?,requestId}`：
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，
