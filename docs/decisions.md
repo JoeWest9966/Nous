@@ -2785,3 +2785,20 @@ build 只认 MANIFEST 16 条），回滚到老 build 时新名字（`Presets`、
 **反悔点**：如果附件将来要参与检索、去重（同一 sha256 只存一份）、或者有生命周期（跟会话一起
 被 purge 撕掉），那就得改成有索引的存储（`nous.db` 一张表 or 独立索引文件）——**那时先改
 `wire.md` 的形状再说**，别在原地加「隐式单例」；如果一次要传多个，再上 multipart（现在不用）。
+
+## 2026-12-08 · 上游路径漂移：404 + `kind:"path-gone"`，归一判定只在 `upstream.rs` 一处（#126）
+
+**决定**：`upstream/tree|file|files` 的 `path` 不在镜像 HEAD 的树里时回 **404**，
+body 是那句人话（「这条技能在当前上游版本里不存在（可能已删除或改名）」）+ 封闭枚举
+`kind:"path-gone"`（命名照 #102 的 `dead_reason`：kebab-case、不放进程细节）。
+
+**为什么不是改 `git_ok_with`**：那条出口是**所有** git 调用的通用面，盘满 / 镜像对象库坏了 /
+盘只读都从那里冒出来，必须仍是 500（「服务端算错了」）。判定收在一个白名单函数
+`classify_path_gone`：只认 `Not a valid object name` / `does not exist in` /
+`exists on disk, but not in` 三种句子（`git.rs` 已把 stderr 钉成 C locale，中文机同口径）。
+
+**为什么 404 不是 409**：「这个路径现在没有」是资源不存在，客户端据此走「换地址 / 删除」，
+不是「你先改改再重试」。
+
+**反悔点**：Desk 若开始把 `path-gone` 当「上游整仓死了」用，立刻收回 —— 整仓死链那条腿是
+`dead_reason`（502 / 概览的 `dead:true`）。这两个 kind 不许合并。

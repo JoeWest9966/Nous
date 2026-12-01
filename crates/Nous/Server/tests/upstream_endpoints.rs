@@ -1745,6 +1745,150 @@ async fn pin_accepts_top_level_pin_key_in_sources() {
     assert_eq!(body["sources"][0]["version"]["commit"], json!(first));
 }
 
+// ---------------------------------------------------------------- #126 上游路径漂移
+
+/// 三条读上游的端点（`tree` / `file` / `files`）问一个**不在当前 HEAD 的路径**时必须同一口径：
+/// 404 + 那句人话 + `kind:"path-gone"`，且回包里不许出现 git 原文（`fatal: …`）。
+async fn assert_path_gone(app: &axum::Router, dir: &str, what: &str) {
+    let uris = [
+        ("tree", format!("/v1/repos/skills/upstream/tree?name=skills&path={dir}")),
+        ("file", format!("/v1/repos/skills/upstream/file?name=skills&path={dir}%2FSKILL.md")),
+        ("files", format!("/v1/repos/skills/upstream/files?name=skills&path={dir}")),
+    ];
+    for (label, uri) in uris {
+        let (status, body) = call(app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{what} / {label} 应回 404：{body}");
+        assert_eq!(body["kind"], json!("path-gone"), "{what} / {label} 要有可判定的 kind：{body}");
+        let error = body["error"].as_str().unwrap_or_default();
+        assert!(error.contains("不存在"), "{what} / {label} 的 error 要是人话：{error}");
+        assert!(
+            !error.contains("fatal") && !error.contains("Not a valid object name") && !error.contains("git "),
+            "{what} / {label} 泄漏了 git 原文：{error}"
+        );
+    }
+}
+
+/// #126：路径本就不存在 / 上游删了 / 上游改名 —— 三处（tree/file/files）都是 404 + kind，
+/// 且**留下的那条照常 200**（不是「全都 404」的空转）。
+#[tokio::test]
+async fn upstream_path_gone_returns_404_with_kind() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("other/SKILL.md", "---\nname: other\ndescription: o\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    // 1) 路径本就不存在。
+    assert_path_gone(&app, "ghost", "从未存在").await;
+
+    // 2) 上游删了：删掉 demo 再 refresh，镜像 HEAD 就不再含这棵树。
+    git(&f.upstream, &["rm", "-rq", "demo"]);
+    git(&f.upstream, &["commit", "-qm", "drop demo"]);
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+    assert_path_gone(&app, "demo", "上游删了").await;
+
+    // 3) 上游改名：other → renamed。
+    git(&f.upstream, &["mv", "other", "renamed"]);
+    git(&f.upstream, &["commit", "-qm", "rename other"]);
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+    assert_path_gone(&app, "other", "上游改名").await;
+
+    // 反向哨兵：改名后的那条照样能问（证明 404 是逐条判的，不是整条腿坏了）。
+    let (status, renamed) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=renamed", None).await;
+    assert_eq!(status, StatusCode::OK, "留下的路径照常 200：{renamed}");
+    assert_eq!(renamed["items"].as_array().map(Vec::len), Some(1), "renamed 里应有 SKILL.md：{renamed}");
+}
+
+/// #126 负面判据：镜像对象库坏了是**服务端算错了**，仍是 500 —— `classify_path_gone`
+/// 只认「对象不在 HEAD 里」那几句话，不许把本地错误一并归一成 404。
+#[tokio::test]
+async fn broken_mirror_objects_still_return_500() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    f.commit("other/SKILL.md", "---\nname: other\ndescription: o\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh", Some(json!({ "name": "skills" }))).await;
+    let mirror = f.data.join("upstream/skills");
+    let drop = |sha: &str| {
+        fs::remove_file(mirror.join(format!(".git/objects/{}/{}", &sha[..2], &sha[2..]))).unwrap();
+    };
+
+    // 路径自己的树对象没了 → git 说 `not a tree object`；不是「上游删了」。
+    let tree = git(&mirror, &["rev-parse", "HEAD:demo"]);
+    drop(&tree);
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "镜像树对象坏了仍是 500：{body}");
+    assert!(body["kind"].is_null(), "本地错误不许带 path-gone：{body}");
+
+    // 文件自己的 blob 没了 → git 说 `bad object`；`file` 那条腿也不许归一成 404。
+    let blob = git(&mirror, &["rev-parse", "HEAD:other/SKILL.md"]);
+    drop(&blob);
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/file?name=skills&path=other%2FSKILL.md", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "镜像 blob 坏了仍是 500：{body}");
+    assert!(body["kind"].is_null(), "本地错误不许带 path-gone：{body}");
+}
+
+// ---------------------------------------------------------------- #126 负面判据（本地错误不许归一成 path-gone）
+
+/// #126 负面判据：**镜像目录被删**（`rm -rf <data>/upstream/<name>`）后问 tree —— 本地
+/// 「还没拉过」不是上游漂移，**不许**回 404 + `kind:"path-gone"`。
+///
+/// 票面 #126 写的是「仍是 500」，实测是既有语义的 400（`mirror()` 说「还没拉过镜像 —— 先 refresh」）。
+/// 不为迁就票面把 400 改成 500；这里只钉「不许被归一成 404 / path-gone」。
+/// （差已记进 `docs/pitfalls.md` 2026-12-08 那条，交给人类拍板要不要改票面/语义。）
+#[tokio::test]
+async fn missing_mirror_is_not_path_gone() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    fs::remove_dir_all(f.data.join("upstream/skills")).unwrap();
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "镜像没拉过不是 path-gone（实际 {status}）：{body}");
+    assert_ne!(body["kind"], json!("path-gone"), "本地错误不许带 path-gone（实际 {status}）：{body}");
+}
+
+/// #126 负面判据：**数据目录只读**（`chmod a-w`）后问 tree —— 同上，不许被归一成 404 / path-gone。
+///
+/// 只读只影响写（refresh / pin），读盘照旧 —— 实测这一段回 200（`tree` 只读，不以只读失败）。
+/// 这条的价值是**负向哨兵**：只读绝不能被算成「上游删了这条路径」。
+/// 权限在断言前**先还原**，否则 TempDir 删不干净。
+#[tokio::test]
+async fn read_only_data_dir_is_not_path_gone() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    let original = fs::metadata(&f.data).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&f.data, readonly).unwrap();
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    fs::set_permissions(&f.data, original).unwrap();
+    assert_ne!(status, StatusCode::NOT_FOUND, "只读不是 path-gone（实际 {status}）：{body}");
+    assert_ne!(body["kind"], json!("path-gone"), "本地错误不许带 path-gone（实际 {status}）：{body}");
+}
+
 // ---------------------------------------------------------------- #106 导入历史 / 邻居
 
 #[tokio::test]

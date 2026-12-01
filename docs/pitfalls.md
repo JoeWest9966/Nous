@@ -786,3 +786,51 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
 （`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
 `'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。
+
+## 2026-12-04 · `pending_diff` 的 `before` 已由 #124 修成 `cat-file -p`
+
+**症状**：同上一条；修完后「HEAD 里有这个文件」才第一次真的被读出来 —— 改过的文件不再
+被算成新增，`has_changes` / 文件面 `added`/`removed` 也跟着对了。
+
+**根因**：同一条（`git_ok(root, &["HEAD:<path>"])` 少子命令，错误被 `unwrap_or_default()` 吞掉）。
+
+**解**：`git::content_at(rev, path)` 是「某个提交里那一版」的**唯一写法**（`cat-file -p`），
+`pending_diff` / `history_diff` 都走它；契约里 `before` 仍是字符串，新文件回空串。
+
+## 2026-12-08 · 上游删了一条技能，`upstream/tree` 回 500 + git 英文原文
+
+**症状**：`GET …/upstream/tree?path=ask-matt`（上游已删该目录）回 500
+`{"error":"git ls-tree 失败：fatal: Not a valid object name <sha>:ask-matt"}`，
+客户端只能当引擎故障，没法引导人「换地址 / 删掉」。
+
+**根因**：`ls-tree` / `show` 对不存在的路径退 128，`git_ok_with` 把这行 stderr 原样拼进
+`RepoError::Io` → `Refusal::internal`（500）。「对象不在 HEAD 里」是上游漂移，不是服务端算错。
+
+**解**：`upstream.rs::classify_path_gone` 白名单三种句子（`Not a valid object name` /
+`does not exist in` / `exists on disk, but not in`）归一成 `RepoError::PathGone` → 404 +
+`kind:"path-gone"`；`git_ok_with` 不动，盘满 / 对象库坏了仍是 500。
+
+## 2026-12-01 · #126 负面判据：镜像没拉过是 400，不是票面写的 500
+
+**症状**：#126 票面第 2 条写「镜像目录被删 / `NOUS_DATA` 只读之类 → 仍是 500」；实测
+`rm -rf <data>/upstream/<name>` 之后 `upstream/tree` 回 **400** `{error:"skills: 还没拉过镜像 —— 先 refresh"}`。
+
+**根因**：`Upstream::mirror()` 的既有语义（镜子不存在 = 参数/状态不对，先 refresh）就是 400；
+这条比 #126 早，和 path-gone 的判定没有交集 —— 差别只在票面把这一档估成了 500。
+
+**解**：不为了迁就票面把 400 改成 500（那会改掉票面之外的既有语义）。判据只钉「不是 404、body 里
+没有 `kind:"path-gone"`」（`missing_mirror_is_not_path_gone` / `read_only_data_dir_is_not_path_gone`）。
+**待人类拍板**：票面 #126 那句「仍是 500」要不要改成「仍是 4xx 本地错误」；只读那一档实测连错误都不出
+（`tree` 只读盘，回 200），同样只钉「不许归一成 path-gone」。
+
+## 2026-12-01 · #126 真上游复现：`mattpocock/skills` 的 `ask-matt` 回 404 人话
+
+**症状（修前）**：`GET /v1/repos/skills/upstream/tree?name=mattpocock&path=ask-matt` 回 500 +
+`git ls-tree 失败：fatal: Not a valid object name <sha>:ask-matt`。
+
+**根因/解**：同 2026-12-08 那条（`classify_path_gone` 归一成 `PathGone` → 404 + `kind:"path-gone"`）。
+
+**复现证据（2026-12-01，开发机临时 `NOUS_DATA`/`NOUS_DB`/`NOUS_TOKEN_FILE` 起真进程）**：
+订 `https://github.com/mattpocock/skills` → `refresh` HEAD `fe3b143d…`；
+`git ls-tree -r -l HEAD:ask-matt` → `fatal: Not a valid object name HEAD:ask-matt`；
+端点回 `404 {"error":"这条技能在当前上游版本里不存在（可能已删除或改名）","kind":"path-gone","source":"mattpocock"}`。
