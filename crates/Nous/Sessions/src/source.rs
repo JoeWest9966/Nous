@@ -18,9 +18,7 @@ use std::sync::Arc;
 
 use pi_durable::storage::cursor::{Cursor, ScanOrder};
 use pi_durable::storage::import::ImportedStore;
-use pi_durable::storage::sessions::{
-    render_entries_page, render_live_message, SessionItem,
-};
+use pi_durable::storage::sessions::{render_live_message, SessionItem};
 pub use pi_durable::SearchItem;
 use serde_json::{json, Value};
 
@@ -131,6 +129,22 @@ impl ImportedSource {
             SessionError::Internal(format!("read {}: {error}", self.path.display()))
         })
     }
+
+    /// 按会话直查用的只读句柄。
+    ///
+    /// 开一次连接很便宜（微秒级），但它必须**每次请求现开**：写者（`POST /messages` 等）
+    /// 与这里共用同一个库文件，WAL 下新提交对同一连接的下一次读可见 —— 而缓存一个连接
+    /// 或缓存一份 `ImportedStore` 就轮到我们自己做失效管理（`source.rs` 顶部那段注释
+    /// 说的就是这个）。现开的只读连接由 SQLite 的 MVCC 保证「看到最新已提交」。
+    fn db(&self) -> Result<pi_durable::LocalDatabase> {
+        pi_durable::LocalDatabase::open_read_only(&self.path).map_err(|error| {
+            SessionError::Internal(format!("open {}: {error}", self.path.display()))
+        })
+    }
+
+    fn schema() -> pi_durable::SqliteSchema {
+        pi_durable::SqliteSchema::unprefixed()
+    }
 }
 
 impl SessionSource for ImportedSource {
@@ -145,8 +159,13 @@ impl SessionSource for ImportedSource {
         .map_err(|error| SessionError::Internal(format!("render /v1/sessions: {error}")))
     }
 
+    /// **直查**，不是全库导出：`WHERE conversation_id = ?`。
+    ///
+    /// 早先这两条读走的是 [`Self::store`]（`ImportedStore::read`，为导入/迁移设计的
+    /// 全库导出）。线上 13 万行调度器心跳把这个端点拖到了 5 秒 —— 成本跟**整库总量**
+    /// 成正比，而且库每天都在长。现在只碰到这一条会话自己的行。
     fn entries(&self, session: i64) -> Result<Vec<Value>> {
-        pi_durable::storage::sessions::render_entries(&self.store()?, session)
+        pi_durable::storage::sessions::render_entries_query(&self.db()?, &Self::schema(), session)
             .map_err(|error| SessionError::Internal(format!("render entries: {error}")))
     }
 
@@ -156,8 +175,22 @@ impl SessionSource for ImportedSource {
         limit: usize,
         cursor: Option<&Cursor>,
     ) -> Result<(Vec<Value>, Option<Cursor>)> {
-        render_entries_page(&self.store()?, session, limit, cursor)
-            .map_err(|error| SessionError::Internal(format!("render entries page: {error}")))
+        pi_durable::storage::sessions::render_entries_page_query(
+            &self.db()?,
+            &Self::schema(),
+            session,
+            limit,
+            cursor,
+        )
+        .map_err(|error| SessionError::Internal(format!("render entries page: {error}")))
+    }
+
+    /// 一条 `SELECT 1`（见 [`conversation_exists`]）。
+    ///
+    /// 默认实现是「把全部会话渲染出来再找」—— 于是 `entries` 一次请求全库读两遍。
+    fn exists(&self, session: i64) -> Result<bool> {
+        pi_durable::storage::sessions::conversation_exists(&self.db()?, &Self::schema(), session)
+            .map_err(|error| SessionError::Internal(format!("exists {session}: {error}")))
     }
 
     fn live_message(&self, session: i64) -> Result<Option<Value>> {

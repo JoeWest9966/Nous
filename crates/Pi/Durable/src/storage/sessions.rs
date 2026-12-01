@@ -211,6 +211,114 @@ pub fn render_entries_page(
 /// `wire.md` 的 `/v1/entries` 单条上限。超了**截断不报错**。
 pub const ENTRIES_MAX_LIMIT: usize = 1000;
 
+/// 一条 entry 行 → `wire.md` 的形状（两条读法共用同一份投影）。
+///
+/// 导出（[`entry_items`]）与按会话查询（[`render_entries_query`]）**必须**走同一个函数：
+/// 否则两条路会悄悄漂成两种 JSON，而这种漂移只有在客户端上才看得出来。
+fn entry_item(id: i64, record: &Value) -> Value {
+    let mut item = serde_json::Map::new();
+    item.insert("id".into(), Value::from(id));
+    item.insert(
+        "kind".into(),
+        Value::from(record.get("kind").and_then(Value::as_str).unwrap_or_default()),
+    );
+    item.insert("text".into(), Value::from(entry_text(record)));
+    item.insert(
+        "parent".into(),
+        record.get("head").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(model) = record.get("model") {
+        item.insert("model".into(), model.clone());
+    }
+    Value::Object(item)
+}
+
+/// 一份会话的**整段**历史，新的在前 —— 按 `conversation_id` 直查。
+///
+/// ## 为什么要有这条路
+///
+/// [`render_entries`] 是**导入器**的读法：它拿到的是一份已经全库读进内存的
+/// [`ImportedStore`]，只能逐行过滤。拿它当端点读路径，成本就是「整库 × 每次请求」——
+/// 线上 13 万行心跳把 `/v1/sessions/:id/entries` 拖到了 5 秒（客户端 10 秒超时 →
+/// 「拉历史失败」）。这里走 `entries(conversation_id)` 的索引，成本只跟**这一条会话**
+/// 的历史行数有关，跟别的会话、跟库里堆了多少东西全都无关。
+///
+/// `entries` 表有 `conversation_id` 上的索引（见 `docs/storage.md` §2 的拆列约定）。
+pub fn render_entries_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<Value>> {
+    let rows = db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? ORDER BY id DESC",
+            schema.table("entries")
+        ),
+        &[pi_chord::sqlite::SqliteValue::Integer(conversation_id)],
+    )?;
+    rows.iter()
+        .map(|row| Ok(entry_item(integer(row, "id")?, &record_of(row)?)))
+        .collect()
+}
+
+/// `GET /v1/sessions/:id/entries` 的一页，直查版：新的在前，`limit + 1` 取一条探底。
+pub fn render_entries_page_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+    limit: usize,
+    cursor: Option<&crate::storage::cursor::Cursor>,
+) -> Result<(Vec<Value>, Option<crate::storage::cursor::Cursor>)> {
+    use crate::storage::cursor::{Cursor, ScanOrder};
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let after = cursor.map(|cursor| cursor.after).unwrap_or(i64::MAX);
+    let rows = db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? AND id < ? \
+             ORDER BY id DESC LIMIT ?",
+            schema.table("entries")
+        ),
+        &[
+            Cell::Integer(conversation_id),
+            Cell::Integer(after),
+            Cell::Integer(limit as i64 + 1),
+        ],
+    )?;
+    let mut items: Vec<(i64, Value)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = integer(row, "id")?;
+        items.push((id, entry_item(id, &record_of(row)?)));
+    }
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items
+            .last()
+            .map(|(id, _)| Cursor::new(*id, ScanOrder::Descending))
+    } else {
+        None
+    };
+    Ok((items.into_iter().map(|(_, item)| item).collect(), next))
+}
+
+/// 会话在不在 —— 一条 `SELECT 1`，不是「把全部会话渲染出来再找」。
+///
+/// 端点层用它判 404（`routes.rs` 的 `entries` / `messages`）。早先的实现走
+/// [`SessionSource::sessions`](crate::storage::sessions)，于是每个 `entries` 请求
+/// 都把整库读两遍（一次 exists、一次取页）—— 实测 5 秒里有 2.5 秒是这条布尔值。
+pub fn conversation_exists(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<bool> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    Ok(db
+        .get(
+            &format!("SELECT 1 AS present FROM {} WHERE id = ?", schema.table("conversations")),
+            &[Cell::Integer(conversation_id)],
+        )?
+        .is_some())
+}
+
 fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, Value)>> {
     let mut items: Vec<(i64, Value)> = Vec::new();
     for row in &store.entries {
@@ -218,22 +326,7 @@ fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, 
             continue;
         }
         let id = integer(row, "id")?;
-        let record = record_of(row)?;
-        let mut item = serde_json::Map::new();
-        item.insert("id".into(), Value::from(id));
-        item.insert(
-            "kind".into(),
-            Value::from(record.get("kind").and_then(Value::as_str).unwrap_or_default()),
-        );
-        item.insert("text".into(), Value::from(entry_text(&record)));
-        item.insert(
-            "parent".into(),
-            record.get("head").cloned().unwrap_or(Value::Null),
-        );
-        if let Some(model) = record.get("model") {
-            item.insert("model".into(), model.clone());
-        }
-        items.push((id, Value::Object(item)));
+        items.push((id, entry_item(id, &record_of(row)?)));
     }
     items.sort_by(|left, right| right.0.cmp(&left.0));
     Ok(items)

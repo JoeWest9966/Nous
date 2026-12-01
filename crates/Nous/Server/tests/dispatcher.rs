@@ -252,6 +252,40 @@ async fn tick_task_id_is_minted_not_the_tick_sequence() {
     assert_eq!(nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap(), 1);
 }
 
+/// 回归（2026-12-01）：心跳是**一个固定的位置**，不是一本流水账。
+///
+/// 旧实现每拍 `mint_id` 插一条新行：5 秒一拍、只增不删，线上 7.5 天积了 13 万行 / 28 MB；
+/// 而读路径是全库导出，接口从毫秒涨到 5 秒（桌面端 10 秒超时 → 「拉历史失败」）。
+#[tokio::test]
+async fn ticks_update_one_row_instead_of_appending_a_history() {
+    let fixture = fixture("tick-single-row");
+    let session = Session::open(&fixture.durable_db).unwrap();
+    let mut first = None;
+    for seq in 0..20 {
+        let id = nous_dispatcher::arm_next_tick(
+            &session,
+            &(fixture.clock.clone() as Arc<dyn Clock>),
+            seq,
+            1_000,
+        )
+        .await
+        .expect("每拍都要写得进去");
+        match first {
+            None => first = Some(id),
+            Some(first) => assert_eq!(id, first, "第 {seq} 拍换了 id —— 又变成流水账了"),
+        }
+    }
+    assert_eq!(
+        nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap(),
+        1,
+        "20 拍之后 tasks 表里只许有一条 tick"
+    );
+    let storage = Storage::open_read_only(&fixture.durable_db).unwrap();
+    let rows = nous_dispatcher::read_sleeping_ticks(&storage).unwrap();
+    assert_eq!(rows[0]["input"]["seq"], json!(19), "最后写进去的是第 19 拍");
+    assert_eq!(rows[0]["state"]["status"], json!("sleeping"));
+}
+
 /// 判据 3：同一 tick id 重放 → fires / sessions 都不增。
 #[tokio::test]
 async fn replaying_the_same_tick_does_not_double_fire() {
@@ -412,7 +446,16 @@ async fn a_stuck_first_tick_makes_the_next_tick_skipped_busy_through_the_schedul
     cancel.cancel();
     let _ = task.await;
     let ticks = nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap();
-    assert!(ticks >= 2, "真调度器至少写两拍 tick：{ticks}");
+    assert_eq!(
+        ticks, 1,
+        "调度器跑多久都只有一行 tick（对齐上游 sleepUntil 原地 setTask），不是每拍一行：{ticks}"
+    );
+    // 拍号往前走：一个固定的位置，内容在推进。
+    let storage = Storage::open_read_only(&fixture.durable_db).unwrap();
+    let rows = nous_dispatcher::read_sleeping_ticks(&storage).unwrap();
+    assert_eq!(rows.len(), 1, "只有一行 tick：{rows:?}");
+    let seq = rows[0]["input"]["seq"].as_u64().unwrap();
+    assert!(seq >= 1, "两拍之后 input.seq 必须已经推进（不为 0）：{seq}");
 
     // 第二拍到点：调度器的 busy 判定 → fire 走真路径 → 账里一条 skipped。
     let at = clock.now_ms() as i64;

@@ -1019,12 +1019,43 @@ pub async fn record_origin(session: &Session, origin: OriginRecord) -> Result<()
 
 /// 调度器一拍：把「下一拍」的等待写成一条 `sleeping` 任务（`kind = nous.dispatcher.tick`）。
 ///
-/// **id 必须由 `Storage::mint_id` 铸造**：`record_ids` 是全库唯一的，拿拍号当 id 会撞上
-/// 真实会话 / 文档 / entry（线上表现为整批写被 `IdAlreadyBelongs` 拒掉，心跳一条都记不上）。
-/// 拍号住在调用方给的 `input.seq` 里，不占 id；记录的其余字段（状态、wakeAt）原样落库。
+/// **同一台调度器只有一行**（对齐上游 `sleepUntil` → `tx.setTask` 的形状）：找到自己那条
+/// tick 记录就**原地改**（`tasks.id` 的 upsert 语义，行数不涨），没有才铸一个新 id。
+///
+/// 早先每拍 `mint_id` 插一条新行：5 秒一拍、只增不删 —— 线上 7.5 天积了 13 万行 / 28 MB，
+/// 而读路径是全库导出（`ImportedStore::read`），于是接口从毫秒级涨到 5 秒。心跳只该是
+/// 「一个固定的位置」，不该是「一本流水账」。
+///
+/// 铸新 id 的规矩照旧：**id 必须由 `Storage::mint_id` 铸造**（`record_ids` 全库唯一，拿拍号
+/// 当 id 会撞上真实会话 / 文档 / entry）。拍号住在调用方给的 `input.seq` 里，不占 id。
 pub async fn arm_sleeping_tick(session: &Session, mut record: Value) -> Result<Id, CommandError> {
+    const TICK_KIND: &str = "nous.dispatcher.tick";
     let mut guard = session.storage.lock().await;
-    let id = storage_mut(&mut guard)?.mint_id()?;
+    let existing = {
+        let storage = storage_mut(&mut guard)?;
+        let query = crate::storage::scans::TaskQuery {
+            conversation_id: Some(0),
+            kind: Some(TICK_KIND.to_string()),
+            ..Default::default()
+        };
+        match storage.scan_tasks(&query, 1, None)? {
+            Ok(page) => page
+                .items
+                .first()
+                .and_then(|task| task.get("id"))
+                .and_then(Value::as_i64),
+            // 扫描被拒（形状/游标）不是心跳能糊过去的事：如实报错，别退化成「每拍新建」。
+            Err(refusal) => {
+                return Err(CommandError::Session(SessionError::Storage(
+                    StorageError::Shape(format!("scan tick task: {refusal}")),
+                )))
+            }
+        }
+    };
+    let id = match existing {
+        Some(id) => id,
+        None => storage_mut(&mut guard)?.mint_id()?,
+    };
     record["id"] = json!(id);
     commit_and_publish(session, &mut guard, vec![StorageWrite::Task(record)]).await?;
     Ok(id)
