@@ -73,6 +73,17 @@ pub(crate) fn git_bytes(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// `<rev>:<path>` 处的文件正文。**「某个提交里那一版」只有这一处写法**。
+///
+/// #124：以前 `views::pending_diff` 写的是 `&["HEAD:<path>"]`（少一个子命令），git
+/// 把它当子命令名报错，`unwrap_or_default()` 又吞成空串 —— 「HEAD 里有这个文件」恒
+/// 判成「没有」。取不到时这里也回 `None`，但**口径**只剩一种：`cat-file -p`，与
+/// `history_diff` / `history` 同一个读法（路径不存在、不是文件、git 炸了都回 `None`，
+/// 由调用方决定当空串还是当缺失）。
+pub(crate) fn content_at(root: &Path, rev: &str, path: &str) -> Option<String> {
+    git_ok(root, &["cat-file", "-p", &format!("{rev}:{path}")]).ok()
+}
+
 /// `git status --porcelain` 的一行 → `(两位状态码, 相对仓根的路径)`。
 ///
 /// 格式是 `XY <path>`（第 3 个字节起是路径）；重命名 / 复制是 `XY old -> new`，取**新**

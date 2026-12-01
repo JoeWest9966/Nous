@@ -23,7 +23,7 @@ pub use entries::{
     read_text, require_entry, write_text, Duplicate, EntryFile, Published, Skeleton, MAX_FILES,
     MAX_NAME, RESERVED,
 };
-pub use error::{Refusal, RepoError, Result};
+pub use error::{Refusal, RepoError, Result, PATH_GONE_KIND, PATH_GONE_MESSAGE};
 pub use git::materialize_head_dir;
 pub use files::{sha256, WriteFile, WrittenFile, MAX_FILE_BYTES};
 pub use publish::{

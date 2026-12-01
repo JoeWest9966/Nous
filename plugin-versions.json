@@ -1,6 +1,6 @@
 {
- "release": "0.1.47",
- "generatedAt": "2026-12-01T12:28:07Z",
+ "release": "0.1.48",
+ "generatedAt": "2026-12-01T15:24:43Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -80,7 +80,7 @@
   {
    "name": "Repo",
    "crate": "nous-repo",
-   "version": "0.16.0"
+   "version": "0.17.0"
   },
   {
    "name": "Routes",
@@ -100,7 +100,7 @@
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.11.1"
+   "version": "0.12.0"
   },
   {
    "name": "Skill",

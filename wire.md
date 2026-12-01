@@ -65,6 +65,26 @@
 定稿成 `abandoned`，判据就会假红。非默认值会在启动日志里打一行
 `nous-server: 接管窗口 NOUS_TAKEOVER_WINDOW_MS=…（验收旋钮；默认 600000）`。
 
+### 附件（#123：`/v1/resources*`）
+
+附件是**被消息引用的一次性字节**（Desk 把长粘贴转成 `resource #r-12` 写进正文）。内核只负责
+收下、存住、按 id 取回；**消息格式不变**（`pi.user` 的语义不改，引用是一段普通正文）。
+
+- `POST /v1/resources?name=<原文件名>` —— 请求体是**裸字节**，`content-type` 记成 mime。
+  ``name`` 走 query（不做 multipart：桌面端发裸字节少一层解析，名字里的逗号也不用转义）。
+  回 `201`，四个字段：`id`（`r-<n>`，盘上单调序号，**重启后不回退**）、`name`（原名原样）、
+  `bytes`（字节数）、`sha256`（正文的十六进制摘要）、`createdAt`（毫秒）。
+- `GET /v1/resources/{id}` —— 元数据，比上传回包多一个 `mime`（下载要用，引用不需要）。
+- `GET /v1/resources/{id}/content` —— 正文原样，`content-type` 用存下来的 mime。
+
+**边界**（都是「拒绝就拒绝」，不静默处理）：单文件上限 10 MB、盘上总量上限 512 MB —— 超了回
+`413` 与 `{error}`；`name` 含 `/`、`\`、`..`、控制字符或是空串 → `400`，**不静默改名**，
+盘上一个字节都不落。进程没装配存储（只读装配 / 没有 `NOUS_DATA`）→ `503`，不假装成功。
+
+**能力位**：`GET /v1/capabilities` 多一个 `resources` 对象，里面是 `upload` 布尔的真假 ——
+只有真的装配了存储才是真（与 `resumeOrphans` 同一口径：问的是**这个进程**，不是这个发行版）。
+老客户端忽略这个加法键。
+
 ## 幂等回执的提交边界（review #10）
 
 `requestId` 的回执必须与它描述的变更在**同一提交 / 同一临界区**：
@@ -132,11 +152,8 @@
 ### POST /v1/triggers/{code}/fire（#57 出生，#114 补 body）
 
 手动点火（actor 从 token 派生，#50 之前是 `system:local`）。body **可省略**；
-给了就是这次点火要落账的假事件与参数：
-
-```json
-{ "event": {"type": "git.push", "repo": "nous"}, "params": {"repo": "nous"} }
-```
+给了就是这次点火要落账的假事件与参数，两个键：`event` 是事件对象（类型字段的取值见下面
+「SSE」那节的「事件类型」表；假事件用哪个 slug 由调用方定，例如 `git.push`），`params` 是参数对象。
 
 - `event` / `params` 都是任意 JSON，原样序列化成一行 JSON 落账本的两列（#114）；
   缺省 / `null` = 这次没有。其它未知键忽略（传输层不 `deny_unknown_fields`）。
@@ -206,7 +223,7 @@
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
 | `GET /v1/trigger-projects/{name}/preflight` | **发布前**的影响面（#117）：`{name, affected:[{combo, params, reason}]}`。比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：`affected` 说这次参数变化会把哪些组合弄坏。`affected` 为空 = 没人坏；组合根没装配 → `null`（判不了 ≠ 没人坏）。工程不存在 → 404；清单读不出来 / `params` 不是数组 → 400。**只读**：不编译、不碰 git 写面、不提交。 |
 | `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`，**外加 `affected`**（#117，与 `/preflight` 同一份判据：盘上的声明对比目标版本那份）。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
-| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（形状以引擎事件总线 `{"type":…}` 为准），`params` 是名→标量。回六格：`ok` / `exitCode` / `stdout` / `stderr` / `result` / `elapsedMs`。**跑工作区版**（不是 HEAD）：项目目录（属于 cargo workspace 时是整个 workspace 的必要部分，跳过 `target`/`.git`/隐藏项）复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` / `NOUS_PLUGINS_DB` 指向一次性临时目录，跑完连目录删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:"lock"`**（共用发布锁）。注入给产物的环境变量（**契约的一部分**）：`NOUS_TRIGGER_SANDBOX=1`（知道自己跑在试跑里）、`NOUS_TRIGGER_SCRATCH=<一次性沙箱目录>`（可写的临时落点，跑完删）、`NOUS_DB` / `NOUS_PLUGINS_DB`（指到同一临时目录）。 |
+| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（引擎事件总线的那个事件对象，类型字段见「SSE」那节的「事件类型」表），`params` 是名→标量。回六格：`ok` / `exitCode` / `stdout` / `stderr` / `result` / `elapsedMs`。**跑工作区版**（不是 HEAD）：项目目录（属于 cargo workspace 时是整个 workspace 的必要部分，跳过 `target`/`.git`/隐藏项）复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` / `NOUS_PLUGINS_DB` 指向一次性临时目录，跑完连目录删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:"lock"`**（共用发布锁）。注入给产物的环境变量（**契约的一部分**）：`NOUS_TRIGGER_SANDBOX=1`（知道自己跑在试跑里）、`NOUS_TRIGGER_SCRATCH=<一次性沙箱目录>`（可写的临时落点，跑完删）、`NOUS_DB` / `NOUS_PLUGINS_DB`（指到同一临时目录）。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -1219,6 +1236,11 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
   `state ∈ same|diff|missing`，按 git blob sha 比本地正文。
+- `upstream/tree|file|files` 的 `path` 在**镜像 HEAD 的树里不存在**时（上游删了 / 改名了 /
+  本来就没有）→ **404**，`error` 是那句人话「这条技能在当前上游版本里不存在（可能已删除或改名）」，
+  `kind` 是封闭枚举里的 `path-gone`（与 #102 的 `dead_reason` 同风格：只放分类，不放进程细节）。
+  回包里**不许**出现 git 原文（`fatal: …`）—— 那是实现细节，不是给人看的。镜像目录坏了 /
+  盘满仍是 500：归一判定只在 `upstream.rs::classify_path_gone` 一处，通用 git 出口不吞错。
 - `POST /v1/repos/:repo/upstream/{copy,adopt}` `{name,path,to?,requestId}`：
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，

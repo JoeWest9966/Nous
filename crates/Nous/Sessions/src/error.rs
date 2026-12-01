@@ -32,6 +32,9 @@ pub enum SessionError {
     Locked(String),
     /// 没有任何可用资源（#70：一个模型来源都没有），503。
     ServiceUnavailable(String),
+    /// HTTP 413：请求体超过上限（#123 附件 10 MB / 总字节上限）。**不是** 400 ——
+    /// 400 是「这份请求本身不对」（名字穿越、字段缺），413 是「对但太大」。
+    TooLarge(String),
     Internal(String),
 }
 
@@ -48,6 +51,7 @@ impl SessionError {
             SessionError::PreconditionFailed(_) => 412,
             SessionError::Locked(_) => 423,
             SessionError::ServiceUnavailable(_) => 503,
+            SessionError::TooLarge(_) => 413,
             SessionError::Internal(_) => 500,
         }
     }
@@ -62,6 +66,7 @@ impl SessionError {
             | SessionError::PreconditionFailed(message)
             | SessionError::Locked(message)
             | SessionError::ServiceUnavailable(message)
+            | SessionError::TooLarge(message)
             | SessionError::Internal(message) => message,
             SessionError::Validation { .. } => "内容闸未过",
         }

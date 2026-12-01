@@ -1388,6 +1388,9 @@ impl Upstream {
             if source.is_empty() || home.is_empty() {
                 continue;
             }
+            // 脚标在 `nous.json` 里（用户可以手改）：这里是**唯一**先过 `clean_rel` 的边界 ——
+            // 下游的 `tree_at` 假定入参已清，坏路径在这一步就按「这条跳过」处理（与旧行为一致）。
+            let Ok(home) = clean_rel("path", &home) else { continue };
             out.push((dir_name.to_string(), source.to_string(), home));
         }
         out.sort();
@@ -1822,15 +1825,26 @@ impl Upstream {
     }
 
     fn tree(&self, name: &str, path: &str) -> Result<Vec<TreeItem>> {
+        // 端点上清一次就够：往里传的都是已清过的路径。
+        let path = clean_rel("path", path)?;
+        self.tree_clean(name, &path)
+    }
+
+    /// `path` **已过 [`clean_rel`]** 时的 tree 本体：`tree` / `compare` / `adopt` 共用，
+    /// 各自在入口清一次，这里不再清第二遍。
+    fn tree_clean(&self, name: &str, path: &str) -> Result<Vec<TreeItem>> {
         let source = self.source(name)?;
         let dir = self.mirror(name)?;
         let head = self.head(&dir, &source)?;
         self.tree_at(&dir, &head, path)
+            .map_err(|error| path_gone(&source.name, path, error))
     }
 
     /// 在**给定 commit**上列目录（不 checkout）。`check` 拿它比「远端最新那一版」。
+    ///
+    /// **前提**：`path` 必须已过 [`clean_rel`]（空串 = 仓根）。清洗只发生在入口那一次，
+    /// 这里不再重复。
     fn tree_at(&self, dir: &Path, head: &str, path: &str) -> Result<Vec<TreeItem>> {
-        let path = clean_rel("path", path)?;
         let spec = if path.is_empty() { head.to_string() } else { format!("{head}:{path}") };
         let out = git::git_ok(dir, &["ls-tree", "-r", "-l", &spec])?;
         let mut items = Vec::new();
@@ -1866,7 +1880,8 @@ impl Upstream {
         if path.is_empty() {
             return Err(RepoError::BadRequest("file 的 path 不能空".into()));
         }
-        let text = git::git_ok(&dir, &["show", &format!("{head}:{path}")])?;
+        let text = git::git_ok(&dir, &["show", &format!("{head}:{path}")])
+            .map_err(|error| path_gone(&source.name, &path, error))?;
         Ok(UpstreamFile { path, text })
     }
 
@@ -1876,7 +1891,7 @@ impl Upstream {
         let home = clean_rel("path", path)?;
         let dir = self.mirror(&source.name)?;
         let head = self.head(&dir, &source)?;
-        self.compare_at(&source.name, &home, &dir, &head, &self.tree(&source.name, &home)?)
+        self.compare_at(&source.name, &home, &dir, &head, &self.tree_clean(&source.name, &home)?)
     }
 
     /// 同一套算术，但树是**给定的 commit** —— `check` 用它比「本地 vs 远端最新」，
@@ -1953,7 +1968,7 @@ impl Upstream {
                 etag: None,
             });
         }
-        let items = self.tree(&source.name, &home)?;
+        let items = self.tree_clean(&source.name, &home)?;
         let mirror = self.mirror(&source.name)?;
         let commit = self.head(&mirror, &source)?;
         let skill_sha = git::git_ok(&mirror, &["rev-parse", &format!("{commit}:{home}")])
@@ -2284,6 +2299,39 @@ fn detect_license(text: &str) -> &'static str {
     "custom"
 }
 
+/// #126：把「git 说这个对象不在 HEAD 的树里」归一成 `PathGone`（404），其余原样冒出去。
+///
+/// **判定只在这一处**（三个端点共用）：`tree` 覆盖 `tree` 与 `files`（`compare` 走它），
+/// `file` 是另一条 git 出口。`git_ok_with` 那条通用出口不吞错 —— 盘满 / 镜像坏了 / git
+/// 起不来仍走 `Io` → 500（那才是「服务端算错了」）。
+///
+/// 自由函数而不是方法：它不读 `self`，挂进 `impl Upstream` 里是个假的方法。
+fn path_gone(source: &str, path: &str, error: RepoError) -> RepoError {
+    if classify_path_gone(&error.to_string()) {
+        RepoError::PathGone { source: source.to_string(), path: path.to_string() }
+    } else {
+        error
+    }
+}
+
+/// #126：「这个对象不在当前 HEAD 的树里」的归一判据（`tree` / `file` / `files` 三处共用）。
+///
+/// 认的只有 git 自己吐的这几种句子（stderr 已被 `git.rs` 钉成 C locale，中文机也一致）：
+///
+/// - `fatal: Not a valid object name <head>:<path>` —— `ls-tree` 找不到这个树对象；
+/// - `fatal: path '<p>' does not exist in '<head>'` / `exists on disk, but not in` —— `show` 找不到 blob。
+///
+/// **不认的太多，所以只能白名单**：盘满（`No space left on device`）、镜像对象库坏了
+/// （`not a tree object` / `bad object` / `Could not read`）、git 起不来 —— 那些是 `Io`，
+/// 仍是 500。`Not a valid object name` 归我们也不怕误判：`head` 是刚从镜像 `rev-parse`
+/// 出来的完整 sha，能指错的只剩 `:<path>` 这一段。
+fn classify_path_gone(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    text.contains("not a valid object name")
+        || text.contains("does not exist in")
+        || text.contains("exists on disk, but not in")
+}
+
 /// 出网失败的分类：**只按 git 自己吐出来的那行文本判** —— 那是我们拿得到的唯一证据，
 /// 不猜、不按地址猜。认不出来的一律 `None`（本地错误：盘满、镜像目录不可写、分支不存在）。
 ///
@@ -2540,8 +2588,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor_matches, behind_count, classify_failure, detect_license, is_license_name,
-        license_name_rank, natural_cmp, remote_tags, DeadReason, Tag,
+        anchor_matches, behind_count, classify_failure, classify_path_gone, detect_license,
+        is_license_name, license_name_rank, natural_cmp, remote_tags, DeadReason, Tag,
     };
 
     /// 分类只认 git 吐出来的原文：这些串是实测敲出来的（见 坑.md）。
@@ -2625,6 +2673,34 @@ mod tests {
         ];
         for text in cases {
             assert_eq!(classify_failure(text), None, "{text}");
+        }
+    }
+
+    /// #126：上游漂移的句子 → path-gone；盘满 / 镜像对象库坏了 → 仍是本地错误（500）。
+    #[test]
+    fn object_missing_text_is_narrowly_classified_as_path_gone() {
+        // 下面这几行是 C locale 下实测敲出来的（`ls-tree` / `show` 的两个出口）。
+        let gone = [
+            "git ls-tree 失败：fatal: Not a valid object name 4b825dc642cb6eb9a060e54bf8d69288fbee4904:ask-matt",
+            "git ls-tree 失败：fatal: Not a valid object name HEAD:empty",
+            "git show 失败：fatal: path 'demo/SKILL.md' does not exist in '4b825dc642cb6eb9a060e54bf8d69288fbee4904'",
+            "git show 失败：fatal: path 'empty' exists on disk, but not in '4b825dc642cb6eb9a060e54bf8d69288fbee4904'",
+        ];
+        for text in gone {
+            assert!(classify_path_gone(text), "{text}");
+        }
+
+        // 负面：这些是「服务端真的出了事」，不许被归一成 404。
+        let io = [
+            "git ls-tree 失败：fatal: not a tree object",
+            "git show 失败：fatal: bad object 689fc6dfe0ed6a4b6e785cb2291b13352d520f38:demo/SKILL.md",
+            "git ls-tree 失败：error: Could not read 4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "git clone 失败：fatal: could not create work tree dir 'x': No space left on device",
+            "git ls-tree 失败：fatal: not a git repository (or any of the parent directories): .git",
+            "镜像里没有可用分支",
+        ];
+        for text in io {
+            assert!(!classify_path_gone(text), "{text}");
         }
     }
 

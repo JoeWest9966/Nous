@@ -75,6 +75,10 @@ pub trait Host {
 
     /// 运行时装配好的编目（有 provider 注入时优先）；`None` 就退回 [`Host::models`]。
     fn assembled_models(&self) -> Option<nous_device::ModelsResponse>;
+
+    /// 附件库（#123）。`None` = 这个进程没装配存储（只读装配 / 没 data 根），
+    /// 那时 `/v1/resources*` 回 503 而不是假装成功，`capabilities.resources.upload` 也是 false。
+    fn resources(&self) -> Option<Arc<crate::resources::ResourceStore>>;
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -96,6 +100,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn assembled_models(&self) -> Option<nous_device::ModelsResponse> {
         (**self).assembled_models()
+    }
+    fn resources(&self) -> Option<Arc<crate::resources::ResourceStore>> {
+        (**self).resources()
     }
 }
 
@@ -694,6 +701,74 @@ mod tests {
         assert!(encode_data(&event, SSE_UNSENT_LIMIT).is_none());
     }
 }
+/// `POST /v1/resources?name=<原名>`：正文是裸字节，`content-type` 记成 mime。
+///
+/// 回 `201 {id,name,bytes,sha256,createdAt}`。超上限 413、名字不合法 400（不静默改名）、
+/// 没装配存储 503（不假装成功）。
+async fn put_resource<H: Host>(
+    State(host): State<H>,
+    Query(query): Query<ResourceQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let store = host
+        .resources()
+        .ok_or_else(|| SessionError::ServiceUnavailable("这个进程没有装配附件存储".to_string()))?;
+    let name = query
+        .name
+        .ok_or_else(|| SessionError::BadRequest("name query 必填（原文件名）".to_string()))?;
+    let mime = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let meta = store.put(&name, mime.as_deref(), &body, now_ms())?;
+    Ok((StatusCode::CREATED, Json(meta.to_json())))
+}
+
+/// `GET /v1/resources/:id`：元数据（含 mime —— 下载要用它，引用不需要）。
+async fn get_resource<H: Host>(
+    State(host): State<H>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let store = host
+        .resources()
+        .ok_or_else(|| SessionError::ServiceUnavailable("这个进程没有装配附件存储".to_string()))?;
+    Ok(Json(store.meta(&id)?.mime_json()))
+}
+
+/// `GET /v1/resources/:id/content`：正文。`content-type` 用存下来的 mime。
+async fn resource_body<H: Host>(
+    State(host): State<H>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse> {
+    let store = host
+        .resources()
+        .ok_or_else(|| SessionError::ServiceUnavailable("这个进程没有装配附件存储".to_string()))?;
+    let meta = store.meta(&id)?;
+    let body = store.body(&id)?;
+    let mime = meta
+        .mime
+        .parse::<axum::http::HeaderValue>()
+        .unwrap_or_else(|_| axum::http::HeaderValue::from_static("application/octet-stream"));
+    let mut response = (StatusCode::OK, body).into_response();
+    response.headers_mut().insert(axum::http::header::CONTENT_TYPE, mime);
+    Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+struct ResourceQuery {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+/// 附件的时间戳由宿主注入（kernel 不读墙钟）：与 `/v1/device` 的 `startedAt` 同一口径。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// 端点唯一真相：`/v1/_routes`、`/v1/capabilities`、`docs/plugin-versions.md`
 /// 三处都从这里读，`plugin.toml` 里**没有**端点表（规则 11）。
 pub fn routes<H>() -> Vec<nous_routes::Route<H>>
@@ -717,5 +792,17 @@ where
         nous_routes::Route::new("GET", "/v1/selection", MODULE, || get(selection::<H>)),
         nous_routes::Route::new("POST", "/v1/selection", MODULE, || post(write_selection::<H>)),
         nous_routes::Route::new("GET", "/v1/search", MODULE, || get(search::<H>)),
+        // #123：附件。上传走 query 的 `name`，正文是裸字节（不是 multipart：客户端是
+        // 桌面端，裸字节最少一层解析，也最容易把「名字里有逗号」这种事做对）。
+        // 请求体上限由本模块自己判（`resources::MAX_BYTES`，回 `{error}` 的 413），所以把
+        // axum 的默认 2 MB 抬到「比我们的上限宽一截」：抬到 4 倍是为了让**超限的请求也能进
+        // handler**，回包才有那句人话；只抬到 +1 字节的话，再大一点就由框架吐一个空 413。
+        nous_routes::Route::new("POST", "/v1/resources", MODULE, || {
+            post(put_resource::<H>).layer(axum::extract::DefaultBodyLimit::max(
+                crate::resources::MAX_BYTES * 4,
+            ))
+        }),
+        nous_routes::Route::new("GET", "/v1/resources/{id}", MODULE, || get(get_resource::<H>)),
+        nous_routes::Route::new("GET", "/v1/resources/{id}/content", MODULE, || get(resource_body::<H>)),
     ]
 }

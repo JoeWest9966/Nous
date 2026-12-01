@@ -441,7 +441,14 @@ async fn capabilities_declares_modules_and_reasons() {
             ("services", is_array),
             // #113：接管孤儿 live 续写的能力位。测试 router 没有装配运行时 → false。
             ("resumeOrphans", is_bool),
+            // #123：附件上传能力位（加法键）。测试 router 没装配附件库 → false。
+            ("resources", |v| v.is_object()),
         ],
+    );
+    assert_eq!(
+        body["resources"],
+        json!({ "upload": false }),
+        "没有装配附件存储的进程不许报『能收附件』（与 resumeOrphans 同一口径）"
     );
     assert_eq!(
         body["resumeOrphans"],
