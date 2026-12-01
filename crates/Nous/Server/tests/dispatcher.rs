@@ -282,7 +282,7 @@ async fn a_busy_previous_tick_is_skipped_not_queued() {
     // 把上一拍的账挂成 pending（模拟上一拍没完），再跳到下一拍。
     {
         let store = fixture.runtime.store.lock().await;
-        store.record_fire("nightly_digest", 0, None).unwrap();
+        store.record_fire("nightly_digest", 0, &nous_store::FireRecord::default()).unwrap();
     }
     let next = nous_dispatcher::decide_tick(true, 60_000);
     if let nous_dispatcher::TickDecision::SkippedBusy { .. } = next {

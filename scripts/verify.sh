@@ -462,8 +462,10 @@ definition = json.dumps({
     "policy": "serial",
 }, separators=(',', ':'))
 conn.execute("INSERT INTO triggers (id, code, name, spec, enabled, next_fire_at, created_at) VALUES (1, 'nightly_digest', '夜报', ?, 1, NULL, 1000)", (definition,))
-conn.execute("INSERT INTO fires VALUES ('nightly_digest', 7000, 'done', 'trigger:nightly_digest:7000', NULL)")
-conn.execute("INSERT INTO fires VALUES ('nightly_digest', 8000, 'skipped', 'trigger:nightly_digest:8000', NULL)")
+# 写列名：`fires` 会跟着迁移长列（#114 加了 fired_by/event/params），无列名插入
+# 等于把列顺序抄第二份，加一列就红。只写关心的列，其余靠 DEFAULT。
+conn.execute("INSERT INTO fires (trigger_code, fire_at, state, request_id, note) VALUES ('nightly_digest', 7000, 'done', 'trigger:nightly_digest:7000', NULL)")
+conn.execute("INSERT INTO fires (trigger_code, fire_at, state, request_id, note) VALUES ('nightly_digest', 8000, 'skipped', 'trigger:nightly_digest:8000', NULL)")
 conn.commit()
 PY
 		if [ $? -ne 0 ]; then

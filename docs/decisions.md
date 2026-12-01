@@ -2291,6 +2291,178 @@ commit 历史」（无 tag 仓），不要往 tags 端点硬塞 commit 列表；
 要允许**排队**（点两次等于发两次），把 409 换成队列 + 请求体带 `requestId` 幂等锚，
 那是另一个端点（发布现在**没有**锚，回滚有）。
 
+## 2026-12-04 · #114 账本补「谁敲的 / 什么参数」：`fired_by` 存 actor id 原样，`params` 在写入路径截 4KB
+
+**决定**：`fires` 加四列（`fired_by` / `event` / `params` / `params_truncated`），迁移只
+`ALTER TABLE ADD COLUMN`、**不回填**；`GET /v1/triggers/{code}/fires` 在同一路径上扩三件事
+（每行带这三样 + 截断标记、回包并进 `counts`、`since` 当 `fire_at` 游标）。
+
+**为什么**：
+
+- **`fired_by` 存 actor 的 id 原样，不拼 `kind:id`。** 账本要回答的是「谁敲的」
+  （`webhook:github` / `tick:09:00` / 用户 id），而 kind 的三值语义已经记在 durable 的
+  entry 上。拼成 `system:webhook:github` 就是第二份真相，两边迟早对不上；而且排障的人
+  读的是 slug，不是 kind 前缀。
+- **`event` / `params` 存 JSON 原文，不解析。** 账本只负责记。存原文意味着我们哪天改了
+  解析规则，历史账不会被读成另一个意思。
+- **4KB 截断在写入路径上（`record_fire` 里），不在读的时候。** `event` 与 `params` 两列
+  **各算各的**（票面：事件本身可能很大），`params_truncated` 是「任一被截」—— 字段名不改，
+  只是语义扩到两列；截断与标记
+  同一次 INSERT 落盘，两者不可能对不上；反过来（读时截）会让「库里多大」和「回包多大」
+  变成两个数，备份也照样被撑大。按字节截、退到 `char_boundary` —— 上限是「别让账本变成
+  附件库」，不是「保证截断后是合法 JSON」。
+- **`since` 是 `fire_at` 严格上界，不是 offset。** 翻页期间账本还在长（新触发不断插到最前），
+  offset 会让第二页漏行或重复；时间戳是账本自己的顺序键，插新行不影响旧页。
+- **`counts` 永远是整个账本的**，不随 `limit` / `since` 缩水。否则「共 N 条」会跟着翻页变，
+  Desk 就没法判断翻到头了没有。它和 `GET /v1/triggers` 的 `counts` 是同一份 `GROUP BY state`
+  （同一个 `fire_counts`），不是第二套计数器。
+- **老账不回填。** 补列之前那批行三列为 `null`，读成「当时没记」，不是「没人敲」。
+  回填要么编造（假数据进排障台），要么留一个「猜的」标记 —— 两种都比空更坏。
+
+**破的是谁**：`GET /v1/triggers/{code}/fires` 的回包形状（`counts` 新键、每行四个新键），
+所以 `Trigger_Core` 涨 minor（0.6.0 → 0.7.0）；`Store` 只是内部签名与列（0.3.0 → 0.3.1）。
+客户端（NousDesk `feat/trigger-history`）按「老引擎回 null 字段照收」写的，所以旧引擎配新
+客户端仍然能画；新引擎配旧客户端时旧客户端忽略未知键 —— 两个方向都不用改客户端。
+
+**#114 review 补的两件（同一票的收尾）**：① `POST /v1/triggers/{code}/fire` 收可选 body
+`{event, params}` 并走 `fire_with` 落账（请求契约扩展 = minor，`Trigger_Core` 0.9.0 →
+**0.10.0**）—— 真实点火路径（这条与将来的 webhook / tick）必须记 actor 与收到的参数，
+不许只有测试里的 `fire_with` 会记。② `event` 与 `params` 各有各的 4KB 上限、
+`params_truncated` = **任一被截**（字段名不改，`Store` 0.3.1 → **0.3.2**）：事件本身也可能很大。
+
+**反悔点**：如果以后要给 `params` 存**完整**正文（比如「点这一行重放那次 webhook」），
+4KB 上限就得挪到一张单独的 `fire_payloads` 表、账本只留摘要与长度 —— 不要在 `fires` 上加
+一列 `params_full`：那会让每一次 `SELECT * FROM fires` 都可能拖出附件。若 `since` 翻页在
+真机上出现「翻到一半账本被 purge」，得让回包带一个「更早的账已被删」的信号，而不是让
+客户端一直按空页往下点。
+
+## 2026-12-04 · #115 草稿清单校验：判据单一来源 `manifest_issues`，端点只做投影
+
+**前提**：发布闸 `nous_repo::validate_manifest` 已经是触发器清单的唯一判据（`wire.md` 169 行），
+但它只回**第一句** `Option<(field, problem)>`，且读盘 —— 编辑器要的是「没保存的草稿，
+一次回全部问题，每条带行号」。Desk 半边已选 C（行内气泡 + 头部计数，见 NousDesk
+`demo/trigger-validate/`）。
+
+**决定**：
+① 判据抽成 `nous_repo::manifest_issues(dir_name, manifest, text) -> Vec<ManifestIssue>`，
+**一次算全部问题**（不是遇到第一个就停），每条带 `line`。`validate_manifest` 改成取这份的
+第一句（`field：problem` 形状不变）—— 「编辑器说行，发布就必须行」靠的是两处**同一份函数**，
+不是两份长得像的判据。**发布闸行为是有意收紧的**：判据里新增了「未知顶层键 / `default` 与
+`type` 打架 / `category` 必须全字符串」三条，原来能过的坏清单现在会被拦（这正是票面点名的
+缺口）。反悔点：若某条新判据在真实清单上误伤，先改 `manifest_issues` 那一处（validate 与发布
+同时松），不许在发布侧单开豁免；若只是想「警告不拦」，那要新增 `warnings[]`，不是把判据删掉。
+② 行号来自 `text`（草稿原文），做法是顺着 JSON 文本单遍扫描、每个键/数组元素记起始行；
+缺字段定位不到自己那一行，退到它所属对象（顶层 → 第 1 行）。行号**不参与判据**：文本与
+`manifest` 对不上时最坏只是行号不准，不会多报/少报一条问题。
+③ 新端点 `POST /v1/trigger-projects/validate`，body `{name, manifest}`，与 `publish` 平级
+（同款路径拓扑）。`manifest` 收对象或原文 JSON 字符串：编辑器手里本来就是一段文本，
+**给了原文才数得出行号**；给对象时行号一律 1，不假装知道。**不读盘、不碰 git、不编译**。
+④ 补上票面点名而原来缺的两条：`params[i].default` 与 `type` 打架（epoch/number/boolean/
+string/text/select 六种，认不出的不猜）、未知顶层键（`retries` 这类「参数写成顶层键」）。
+⑤ 编译诊断**不进** validate：`cargo check` 10–90s 付不起「保存前」的延迟；执行层由 #108
+沙箱试跑覆盖。三层阶梯写进 `wire.md`：validate（毫秒）→ test（秒级）→ publish（分钟级）。
+
+**为什么**：
+- 抽出函数而不是在 handler 里重写一套：票面点名「判据单一来源」，两套判据漂移就是
+  编辑器放行、发布 422 的那种最难查的 bug。
+- 端点收 `manifest` 而不是 `{name, path}`（读盘版）：草稿的意义就是「盘上还没有」。
+  与 presets 的 `POST /validate`（body `{spec}`）同一模式。
+- `ok` = `issues` 为空（与 presets 的 `ok` 同义），不另造 `valid`。
+
+**破的是谁**：只增不改。`validate_manifest` 的回包形状不变（仍是 `field：problem`），
+只是判据里多了「default 打架 / 未知顶层键」两条 —— 原来能过的坏清单现在会被拦，
+这正是票面点名的缺口。`Trigger_Core` 0.6.0 → **0.7.0**（新端点 = minor）；
+`Repo` 0.14.0 → **0.15.0**（公开 API 新增 `manifest_issues` / `ManifestIssue` = minor）。
+
+**反悔点**：若编辑器要「按字段给出修复动作」（quick fix），那是 `issues[]` 加 `fix` 对象，
+不是客户端猜；若要校验 `Cargo.toml` / 源码，那是 test 阶梯（#108），别塞进 validate。
+
+## 2026-12-04 · #117 引用面：`affected` 一处实现两个时刻，反向面不新增端点
+
+**前提**：发布和回滚都是**制造坏参数**的时刻（参数声明一改，钉着这个触发器的组合可能就传错了），
+而 #107 的回滚回执只说了「committed / head」，没说「谁会坏」。Desk 半边（NousDesk#69）
+要在回滚确认屏和「引用 ›」宽层里显示同一份清单，还要求「不许自己算 diff」。
+
+**决定**：
+① 判据只有一处：`crates/Trigger/Core/src/affected.rs::affected(combos, code, before, after)`。
+   `before` / `after` 是两份 `params[]` 声明（`nous.json` 的 `params`），`combos` 是
+   `GET /v1/combos/Ultimate-Template` 的回包原样（只读 `name` / `trigger` / `params`）。
+   三条坏因：老参数没了、新必填没人给、传着的值在新类型下不合格；**组合传了、两边都没声明**
+   的参数不算（那是它本来就有的毛病，组合页的 `problem` 会显形）。
+② 两个时刻只是「凑哪两份声明」不同，判定同一个函数：
+   - `GET /v1/trigger-projects/{name}/preflight`（发布前）：HEAD 里那一版 vs 盘上草稿；
+   - `POST /v1/trigger-projects/rollback` 回包的 `affected`（回滚前）：盘上的声明 vs 目标版本那份。
+   回滚的影响面在 `checkout_path` **之前**算（落盘后「旧的那份」就没了）。
+③ 反向面**不新增端点**：拿既有 combos 回包按 `trigger == code` 过滤，纯投影、不缓存。
+   正向面两格（`templateRef` / `firesAllowedBy`）加在 `GET /v1/trigger-projects` 与
+   `GET /v1/triggers` 的条目上，取法是同一个函数（`runtime::template_ref_json` /
+   `fires_allowed_by_json`，吃领域定义），**不是**两处各拼一套。
+④ 判不了就说判不了：组合根没装配 → `affected: null`（不是 `[]`）；清单读不出来 / `params`
+   不是数组 → 400。空数组是一句「没人坏」的结论，不许拿来冒充「没看」。
+
+**为什么**：
+- 两份判据一定会漂：发布说行、回滚说坏，是最难查的一类 bug（#115 的 `manifest_issues`
+  已经吃过这一课）。所以 `affected` 是函数不是端点。
+- 不新增反向端点：`combos` 回包本来就是「谁钉着谁」的唯一真相，再开一条就会有两份名单
+  要同步；Desk 那条票也明确写了「纯投影，不算状态、不缓存」。
+- `preflight` 是 `GET` 不是 `POST`：它**只读**（不编译、不碰 git 写面），body 里的草稿不是它的
+  输入 —— 「这次要发什么」就是盘上的 `nous.json`，这也是 `publish` 会读的那一份。
+
+**破的是谁**：只增不改。`/v1/trigger-projects` 与 `/v1/triggers` 的条目多两格（老客户端忽略）；
+`rollback` 回执多一格 `affected`（形状与 #107 一字不差，`committed:false` 那条路径也带）。
+`Trigger_Core` 0.7.0 → **0.8.0**（新端点 + 回包形状 = minor）；`Combos` 0.3.0 → **0.3.1**
+（`roster()` 从 `pub(crate)` 开成 `pub`，只是读口，patch）；`Server` 0.6.0 → **0.6.1**
+（装配第三条宿主能力，patch）。
+
+**顺手记一条既有坑**（不在本票范围，没改）：`nous_repo` 的 `pending_diff` 里 `before` 走的是
+`git HEAD:<path>`（少一个 `show`），git 把 `HEAD:...` 当子命令，`git_ok` 失败被 `unwrap_or_default()`
+吞成空串 —— 于是「HEAD 里有没有这个文件」永远读成「没有」。`preflight` 的 HEAD 基线因此
+走 `status().head` + `history_diff`（`cat-file -p <hash>:<path>`），**不用** `pending_diff`。
+要修它得另开票（会动到文件面的 `base` 语义）。
+
+**反悔点**：若组合侧要「按 `problem` 也报一条」（组合自己就坏着），那是 combos 回包的 `problem`
+在客户端渲染，不要塞进 `affected`（那会让「这次发布弄坏了谁」说不清）；若要按字段给修复动作，
+那是 `affected[].fix`，不是客户端猜。
+
+## 2026-12-04 · #108 沙箱试跑：复制工作区到临时目录再 `cargo run`
+
+**背景**：`POST /v1/trigger-projects/test` 要「改完不用发布后才知道坏了」——喂一段假事件 +
+参数取值，引擎把**工作区版**跑一遍，回 stdout / stderr / 退出码。
+
+**决定**：
+① **跑法 = 复制 → `cargo run`**：把项目目录（跳过 `target` / `.git` / 隐藏项）复制到
+`${TMPDIR}/nous-trigger-test-<pid>-<nanos>/<name>`，在那份拷贝上 `cargo run --manifest-path
+… --target-dir ${TMPDIR}/nous-trigger-build/<name>`。复制出来的就是**当前工作区**的内容
+（不是 HEAD），所以「跑工作区版」成立；而 `cargo` 写的 `Cargo.lock`、`build.rs` 落的东西
+全落在拷贝里，工作区一个字节不被碰（票面第 3 条「不落盘」）。
+**项目属于 cargo workspace 时按 workspace 整棵复制**（往上找第一个带 `[workspace]` 的
+`Cargo.toml`，保留相对布局）：`version.workspace = true` / 相对路径依赖需要根清单与兄弟成员，
+只复制项目目录会让发布能过、试跑假红。复制仍是「当前工作区」的内容，不是 HEAD。
+② **不做「上次 publish 的产物 + 覆盖源码重跑」**：那条路要复刻 cargo 的增量指纹，
+源码路径一变就得重编，反而更慢、更脆；`cargo run` 自己就只重编本地 crate，依赖产物靠
+共享 `--target-dir` 复用（几秒）。工作区版编译的**唯一**保证来自「拷贝里就是工作区源码」。
+③ **stdin = 一行 JSON `{event, params}`**：事件形状以引擎事件总线（`nous_wire::RemoteEvent`，
+`{"type": …}`）为 schema，不另造「测试事件格式」；`params` 形状与触发器 `spec.params`
+同一道闸（标量），值不是标量 → **400**（不编译）。
+④ **沙箱标记**：`NOUS_TRIGGER_SANDBOX=1`、`NOUS_DB` / `NOUS_PLUGINS_DB` 指到一次性临时目录
+（跑完连目录删）、`NOUS_TRIGGER_SCRATCH` 指同一目录。产物据此知道「我在试跑」，不开真会话、
+不写 inbox。**这不是安全沙箱**（没有 uid / 命名空间）：真隔离归 `ext`（#81），这条只保证
+「默认别碰真库、别碰工作区」。
+⑤ **回包 200 + `ok:false`**：产物失败（退出码非零 / 起不来 / 超时）都是**试跑结果**，不是
+协议错；`exitCode` / `stderr` 原样透出，`result` = stdout 最后一行的 JSON（没有则 `null`）。
+超时上限 **60s**（票面），超了 kill 并按失败回。
+⑥ **与发布共用那把锁**：`publish_gate` 同名 `try_lock`，进行中 → **409 + `stage:"lock"`**
+（`conflict_at`，与 publish / rollback 同一套词）。理由：两件事碰的是同一份源码与
+`target/`，同时跑只会互相踩；不新造第二把锁。
+
+**破的是谁**：只增不改。新端点 = `Trigger_Core` 0.6.0 → **0.9.0**（本票与 #114 / #115 的
+端点契约变更合流，按规则 8 取最大跨度一次涨）；`Tools` 0.3.2 → **0.3.4**（执行面多一个
+`run_capture_async_with`：喂 stdin + 逐条 env，进程创建点仍在 `os_env.rs` 一处，patch 档）。
+
+**反悔点**：① 若试跑开始被用来跑「带网络 / 带凭据」的产物，那就得换成真隔离（uid + 命名
+空间），不是再加环境变量；② 若 60s 不够（大依赖首次编译），应该让调用方先 `publish` 一次
+把依赖烘进 `target/`，而不是把上限抬到和 `BUILD_TIMEOUT` 一样 —— 试跑的语义是「快反馈」。
+
 ## 2026-12-06 探针判定只落一处（#111）
 
 **决定**：`POST /v1/extensions/probe` 的五步判定放在 `library-extend/src/probe.rs`，

@@ -44,7 +44,7 @@ use rusqlite::Connection;
 pub use error::{Result, StoreError};
 pub use presets::PresetRevision;
 pub use fires::{
-    reclaim, request_id, scheduler_lag, Action, Fire, FireCounts, FireState, Inserted,
+    reclaim, request_id, scheduler_lag, Action, Fire, FireCounts, FireRecord, FireState, Inserted,
     SCHEDULER_TICK_MS, GRACE_MS,
 };
 pub use migrations::{CURRENT_VERSION, VERSION_TABLE};

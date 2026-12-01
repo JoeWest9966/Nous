@@ -92,6 +92,14 @@ impl FireState {
     }
 }
 
+/// `event` / `params` 的落库上限（字节）：4 KB —— **两列各算各的**。
+///
+/// 为什么截：一条大 webhook 的 body 可以几百 KB，账本是排障用的索引，不是请求体存档 ——
+/// 一条撑爆账本会让「翻一页」变成「拉一个附件」。超了砍尾巴（只砍，不改写），
+/// 并在同一行上留 [`Fire::params_truncated`]（任一列被截就是 `true`），
+/// 读的人不会把半份 JSON 当全文。
+pub const PARAMS_MAX_BYTES: usize = 4096;
+
 /// 一行 `fires`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fire {
@@ -101,6 +109,52 @@ pub struct Fire {
     /// `request_id(code, fire_at)` 的落盘副本（账本要能自己说清它对应哪条消息）。
     pub request_id: String,
     pub note: Option<String>,
+    /// #114：谁敲的（actor 字符串原样：`webhook:github` / `tick:09:00` / 用户 id）。
+    /// 补列之前的老账是 `None` —— 那是「当时没记」，不是「没人敲」。
+    pub fired_by: Option<String>,
+    /// #114：点火事件的**短标签**（`git.push`，或一行 JSON）；定时点火没有。
+    pub event: Option<String>,
+    /// #114：收到的参数 JSON 原文，落库前截到 [`PARAMS_MAX_BYTES`]。
+    pub params: Option<String>,
+    /// #114：`event` / `params` **任一**落库时被截断过（两列各有各的 4KB 上限）。
+    /// **`false` 不等于「没参数」** —— 那看 `params` 是不是 `None`。
+    pub params_truncated: bool,
+}
+
+/// 记账时要一起落的三件事（#114）。`note` 也在里面：一笔账的「备注」与「谁/什么参数」
+/// 是同一次写入，分成两个参数只会让调用方漏掉一个。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FireRecord<'a> {
+    pub note: Option<&'a str>,
+    pub fired_by: Option<&'a str>,
+    pub event: Option<&'a str>,
+    pub params: Option<&'a str>,
+}
+
+impl<'a> FireRecord<'a> {
+    /// 只带 note 的老形状（`mark_orphaned_with_note` 之类内部调用用）。
+    pub fn note(note: &'a str) -> Self {
+        Self { note: Some(note), ..Self::default() }
+    }
+}
+
+/// 把一列文本截到上限。返回 (落库正文, 是否截过)。
+///
+/// 按**字节**截（票面写的 4KB），不按字符 —— 上限是「别让账本变成附件库」，
+/// 不是「保证截断后仍是合法 UTF-8 的整字符」。所以先 `is_char_boundary` 往回退一格，
+/// 免得切在汉字中间造出半份 UTF-8（SQLite 的 TEXT 存得下，读出来是乱码）。
+///
+/// `event` 与 `params` 共用这一份：两列各有各的 4KB 上限，刻度与算法不许各写一套。
+fn clamp_field(value: Option<&str>) -> (Option<String>, bool) {
+    let Some(value) = value else { return (None, false) };
+    if value.len() <= PARAMS_MAX_BYTES {
+        return (Some(value.to_string()), false);
+    }
+    let mut end = PARAMS_MAX_BYTES;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    (Some(value[..end].to_string()), true)
 }
 
 /// 一个触发器的账面统计（#58）：`GROUP BY state` 的结果。
@@ -186,22 +240,44 @@ fn row_to_fire(row: &Row<'_>) -> rusqlite::Result<Fire> {
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
         request_id: row.get("request_id")?,
         note: row.get("note")?,
+        fired_by: row.get("fired_by")?,
+        event: row.get("event")?,
+        params: row.get("params")?,
+        params_truncated: row.get::<_, i64>("params_truncated")? != 0,
     })
 }
 
-const COLUMNS: &str = "trigger_code, fire_at, state, request_id, note";
+const COLUMNS: &str =
+    "trigger_code, fire_at, state, request_id, note, fired_by, event, params, params_truncated";
 
 impl Store {
-    /// 记一笔账。`(code, fire_at)` 已经有了就是 [`Inserted::AlreadyThere`]（不报错）。
+    /// 记一笔账（#114：一次写清谁敲的 / 什么事件 / 什么参数）。
+    /// `(code, fire_at)` 已经有了就是 [`Inserted::AlreadyThere`]（不报错）。
     ///
     /// **① 必须在 ② 前面**：先记账再提交，崩在中间最多是「重放一次」；
     /// 反过来会留下「durable 有 entry、Nous 不知道谁触发的」。
-    pub fn record_fire(&self, code: &str, fire_at: i64, note: Option<&str>) -> Result<Inserted> {
+    ///
+    /// `event` / `params` 超过 [`PARAMS_MAX_BYTES`] 就在**这里**截断（写入路径上，不是读的时候），
+    /// 同一次插入把 `params_truncated` 落成 1（任一列被截）—— 截断与标记不可能对不上。
+    pub fn record_fire(&self, code: &str, fire_at: i64, record: &FireRecord<'_>) -> Result<Inserted> {
+        let (event, event_truncated) = clamp_field(record.event);
+        let (params, params_truncated) = clamp_field(record.params);
+        let truncated = event_truncated || params_truncated;
         let changed = self.conn.execute(
-            "INSERT INTO fires (trigger_code, fire_at, state, request_id, note)
-             VALUES (?1, ?2, 'pending', ?3, ?4)
+            "INSERT INTO fires
+                 (trigger_code, fire_at, state, request_id, note, fired_by, event, params, params_truncated)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (trigger_code, fire_at) DO NOTHING",
-            params![code, fire_at, request_id(code, fire_at), note],
+            params![
+                code,
+                fire_at,
+                request_id(code, fire_at),
+                record.note,
+                record.fired_by,
+                event,
+                params,
+                i64::from(truncated),
+            ],
         )?;
         Ok(if changed == 1 { Inserted::New } else { Inserted::AlreadyThere })
     }
@@ -265,13 +341,25 @@ impl Store {
     /// 一个触发器最近的账，时间倒序（#58 的 `GET /v1/triggers/:code/fires`）。
     /// `limit <= 0` 回空 —— 「要 0 条」是个合法的问法，不是错误。
     pub fn recent_fires(&self, code: &str, limit: i64) -> Result<Vec<Fire>> {
+        self.recent_fires_since(code, limit, None)
+    }
+
+    /// #114：带 `since` 游标的翻页。
+    ///
+    /// `since` 是 **`fire_at` 的严格上界**（`WHERE fire_at < since`）：游标那一行只出现一次，
+    /// 两页因此不可能重叠。`None` == 老端点的 `limit` 语义（从头拉）。
+    /// 传 `fire_at` 而不是 offset：翻页期间账本还在长（新的触发不断插到最前面），
+    /// offset 会让第二页漏行或重复；时间戳是账本自己的顺序键，插新行不影响旧页。
+    pub fn recent_fires_since(&self, code: &str, limit: i64, since: Option<i64>) -> Result<Vec<Fire>> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM fires WHERE trigger_code = ?1 ORDER BY fire_at DESC LIMIT ?2"
+            "SELECT {COLUMNS} FROM fires
+              WHERE trigger_code = ?1 AND (?2 IS NULL OR fire_at < ?2)
+              ORDER BY fire_at DESC LIMIT ?3"
         ))?;
-        let rows = stmt.query_map(params![code, limit], row_to_fire)?;
+        let rows = stmt.query_map(params![code, since, limit], row_to_fire)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -315,7 +403,7 @@ impl Store {
 
     /// 落账时已知模板缺失：直接写成 `orphaned` + note（没有 entry，不该被重放成空轮）。
     pub fn mark_orphaned_with_note(&self, code: &str, fire_at: i64, note: &str) -> Result<()> {
-        self.record_fire(code, fire_at, Some(note))?;
+        self.record_fire(code, fire_at, &FireRecord::note(note))?;
         self.conn.execute(
             "UPDATE fires SET state = 'orphaned', note = ?3
               WHERE trigger_code = ?1 AND fire_at = ?2",

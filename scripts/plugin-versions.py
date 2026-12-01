@@ -442,19 +442,16 @@ def main():
         print(f'wrote {os.path.relpath(MANIFEST, ROOT)}（{count} 个模块）')
         return 0
 
-    if '--json-check' in sys.argv:
-        bad = check_manifest()
-        for item in bad:
-            print(f'✗ {item}')
-        print(f'checked={len(plugin_dirs())} mismatched={len(bad)}')
-        return 1 if bad else 0
-
     if '--write-doc' in sys.argv:
         write_doc(rows)
         print(f'wrote {os.path.relpath(DOC, ROOT)}（{len(rows)} 行）')
         return 0
 
-    if '--check' in sys.argv or '--doc-check' in sys.argv:
+    # 三个 `*check` 开关必须能一起传、一起生效：`verify.sh` 分两段跑，但人手动复核
+    # 时习惯 `--check --doc-check --json-check` 一条命令 —— 早先 `--json-check` 先
+    # `return`，把 `--doc-check` 静默跳过（假绿）。所以这里先跑遍所有开关再统一汇总。
+    if ('--check' in sys.argv or '--doc-check' in sys.argv
+            or '--json-check' in sys.argv):
         bad = []
         if '--check' in sys.argv:
             # 语义：**不得低于**考古结论。`#93` 之后自己涨（高于）是正常的；
@@ -469,6 +466,8 @@ def main():
                                f"{row['version']} 低（插件版本只增不减）")
         if '--doc-check' in sys.argv:
             bad += check_doc(rows)
+        if '--json-check' in sys.argv:
+            bad += check_manifest()
         for item in bad:
             print(f'✗ {item}')
         print(f'checked={len(rows)} mismatched={len(bad)}')

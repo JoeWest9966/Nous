@@ -270,29 +270,24 @@ pub fn reference_problems(spec: &Value, ctx: &Ctx) -> (Vec<String>, Vec<String>)
     (errors, warnings)
 }
 
+/// 值跟声明对不对得上。**类型词表与判定在 `nous_repo`（唯一来源）**：发布闸判 `default`、
+/// 触发器清单报类型、`affected` 判组合传的值、这里判模板参数，四处同一套口径。
 fn param_value_problem(param: &ParamDecl, value: &Value) -> Option<String> {
-    match param.kind.as_str() {
-        "epoch" => match value.as_i64() {
-            Some(seconds) if seconds >= 0 => None,
-            _ => Some("得是 UTC 秒（正整数）".into()),
-        },
-        "number" => match value.as_f64() {
-            Some(number) if number.is_finite() => None,
-            _ => Some("得是数字".into()),
-        },
-        "boolean" => value.is_boolean().then_some(()).map_or(Some("得是 true / false".into()), |_| None),
-        "select" => match value.as_str() {
-            None => Some("得是字符串".into()),
-            Some(text) if !param.options.is_empty() && !param.options.iter().any(|o| o == text) => {
-                Some(format!("只能是 {}", param.options.join(" / ")))
-            }
-            Some(_) => None,
-        },
-        _ => value
-            .is_string()
-            .then_some(())
-            .map_or(Some("得是字符串".into()), |_| None),
+    if !nous_repo::PARAM_TYPES.contains(&param.kind.as_str()) {
+        // 词表之外的 kind 不在这里猜：清单判据会报「类型不认识」；解析侧按字符串兜底
+        // （旧行为），认不出类型也不能让一个明显非字符串的值混过去。
+        return (!value.is_string()).then(|| nous_repo::param_expectation("string").to_string());
     }
+    if !nous_repo::param_value_ok(&param.kind, value) {
+        return Some(nous_repo::param_expectation(&param.kind).to_string());
+    }
+    if param.kind == "select" {
+        let text = value.as_str().unwrap_or_default();
+        if !param.options.is_empty() && !param.options.iter().any(|option| option == text) {
+            return Some(format!("只能是 {}", param.options.join(" / ")));
+        }
+    }
+    None
 }
 
 /// 终极模板的解析：触发器在不在、参数跟它的声明对不对得上、会话模板还在不在。

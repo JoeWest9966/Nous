@@ -104,12 +104,62 @@
   改定义 / 归档 / 捞回 / 真删都由 `version` 守着；归档与捞回不改 `version`（ETag 只描述定义）。
 - `GET /v1/triggers` 的 `triggers[]` **不含**已归档 / 已真删的触发器，但 `fires` 账仍在；
   每条多一个 `category`（字符串或 `null`）。archive → restore → 原样回来。
+  每条还带 `templateRef` / `firesAllowedBy`（#117，与 `GET /v1/trigger-projects` 同一份取法，
+  见「触发器工程面」末的「引用面」）。
 - **purge 的账怎么处理（拍板）**：真删该 `code` 的**全部 `fires` 行**（账随触发器一起销毁，
   不留在孤儿表里），触发器行留墓碑并带 `purgedAt`，`code` 永不复用；对已真删的行再 purge → 409。
   未归档先 purge → 409（与会话归档同规矩）。这与会话「撕原件」不同：会话的 gen 复印件是
   独立文件，触发器的定义只有 `triggers` 一行，留行只为占住 `code`。
 - 类别词表是字符串数组，**没有 id**。`POST category` 给一个触发器挂单值类别；类别不在词表里
   时自动登记（与 skills 的「词表 ∪ 在用」同规矩），`null` 只清该行的挂值、不删词表条目。
+
+### POST /v1/triggers/{code}/fire（#57 出生，#114 补 body）
+
+手动点火（actor 从 token 派生，#50 之前是 `system:local`）。body **可省略**；
+给了就是这次点火要落账的假事件与参数：
+
+```json
+{ "event": {"type": "git.push", "repo": "nous"}, "params": {"repo": "nous"} }
+```
+
+- `event` / `params` 都是任意 JSON，原样序列化成一行 JSON 落账本的两列（#114）；
+  缺省 / `null` = 这次没有。其它未知键忽略（传输层不 `deny_unknown_fields`）。
+- 回包是点火结果：`{status: "fired", session, submission, entry}` /
+  `{status: "already_fired"}` / `{status: "skipped"}` / `{status: "denied", slug}` /
+  `{status: "template_missing_orphaned"}`。不存在的 `code` → **404**；没装配触发器运行时 → 409。
+
+### GET /v1/triggers/{code}/fires（#58 出生，#114 补排障三样）
+
+一个触发器的点火账，**时间倒序**（`fire_at` 降序）。路径没新增，形状只做扩展。
+
+查询参数：`limit`（默认 50，上限 1000）与 `since`（#114）。`since` 是 `fire_at` 的**严格上界**
+（只回比它更早的账）—— 翻更早的账靠它，不靠 offset：翻页期间账本还在长，offset 会让第二页
+漏行或重复。两页因此不可能重叠。缺省 `since` == 老端点的 `limit` 语义。
+
+回包三件：
+
+- `code`：原样回路径里的 slug。
+- `counts`：#114 并进来的四格统计（成 / 跳过 / 坏 / 跑着），与 `GET /v1/triggers` 的
+  `counts` **同一份 `GROUP BY state`**。它永远是**整个账本**的，不随 `limit` / `since` 缩水 ——
+  否则「共 N 条」会跟着翻页变，读的人没法判断翻到头了没有。
+- `fires`：一页账行，时间倒序。
+
+每条账行在 #58 的 `fireAt` / `state` / `requestId` / `note` 之外多四个键（#114）：
+
+- `firedBy` —— **谁敲的**，actor 的 id 原样（`webhook:github` / `tick:09:00` / 用户 id）。
+  不拼 `kind:id`：kind 的三值语义记在 durable 的 entry 上，账本再拼一份就是第二份真相。
+- `event` —— 点火事件的**短标签**（`git.push`，或 `{"kind":"event","ref":"git.push"}` 这种
+  一行 JSON）。它是「哪一类事件」，不是 payload —— 大的东西走 `params`，这样 4KB 上限
+  才有明确的适用对象。定时点火是 `null`。
+- `params` —— 收到的参数 JSON 原文。**落库前截到 4KB**（超了砍尾巴、不改写正文）——
+  一条大 webhook 的 body 能有几百 KB，账本是排障用的索引，不是请求体存档。
+- `paramsTruncated` —— 恒在的布尔：`event` / `params` **任一**落库时被砍过（两列各有各的
+  4KB 上限）。**`false` 不等于「没参数」**，那看 `params` 是不是 `null`。
+
+**老账**（补列之前写下的行）：`firedBy` / `event` / `params` 都是 `null`，`paramsTruncated` 是
+`false`。不回填、不报错 —— 老账就当没记，从 #114 起记全。
+
+不存在的 `code` → **404**（不许空 200），错误形状还是 `{error}`。
 
 ### 触发器工程面（#95：trigger-projects）
 
@@ -130,14 +180,17 @@
 
 | 方法 + 路径 | 语义 |
 |---|---|
-| `GET /v1/trigger-projects` | 清单：`{triggers, repo, categories, archived}`。坏清单不 500，进 `error` 字段。 |
+| `GET /v1/trigger-projects` | 清单：`{triggers, repo, categories, archived}`。坏清单不 500，进 `error` 字段。每条还带正向引用面两格 `templateRef` / `firesAllowedBy`（#117，见下）。 |
 | `GET /v1/trigger-projects/files?name=` | 项目文件清单（路径相对项目目录），带 size / changed / added / removed。 |
 | `GET /v1/trigger-projects/file?name=&path=` | 正文 + `etag` + `base`（HEAD 版本，未跟踪为 null）。 |
 | `PUT /v1/trigger-projects/file` | 保存：body `{name, path, text, base}`；`base` 是上次的 etag，不符 → **409**，不落盘。 |
 | `POST /v1/trigger-projects/create` | body `{name, summary, category[]}`；生成骨架，**不提交**（建完是「未发布」）。 |
 | `POST /v1/trigger-projects/publish` | 五步同步长请求；成功 200，失败 **422 + `stage`**（`check`/`build`/`index`/`commit`）；同名触发器正在发布 → **409 + `stage:"lock"`**（#109）。 |
+| `POST /v1/trigger-projects/validate` | 草稿清单校验（#115）：body `{name, manifest}`，`manifest` 是**没保存**的 `nous.json`（对象，或它的原文 JSON 字符串——给原文才数得出行号）。回 `{ok, issues:[{field, problem, line}]}`，**一次回全部问题**，`line` 是草稿文本里的行号（1 起；缺字段退到它所属对象那一行）。**`manifest` 传对象（不是原文 JSON 字符串）时 `line` 恒为 1**：没有原文就数不出行号，不假装知道；要真行号就传原文。`manifest` 不是对象 → 400。**不读盘、不碰 git、不编译**（毫秒级），判据与 `publish` 同一份（`nous_repo::manifest_issues`）。 |
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
-| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
+| `GET /v1/trigger-projects/{name}/preflight` | **发布前**的影响面（#117）：`{name, affected:[{combo, params, reason}]}`。比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：`affected` 说这次参数变化会把哪些组合弄坏。`affected` 为空 = 没人坏；组合根没装配 → `null`（判不了 ≠ 没人坏）。工程不存在 → 404；清单读不出来 / `params` 不是数组 → 400。**只读**：不编译、不碰 git 写面、不提交。 |
+| `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`，**外加 `affected`**（#117，与 `/preflight` 同一份判据：盘上的声明对比目标版本那份）。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
+| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（形状以引擎事件总线 `{"type":…}` 为准），`params` 是名→标量。回六格：`ok` / `exitCode` / `stdout` / `stderr` / `result` / `elapsedMs`。**跑工作区版**（不是 HEAD）：项目目录（属于 cargo workspace 时是整个 workspace 的必要部分，跳过 `target`/`.git`/隐藏项）复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` / `NOUS_PLUGINS_DB` 指向一次性临时目录，跑完连目录删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:"lock"`**（共用发布锁）。注入给产物的环境变量（**契约的一部分**）：`NOUS_TRIGGER_SANDBOX=1`（知道自己跑在试跑里）、`NOUS_TRIGGER_SCRATCH=<一次性沙箱目录>`（可写的临时落点，跑完删）、`NOUS_DB` / `NOUS_PLUGINS_DB`（指到同一临时目录）。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
@@ -148,6 +201,8 @@
 | `PUT /v1/trigger-projects/order` | body `{order[]}`；整段写 `<root>/order.json`（`{"v":1,"order":[...]}`）。不认的名字丢掉、漏掉的按名字补在后面，**不提交**（等 sync/publish）。语义照 `/v1/presets/:section/order`。 |
 | `POST /v1/trigger-projects/sync` | 只提交词表 / 清单（`categories.json`、`index.json`、各 `nous.json`），不碰 `.rs`。 |
 
+- **试跑 ≠ 发布**：`POST test` 只跑一遍工作区版给 stdout/stderr/退出码，不编译到 `index.json`、不提交；
+  它和发布共用同一把锁（同名互斥），因为它俩碰的是同一份源码与 `target/`。
 - **保存 ≠ 发布**：`PUT file` 只落盘；`POST publish` 才
   `cargo check → cargo build → index.json → commit（只 add 这一个项目 + index.json）→ push`。
   构建在系统临时目录（`${TMPDIR}/nous-trigger-build/<name>`），`target/` 永不进提交。
@@ -168,8 +223,23 @@
   目录 / 归档里已有同名 → 409，`code` 永不复用。
 - 发布闸（`nous-repo` 的 `validate_manifest`）：`name/version/summary` 非空、`name` 等于目录名、
   `category` 是字符串数组、`params[].type ∈ epoch|number|string|text|boolean|select`、
-  `select` 必须有非空 `options`、`Cargo.toml` 与 `src/main.rs` 存在。坏清单在清单里标 `error`，
-  不挡列表。
+  `select` 必须有非空 `options`、`params[].default` 与 `type` 同型、顶层不许有不认识的键、
+  `Cargo.toml` 与 `src/main.rs` 存在。坏清单在清单里标 `error`，不挡列表。
+  判据本体是 `nous_repo::manifest_issues`（一次算**全部**问题，每条带草稿行号）；发布闸只取第一句，
+  `POST /v1/trigger-projects/validate` 取全部 —— 两处同一份，编辑器说行发布就必须行（#115）。
+- 三层阶梯：**validate**（毫秒，清单层，不编译）→ **test**（秒级，沙箱试跑，#108）→
+  **publish**（分钟级，cargo check + build + 提交）。编译诊断不进 validate：`cargo check` 10–90s，
+  付不起「保存前」的延迟。
+- **引用面（#117）**：发布和回滚都是**制造坏参数**的时刻，所以两处都要先说影响面。
+  - 正向：`GET /v1/trigger-projects` 每条 + `GET /v1/triggers` 每条的 `templateRef`
+    （`{kind:"preset", ref}`，读不出来是 `null`）与 `firesAllowedBy`（`["system:cron", "human:joe"]`，
+    顺序即定义里的顺序，缺字段是 `[]`）。两处同一份取法（触发器插件里的一个函数）。
+  - 反向：**不新增「谁钉着我」的端点** —— 拿既有 `GET /v1/combos/Ultimate-Template` 的
+    `combos[]` 按 `trigger == code` 过滤，纯投影、不缓存。`preflight` / `rollback` 的 `affected`
+    就是这么算的（`combo` / `params` 原样回传 / `reason` 是人话），判据本体只有一处
+    （`crates/Trigger/Core/src/affected.rs`），不许写第二份。
+  - `affected` 只报**这次变化**弄坏的：组合传的某个参数两边都没声明，是它本来就有的毛病
+    （组合页的 `problem` 会显形），不算在这次头上。
 
 ### GET /v1/sessions
 

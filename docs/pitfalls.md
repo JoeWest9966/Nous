@@ -679,3 +679,83 @@ rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` �
 **根因**：脚本为了等「正文出现」把重启推迟到用户消息之后 10 分钟开外，而接管窗口正好 10 分钟 ——
 引擎**按设计**把它定稿成 abandoned（不是 bug）。
 **解**：判据自身的等待必须留在窗口内（现在预读 ≤90 秒）；想验内容判据，就要在窗口内抓到 text 锚。
+
+## 2026-12-04 · 给 `fires` 加列，`scripts/verify.sh` 里那条手写 `INSERT INTO fires VALUES (...)` 当场红
+
+**症状**：`3d. #58 触发器观测` 段造库失败，`--triggers` 拿到空库；或者补上值以后
+`length(params)` 与迁移里的列顺序对不上。
+
+**根因**：`verify.sh` 用无列名的 `INSERT INTO fires VALUES (...)` 塞老五列。`ALTER TABLE
+ADD COLUMN` 之后列数变了，无列名插入必须**按新列数**给全值，而脚本是手写的第二份形状。
+
+**解**：判据脚本造数据时**一律写列名**（`INSERT INTO fires (trigger_code, fire_at, ...)`），
+只写自己关心的列，其余靠 `DEFAULT`；迁移只加列、不回填，老行因此天然读成 `null`。
+
+## 2026-12-04 · 给草稿 JSON 算行号：`skip_ws` 只跳空白不记账，所有行号都退回 1
+
+**症状**：`manifest_issues` 的 `line` 全等于 1（或只等于第一个键的行），判据看着绿、
+标红位置全错 —— 编辑器把 `params[1].default` 标到第 1 行。
+
+**根因**：单遍扫描里换行有两处来源（跳空白、读字符串里的转义 `\n`），只让后者推进行号，
+`skip_ws` 默默吃掉 `\n` → 行号永远停在起始值。
+
+**解**：`skip_ws(chars, &mut line)` 把换行记账写进同一个签名，凡是跳过空白都走它；
+判据里钉死手数的行号（`params[0].type` = 8、`params[1].default` = 13），不拿实现自证。
+
+## 2026-12-04 · `pending_diff` 的 `before` 永远是空串
+
+**症状**：拿 `repo.pending_diff("<name>/nous.json").before` 当「HEAD 里那一版」用，永远读到空串，
+于是「已发布 vs 草稿」的对比静默退化成「没有基线」——判据看着绿，其实一条都没比。
+
+**根因**：`views.rs::pending_diff` 里写的是 `git_ok(root, &["HEAD:{path}"])`，少一个 `show`；
+git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_default()` 吞成空串。
+
+**解**：要「某个提交里那一版」走 `history_diff(name, <hash>, path)`（`cat-file -p <hash>:<path>`）；
+`preflight` 的 HEAD 基线就是 `status().head` + `history_diff`。修 `pending_diff` 会动文件面
+`base` 的语义，得另开票。
+
+## 2026-12-04 · 试跑「不落盘」被 `Cargo.lock` 打破
+
+**症状**：`POST /v1/trigger-projects/test` 之后 `git status` 多出 `?? <name>/Cargo.lock`，
+票面第 3 条（不落盘）判据红。
+
+**根因**：`cargo run --manifest-path <工作区>/Cargo.toml` 会把锁文件写在 `Cargo.toml` 旁边，
+`build.rs` 也可能往项目目录落东西 —— 「只读地跑一遍」在 cargo 这里不成立。
+
+**解**：把项目目录**复制**到一次性临时目录再跑（跳过 `target` / `.git` / 隐藏项），
+`--target-dir` 仍指共享的 `${TMPDIR}/nous-trigger-build/<name>` 复用依赖产物；
+判据钉死 `git status --porcelain` 只留「我自己改的那一处」。
+
+## 2026-12-04 · `run_capture_async` 加 stdin 时 `child.wait_with_output()` 拿走所有权
+
+**症状**：`tokio::time::timeout(t, child.wait_with_output())` 之后想 `child.start_kill()`
+—— 编译报 E0382「borrow of moved value」。
+
+**根因**：`wait_with_output(self)` 吃掉 `Child`，超时分支里拿不回句柄，进程就杀不掉。
+
+**解**：两条管道各起一个读任务（`AsyncReadExt::read_to_end`），`child` 留在手里 `wait()`；
+超时才 `start_kill()` + `wait()`。顺带解决「产物读 stdin 到 EOF 而父进程等它退出」的死锁
+—— 写完 stdin 立刻 `drop`。
+
+## 2026-12-01 · 三个 `*check` 开关一起传，`--doc-check` 被静默跳过
+
+**症状**：`plugin-versions.py --check --doc-check --json-check` 报 `mismatched=0`，可单跑
+`--doc-check` 立刻三条红（Server / Tools / Trigger_Core 的提交数与推出全对不上）。
+
+**根因**：`main()` 里 `--json-check` 分支在 `--doc-check` 之前就 `return 0`，一条命令传三个
+开关时只有第一个生效 —— 这正是 `AGENTS.md` 说的「空跑的绿比红更危险」。
+
+**解**：三个开关并进同一段分支，各自累加 `bad` 再统一汇总（不再各自 `return`）；
+负向哨兵两条：改文档表一格、改 `plugin-versions.json` 一格，都必须变红。
+
+## 2026-12-04 · `rbuild.sh` 跑 `cargo check/test` 一点输出都没有（不是绿）
+
+**症状**：`/opt/_wf/rbuild.sh <仓> <名> check --workspace` 立刻返回、stdout/stderr 全空；
+看起来像「没事可做所以绿了」，其实连 `cargo check --bogus-flag` 的报错也吞了。
+
+**根因**：那台机器上 ssh 非交互会话里子进程的 stderr 不回到本地（`sh -c 'echo e >&2'`
+也看不见）；cargo 的进度、warning、error 全在 stderr，于是「空输出」被误读成成功。
+
+**解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
+（`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
+`'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。

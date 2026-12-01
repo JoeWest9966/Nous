@@ -1,8 +1,9 @@
-//! 触发器项目面：`/v1/trigger-projects*` 那 17 条端点。
+//! 触发器项目面：`/v1/trigger-projects*` 那 20 条端点。
 //!
 //! 搬自 `server/src/trigger_projects.rs`，一行逻辑没改。每个触发器项目是仓里一个
 //! 目录（`nous.json` + `Cargo.toml` + `src/main.rs`），「发布」= cargo check → cargo
 //! build → 写根 `index.json` → 只 add 这一个项目的文件 → 提交（可推则推）。
+//! 「试跑」（`POST test`）是同一段编译面的一次性用法：跑工作区版，不落盘、不提交。
 //!
 //! 起进程**不在这里**：走 `nous_tools::os_env::run_capture_async`（spec 第 1 章
 //! 判据 6 / 12 守的唯一执行面）。宿主要给的只有一件事：`triggers` 那个私库的句柄。
@@ -12,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -99,12 +100,39 @@ fn pushed_json(pushed: Pushed) -> Value {
 // ── 清单 ───────────────────────────────────────────────────────────────
 
 /// `GET /v1/trigger-projects`：旧 n8qkkj 的清单形状。
+///
+/// #117：每条多 `templateRef` / `firesAllowedBy`（从库里那一行定义读；没定义就是
+/// `null` / `[]`）。定义快照只取一次，不是每个目录各查一次库。
 pub async fn list<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
     let repo = repo(&host)?;
-    Ok(Json(list_value(&repo)?))
+    let definitions = trigger_definitions(&host);
+    Ok(Json(list_value(&repo, &definitions)?))
 }
 
-fn list_value(repo: &Repo) -> Result<Value> {
+/// 库里的定义行 → `{code: {templateRef, firesAllowedBy}}`（#117）。
+///
+/// 走 `runtime.definition_json` 同一个取法：清单的这两格与 `/v1/triggers` 的必须是
+/// 同一个来源，否则「盘上清单说有模板、库里说没有」这种账对不上。没装配运行时 = 空表。
+fn trigger_definitions<H: Host>(host: &H) -> BTreeMap<String, Value> {
+    let Some(runtime) = host.triggers_runtime() else {
+        return BTreeMap::new();
+    };
+    runtime
+        .definitions()
+        .iter()
+        .map(|trigger| {
+            (
+                trigger.code().to_string(),
+                json!({
+                    "templateRef": crate::runtime::template_ref_json(trigger),
+                    "firesAllowedBy": crate::runtime::fires_allowed_by_json(trigger),
+                }),
+            )
+        })
+        .collect()
+}
+
+fn list_value(repo: &Repo, definitions: &BTreeMap<String, Value>) -> Result<Value> {
     let status = repo.status().map_err(repo_error)?;
     let pending = repo.pending().map_err(repo_error)?;
     // `state == "unpushed"` 是「提交了没推上去」（`ahead`），不是工作树脏 —— 旧版
@@ -137,7 +165,12 @@ fn list_value(repo: &Repo) -> Result<Value> {
                 }
                 continue;
             }
-            let item = item_of(repo, &name, dirty_files.get(&name).copied().unwrap_or(0));
+            let item = item_of(
+                repo,
+                &name,
+                dirty_files.get(&name).copied().unwrap_or(0),
+                definitions.get(&name),
+            );
             triggers.push(item);
         }
     }
@@ -211,7 +244,10 @@ fn archived_value(dir: &Path) -> Vec<Value> {
 }
 
 /// 一条卡片：清单投影 + 仓库状态。`error` 是内容闸的第一句，页面直接显示。
-fn item_of(repo: &Repo, name: &str, dirty_files: usize) -> Value {
+///
+/// #117：多两格正向引用面 —— `templateRef` / `firesAllowedBy`，来自**库里那一行定义**
+/// （同一 `code`）。库里还没有这条定义时是 `null` / `[]`，不拿盘上的目录名瞎猜。
+fn item_of(repo: &Repo, name: &str, dirty_files: usize, definition: Option<&Value>) -> Value {
     let dir = repo.root().join(name);
     let manifest = read_manifest(&dir);
     let (error, params, version, summary, category, binary) = match &manifest {
@@ -251,6 +287,8 @@ fn item_of(repo: &Repo, name: &str, dirty_files: usize) -> Value {
         "dirty": dirty_files > 0,
         "dirtyFiles": dirty_files,
         "error": error,
+        "templateRef": definition.and_then(|item| item.get("templateRef")).cloned().unwrap_or(Value::Null),
+        "firesAllowedBy": definition.and_then(|item| item.get("firesAllowedBy")).cloned().unwrap_or_else(|| json!([])),
     })
 }
 
@@ -514,8 +552,115 @@ pub async fn create<H: Host>(
     Ok(Json(json!({ "name": body.name, "untracked": true })))
 }
 
-// ── 发布历史 / 回滚（#107）─────────────────────────────────────────
+// ── 引用面：谁会坏（#117）───────────────────────────────────────────
+//
+// `affected` 的判据本体在 [`crate::affected`]，这里只负责**凑两份声明**与**凑组合回包**：
+// 发布前（preflight）与回滚前（rollback）两个时刻走同一个函数，不许各写一套。
 
+/// 一份 `nous.json` 的参数声明（`params`）。
+fn manifest_schema(manifest: &Value) -> Result<crate::affected::Schema> {
+    crate::affected::Schema::parse(manifest.get("params"))
+        .map_err(|problem| bad(format!("清单的 params 判不了：{problem}")))
+}
+
+/// 读盘上的 `nous.json`（读不出来就是 400：判不了不等于没人坏）。
+fn disk_schema(dir: &Path) -> Result<crate::affected::Schema> {
+    let text = std::fs::read_to_string(dir.join("nous.json"))
+        .map_err(|error| bad(format!("nous.json 读不出来：{error}")))?;
+    let manifest: Value = serde_json::from_str(&text)
+        .map_err(|error| bad(format!("nous.json 不是合法 JSON：{error}")))?;
+    manifest_schema(&manifest)
+}
+
+/// HEAD 里那一版 `nous.json` 的参数声明（发布前的基线）。
+///
+/// **不用 `pending_diff`**：它的 `before` 走 `git HEAD:<path>`（少一个 `show`），恒为空串
+/// —— 拿它当基线会把「HEAD 里有声明」错读成「还没有基线」。这里走 `history_diff`，
+/// 它用的是 `git cat-file -p <hash>:<path>`，与 `history` / `diff` 同一个读法。
+///
+/// 工程还没进过 HEAD（新建未发布）时：**没有基线**，`Ok(None)` —— 调用方把这次发布
+/// 当成「从零开始」，而不是拿空声明去把每个组合都判成「参数新版没有了」。
+fn head_schema(repo: &Repo, name: &str) -> Result<Option<crate::affected::Schema>> {
+    let Some(head) = repo.status().map_err(repo_error)?.head else {
+        return Ok(None);
+    };
+    commit_schema(repo, name, &head)
+}
+
+/// 某个历史提交里的 `nous.json` 的参数声明（回滚的基线）。
+fn commit_schema(repo: &Repo, name: &str, commit: &str) -> Result<Option<crate::affected::Schema>> {
+    let text = repo
+        .history_diff(name, commit, "nous.json")
+        .map_err(repo_error)?
+        .after;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let manifest: Value = serde_json::from_str(&text)
+        .map_err(|error| bad(format!("那一版 nous.json 不是合法 JSON：{error}")))?;
+    manifest_schema(&manifest).map(Some)
+}
+
+/// 盘上的组合名册（`GET /v1/combos/Ultimate-Template` 的 `combos` 数组）。
+///
+/// 只读不写、不缓存；没装配组合根时 `Ok(None)` —— 那时「谁受影响」判不了，
+/// 回包里的 `affected` 就是 `null`，不是空数组（空数组是一句「没人坏」的假话）。
+fn combos_roster<H: Host>(host: &H) -> Result<Option<Vec<Value>>> {
+    let Some(store) = host.combo_roots() else { return Ok(None) };
+    let roster = store
+        .roster(nous_combos::SECTIONS[0])
+        .map_err(|refusal| HttpRefusal::new(refusal.status, refusal.body))?;
+    Ok(Some(
+        roster
+            .get("combos")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    ))
+}
+
+/// 两个时刻共用的那一步：`before` → `after` 这次声明变化会弄坏谁。
+///
+/// `before = None`（没有基线）→ 拿 `after` 自己当基线：只判「组合传的东西 `after` 收不收」
+/// （删参数 / 换类型 / 缺必填照样会坏），不把「组合传的旧参数」判成「新版没有了」。
+fn affected_between<H: Host>(
+    host: &H,
+    code: &str,
+    before: Option<crate::affected::Schema>,
+    after: &crate::affected::Schema,
+) -> Result<Value> {
+    let Some(combos) = combos_roster(host)? else {
+        return Ok(Value::Null);
+    };
+    let before = before.unwrap_or_else(|| after.clone());
+    Ok(Value::Array(
+        crate::affected::affected(&combos, code, &before, after)
+            .iter()
+            .map(crate::affected::Affected::to_json)
+            .collect(),
+    ))
+}
+
+/// `GET /v1/trigger-projects/{name}/preflight`：**发布前**的引用面。
+///
+/// 比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：发新版参数声明前，
+/// 引擎先说谁会坏。判据与 `rollback` 是同一个函数（[`crate::affected::affected`]）。
+///
+/// 只读：不编译、不碰 git 写面、不提交。工程不存在 → 404；清单读不出来 / `params`
+/// 不是数组 → 400（判不了就别说「没人坏」）。没装配组合根 → `affected: null`。
+pub async fn preflight<H: Host>(
+    State(host): State<H>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>> {
+    let repo = repo(&host)?;
+    let dir = project_dir(&repo, &name)?;
+    let after = disk_schema(&dir)?;
+    let before = head_schema(&repo, &name)?;
+    let affected = affected_between(&host, &name, before, &after)?;
+    Ok(Json(json!({ "name": name, "affected": affected })))
+}
+
+// ── 发布历史 / 回滚（#107）─────────────────────────────────────────
 /// 同名触发器同一时刻只许有一个发布（含回滚）。别的名字 / 别的仓不排队 —— 409 只锁同名。
 ///
 /// 锁在 `try_lock()` 拿到的 guard 上，**所有**退出路径（成功 / 没有改动 / 各 stage 失败 /
@@ -568,12 +713,16 @@ pub struct RollbackBody {
 ///
 /// 回滚不是 revert：源码换回旧提交，check → build → index → commit → push 一步不减。
 /// `requestId` 必填；同锚重放回第一次的回执，不再落第二条提交。
+///
+/// #117：回包多一个 `affected` —— 回滚是**制造坏参数**的另一个时刻，跟发布前同一份判据
+/// （[`crate::affected::affected`]）：盘上的声明（旧）对比目标版本那份（新）。
+/// 判不出来（组合根没装配 / 清单坏了）就回 `null`，不假装「没人坏」。
 pub async fn rollback<H: Host>(
     State(host): State<H>,
     Json(body): Json<RollbackBody>,
 ) -> Result<Response> {
     let repo = repo(&host)?;
-    project_dir(&repo, &body.name)?;
+    let dir = project_dir(&repo, &body.name)?;
     if body.request_id.trim().is_empty() {
         return Err(bad("requestId 必填"));
     }
@@ -590,6 +739,8 @@ pub async fn rollback<H: Host>(
             "head": short_head(hash),
             "branch": status.branch,
             "ahead": status.ahead,
+            // 重放不是新的一次转变，没有新的影响面可报。
+            "affected": Value::Null,
         }))
         .into_response());
     }
@@ -600,9 +751,230 @@ pub async fn rollback<H: Host>(
         .into_iter()
         .find(|item| item.version == body.to_version)
         .ok_or_else(|| not_found(format!("没有这个版本：{}", body.to_version)))?;
+
+    // #117：影响面在**落盘之前**算 —— 两个时刻同一个函数，不许各写一套。
+    // 基线是盘上现在的声明（即将被覆盖的那份），对比的是目标版本那份。
+    let before = disk_schema(&dir)?;
+    let after = commit_schema(&repo, &body.name, &target.commit)?.unwrap_or_else(|| before.clone());
+    let affected = affected_between(&host, &body.name, Some(before), &after)?;
+
     repo.checkout_path(&target.commit, &body.name)
         .map_err(repo_error)?;
-    publish_locked(repo, &body.name, Some(&body.request_id)).await
+    publish_locked(repo, &body.name, Some(&body.request_id), Some(affected)).await
+}
+
+// ── 沙箱试跑（#108）───────────────────────────────────────────────────
+
+/// 试跑的超时上限（#108 票面）：超了按失败回，不挂死。
+///
+/// 与发布的 `BUILD_TIMEOUT` 分开：发布是 check + build 两步、给 180s；试跑是**一步**
+/// （`cargo run` 顺带编译 + 跑），票面把上限钉在 60s。
+const TEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Deserialize)]
+pub struct TestBody {
+    name: String,
+    /// 假事件：任意 JSON。形状以引擎事件总线为准（`nous_wire::RemoteEvent`，
+    /// `{"type": "...", ...}`），不另造一套「测试事件格式」。
+    #[serde(default)]
+    event: Value,
+    /// 参数名 → 取值。形状与触发器 `spec.params` 同一条闸（标量）。
+    #[serde(default)]
+    params: Value,
+}
+
+/// `POST /v1/trigger-projects/test`：把**工作区版**跑一遍，回 stdout / stderr / exit code。
+///
+/// 边界（票面第 3 条）：**不落盘 · 不提交 · 不触发真事件**。所以这条路径不碰 git、
+/// 不写 `index.json`、不开会话、不写 inbox，也不进 `publish_gate` 的「发布」语义 ——
+/// 它只**共用那把锁**：同名触发器正在发布时 409 `stage:"lock"`（两件事都要碰同一个
+/// 工作区的源码与 `target/`，同时跑只会互相踩）。
+///
+/// 跑的是工作区版而不是 HEAD：发布前验证的意义就在这里（HEAD 版已经过了 cargo check）。
+/// `cargo run` 本来就只读工作区的源码，所以「工作区版」是默认行为，不用 checkout。
+pub async fn test<H: Host>(
+    State(host): State<H>,
+    Json(body): Json<TestBody>,
+) -> Result<Json<Value>> {
+    let repo = repo(&host)?;
+    let dir = project_dir(&repo, &body.name)?;
+    // 先过形状再取锁：params 写坏了没必要排队等别人的发布。
+    if !body.params.is_null() {
+        let object = body
+            .params
+            .as_object()
+            .ok_or_else(|| bad("params 必须是对象"))?;
+        if object.values().any(|value| {
+            !(value.is_string() || value.is_number() || value.is_boolean() || value.is_null())
+        }) {
+            return Err(bad("params 的值只能是字符串 / 数字 / 布尔 / null"));
+        }
+    }
+    if !dir.join("Cargo.toml").is_file() {
+        return Err(bad("缺 Cargo.toml，没法编译"));
+    }
+    let gate = publish_gate(&repo, &body.name);
+    let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
+
+    let params = if body.params.is_null() {
+        json!({})
+    } else {
+        body.params.clone()
+    };
+    // stdin 一行 JSON：`{event, params}`。事件原样透传（不校验、不改写），产物自己解释。
+    let payload = json!({ "event": body.event, "params": params });
+    let payload = serde_json::to_string(&payload)
+        .map_err(|error| internal(format!("试跑载荷序列化失败：{error}")))?;
+
+    // 沙箱：源码**复制**到一次性的临时目录再编，库路径也指到那里，跑完连目录一起删。
+    //
+    // 为什么复制而不是原地跑：`cargo` 会在 `Cargo.toml` 旁边写 `Cargo.lock`，
+    // `build.rs` 也可能往项目目录里落东西 —— 那都是**落盘**（票面第 3 条不许）。
+    // 复制出来的那份就是**当前工作区**的内容（不是 HEAD），所以「跑工作区版」照样成立，
+    // 而且工作区一个字节都不会被碰。构建目录仍与发布共用（`${TMPDIR}/nous-trigger-build/<name>`）：
+    // 依赖的编译产物能复用，只有本地 crate 因源码路径变化要重编（几秒）。
+    //
+    // 这**不是**安全沙箱（没有 uid / 命名空间），只是把「别碰真库、别碰工作区」变成默认行为；
+    // 真正的隔离归 `ext` 那一层（`#81`）。
+    let sandbox = std::env::temp_dir().join(format!(
+        "nous-trigger-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    //
+    // 项目若是某个 cargo workspace 的成员（`version.workspace = true` / 相对路径依赖），
+    // 只复制项目目录会让 `cargo` 找不到根 `Cargo.toml` 与兄弟成员 —— 发布能过、试跑假红。
+    // 所以按项目所在的 workspace 整棵复制（同样跳过 target/.git/隐藏项），并保留相对布局。
+    let staged = match cargo_workspace_root(&dir) {
+        Some(workspace) if workspace != dir => {
+            let staged_root = sandbox.join("workspace");
+            if let Err(error) = copy_project(&workspace, &staged_root) {
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(internal(format!("建试跑沙箱失败：{error}")));
+            }
+            staged_root.join(dir.strip_prefix(&workspace).unwrap_or(Path::new(&body.name)))
+        }
+        _ => {
+            let staged = sandbox.join(&body.name);
+            if let Err(error) = copy_project(&dir, &staged) {
+                let _ = std::fs::remove_dir_all(&sandbox);
+                return Err(internal(format!("建试跑沙箱失败：{error}")));
+            }
+            staged
+        }
+    };
+    let db = sandbox.join("nous.db").to_string_lossy().to_string();
+    let plugins_db = sandbox.join("nous-plugins.db").to_string_lossy().to_string();
+    let scratch = sandbox.to_string_lossy().to_string();
+
+    let target_dir = std::env::temp_dir().join("nous-trigger-build").join(&body.name);
+    let target = target_dir.to_string_lossy().to_string();
+    let manifest = staged.join("Cargo.toml").to_string_lossy().to_string();
+    let args = [
+        "run",
+        "--quiet",
+        "--manifest-path",
+        manifest.as_str(),
+        "--target-dir",
+        target.as_str(),
+    ];
+    let started = std::time::Instant::now();
+    let captured = nous_tools::os_env::run_capture_async_with(
+        "cargo",
+        &args,
+        Some(&staged),
+        TEST_TIMEOUT,
+        Some(&format!("{payload}\n")),
+        &[
+            ("NOUS_TRIGGER_SANDBOX", "1"),
+            ("NOUS_DB", db.as_str()),
+            ("NOUS_PLUGINS_DB", plugins_db.as_str()),
+            ("NOUS_TRIGGER_SCRATCH", scratch.as_str()),
+        ],
+    )
+    .await;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+    let _ = std::fs::remove_dir_all(&sandbox);
+
+    let captured = match captured {
+        Ok(captured) => captured,
+        // 起不来 / 超时：不是「产物说了失败」，而是试跑本身没跑成 —— 按失败回，
+        // 但**仍然是 200 + ok:false**：Desk 拿到的是「试跑结果」，不是协议错。
+        Err(error) => {
+            return Ok(Json(json!({
+                "ok": false,
+                "exitCode": Value::Null,
+                "stdout": "",
+                "stderr": error,
+                "result": Value::Null,
+                "elapsedMs": elapsed_ms,
+            })))
+        }
+    };
+
+    // `result`：产物的结构化输出（stdout 最后一行是 JSON 就取它），没有回 null。
+    // 不美化、不改写：Desk 把 stdout / stderr 原样显示。
+    let result = captured
+        .stdout
+        .lines()
+        .rev()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .unwrap_or(Value::Null);
+    Ok(Json(json!({
+        "ok": captured.success,
+        "exitCode": captured.code,
+        "stdout": captured.stdout,
+        "stderr": captured.stderr,
+        "result": result,
+        "elapsedMs": elapsed_ms,
+    })))
+}
+
+// ── 草稿清单校验（#115）────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct ValidateBody {
+    /// 草稿准备存进去的那个目录名（`name ≠ 目录名` 就是拿它比的）。
+    name: String,
+    /// 没保存的 `nous.json` 草稿。可以是对象，也可以是**原文**（JSON 字符串）——
+    /// 编辑器手里本来就是一段文本，行号只能从原文里数；给了原文就按原文的行号。
+    manifest: Value,
+}
+
+/// `POST /v1/trigger-projects/validate`：body 里的**草稿**过一遍发布闸的判据，一次回全部问题。
+///
+/// 与 `POST /publish` 同一条路径拓扑，但**不读盘、不碰 git、不编译**：毫秒级，编辑器
+/// 每敲一下都能问。判据就是 `nous_repo::manifest_issues`（发布闸读同一份），不另造一套。
+///
+/// 回包 `{ok, issues:[{field, problem, line}]}`：`ok` = 没有问题；`line` 是草稿文本里的行号
+/// （1 起；没给原文时一律 1，不假装知道）。`manifest` 不是对象 → 400。
+pub async fn validate<H: Host>(Json(body): Json<ValidateBody>) -> Result<Json<Value>> {
+    let (manifest, text) = match &body.manifest {
+        Value::String(text) => {
+            let value: Value = serde_json::from_str(text)
+                .map_err(|error| bad(format!("manifest 不是合法 JSON：{error}")))?;
+            (value, Some(text.as_str()))
+        }
+        other => (other.clone(), None),
+    };
+    if !manifest.is_object() {
+        return Err(bad("manifest 必须是对象"));
+    }
+    let issues: Vec<Value> = nous_repo::manifest_issues(&body.name, &manifest, text)
+        .into_iter()
+        .map(|issue| {
+            json!({
+                "field": issue.field,
+                "problem": issue.problem,
+                "line": issue.line,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "ok": issues.is_empty(), "issues": issues })))
 }
 
 // ── 发布 ───────────────────────────────────────────────────────────────
@@ -629,14 +1001,18 @@ pub async fn publish<H: Host>(
     project_dir(&repo, &body.name)?;
     let gate = publish_gate(&repo, &body.name);
     let _guard = gate.try_lock().map_err(|_| already_publishing(&body.name))?;
-    publish_locked(repo, &body.name, None).await
+    publish_locked(repo, &body.name, None, None).await
 }
 
 /// 发布本体：`publish` 与 `rollback` 共用，锁由调用方先取。
+///
+/// `affected` 是 #117 的影响面（只有回滚会传）：它**不参与**发布判定，只是回执上多一格
+/// —— 状态码与 `stage` 一个字不改。`None` = 这次不报影响面（发布侧用 `/preflight` 先问）。
 async fn publish_locked(
     repo: Arc<Repo>,
     name: &str,
     request_id: Option<&str>,
+    affected: Option<Value>,
 ) -> Result<Response> {
     let dir = project_dir(&repo, name)?;
     if !dir.join("Cargo.toml").is_file() {
@@ -673,7 +1049,7 @@ async fn publish_locked(
     // 只看这清单里的文件 —— 仓里别处的 untracked（比如项目下的 target/）不影响。
     if !has_changes(repo.as_ref(), &paths)? {
         let snapshot = repo.status().map_err(repo_error)?;
-        return Ok(Json(json!({
+        return Ok(Json(with_affected(json!({
             "committed": false,
             "pushed": Value::Null,
             "pushError": Value::Null,
@@ -682,7 +1058,7 @@ async fn publish_locked(
             "ahead": snapshot.ahead,
             "version": version,
             "note": "没有改动：源码与清单都和 HEAD 一致，未产生新提交",
-        }))
+        }), &affected))
         .into_response());
     }
     let message = format!("trigger({}): v{}", name, version);
@@ -695,7 +1071,7 @@ async fn publish_locked(
             let empty = text.trim_end().ends_with('：') || text.contains("nothing to commit");
             if empty {
                 let snapshot = repo.status().map_err(repo_error)?;
-                return Ok(Json(json!({
+                return Ok(Json(with_affected(json!({
                     "committed": false,
                     "pushed": Value::Null,
                     "pushError": Value::Null,
@@ -704,7 +1080,7 @@ async fn publish_locked(
                     "ahead": snapshot.ahead,
                     "version": version,
                     "note": "没有改动：未产生新提交",
-                }))
+                }), &affected))
                 .into_response());
             }
             return Ok(unprocessable("commit", text));
@@ -716,7 +1092,7 @@ async fn publish_locked(
         Pushed::Unknown => Value::String("没有远端，没推".into()),
         Pushed::No => Value::String("推送未成功：本地提交已保留（查 git 凭据 / 远端）".into()),
     };
-    Ok(Json(json!({
+    Ok(Json(with_affected(json!({
         "committed": true,
         "pushed": pushed_json(commit.pushed),
         "pushError": push_error,
@@ -724,8 +1100,17 @@ async fn publish_locked(
         "branch": status.branch,
         "ahead": status.ahead,
         "commit": commit.commit,
-    }))
+    }), &affected))
     .into_response())
+}
+
+/// 回执上多一格 `affected`（#117）。`None` = 这次不报（发布侧先走 `/preflight`），
+/// 回执形状与 #107 一字不差；`Some` = 回滚，`affected` 恒在（判不了时是 `null`，不是缺席）。
+fn with_affected(mut receipt: Value, affected: &Option<Value>) -> Value {
+    if let (Some(affected), Some(object)) = (affected, receipt.as_object_mut()) {
+        object.insert("affected".into(), affected.clone());
+    }
+    receipt
 }
 
 /// 跑一步 `cargo`。**不在这个文件里起进程**：走 `nous_tools::os_env::run_capture_async`
@@ -788,6 +1173,48 @@ async fn run_cargo(
         captured.code.unwrap_or(-1),
         tail.trim()
     ))
+}
+
+/// 项目所在 cargo workspace 的根（往上找第一个带 `[workspace]` 表的 `Cargo.toml`）。
+///
+/// 只扫 `[workspace]` 这一行（不做 TOML 解析）：够用来判「这个项目是不是 workspace 成员」，
+/// 而试跑只需要知道从哪一层开始整棵带进沙箱。项目自己就是 workspace（`[workspace]` 在
+/// 自己的 `Cargo.toml` 里）时返回项目目录本身。
+fn cargo_workspace_root(dir: &Path) -> Option<PathBuf> {
+    for ancestor in dir.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
+        if text.lines().any(|line| line.trim() == "[workspace]") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// 把目录**原样**复制到沙箱（跳过 `target` / `.git` / 隐藏项 —— 与提交面同一套跳法）。
+///
+/// 只给试跑用：复制出来的那一份才是 `cargo` 的 `current_dir`，工作区一个字节都不会被碰。
+/// 项目属于 workspace 时，`from` 是 workspace 根（见 [`cargo_workspace_root`]），
+/// 否则就是项目目录本身。
+fn copy_project(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        let path = entry.path();
+        let target = to.join(&name);
+        if path.is_dir() {
+            copy_project(&path, &target)?;
+        } else if path.is_file() {
+            std::fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
 }
 
 /// 项目内所有该提交的文件（相对仓根），跳过 target / .git / 隐藏项。
@@ -1236,7 +1663,10 @@ pub async fn put_order<H: Host>(
 }
 
 fn catalog_value(repo: &Repo) -> Result<Value> {
-    let value = list_value(repo)?;
+    // 词表 / 类别端点回的是同一份清单投影。这里**没查库**（`list_value` 传空表）：
+    // 所以每条卡片的 `templateRef` / `firesAllowedBy` 恒为 `null` / `[]` ——
+    // 不是「没有引用面」，而是这两个端点只要名字与类别，不去开库。
+    let value = list_value(repo, &BTreeMap::new())?;
     Ok(json!({
         "catalog": value.get("triggers").cloned().unwrap_or(json!([])),
         "categories": value.get("categories").cloned().unwrap_or(json!([])),

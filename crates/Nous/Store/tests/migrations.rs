@@ -47,7 +47,10 @@ fn a_fresh_file_lands_on_current_version_with_exactly_the_plugin_tables() {
     let dir = temp();
     let store = Store::open(nous_db(&dir)).expect("open");
 
-    assert_eq!(CURRENT_VERSION, 5, "review #11 追加 pre_archive_enabled：第五版（#80 是第四版）");
+    assert_eq!(
+        CURRENT_VERSION, 6,
+        "#114 给 fires 补 fired_by / event / params：第六版（review #11 的 pre_archive_enabled 是第五版）"
+    );
     assert_eq!(store.schema_version().expect("schema_version"), CURRENT_VERSION);
     // 每张表都在册。多一张就是有人偷偷加了列/表而没走迁移。
     assert_eq!(tables(&store), vec![
@@ -232,7 +235,7 @@ fn backup_to_writes_a_readable_copy_and_never_overwrites() {
         )
         .expect("create");
     assert_eq!(
-        store.record_fire("nightly_digest", 1_700_000_060_000, Some("首轮")).expect("fire"),
+        store.record_fire("nightly_digest", 1_700_000_060_000, &nous_store::FireRecord::note("首轮")).expect("fire"),
         Inserted::New
     );
 
@@ -251,4 +254,78 @@ fn backup_to_writes_a_readable_copy_and_never_overwrites() {
         Err(StoreError::BackupTargetExists { .. }) => {}
         other => panic!("目标已存在时 backup_to 必须报错，实得 {other:?}"),
     }
+}
+
+// ── #114：fires 补三列，走既有迁移链（ALTER TABLE ADD COLUMN，不回填老账）────────
+
+fn fire_columns(store: &Store) -> Vec<String> {
+    let mut stmt = store.conn().prepare("SELECT name FROM pragma_table_info('fires')").expect("prepare");
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).expect("query");
+    rows.map(|row| row.expect("row")).collect()
+}
+
+#[test]
+fn the_fires_ledger_grew_who_event_and_params_columns() {
+    let dir = temp();
+    let store = Store::open(nous_db(&dir)).expect("open");
+    assert_eq!(
+        fire_columns(&store),
+        vec![
+            "trigger_code", "fire_at", "state", "request_id", "note",
+            "fired_by", "event", "params", "params_truncated",
+        ],
+        "补列顺序按迁移链追加（新列在末尾，老账靠 DEFAULT 读成 null/false）"
+    );
+    // 唯一键不动：幂等的物理保证还是 (trigger_code, fire_at)。
+    let mut stmt = store
+        .conn()
+        .prepare("SELECT name FROM pragma_table_info('fires') WHERE pk > 0 ORDER BY pk")
+        .expect("prepare");
+    let pk: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect();
+    assert_eq!(pk, vec!["trigger_code", "fire_at"], "主键仍是 (trigger_code, fire_at)");
+}
+
+#[test]
+fn a_fifth_version_database_migrates_to_six_without_backfilling_old_rows() {
+    // 真·老库：只到第五版、`fires` 还是老五列，里面躺着一行「补列之前」的账。
+    // 判据 4（老行照常回、字段 null、不回填）的迁移半边 —— 老账靠 DEFAULT 读成 null，
+    // 迁移只加列，一行 UPDATE 都没有。
+    let dir = temp();
+    let path = nous_db(&dir);
+    {
+        let conn = rusqlite::Connection::open(&path).expect("seed");
+        conn.execute_batch(
+            "CREATE TABLE schema_version (
+                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                 version   INTEGER NOT NULL
+             ) STRICT;
+             INSERT INTO schema_version (singleton, version) VALUES (1, 5);
+             CREATE TABLE fires (
+               trigger_code TEXT NOT NULL,
+               fire_at      INTEGER NOT NULL,
+               state        TEXT NOT NULL CHECK (state IN ('pending','done','orphaned','skipped')),
+               request_id   TEXT NOT NULL,
+               note         TEXT,
+               PRIMARY KEY (trigger_code, fire_at)
+             ) STRICT;
+             INSERT INTO fires (trigger_code, fire_at, state, request_id, note)
+             VALUES ('nightly_digest', 7000, 'done', 'trigger:nightly_digest:7000', '老账');",
+        )
+        .expect("seed v5");
+    }
+
+    let store = Store::open(&path).expect("v5 库要能升到 v6");
+    assert_eq!(store.schema_version().expect("version"), CURRENT_VERSION);
+    assert!(fire_columns(&store).contains(&"fired_by".to_string()), "新列已补");
+
+    let row = store.fire("nightly_digest", 7000).expect("read").expect("老行还在");
+    assert_eq!(row.note.as_deref(), Some("老账"), "老账内容一个字节不动");
+    assert_eq!(row.fired_by, None, "不回填：老账就当没记谁敲的");
+    assert_eq!(row.event, None);
+    assert_eq!(row.params, None);
+    assert!(!row.params_truncated);
 }
