@@ -88,17 +88,37 @@ fn tick_count(dir: &std::path::Path) -> i64 {
     .expect("tick 行可数")
 }
 
-fn wait_for_at_least(dir: &std::path::Path, want: i64, timeout: Duration) -> i64 {
+fn tick_seq(dir: &std::path::Path) -> Option<i64> {
+    let conn = rusqlite::Connection::open_with_flags(
+        dir.join("nous.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("临时库可读");
+    conn.query_row(
+        "SELECT json_extract(record, '$.input.seq') FROM tasks \
+         WHERE record LIKE '%nous.dispatcher.tick%' LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .ok()
+}
+
+/// 等「拍号往前走到至少 want」——心跳是**一行在推进**，不是一堆行在堆。
+///
+/// （旧实现每拍插一条新行，所以当年这条判据等的是 `count(*) >= 2`；单行化之后
+/// 行数恒定 1，能证明「循环真的在跑」的只有 `input.seq` 在涨。）
+fn wait_for_seq_at_least(dir: &std::path::Path, want: i64, timeout: Duration) -> i64 {
     let deadline = Instant::now() + timeout;
-    let mut seen = 0;
+    let mut seen = -1;
     while Instant::now() < deadline {
-        seen = tick_count(dir);
-        if seen >= want {
-            return seen;
+        match tick_seq(dir) {
+            Some(seq) if seq >= want => return seq,
+            Some(seq) => seen = seq,
+            None => {}
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    panic!("{} 内只看到 {seen} 条 tick，期望至少 {want}", timeout.as_secs_f64());
+    panic!("{} 内拍号只走到 {seen}，期望至少 {want}", timeout.as_secs_f64());
 }
 
 #[test]
@@ -112,17 +132,16 @@ fn production_process_runs_a_real_dispatcher_tick_loop() {
     let port = 47_900 + (std::process::id() % 500) as u16;
     let mut child = spawn_app(dir.path(), port);
 
-    // 等至少两拍：证明是常驻循环，而不是启动时写死的一条。
-    let seen = wait_for_at_least(dir.path(), 2, Duration::from_secs(5));
+    // 等拍号至少走到 1：证明是常驻循环，而不是启动时写死的一条。
+    let seq = wait_for_seq_at_least(dir.path(), 1, Duration::from_secs(5));
     let scheduler = get_scheduler(port);
     assert!(
         scheduler["lastTickAt"].is_i64(),
         "lastTickAt 必须从 null 变成真时刻：{scheduler}"
     );
-    assert!(
-        seen >= 2,
-        "库里至少两条 tick：{seen}"
-    );
+    assert!(seq >= 1, "拍号必须已经推进：{seq}");
+    // 2026-12-01：心跳是**一个固定的位置**，不是流水账 —— 跑多久都只许一行。
+    assert_eq!(tick_count(dir.path()), 1, "tick 行数必须恒定 1（原地更新，不追加历史）");
 
     // 停进程后 tick 不再增长（任务随 runtime 收敛，不留孤儿）。
     child.kill().expect("子进程可杀");

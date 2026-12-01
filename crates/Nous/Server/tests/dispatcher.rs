@@ -14,7 +14,7 @@ use axum::http::{Request, StatusCode};
 use pi_durable::actor::{Actor, ActorKind};
 use pi_durable::harness::clock::{Clock, ManualClock};
 use pi_durable::session::{ObserverRegistry, Session};
-use pi_durable::Storage;
+use pi_durable::{SqliteExecutor, SqliteValue, Storage};
 use trigger_core::{FireOutcome, TemplateLookup, TriggerRuntime};
 use nous_server::{router, AppState, DurableCommands, ImportedSource, SessionSource};
 use nous_store::{FireState, NewTriggerDefinition as NewTrigger, Store as TriggerStore};
@@ -252,6 +252,112 @@ async fn tick_task_id_is_minted_not_the_tick_sequence() {
     assert_eq!(nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap(), 1);
 }
 
+/// 回归（2026-12-01）：心跳是**一个固定的位置**，不是一本流水账。
+///
+/// 旧实现每拍 `mint_id` 插一条新行：5 秒一拍、只增不删，线上 7.5 天积了 13 万行 / 28 MB；
+/// 而读路径是全库导出，接口从毫秒涨到 5 秒（桌面端 10 秒超时 → 「拉历史失败」）。
+#[tokio::test]
+async fn ticks_update_one_row_instead_of_appending_a_history() {
+    let fixture = fixture("tick-single-row");
+    let session = Session::open(&fixture.durable_db).unwrap();
+    let mut first = None;
+    for seq in 0..20 {
+        let id = nous_dispatcher::arm_next_tick(
+            &session,
+            &(fixture.clock.clone() as Arc<dyn Clock>),
+            seq,
+            1_000,
+        )
+        .await
+        .expect("每拍都要写得进去");
+        match first {
+            None => first = Some(id),
+            Some(first) => assert_eq!(id, first, "第 {seq} 拍换了 id —— 又变成流水账了"),
+        }
+    }
+    assert_eq!(
+        nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap(),
+        1,
+        "20 拍之后 tasks 表里只许有一条 tick"
+    );
+    let storage = Storage::open_read_only(&fixture.durable_db).unwrap();
+    let rows = nous_dispatcher::read_sleeping_ticks(&storage).unwrap();
+    assert_eq!(rows[0]["input"]["seq"], json!(19), "最后写进去的是第 19 拍");
+    assert_eq!(rows[0]["state"]["status"], json!("sleeping"));
+}
+
+/// 单行化之前的历史心跳还躺在库里时：推进的是**最新**那条，不是最老的那条。
+///
+/// 线上真踩过：清扫留了一条老行（id 最小）、旧进程又写了一串新行，新代码按 id 升序取
+/// 「第一条」，结果把陈年记录原地改而最新记录的 seq 冻住 —— 心跳看起来停了。
+#[tokio::test]
+async fn a_legacy_tick_row_is_not_where_the_heartbeat_advances() {
+    let fixture = fixture("tick-legacy-rows");
+    let legacy = {
+        let session = Session::open(&fixture.durable_db).unwrap();
+        nous_dispatcher::arm_next_tick(
+            &session,
+            &(fixture.clock.clone() as Arc<dyn Clock>),
+            0,
+            1_000,
+        )
+        .await
+        .expect("先造一条历史心跳")
+    };
+    let newest = {
+        let session = Session::open(&fixture.durable_db).unwrap();
+        nous_dispatcher::arm_next_tick(
+            &session,
+            &(fixture.clock.clone() as Arc<dyn Clock>),
+            7,
+            1_000,
+        )
+        .await
+        .expect("再写一拍")
+    };
+    assert_eq!(newest, legacy, "同一条记录在推进");
+
+    // 模拟旧库：手工插一条更老的历史心跳（id 更大的是「后来者」，这里反过来造）。
+    let storage = pi_durable::Storage::open(&fixture.durable_db).unwrap();
+    storage
+        .store()
+        .db()
+        .run(
+            "INSERT INTO tasks (id, conversation_id, kind, status, abort_requested, background, record)              VALUES (9001, 0, ?, 'sleeping', 0, 1, ?)",
+            &[
+                SqliteValue::Text("\"nous.dispatcher.tick\"".into()),
+                SqliteValue::Text(
+                    json!({"id": 9001, "conversationId": 0, "kind": "nous.dispatcher.tick",
+                           "version": 1, "input": {"seq": 99}, "background": true,
+                           "abortRequested": false, "state": {"status": "sleeping", "wakeAt": 1}})
+                    .to_string(),
+                ),
+            ],
+        )
+        .expect("插入历史行");
+    drop(storage);
+
+    let id = {
+        let session = Session::open(&fixture.durable_db).unwrap();
+        nous_dispatcher::arm_next_tick(
+            &session,
+            &(fixture.clock.clone() as Arc<dyn Clock>),
+            100,
+            1_000,
+        )
+        .await
+        .expect("再推进一拍")
+    };
+    assert_eq!(id, 9001, "必须推进最新那条（id 降序的第一条），不是最老的");
+    let storage = Storage::open_read_only(&fixture.durable_db).unwrap();
+    let rows = nous_dispatcher::read_sleeping_ticks(&storage).unwrap();
+    let seq = rows
+        .iter()
+        .find(|row| row["id"] == json!(9001))
+        .map(|row| row["input"]["seq"].clone());
+    assert_eq!(seq, Some(json!(100)), "最新那条的 seq 被推进了：{rows:?}");
+}
+
 /// 判据 3：同一 tick id 重放 → fires / sessions 都不增。
 #[tokio::test]
 async fn replaying_the_same_tick_does_not_double_fire() {
@@ -412,7 +518,16 @@ async fn a_stuck_first_tick_makes_the_next_tick_skipped_busy_through_the_schedul
     cancel.cancel();
     let _ = task.await;
     let ticks = nous_dispatcher::tick_history_count(&fixture.durable_db).unwrap();
-    assert!(ticks >= 2, "真调度器至少写两拍 tick：{ticks}");
+    assert_eq!(
+        ticks, 1,
+        "调度器跑多久都只有一行 tick（对齐上游 sleepUntil 原地 setTask），不是每拍一行：{ticks}"
+    );
+    // 拍号往前走：一个固定的位置，内容在推进。
+    let storage = Storage::open_read_only(&fixture.durable_db).unwrap();
+    let rows = nous_dispatcher::read_sleeping_ticks(&storage).unwrap();
+    assert_eq!(rows.len(), 1, "只有一行 tick：{rows:?}");
+    let seq = rows[0]["input"]["seq"].as_u64().unwrap();
+    assert!(seq >= 1, "两拍之后 input.seq 必须已经推进（不为 0）：{seq}");
 
     // 第二拍到点：调度器的 busy 判定 → fire 走真路径 → 账里一条 skipped。
     let at = clock.now_ms() as i64;

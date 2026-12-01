@@ -1264,6 +1264,16 @@ if [ "$WHAT" = all ] || [ "$WHAT" = deploy ]; then
 		bad "#119 docs 铺历史版本目录 selftest 未通过：$(printf '%s' "$DOCS_OUT" | head -3 | tr '\n' ' ')"
 	fi
 
+	# #121 判据：回退目标是 manifest 链给的（不按目录 mtime —— 同 sha 复用目录时 mtime
+	# 不再等于部署顺序）；幂等必须四样都对（含 `.failed` 戳：回退过的坏产物不许被跳过）。
+	# 判据本体在 deploy.sh 的 `--selftest-rollback`（本地临时目录，不碰 j1900）。
+	RB_OUT=$(./scripts/deploy.sh --selftest-rollback 2>&1) || true
+	if [ -n "$RB_OUT" ] && printf '%s' "$RB_OUT" | grep -q '^rollback: '; then
+		ok "#121 回退目标按 manifest 链 + 幂等四样：$(printf '%s' "$RB_OUT" | tr '\n' ' ')"
+	else
+		bad "#121 rollback selftest 未通过：$(printf '%s' "$RB_OUT" | head -3 | tr '\n' ' ')"
+	fi
+
 	# 检查者自己那一行 pattern 不算命中（与 c10 排除 verify.sh 同一手法）。
 	CRED=$(git grep -inE 'ssh(PASS)|pass(word)|se(cret)|crab(port)' -- scripts/ | grep -v '零凭据（' || true)
 	if [ -z "$CRED" ]; then
