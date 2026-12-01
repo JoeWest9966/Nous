@@ -314,6 +314,17 @@ async fn run() -> Result<(), RunError> {
     );
     // L2：模块运行时覆盖集在启动时读一次盘；NOUS_DATA 未设就只在内存里。
     let data_root = std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from);
+    // #123：附件库落在数据目录下（`<data>/resources/`），不进 `nous.db`（见 `resources.rs`）。
+    // 没有 data 根就**不装**：那时 `/v1/resources` 回 503、`capabilities.resources.upload`
+    // 是 false —— 「这个进程能不能收附件」不许靠猜。
+    let state = match data_root.as_ref() {
+        Some(root) => {
+            let store = nous_sessions::resources::ResourceStore::open(root.join("resources"))
+                .map_err(|error| RunError::Failed(format!("open resources: {error}").into()))?;
+            state.with_resources(Arc::new(store))
+        }
+        None => state,
+    };
     let toggles = nous_device::toggles::ModuleToggles::open(data_root.as_deref())
         .map_err(|error| RunError::Failed(format!("module toggles: {error}").into()))?;
     let state = state.with_module_toggles(toggles);
