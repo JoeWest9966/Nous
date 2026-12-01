@@ -1036,6 +1036,9 @@ pub async fn arm_sleeping_tick(session: &Session, mut record: Value) -> Result<I
         let query = crate::storage::scans::TaskQuery {
             conversation_id: Some(0),
             kind: Some(TICK_KIND.to_string()),
+            // 取**最新**那条（id 降序）：旧库里可能还躺着单行化之前的历史心跳，
+            // 挑最老的那条等于把「当前位置」钉在陈年记录上（线上真踩过：seq 冻住不动）。
+            order: Some(crate::storage::cursor::ScanOrder::Descending),
             ..Default::default()
         };
         match storage.scan_tasks(&query, 1, None)? {
