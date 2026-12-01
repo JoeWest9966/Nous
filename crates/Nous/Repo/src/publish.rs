@@ -54,6 +54,30 @@ pub struct HistoryItem {
     pub at: String,
     pub actor: String,
     pub message: String,
+    /// #116：那一版提交里 `<name>/nous.json` 的 `version`。清单没这个键就整个省略
+    /// （不是空串 —— 客户端据此回落短 sha，见 NousDesk `HistoryItem::label`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// #116：同上，那一版清单的 `summary`。缺省 = 「这一版没写」，不是「空摘要」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+/// #116：`POST /v1/repos/extend/rollback` 的回执。
+///
+/// `head` 是**回滚之后** HEAD 的**全 sha** —— 回滚不提交，所以它等于回滚之前的那个值；
+/// 带上它是为了让客户端不必再拉一次 `status` 就能说「HEAD 没动」。口径与
+/// `GET /v1/repos/:repo/status` 的 `head` 同一个（40 位全 sha，不截短）。
+/// `files_changed` 是相对仓根的路径（`<name>/index.js`），含义是
+/// 「这次回滚**实际动到的**路径」，不是事后 `git status` 的快照 —— 见
+/// [`rollback_extend`] 的三步做法。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RollbackResult {
+    pub name: String,
+    pub hash: String,
+    pub head: String,
+    pub files_changed: Vec<String>,
 }
 
 /// #107：触发器工程的发布历史。一条 = 一次碰到该目录的提交；
@@ -305,6 +329,8 @@ pub fn commit_detail(root: &Path, hash: &str) -> Result<CommitDetail> {
 }
 
 pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
+    // 这条（`pending/commit` / `history/diff` 的 `hash` 参数）wire 没规定大小写，
+    // 保持原样：只收紧 #116 回滚那一条（wire 写的是 `[0-9a-f]+`）。
     if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(RepoError::BadRequest("hash 非法".into()));
     }
@@ -320,6 +346,11 @@ pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     Ok(files)
 }
 
+/// 私库 git 历史（一条 = 一次碰到该目录的提交），新在前。
+///
+/// #116：每条还带那一版提交里的 `version` / `summary`（读 `git show <hash>:<name>/nous.json`），
+/// 清单里没这两个键就整个省略。与 [`project_history`] 同一个读法 —— 历史是「发生过什么」，
+/// 不是「盘上现在写着什么」，所以读的是**提交里**的清单，不是工作树。
 pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>> {
     let name = name.trim().trim_matches('/');
     if name.is_empty() || name.contains("..") || name.starts_with('/') {
@@ -330,8 +361,134 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
     Ok(out.lines().filter_map(|line| {
         let parts: Vec<&str> = line.split('\x1f').collect();
         if parts.len() != 4 { return None; }
-        Some(HistoryItem { hash: parts[0].into(), at: parts[1].into(), actor: parts[2].into(), message: parts[3].into() })
+        let manifest = manifest_at(root, parts[0], name);
+        Some(HistoryItem {
+            hash: parts[0].into(),
+            at: parts[1].into(),
+            actor: parts[2].into(),
+            message: parts[3].into(),
+            version: manifest_field(&manifest, "version"),
+            summary: manifest_field(&manifest, "summary"),
+        })
     }).collect())
+}
+
+/// 某个提交里的 `<name>/nous.json`（读不到 / 不是 JSON / 已删除 → `None`）。
+fn manifest_at(root: &Path, hash: &str, name: &str) -> Option<serde_json::Value> {
+    git::git(root, &["show", &format!("{hash}:{name}/nous.json")])
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
+}
+
+/// 清单里的一个字符串键；**键不存在才省略**（空串原样带）。
+///
+/// 口径是 wire 那句「清单里有这两个键才出现，缺省整键省略」——
+/// 「有键、值是空串」与「没写这个键」是两件事：前者是作者明确留空，
+/// 后者是这一版根本没这项。把空串也当成缺省会替作者改口。
+///
+/// **不**顺手把 `#107` 的 [`project_history`] 改成同一口径：那边回的是
+/// `ProjectHistoryItem` 的非可选字符串字段（`version: String`），空串就是它的
+/// 「没写」，改这里会连带改掉那边的形状。
+fn manifest_field(manifest: &Option<serde_json::Value>, key: &str) -> Option<String> {
+    manifest
+        .as_ref()
+        .and_then(|value| value.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+/// wire 的 `hash` 口径：`[0-9a-f]+`。**大写不认** —— `is_ascii_hexdigit()` 会放行
+/// `ABC`，而契约写的是小写十六进制，多认一个形状就是多一处会漂的口径。
+fn is_lower_hex(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// #116：把一条扩展落回某个提交 —— **checkout 到工作区就停**。
+///
+/// 与 `/v1/presets/:section/:name/rollback`、`/v1/trigger-projects/rollback` 相反：
+/// 那两个是 checkout + 同段发布，这里刻意不 commit / 不 push / 不动 HEAD。
+/// 理由与「保存 ≠ 发布」同一条：发布搞砸时「自动生效」正是危险的那一半。
+/// 所以也没有 `requestId` —— 同一 hash checkout 两次结果相同，天然幂等。
+///
+/// `name` 走 [`crate::check_name`]（目录名口径），pathspec 只到 `<name>/`：目标提交
+/// 属于别的目录时也不会把别处带坏。
+///
+/// **三步，`filesChanged` 是「这次回滚实际动到的路径」**：
+///
+/// 1. 动手之前先算「工作树 vs 目标提交」的差异（`diff --name-only <hash> -- <name>/`）——
+///    这一步才看得见**回滚前就脏、并且被 checkout 覆盖掉**的文件（事后 `status` 里它们
+///    已经跟目标提交一致，看不见了 = 回执漏报）。
+/// 2. checkout 之后把「HEAD 有、目标提交里没有」的**已跟踪**文件从盘上删掉：
+///    `git checkout <hash> -- <name>/` 只写目标提交里有的路径，不会删 HEAD 里多出来的
+///    那些 —— 不删就**不是**旧快照（盘上多出目标版根本没有的文件）。集合差走两次
+///    `ls-tree`（`target \ HEAD`），不走 `git diff`：后者把「两边都有但内容不同」也算进来，
+///    而那些路径刚被 checkout 写成旧版，按 diff 删就把回滚做成了删除。
+/// 3. `filesChanged` = 第 1 步的集合 ∪ 第 2 步删掉的路径。
+///
+/// **绝不碰未跟踪文件**：那是用户的草稿，确认层已经点名它们了（`views::pending` 的
+/// `untracked`）。第 1 步与第 2 步的路径全部来自 git 的**已跟踪**面（diff / `ls-tree`），
+/// 不扫目录，也就不可能误删草稿。
+pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackResult> {
+    let name = crate::check_name(name)?;
+    let hash = hash.trim();
+    // 与 `commit_files` 同一层校验：只认小写 hex（wire 的 `[0-9a-f]+`）。`HEAD` / 版本号 /
+    // 带 `..` 的一律 400，不交给 git 去猜（`git checkout` 认得的东西比「一条提交」多得多）。
+    if !is_lower_hex(hash) {
+        return Err(RepoError::BadRequest(format!("hash 非法：{hash}")));
+    }
+    if !commit_exists(root, hash) || !path_in_commit(root, hash, &name) {
+        // 文案逐字是 wire 的那句，不带 hash：客户端原样显示，不拼第二句。
+        return Err(RepoError::NotFound("该版本不存在".into()));
+    }
+
+    let prefix = format!("{name}/");
+    // 第 1 步：checkout **之前**的工作树 vs 目标提交（含回滚前就脏、且会被覆盖的那些）。
+    let diff_before = git::git_ok(root, &["diff", "--name-only", hash, "--", &prefix])?;
+    let mut files_changed: Vec<String> = diff_before
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    git::checkout_path(root, hash, &name)?;
+
+    // 第 2 步：HEAD 里多出来的已跟踪文件（目标提交里没有）从盘上删掉 —— 否则盘上不是旧快照。
+    // 两边都走 `ls-tree`（已跟踪面），取**集合差**：`git diff` 会把「两边都有但内容不同」也算进来，
+    // 那些已经被 checkout 写成旧版，删掉就把回滚做成了删除。
+    let tracked_at = |rev: &str| -> Result<std::collections::BTreeSet<String>> {
+        let out = git::git_ok(root, &["ls-tree", "-r", "--name-only", rev, "--", &prefix])?;
+        Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
+    };
+    let in_target = tracked_at(hash)?;
+    let in_head = tracked_at("HEAD")?;
+    for path in in_head.difference(&in_target) {
+        let full = root.join(path);
+        if !full.is_file() {
+            continue;
+        }
+        std::fs::remove_file(&full).map_err(|error| RepoError::Io(format!("删除 {path}：{error}")))?;
+        files_changed.push(path.clone());
+    }
+    files_changed.sort();
+    files_changed.dedup();
+
+    // 回执的 `head` 与 `GET /v1/repos/:repo/status` 同口径：全 sha，不截短。
+    let head = git::git_ok(root, &["rev-parse", "HEAD"])?.trim().to_string();
+    Ok(RollbackResult { name, hash: hash.to_string(), head, files_changed })
+}
+
+/// 这个 hash 指的是一条真提交（`git cat-file -e` 认得标签 / 树，所以多问一句 `^{commit}`）。
+fn commit_exists(root: &Path, hash: &str) -> bool {
+    git::git_ok(root, &["rev-parse", "--verify", "--quiet", &format!("{hash}^{{commit}}")])
+        .is_ok()
+}
+
+/// 这条提交的树里有没有 `<name>/`（没有 = 「该扩展的那一版」不存在，不是空目录）。
+fn path_in_commit(root: &Path, hash: &str, name: &str) -> bool {
+    git::git(root, &["cat-file", "-e", &format!("{hash}:{name}")])
+        .is_ok_and(|output| output.status.success())
 }
 
 /// #107：触发器工程面的发布历史 = 碰到该目录的每个提交，配上那一版的 `nous.json`。
@@ -354,26 +511,12 @@ pub fn project_history(root: &Path, name: &str) -> Result<Vec<ProjectHistoryItem
     let mut items = Vec::new();
     for line in out.lines() {
         let Some((hash, time)) = line.split_once('\u{1f}') else { continue };
-        let manifest = git::git(
-            root,
-            &["show", &format!("{hash}:{name}/nous.json")],
-        )
-        .ok()
-        .filter(|output| output.status.success())
-        .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok());
-        let text = |key: &str| {
-            manifest
-                .as_ref()
-                .and_then(|value| value.get(key))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string()
-        };
+        let manifest = manifest_at(root, hash, name);
         items.push(ProjectHistoryItem {
-            version: text("version"),
+            version: manifest_field(&manifest, "version").unwrap_or_default(),
             commit: hash.to_string(),
             time: time.to_string(),
-            summary: text("summary"),
+            summary: manifest_field(&manifest, "summary").unwrap_or_default(),
         });
     }
     Ok(items)
