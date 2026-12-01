@@ -1,6 +1,6 @@
 {
  "release": "0.1.47",
- "generatedAt": "2026-12-01T08:39:53Z",
+ "generatedAt": "2026-12-01T09:23:25Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -25,7 +25,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.14.0"
+   "version": "0.14.1"
   },
   {
    "name": "Dispatcher",
@@ -95,12 +95,12 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.6.2"
+   "version": "0.6.3"
   },
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.11.1"
+   "version": "0.12.0"
   },
   {
    "name": "Skill",
