@@ -128,6 +128,7 @@ async fn models_response_pins_default_and_item_field_shape() {
                 thinking_levels: vec!["off".into(), "medium".into(), "high".into()],
                 context_window: Some(200_000),
                 max_tokens: Some(16_384),
+                input: vec!["text".into()],
             },
             ModelItem {
                 provider: "snapshot".into(),
@@ -136,6 +137,7 @@ async fn models_response_pins_default_and_item_field_shape() {
                 thinking_levels: vec!["off".into()],
                 context_window: None,
                 max_tokens: None,
+                input: vec!["text".into(), "image".into()],
             },
         ],
         catalog: nous_device::CatalogDiagnostics {
@@ -162,6 +164,8 @@ async fn models_response_pins_default_and_item_field_shape() {
             "items[]",
             &[
                 "contextWindow",
+                // #129：输入模态能力位（`["text"]` / `["text","image"]`）。
+                "input",
                 "maxTokens",
                 "modelId",
                 "name",

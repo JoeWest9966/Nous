@@ -286,8 +286,14 @@ pub async fn models<H: Host>(State(host): State<H>) -> Json<ModelsResponse> {
 /// 「当前编目」只有这一个出处：`GET /v1/models` 和发消息的模型解析都读它，
 /// 不许各读各的（线上因此出过 503：展示读了元素组，解析读的是空的文件来源）。
 ///
-/// 顺序：注入的静态编目（测试快照 / faux 验收）→ 远端刷新 → 元素库的模型入口组
-/// → 文件/内联来源。
+/// 顺序：注入的静态编目（测试快照 / faux 验收）→ 远端刷新 → **装配出来的编目**
+/// （`#129`：真装配下是已绑定供应商的清单）→ 元素库的模型入口组 → 文件/内联来源。
+///
+/// `#129` 为何装配优先于元素组：元素组是「盘上写了什么」，装配出来的是「这台机器真能
+/// 发请求的那些」（没密钥被跳选的供应商不在里面）。清单不许骗人 —— 一个点了就 503
+/// 的模型不该出现在可选清单上。没装配（只读 / 测试 router）时 `assembled_models` 是
+/// `None`，行为与没这条线时一字不差。
+///
 /// `messages` 还留在 `server`，它起一轮前也要按同一个顺序解模型引用 —— 所以这个函数
 /// 是 `pub` 的：编目的读取顺序只有这一处，跨 crate 也只许调它。
 pub fn current_catalog<H: Host>(host: &H) -> Result<ModelsResponse, String> {
@@ -296,6 +302,9 @@ pub fn current_catalog<H: Host>(host: &H) -> Result<ModelsResponse, String> {
     }
     if let Some(refreshed) = host.refreshed_models() {
         return Ok(refreshed);
+    }
+    if let Some(assembled) = host.assembled_models() {
+        return Ok(assembled);
     }
     if let Some(response) = host.group_catalog() {
         return Ok(response);

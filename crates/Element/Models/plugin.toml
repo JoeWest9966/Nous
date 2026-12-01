@@ -1,6 +1,6 @@
 name = "Models"
 vendor = "Element"
-version = "0.3.1"  # 依赖包名 nous-elements → element-core（Element_Core 改名）
+version = "0.4.0"  # 依赖包名 nous-elements → element-core（Element_Core 改名）；0.4.0 = #129 `items[]` 加 `input` 能力位（与 `GET /v1/models` 同形，覆盖包的 `input` 逐键合并进投影；wire 形状加字段 → minor）
 layer = "app"
 crate = "element-models"
 

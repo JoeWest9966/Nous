@@ -157,6 +157,91 @@ pub fn build(
     (Some(Arc::new(ProviderSet::new(runtimes)) as Arc<dyn Provider>), notes)
 }
 
+/// 已绑定供应商的模型清单 → `GET /v1/models` 的 `items[]`（`#129`）。
+///
+/// 来源是**运行时绑定后的那份**（[`ProviderSet::models`] / 任何 `dyn Provider` 的
+/// `models()`），不是元素库原始投影：没密钥被跳选的供应商不在这份里，
+/// 所以清单不会骗人（点了也 503 的模型不该出现在清单上）。
+///
+/// `default` 是盘上那只眼（元素组写的那个）；它**必须真的在清单里** —— 否则回 `null`：
+/// 一个 `default` 指向「在场但没密钥」的模型，客户端会把它当可用模型发下去，然后 503。
+pub fn catalog_from_provider(
+    provider: &dyn Provider,
+    default: Option<nous_device::ModelRef>,
+    path: std::path::PathBuf,
+) -> nous_device::ModelsResponse {
+    catalog_from_models(provider.models(), default, path)
+}
+
+/// 同 [`catalog_from_provider`]，但直接收模型切片 —— 一条供应商都没绑上时
+/// 调方手里根本没有 provider，就拿空切片（诚实空表，不凭空造一个 faux 模型）。
+pub fn catalog_from_models(
+    models: &[Model],
+    default: Option<nous_device::ModelRef>,
+    path: std::path::PathBuf,
+) -> nous_device::ModelsResponse {
+    let items: Vec<nous_device::ModelItem> = models.iter().map(model_item).collect();
+    let state = if items.is_empty() { "missing" } else { "ok" };
+    let default = default.filter(|wanted| {
+        items
+            .iter()
+            .any(|item| item.provider == wanted.provider && item.model_id == wanted.model_id)
+    });
+    nous_device::ModelsResponse {
+        default,
+        items,
+        catalog: nous_device::CatalogDiagnostics {
+            state,
+            source: Some("elements"),
+            path,
+            fetched_at: None,
+            error: None,
+        },
+    }
+}
+
+/// `pi_ai::Model` → wire 的 `items[]` 一项。
+///
+/// 思考档用 `Model::supported_thinking_levels`（与 `pi_ai` 夹档位同一个口径），
+/// 不再自己写第二份顺序表；输入模态直接读模型登记的 `input` 能力位。
+fn model_item(model: &Model) -> nous_device::ModelItem {
+    nous_device::ModelItem {
+        provider: model.provider.clone(),
+        model_id: model.id.clone(),
+        name: model.name.clone(),
+        thinking_levels: model
+            .supported_thinking_levels()
+            .into_iter()
+            .map(thinking_level_name)
+            .collect(),
+        context_window: Some(model.context_window).filter(|value| *value > 0),
+        max_tokens: Some(model.max_tokens).filter(|value| *value > 0),
+        input: model
+            .input
+            .iter()
+            .map(|modality| match modality {
+                pi_ai::InputModality::Text => "text".to_string(),
+                pi_ai::InputModality::Image => "image".to_string(),
+            })
+            .collect(),
+    }
+}
+
+/// `ThinkingLevel` → wire 的字符串（与 `pi_ai` 的 serde 命名一致，小写）。
+fn thinking_level_name(level: pi_ai::ThinkingLevel) -> String {
+    use pi_ai::ThinkingLevel::*;
+    match level {
+        Off => "off",
+        Minimal => "minimal",
+        Low => "low",
+        Medium => "medium",
+        High => "high",
+        Xhigh => "xhigh",
+        Max => "max",
+    }
+    .to_string()
+}
+
 /// 多个供应商运行时合成一个句柄，按 `model.provider` 分派。
 ///
 /// 引用（`{provider, modelId}`）里没有 `baseUrl` / 协议，执行面以供应商自己登记的

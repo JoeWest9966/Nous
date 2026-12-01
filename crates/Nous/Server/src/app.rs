@@ -440,7 +440,10 @@ impl AppState {
             .unwrap_or("real")
     }
 
-    /// faux 装配的编目；没有装配时为空（诚实）。
+    /// 装配出来的编目（`#129`：真装配下是**已绑定供应商**的模型清单）。
+    ///
+    /// 没有装配（只读/测试 router）时是 `None` —— 那时编目走文件/内联/元素组投影，
+    /// 与没这条线时一字不差。
     pub fn assembled_models(&self) -> Option<nous_device::ModelsResponse> {
         self.runtime().map(|runtime| runtime.models.clone())
     }
