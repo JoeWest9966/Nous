@@ -644,6 +644,33 @@ cargo 的 mtime 判据认为源码没变。之前 touch 过的文件下一次 rs
 
 **解**：判绿之前先看日志里有没有 `Checking` 你改的那个 crate；要强制重编就在
 rsync **之后**、同一条 ssh 里 `find crates -name '*.rs' | xargs touch` 再跑 cargo。
+
+## 2026-12-06 · `git checkout <hash> -- <path>` 成功不代表「这一版有这条」
+
+**症状**：回滚到一条**别的目录**的提交时，`git checkout` 退出码 0（它只覆盖 pathspec 里的
+路径，其余原样），于是「该版本不存在」被静默当成成功 —— 盘上什么都没变，客户端以为回滚了。
+
+**根因**：`git checkout <commit> -- <path>` 的语义是「把 `<path>` 恢复成该提交里的样子」；
+该提交里没有这个路径时它**不动手也不报错**。
+
+**解**：先问一句 `git cat-file -e <hash>:<name>`（再配 `rev-parse --verify <hash>^{commit}`
+挡掉 tag/树），两条都过才 checkout；`filesChanged` 用 checkout 之后的 `status --porcelain`
+收，别拿 `git show --name-only` 猜。
+
+## 2026-12-06 · `filesChanged` 用事后 `git status` 收 = 两头都漏
+
+**症状**：回滚到旧版之后盘上仍留着新版独有的已跟踪文件（`git checkout <hash> -- <path>`
+只写目标提交里有的路径，不删多出来的）；回滚前就脏、又被 checkout 覆盖掉的路径在回执里
+看不见（事后 status 里它们已经跟目标提交一致）。
+
+**根因**：把「这次动了什么」当成「现在跟 HEAD 差在哪」来算 —— 两件事在 checkout 之后就分叉了。
+
+**解**：动手**之前**算一次 `git diff --name-only <hash> -- <name>/`（含将被覆盖的脏路径），
+checkout 之后把 `ls-tree <hash>` 与 `ls-tree HEAD` 的**集合差**（HEAD 多出来的已跟踪文件）
+从盘上删掉，两半并起来才是 `filesChanged`。全程只走 git 的已跟踪面，不扫目录 → 未跟踪草稿
+碰不到。注意别用 `git diff <hash> HEAD` 当集合差：它把「两边都有但内容不同」也算进来，
+按它删就把回滚做成了删除。
+
 ## 2026-11-30 · #113 快照 500 `delta replay is not wired`
 **症状**：`interval_ms` 改成 100ms 后，页面一重连就 500（轮次本身跑得好好的）。
 **根因**：`snapshot` 读 `pi.live` 走旧引擎的只读投影 `latest_base_content`，它只认 base、见 delta 就报错。

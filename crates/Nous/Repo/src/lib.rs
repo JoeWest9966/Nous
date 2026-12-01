@@ -29,7 +29,7 @@ pub use files::{sha256, WriteFile, WrittenFile, MAX_FILE_BYTES};
 pub use publish::{
     manifest_issues, param_expectation, param_value_ok, validate_manifest, CommitDetail,
     CommitFile, CommitResult, HistoryItem, LifecycleResult, ManifestIssue, ProjectHistoryItem,
-    Pushed, WriteCommit, WriteCommitResult, PARAM_TYPES,
+    Pushed, RollbackResult, WriteCommit, WriteCommitResult, PARAM_TYPES,
 };
 pub use upstream::{
     AdoptNeighbor, AdoptRecord, AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile,
@@ -174,6 +174,18 @@ impl Repo {
     pub fn checkout_path(&self, hash: &str, path: &str) -> Result<()> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
         git::checkout_path(&self.root, hash, path)
+    }
+
+    /// #116：把一条扩展落回某个提交 —— **checkout 到工作区就停**（不 commit / 不 push / HEAD 不变）。
+    ///
+    /// 仓写锁被占（同名 unit 正在发布）→ `RepoError::Busy` → 409，不排队、不当成功。
+    /// `try_lock` 而不是 `lock`：409 的语义是「现在不行」，挂在这里等它跑完就成了静默排队。
+    pub fn rollback_extend(&self, name: &str, hash: &str) -> Result<publish::RollbackResult> {
+        let _guard = self
+            .write_lock
+            .try_lock()
+            .map_err(|_| RepoError::Busy(format!("正在发布：{name}，稍后再回滚")))?;
+        publish::rollback_extend(&self.root, name, hash)
     }
 
     pub fn history_diff(&self, name: &str, hash: &str, path: &str) -> Result<Diff> {

@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 36 条（#75 / #76 / #77 / #101 / #104 / #105 / #106）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 37 条（#75 / #76 / #77 / #101 / #104 / #105 / #106 / #116）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -8,7 +8,7 @@
 //!
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
-//! - 前 18 条是私库本体（status / pending / history / archive / variants）；
+//! - 前 19 条是私库本体（status / pending / history / archive / variants / rollback）；
 //! - 后 18 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
@@ -185,6 +185,15 @@ pub struct VariantPruneBody {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VariantUsageQuery {
     pub id: String,
+}
+
+/// `POST /v1/repos/extend/rollback` 的入参（#116）。
+///
+/// 没有 `requestId`：同一 hash checkout 两次结果相同，天然幂等。
+#[derive(Debug, Clone, Deserialize)]
+pub struct RollbackBody {
+    pub name: String,
+    pub hash: String,
 }
 
 // ---------------------------------------------------------------- 私库本体
@@ -387,6 +396,29 @@ async fn history_diff<H: Host>(
         &q.hash.unwrap_or_default(),
         &q.path.unwrap_or_default(),
     ))
+}
+
+/// `POST /v1/repos/extend/rollback` `{name, hash}` → `{name, hash, head, filesChanged}`（#116）。
+///
+/// **checkout 到工作区就停**：不 commit、不 push、HEAD 不变。想让它生效得再点
+/// `POST /v1/extensions/publish` —— 同「保存 ≠ 发布」。
+///
+/// 只接受 `repo = extend`（技能 / 提示词没有这条需求）：其它仓（含未知仓名）回 404
+/// `该仓不支持回滚`，而不是 400 —— 客户端拼错了仓名与「这个仓就是不支持」不是同一件事。
+///
+/// 409 只有一种含义：**这个私库的写锁被占**（有发布在飞）。锁是整仓粒度、不分名字 ——
+/// 扩展的发布一次提交所有 pending unit，回滚改的盘正是那次提交要扫的面，
+/// 理由写在 `docs/decisions.md` 2026-12-06「#116 回滚的 409 是整仓写锁」那条。
+async fn rollback<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Json(body): Json<RollbackBody>,
+) -> EndpointResult {
+    if kind != "extend" {
+        return Err(HttpRefusal::not_found("该仓不支持回滚"));
+    }
+    let repo = select(&host, &kind)?;
+    json_result(repo.rollback_extend(&body.name, &body.hash))
 }
 
 async fn archive<H: Host>(
@@ -774,13 +806,15 @@ where
     H: Host + Clone + Send + Sync + 'static,
 {
     vec![
-        // 私库本体（18 条）
+        // 私库本体（19 条）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/status", MODULE, || get(status::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/pending", MODULE, || get(pending::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/pending/diff", MODULE, || get(pending_diff::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/pending/commit", MODULE, || get(pending_commit::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/history", MODULE, || get(history::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/history/diff", MODULE, || get(history_diff::<H>)),
+        // #116：扩展回滚（checkout 停在盘上，不发布）。
+        nous_routes::Route::new("POST", "/v1/repos/{repo}/rollback", MODULE, || post(rollback::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/commit", MODULE, || post(commit::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/archive", MODULE, || get(archived::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/archive", MODULE, || post(archive::<H>)),

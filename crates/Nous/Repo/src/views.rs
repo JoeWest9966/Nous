@@ -81,11 +81,10 @@ pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
     let ahead = ahead_count(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
     for line in porcelain.lines() {
-        let path = line.get(3..).unwrap_or("");
-        let path = path.split(" -> ").last().unwrap_or(path);
-        if path.is_empty() { continue; }
+        // 行解析只留一份（`git::porcelain_entry`）：重命名取新路径、空路径跳过。
+        let Some((code, path)) = git::porcelain_entry(line) else { continue };
         let name = unit_of(path);
-        let state = if line.starts_with("??") { "untracked" } else { "tracked" };
+        let state = if code.starts_with("??") { "untracked" } else { "tracked" };
         let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
             name: name.clone(), state: state.to_string(), ahead_commits: 0, paths: Vec::new(),
         });
@@ -350,18 +349,14 @@ mod archived_tests {
 mod draft_tests {
     use super::*;
 
+    /// 测试夹具用的 git：**走生产的那个出口**（`git::git_with`），不自己 `Command::new`。
+    ///
+    /// 自己起进程会多出一个「进程创建点」文件，`docs/boundary-baseline.txt` 的
+    /// `spawn_files` 就得为一段测试夹具签字（#110/#112 落地后判据 6 就是这么红的）。
+    /// 生产的 `git_with` 已经隔离了系统/全局配置并钉了作者身份，测试要的那几样它都有。
     fn git(root: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(root)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_AUTHOR_NAME", "t")
-            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
-            .env("GIT_COMMITTER_NAME", "t")
-            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
-            .output()
-            .expect("git");
+        let out = crate::git::git_with(root, args, &[])
+            .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 

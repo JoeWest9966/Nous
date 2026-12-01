@@ -2540,6 +2540,68 @@ dev 的 `nous-ext-probe` 是**场景判据**（每个 EX-nn 一个 case），它
 
 **破的是谁**：`GET /v1/extensions/refs` 在「触发器只有 on 同名」时不再误报（少一条引用）；
 其余形状不变。
+
+## 2026-12-06 · #116 扩展回滚：checkout 停在盘上，history 的 version/summary 读提交里的清单
+
+**决定**：① `POST /v1/repos/extend/rollback` 只做 `git checkout <hash> -- <name>/`，
+**不 commit、不 push、不动 HEAD**，回 `{name, hash, head, filesChanged[]}`；`filesChanged`
+用 `git status --porcelain -- <name>/` 收（与用户自己跑 `git status` 看到的一致）。
+② 与 #107 的触发器回滚**刻意分家**：那边是 checkout + 同段发布（cargo check/build/index/commit/push），
+这边停在盘上，等用户再点 `POST /v1/extensions/publish`。
+③ 只接受 `repo = extend`，其它仓 404 `该仓不支持回滚`；`hash` 非 `[0-9a-f]+` → 400；
+提交不存在（或那条提交里没有 `<name>/`）→ 404 `该版本不存在`；同名 unit 正在发布 → 409。
+④ `GET /v1/repos/:repo/history` 每条多 `version?` / `summary?`：读**该提交里**的
+`<name>/nous.json`，清单没这个键就整个省略（`skip_serializing_if`），不是空串。
+⑤ 锁用 `try_lock`：409 的语义是「现在不行」，挂在那儿等它跑完就成了静默排队。
+
+**为什么**：
+
+- 发布搞砸时「自动生效」正是危险的那一半 —— 与「保存 ≠ 发布」同一条铁律。回滚是编辑动作，
+  不是发布动作；两个动作一个按钮，用户就没机会在旧版落盘之后先看一眼。
+- 历史是「发生过什么」，不是「盘上现在写着什么」：version/summary 必须取自提交里的清单，
+  否则「改了没发布」会让历史第一行谎报版本（验收第 1 条）。
+- 天然幂等（同一 hash checkout 两次结果相同），所以**不收** `requestId`；#107 那边要它是因为
+  它落提交。多一个用不上的幂等锚就是多一处会漂的账。
+- 409 只锁同名 unit：别的扩展同时在发布不该拦住这次回滚。
+
+**破的是谁**：`HistoryItem` 新增两个**可选**字段（老客户端忽略即可，NousDesk #67 已经按
+`Option` 解析）；新增一条端点。没有删改任何既有字段 / 状态码。`Repo` 0.14.0 → 0.15.0（minor）。
+
+**反悔点**：若以后要求「回滚即生效」，别直接在这儿补发布 —— 那是把两条铁律换一条，
+要先在票面写清破的是谁（Desk 的确认层文案与「再点发布」这一步都要一起改）。
+
+## 2026-12-06 · #116 回滚的 409 是**整仓**写锁，不是 `(仓根, 名字)` 分格
+
+**决定**：扩展回滚（`POST /v1/repos/extend/rollback`）的 409 只有一种含义 —— **这个私库的
+写锁被占**（有发布在飞）。**不**照 2026-11-30 #107 那条 ④「发布锁按 `(仓根, 名字)` 分格」
+做，也不为此改锁实现（`Repo::write_lock` 仍是每仓一把 `Mutex`，回滚走 `try_lock`）。
+
+**为什么**：分格的判据是「两个写者改的是不同的东西，所以互斥是多余的」。触发器成立：
+`POST /v1/trigger-projects/publish` 只提交那一个项目目录（`<name>/` + 它自己的
+`index.json` 条目），两个名字的发布落在互不重叠的 pathspec 上。
+**扩展这边不成立**：发布端点是 `publish_entry(&repo, message)` —— 它问一次
+`Repo::pending()`，把**所有** pending unit 的路径收齐，再交给一次
+`Repo::commit(paths, …)`。也就是说一次扩展发布是**整仓**的一笔提交，覆盖的 pathspec
+是「仓里所有 dirty 目录」。回滚只碰 `<name>/`，但它的落点（工作树 + 索引）正是那次整仓
+提交要扫的面 —— 分格锁会让「A 在发布、B 回滚」同时进行，B 改的盘正好在 A 的提交里，
+A 的回执与盘上内容就对不上了。
+
+第二条理由：**锁的对象是仓，不是名字**。`write_lock` 保护的是 `git` 的索引区与工作树这
+一份共享状态；`git checkout -- <path>` 与 `git commit -- <pathspec>` 都会写索引，而 git 的
+索引是**整个仓一个文件**（`.git/index`），没有「按目录分格」这回事。要真分格，得给每个
+名字一把锁 + 把 commit 也按名字拆开 —— 那是改发布语义（一次发布变成 N 次提交），不是改锁。
+
+**破的是谁**：谁都没破。回滚是 #116 新增的端点；它拿的是同一把本来就存在的仓写锁，
+只是 409 的文案（`正在发布：<name>，稍后再回滚`）与 wire 的判据写清楚了。
+`Repo` 0.14.0 → 0.15.0 那次已经算过端点新增，本次只补文案与文档。
+
+**反悔点**：发布改成**按名字**时（`publish_entry` 只提交 `<name>/` 而不是整仓 pending，
+触发器那边已经是这个形状），分格锁才成立 —— 那时把 `Repo::write_lock` 换成
+`HashMap<name, Mutex>` 并把回滚的 `try_lock` 换成取自己那一格。判据：
+`grep -n 'fn publish_entry' -A20 crates/Nous/Repo/src/entries.rs` 里出现按名字的 pathspec
+（不是 `repo.pending()` 全集）就是该翻的信号。在那之前，「回滚撞上 409」= 有发布在飞，
+用户该等的是那一次发布，不是「别的名字」。
+
 ## 2026-11-30 · #113 重启续写：半截回答作为 assistant prefill，不落 entry
 
 **决定**：引擎重启后，把上一辈子断在半轮的生成**接着写完**，形状是：
