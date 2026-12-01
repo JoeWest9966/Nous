@@ -1,6 +1,6 @@
 {
  "release": "0.1.48",
- "generatedAt": "2026-12-01T14:40:17Z",
+ "generatedAt": "2026-12-01T15:31:59Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -80,7 +80,7 @@
   {
    "name": "Repo",
    "crate": "nous-repo",
-   "version": "0.17.0"
+   "version": "0.18.0"
   },
   {
    "name": "Routes",

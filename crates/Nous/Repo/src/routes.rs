@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 37 条（#75 / #76 / #77 / #101 / #104 / #105 / #106 / #116）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 38 条（#75 / #76 / #77 / #101 / #104 / #105 / #106 / #116 / #125）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -9,7 +9,7 @@
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
 //! - 前 19 条是私库本体（status / pending / history / archive / variants / rollback）；
-//! - 后 18 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
+//! - 后 19 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -484,6 +484,14 @@ pub struct UpstreamNameQuery {
     pub path: Option<String>,
 }
 
+/// `GET …/upstream/diff` 的查询参数（#125）：`from` 必给，`to` 缺省 = 镜像 HEAD。
+#[derive(Debug, Deserialize, Default)]
+pub struct UpstreamDiffQuery {
+    pub name: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct UpstreamBody {
     pub name: String,
@@ -733,6 +741,23 @@ async fn files<H: Host>(
     Ok(Json(json!({ "files": files })))
 }
 
+/// `GET …/upstream/diff?name=&from=&to=`：两个版本之间差了多少（#125，只读、不出网）。
+async fn upstream_diff<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Query(q): Query<UpstreamDiffQuery>,
+) -> EndpointResult {
+    let up = upstream(&host, &kind)?;
+    let diff = up
+        .diff(
+            q.name.as_deref().unwrap_or_default(),
+            q.from.as_deref(),
+            q.to.as_deref(),
+        )
+        .map_err(http)?;
+    Ok(Json(serde_json::to_value(diff).unwrap_or(Value::Null)))
+}
+
 async fn copy<H: Host>(
     State(host): State<H>,
     AxumPath(kind): AxumPath<String>,
@@ -828,7 +853,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/publish", MODULE, || post(variant_publish::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/variants/prune", MODULE, || post(variant_prune::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/variants/usage", MODULE, || get(variant_usage::<H>)),
-        // 上游追踪（#77 / #100 / #101 / #104，18 条；#105 协议判定 / #106 历史并进 tree 回包）
+        // 上游追踪（#77 / #100 / #101 / #104，#125 版本间 diff，19 条；#105 协议判定 / #106 历史并进 tree 回包）
         nous_routes::Route::new("GET", "/v1/repos/{repo}/sources", MODULE, || get(sources::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/sources", MODULE, || post(write_sources::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream", MODULE, || get(overview::<H>)),
@@ -839,6 +864,8 @@ where
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/tree", MODULE, || get(tree::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/file", MODULE, || get(file::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/files", MODULE, || get(files::<H>)),
+        // #125：版本间 diff（只读镜像 git 对象，不出网）。
+        nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/diff", MODULE, || get(upstream_diff::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/preview", MODULE, || post(preview_source::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/upstream/states", MODULE, || get(states::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/upstream/copy", MODULE, || post(copy::<H>)),

@@ -34,7 +34,8 @@ pub use publish::{
 pub use upstream::{
     AdoptNeighbor, AdoptRecord, AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile,
     DeadReason, PinReceipt, Preview, PreviewHome, SkillState, Source, SourceVersion, Tag, TagList,
-    TreeItem, Upstream, UpstreamFailure, UpstreamFile, UpstreamStatus, VersionCheck, DEAD_STRIKES,
+    TreeItem, Upstream, UpstreamFailure, UpstreamFile, UpstreamStatus, VersionCheck, VersionDiff,
+    VersionDiffFile, VersionDiffRef, VersionDiffSummary, DEAD_STRIKES,
 };
 pub use variants::{
     variants, BindVariant, BoundVariant, PruneVariant, PrunedVariant, PublishedVariant, VariantFamily,
