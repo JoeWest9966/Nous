@@ -13,7 +13,7 @@
       "required": true,
       "crate": "`nous-sessions`",
       "vendor": "Nous",
-      "description": "**pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）；`/v1/sessions*` 十七条里 十六条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入）；#123 附件库（`/v1/resources*` 三条，落 `<data>/resources/`，元数据旁挂不进 `nous.db`）也住本行",
+      "description": "**pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`） + **附件库**（#123：`/v1/resources*` 三条，落 `<data>/resources/`、元数据旁挂）；`/v1/sessions*` 十七条里 十六条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
