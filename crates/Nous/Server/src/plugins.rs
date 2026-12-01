@@ -313,6 +313,10 @@ impl nous_sessions::routes::Host for AppState {
     fn assembled_models(&self) -> Option<nous_device::ModelsResponse> {
         AppState::assembled_models(self)
     }
+
+    fn resources(&self) -> Option<Arc<nous_sessions::resources::ResourceStore>> {
+        AppState::resources(self)
+    }
 }
 
 /// `repo` 插件要的四件事：仓库句柄、变体绑定表、上游镜像根、变体引用反查。
@@ -534,6 +538,12 @@ impl nous_device::routes::Host for AppState {
     /// （只读装配 / 测试 router）连轮次都起不了，报 `true` 就是假话。
     fn resume_orphans(&self) -> bool {
         AppState::runtime(self).is_some()
+    }
+
+    /// #123：装配了附件库才说 `true` —— 只读装配 / 没 data 根的进程照样有这段代码，
+    /// 但它的 `/v1/resources` 会回 503，所以这里不许报 `true`（与 `resumeOrphans` 同理）。
+    fn resources_upload(&self) -> bool {
+        AppState::resources(self).is_some()
     }
 
     fn module_toggles(&self) -> &nous_device::toggles::ModuleToggles {

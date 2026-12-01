@@ -21,6 +21,8 @@ license = "MIT"
 # 版本表照 `pi-rust@v0.24.2` 的 workspace.dependencies 冻结；要加一处依赖，
 # 先在这里落一行，再记进 SOURCES.md。
 [workspace.dependencies]
+# #123：附件 sha256（回包与盘上校验同一份实现）。
+sha2 = "0.10"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "process", "sync", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
