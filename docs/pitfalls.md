@@ -809,3 +809,28 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：`upstream.rs::classify_path_gone` 白名单三种句子（`Not a valid object name` /
 `does not exist in` / `exists on disk, but not in`）归一成 `RepoError::PathGone` → 404 +
 `kind:"path-gone"`；`git_ok_with` 不动，盘满 / 对象库坏了仍是 500。
+
+## 2026-12-01 · #126 负面判据：镜像没拉过是 400，不是票面写的 500
+
+**症状**：#126 票面第 2 条写「镜像目录被删 / `NOUS_DATA` 只读之类 → 仍是 500」；实测
+`rm -rf <data>/upstream/<name>` 之后 `upstream/tree` 回 **400** `{error:"skills: 还没拉过镜像 —— 先 refresh"}`。
+
+**根因**：`Upstream::mirror()` 的既有语义（镜子不存在 = 参数/状态不对，先 refresh）就是 400；
+这条比 #126 早，和 path-gone 的判定没有交集 —— 差别只在票面把这一档估成了 500。
+
+**解**：不为了迁就票面把 400 改成 500（那会改掉票面之外的既有语义）。判据只钉「不是 404、body 里
+没有 `kind:"path-gone"`」（`missing_mirror_is_not_path_gone` / `read_only_data_dir_is_not_path_gone`）。
+**待人类拍板**：票面 #126 那句「仍是 500」要不要改成「仍是 4xx 本地错误」；只读那一档实测连错误都不出
+（`tree` 只读盘，回 200），同样只钉「不许归一成 path-gone」。
+
+## 2026-12-01 · #126 真上游复现：`mattpocock/skills` 的 `ask-matt` 回 404 人话
+
+**症状（修前）**：`GET /v1/repos/skills/upstream/tree?name=mattpocock&path=ask-matt` 回 500 +
+`git ls-tree 失败：fatal: Not a valid object name <sha>:ask-matt`。
+
+**根因/解**：同 2026-12-08 那条（`classify_path_gone` 归一成 `PathGone` → 404 + `kind:"path-gone"`）。
+
+**复现证据（2026-12-01，开发机临时 `NOUS_DATA`/`NOUS_DB`/`NOUS_TOKEN_FILE` 起真进程）**：
+订 `https://github.com/mattpocock/skills` → `refresh` HEAD `fe3b143d…`；
+`git ls-tree -r -l HEAD:ask-matt` → `fatal: Not a valid object name HEAD:ask-matt`；
+端点回 `404 {"error":"这条技能在当前上游版本里不存在（可能已删除或改名）","kind":"path-gone","source":"mattpocock"}`。
