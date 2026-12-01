@@ -1,6 +1,6 @@
 name = "Device"
 vendor = "Nous"
-version = "0.14.1"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor  # #123 capabilities 的 `resources.upload` 能力位（加法键，patch；规则 8 minor 只管端点契约改形状 / capability 改名 / 删端点，加法键不算）
+version = "0.15.0"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor；0.14.1 = #123 capabilities 的 `resources.upload` 能力位（加法键，patch；规则 8 的 minor 是「端点契约新增 / 改形状 / 改状态码 / 改字段名、capability 或 layer 改名、删端点」；加法键没动既有端点形状也没改名，按 patch）；0.15.0 = #129 `ModelItem` 加 `input`（wire 形状加字段 = minor）+ `current_catalog` 顺序里装配优先于元素组投影
 layer = "app"
 crate = "nous-device"
 

@@ -884,6 +884,12 @@ body 必带幂等锚 `requestId`。回包给判定结果 `fired`、人话 `reaso
   `missing` + `items: []` 是**诚实空表**（没有编目来源），客户端别把它当成「加载中」无限重试；
   `ok` 时 `source` 指明是内联（`NOUS_MODELS`）、文件（`NOUS_MODELS_FILE`）还是远端（`remote`）。
 - #79：远端刷新成功后内存里的编目优先于文件来源；`fetchedAt` / `error` 由刷新写入。
+- #129：真装配（`NOUS_PROVIDER` 不是 `faux`）下 `items` 从**已绑定供应商运行时**投影，
+  不是元素库全集：密钥解不出来的供应商**不在清单里**（点了也 503，清单不许骗人），
+  所以 `default` 也必须真的在 `items` 里，否则回 `null`（不许把不可用的模型当默认值发下去）。
+  一条供应商都没绑上时是诚实空表（`items:[]` + `default:null` + `catalog.state:"missing"`）。
+- #129：`items[]` 多一个 `input`：模型登记的输入模态，`["text"]` / `["text","image"]`，
+  没写就是纯文本。`GET /v1/models/elements` 的 `items[]` 同形（两条数据面不许分叉）。
 
 ### POST /v1/catalog/refresh
 
@@ -1399,7 +1405,7 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 - `state ∈ ok | missing | problem`：`ok` = 编目能用；`missing` = 组不存在或表为空；
   `problem` = 有写错的东西（未知 `kind`、悬空覆盖、默认模型不在表里、坏文件）。
 - `items[]` 与 `GET /v1/models` 的 `items[]` 同形（`provider` / `modelId` / `name` /
-  `thinkingLevels` / `contextWindow` / `maxTokens`），思考档顺序是规范序
+  `thinkingLevels` / `contextWindow` / `maxTokens` / `input`），思考档顺序是规范序
   `off,minimal,low,medium,high,xhigh,max`，不是 JSON 里的书写顺序。
 - `providers[]` 的 `key` **只回形状**（`env` / `cmd` / `secret` / `missing` / `plaintext`）：
   元素库只收 `$ENV` / `!cmd` / `secret:<id>` 三种引用，出现明文只标红、**不回显值**。

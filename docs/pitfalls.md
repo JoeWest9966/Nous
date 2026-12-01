@@ -834,3 +834,15 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 订 `https://github.com/mattpocock/skills` → `refresh` HEAD `fe3b143d…`；
 `git ls-tree -r -l HEAD:ask-matt` → `fatal: Not a valid object name HEAD:ask-matt`；
 端点回 `404 {"error":"这条技能在当前上游版本里不存在（可能已删除或改名）","kind":"path-gone","source":"mattpocock"}`。
+## 2026-12-09 · `GET /v1/models` 真装配回空表（`items:[]` + `catalog.state:"missing"`）
+
+**症状**：真装配（元素库有有效供应商 + 密钥可解）下 Desk 的 config 面板模型清单恒空，
+客户端没打错端点。
+
+**根因**：真装配分支写着 `let _ = models; ModelsResponse::default()`，把 `config.catalog()`
+的结果整份丢掉；且算编目的位置在 `providers::build` 之前，那时还没有已绑定集合。
+
+**解**：编目改成「元素组投影 ∩ 已绑定供应商」—— 用 `ProviderSet::models()` 的
+`provider/modelId` 过滤元素组投影（字段与 `/v1/models/elements` 同源，两条数据面不分叉），
+一条都没绑上时回诚实空表（不许拿离线 faux provider 的 `models()` 顶上）；
+`current_catalog` 里装配优先于元素组投影（`#129`）。

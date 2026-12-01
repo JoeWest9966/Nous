@@ -440,7 +440,10 @@ async fn a_real_turn_answers_through_the_elements_provider() {
     assert!(request.contains("ping"), "用户消息没进请求体：{request}");
 }
 
-/// 元素组的 default 指向一个没有密钥的供应商：轮次必须收敛成失败，不许静默空转。
+/// 元素组的 default 指向一个没有密钥的供应商：清单里看不见它，所以发消息**当场 503**
+/// （`#129` 之后 `/v1/models` 的 `default` 必须真的在 `items` 里，否则客户端会拿一个
+/// 点了就 503 的模型当默认模型）。#70 的规矩是「没有可用模型就 503，不静默」——
+/// 这条比旧的 202-then-failed 更早、更诚实，且一样不许停在 queued。
 #[tokio::test]
 async fn a_turn_fails_loudly_when_the_provider_has_no_key() {
     let mock = MockProvider::new("不该被调用").await;
@@ -464,15 +467,186 @@ async fn a_turn_fails_loudly_when_the_provider_has_no_key() {
     let app = nous_server::router(state);
 
     let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-
-    let submissions = wait_for(&path, "submissions", |row| {
-        row["status"] == json!("failed") || row["status"] == json!("unanswered")
-    })
-    .await;
-    assert!(
-        submissions.iter().any(|row| row["status"] == json!("failed") || row["status"] == json!("unanswered")),
-        "没密钥的供应商不许停在 queued：{submissions:?}"
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "没密钥的供应商不在清单里 → 没有可用模型，必须 503：{body}"
     );
+    assert_eq!(body["error"], json!("没有可用模型"));
+    // #70：503 之前不许写 submission / user entry。
+    assert!(read_rows(&path, "submissions").is_empty(), "503 之前不许写 submission");
     assert_eq!(mock.hits.load(Ordering::SeqCst), 0, "一个请求都不该发出去");
+}
+
+// ---------------------------------------------------------------------------
+// #129：真装配的 `GET /v1/models` 清单 = 已绑定供应商登记的模型
+// ---------------------------------------------------------------------------
+
+/// 元素库：一个 `element-models` 组 + 任意多家供应商包（`models` 原样写进包）。
+/// `default` 写 `"provider/modelId"`；`providers` 每项是 `(供应商键, apiKey 引用, models[])`。
+fn elements_repo_custom(
+    base_url: &str,
+    default: &str,
+    providers: &[(&str, &str, Value)],
+) -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("groups")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    let packages: Vec<String> = providers
+        .iter()
+        .map(|(id, _, _)| format!("provider-{id}"))
+        .collect();
+    std::fs::write(
+        root.join("groups/element-models.json"),
+        json!({
+            "id": "element-models",
+            "name": "Nous 模型入口",
+            "packages": packages,
+            "default": default,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for (id, api_key, models) in providers {
+        std::fs::write(
+            root.join(format!("packages/provider-{id}.json")),
+            json!({
+                "id": format!("provider-{id}"),
+                "name": id,
+                "kind": "provider",
+                "provider": id,
+                "baseUrl": base_url,
+                "api": "openai-completions",
+                "apiKey": api_key,
+                "models": models,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    git(root, &["init", "-q"]);
+    git(root, &["config", "user.email", "t@e"]);
+    git(root, &["config", "user.name", "T"]);
+    git(root, &["config", "commit.gpgsign", "false"]);
+    git(root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "init"]);
+    tmp
+}
+
+/// 真装配（元素库 + 供应商绑定）+ 真 Router，打 `GET /v1/models`。
+async fn models_of_real_assembly(
+    tag: &str,
+    values: BTreeMap<String, String>,
+    elements: &Path,
+) -> (StatusCode, Value) {
+    let path = temp_db(tag);
+    seed_conversation(&path).await;
+    let session = Arc::new(Session::open(&path).unwrap());
+    let assembled = nous_server::runtime::assemble_with_elements(
+        std::env::temp_dir(),
+        &values,
+        session,
+        elements,
+    )
+    .expect("装配该成功");
+    assert_eq!(assembled.provider_kind, "real");
+    let state = nous_server::AppState::durable(&path)
+        .unwrap()
+        .with_runtime(Arc::new(assembled))
+        .with_repos_for_test("elements", elements);
+    call(&nous_server::router(state), "GET", "/v1/models", None).await
+}
+
+/// #129 判据 1：真装配下清单非空、条目与供应商登记的模型一致，`input` 能力位如实带。
+#[tokio::test]
+async fn models_endpoint_lists_bound_provider_models_with_input_modalities() {
+    let mock = MockProvider::new("不该被调用").await;
+    let elements = elements_repo_custom(
+        &mock.base_url(),
+        "e2e/e2e-model",
+        &[(
+            "e2e",
+            "$E2E_KEY",
+            json!([
+                { "id": "e2e-model", "name": "E2E Model" },
+                {
+                    "id": "e2e-vl", "name": "E2E VL", "input": ["text", "image"],
+                    "contextWindow": 32000, "maxTokens": 4096
+                },
+            ]),
+        )],
+    );
+    let values = BTreeMap::from([("E2E_KEY".to_string(), "e2e-key".to_string())]);
+
+    let (status, body) = models_of_real_assembly("models-list", values, elements.path()).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "供应商登记的两条模型都要在清单里：{body}");
+    let text = items
+        .iter()
+        .find(|item| item["modelId"] == json!("e2e-model"))
+        .unwrap_or_else(|| panic!("缺 e2e-model：{body}"));
+    assert_eq!(text["provider"], json!("e2e"));
+    assert_eq!(text["name"], json!("E2E Model"));
+    assert_eq!(text["input"], json!(["text"]), "没写 input 就是纯文本：{text}");
+    let vision = items
+        .iter()
+        .find(|item| item["modelId"] == json!("e2e-vl"))
+        .unwrap_or_else(|| panic!("缺 e2e-vl：{body}"));
+    assert_eq!(
+        vision["input"],
+        json!(["text", "image"]),
+        "input 能力位要如实带：{vision}"
+    );
+    assert_eq!(vision["contextWindow"], json!(32000));
+    assert_eq!(vision["maxTokens"], json!(4096));
+    // default 沿用元素组写在盘上的那个（不是我们自己编的）。
+    assert_eq!(body["default"], json!({ "provider": "e2e", "modelId": "e2e-model" }));
+    assert_eq!(body["catalog"]["state"], json!("ok"));
+    assert_eq!(body["catalog"]["source"], json!("elements"));
+}
+
+/// #129 判据 2：密钥解不出来的供应商**不**在清单里（与 provider 构建同口径）。
+#[tokio::test]
+async fn models_endpoint_hides_providers_whose_key_does_not_resolve() {
+    let mock = MockProvider::new("不该被调用").await;
+    let elements = elements_repo_custom(
+        &mock.base_url(),
+        "good/good-model",
+        &[
+            ("good", "$GOOD_KEY", json!([{ "id": "good-model", "name": "Good" }])),
+            ("bad", "$ABSENT_KEY", json!([{ "id": "bad-model", "name": "Bad" }])),
+        ],
+    );
+    let values = BTreeMap::from([("GOOD_KEY".to_string(), "good-key".to_string())]);
+
+    let (status, body) = models_of_real_assembly("models-keys", values, elements.path()).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "没密钥的供应商不该出现在清单里：{body}");
+    assert_eq!(items[0]["provider"], json!("good"));
+    assert_eq!(items[0]["modelId"], json!("good-model"));
+}
+
+/// #129 判据 4：一条供应商都绑不上时回诚实空表（`items:[]` + `default:null`），不 500。
+#[tokio::test]
+async fn models_endpoint_is_an_honest_empty_catalog_when_no_provider_binds() {
+    let mock = MockProvider::new("不该被调用").await;
+    let elements = elements_repo_custom(
+        &mock.base_url(),
+        "e2e/e2e-model",
+        &[("e2e", "$ABSENT_KEY", json!([{ "id": "e2e-model", "name": "E2E" }]))],
+    );
+
+    let (status, body) =
+        models_of_real_assembly("models-empty", BTreeMap::new(), elements.path()).await;
+
+    assert_eq!(status, StatusCode::OK, "没有可用供应商不是 500：{body}");
+    assert_eq!(body["items"], json!([]), "{body}");
+    assert!(body["default"].is_null(), "没有可用模型时 default 必须是 null：{body}");
+    assert_eq!(body["catalog"]["state"], json!("missing"));
 }

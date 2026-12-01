@@ -12,7 +12,7 @@
 //!    所以 [`ProviderSet`] 在边界上按 `model.provider` 分派。
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pi_ai::{AssistantMessageEvent, AssistantMessageEventStream, Context, Model, Provider};
 use pi_ai::{SimpleStreamOptions, StopReason};
@@ -155,6 +155,58 @@ pub fn build(
     let ids: Vec<&str> = runtimes.iter().map(|runtime| runtime.id()).collect();
     notes.push(format!("已绑定供应商：{}", ids.join(" / ")));
     (Some(Arc::new(ProviderSet::new(runtimes)) as Arc<dyn Provider>), notes)
+}
+
+/// 真装配的 `GET /v1/models` 清单：**元素组投影 ∩ 已绑定供应商**（`#129`）。
+///
+/// 两个方向都不能少：
+/// - 用 `bound`（已绑定供应商登记过的 `provider/modelId`）过滤 —— 解不出密钥被跳选的
+///   供应商不在清单里：点了也 503，清单不许骗人。
+/// - 字段取自元素组投影（`items`）—— `input` / `thinkingLevels` / `contextWindow`
+///   与 `GET /v1/models/elements` 同一个出处，同一个模型在两条数据面上不会给出两套能力位。
+///
+/// `default` 是盘上那只眼；它**必须真的在清单里** —— 否则回 `null`：一个指向不可用
+/// 供应商的 `default` 被客户端当默认模型发下去，就是一次必定的 503。
+pub fn catalog_of_bound_models(
+    items: &[element_models::ModelItem],
+    bound: &[String],
+    default: Option<nous_device::ModelRef>,
+    path: std::path::PathBuf,
+) -> nous_device::ModelsResponse {
+    let items: Vec<nous_device::ModelItem> = items
+        .iter()
+        .filter(|item| {
+            bound
+                .iter()
+                .any(|key| *key == format!("{}/{}", item.provider, item.model_id))
+        })
+        .map(|item| nous_device::ModelItem {
+            provider: item.provider.clone(),
+            model_id: item.model_id.clone(),
+            name: item.name.clone(),
+            thinking_levels: item.thinking_levels.clone(),
+            context_window: item.context_window,
+            max_tokens: item.max_tokens,
+            input: item.input.clone(),
+        })
+        .collect();
+    let state = if items.is_empty() { "missing" } else { "ok" };
+    let default = default.filter(|wanted| {
+        items
+            .iter()
+            .any(|item| item.provider == wanted.provider && item.model_id == wanted.model_id)
+    });
+    nous_device::ModelsResponse {
+        default,
+        items,
+        catalog: nous_device::CatalogDiagnostics {
+            state,
+            source: Some("elements"),
+            path,
+            fetched_at: None,
+            error: None,
+        },
+    }
 }
 
 /// 多个供应商运行时合成一个句柄，按 `model.provider` 分派。

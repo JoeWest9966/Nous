@@ -64,6 +64,7 @@ async fn fixture(tag: &str, template: Option<&str>) -> (i64, axum::Router, std::
         items: vec![ModelItem {
             provider: "faux".into(), model_id: "echo".into(), name: "Faux Echo".into(),
             thinking_levels: vec![], context_window: None, max_tokens: None,
+            input: Vec::new(),
         }],
         catalog: CatalogDiagnostics {
             state: "inline", source: Some("test"),

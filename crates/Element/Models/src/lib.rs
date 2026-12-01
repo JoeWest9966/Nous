@@ -47,6 +47,13 @@ pub struct ModelItem {
     pub context_window: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// 输入模态（`["text"]` / `["text","image"]`）。
+    ///
+    /// `#129`：与 `GET /v1/models` 的 `items[]` 同形（两条数据面不许分叉）；
+    /// 包里没写 `input` 就是纯文本。`skip_serializing_if` 留空时整个键不出现，
+    /// 与 device 侧的 `#[serde(default)]` 对得上。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
 }
 
 /// `provider` 是**供应商键**（`wb2api`），不是包 id（`provider-wb2api`）。
@@ -476,7 +483,35 @@ fn project(draft: &Draft) -> ModelItem {
         thinking_levels: thinking_levels(value),
         context_window: number_field(value, "contextWindow"),
         max_tokens: number_field(value, "maxTokens"),
+        input: input_modalities(value),
     }
+}
+
+/// 输入模态：包里写的 `input` 原样取（小写、去重、只认 `text` / `image`）；
+/// 没写 / 写了不认识的 → 纯文本。与 `nous_runtime` 的 `parse_input_modalities` 同口径。
+fn input_modalities(value: &Value) -> Vec<String> {
+    let named: Vec<String> = value
+        .get("input")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|text| text.trim().to_ascii_lowercase())
+                .filter(|text| text == "text" || text == "image")
+                .collect()
+        })
+        .unwrap_or_default();
+    if named.is_empty() {
+        return vec!["text".to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for item in named {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    out
 }
 
 /// 思考档：显式 `thinkingLevels` 赢；否则从 `thinkingLevelMap` 的键推；

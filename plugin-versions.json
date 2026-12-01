@@ -1,6 +1,6 @@
 {
  "release": "0.1.48",
- "generatedAt": "2026-12-01T16:47:42Z",
+ "generatedAt": "2026-12-01T17:03:41Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -25,7 +25,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.14.1"
+   "version": "0.15.0"
   },
   {
    "name": "Dispatcher",
@@ -60,7 +60,7 @@
   {
    "name": "Models",
    "crate": "element-models",
-   "version": "0.3.1"
+   "version": "0.4.0"
   },
   {
    "name": "Presets",
@@ -95,7 +95,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.6.3"
+   "version": "0.7.0"
   },
   {
    "name": "Sessions",
