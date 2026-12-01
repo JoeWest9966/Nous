@@ -205,3 +205,22 @@ fn a_failed_commit_puts_the_file_and_the_index_back() {
     assert!(!f.root.join("skills/b.md").exists(), "没提交成功的文件不该留在盘上");
     assert_eq!(git(&f.root, &["status", "--porcelain"]).trim(), "");
 }
+
+#[test]
+fn pending_diff_before_is_head_content_and_empty_for_new_file() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+
+    // 已提交的文件改一处：before 必须是 HEAD 里那一版，不是空串。
+    std::fs::write(f.root.join("README.md"), "initial\nedited\n").unwrap();
+    let diff = repo.pending_diff("README.md").unwrap();
+    assert_eq!(diff.before, "initial\n", "HEAD 里有版本时 before 必须是那一版正文");
+    assert_eq!(diff.after, "initial\nedited\n");
+
+    // 未跟踪的新文件：HEAD 里没有 → before 是空串（契约里 before 是字符串）。
+    std::fs::create_dir_all(f.root.join("drafts")).unwrap();
+    std::fs::write(f.root.join("drafts/new.md"), "brand new\n").unwrap();
+    let diff = repo.pending_diff("drafts/new.md").unwrap();
+    assert_eq!(diff.before, "", "新文件 before 必须为空串");
+    assert_eq!(diff.after, "brand new\n");
+}

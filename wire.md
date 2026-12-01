@@ -132,11 +132,8 @@
 ### POST /v1/triggers/{code}/fire（#57 出生，#114 补 body）
 
 手动点火（actor 从 token 派生，#50 之前是 `system:local`）。body **可省略**；
-给了就是这次点火要落账的假事件与参数：
-
-```json
-{ "event": {"type": "git.push", "repo": "nous"}, "params": {"repo": "nous"} }
-```
+给了就是这次点火要落账的假事件与参数，两个键：`event` 是事件对象（类型字段的取值见下面
+「SSE」那节的「事件类型」表；假事件用哪个 slug 由调用方定，例如 `git.push`），`params` 是参数对象。
 
 - `event` / `params` 都是任意 JSON，原样序列化成一行 JSON 落账本的两列（#114）；
   缺省 / `null` = 这次没有。其它未知键忽略（传输层不 `deny_unknown_fields`）。
@@ -206,7 +203,7 @@
 | `GET /v1/trigger-projects/history?name=` | 发布历史：`{history:[{version, commit, time, summary}]}`，新在前。来源是 git log 碰过该项目目录的提交，`version`/`summary` 取那一版提交里的 `nous.json`；**不另建 journal**。 |
 | `GET /v1/trigger-projects/{name}/preflight` | **发布前**的影响面（#117）：`{name, affected:[{combo, params, reason}]}`。比的是 HEAD 里那一版 `nous.json`（已发布）与盘上草稿（这次要发的）：`affected` 说这次参数变化会把哪些组合弄坏。`affected` 为空 = 没人坏；组合根没装配 → `null`（判不了 ≠ 没人坏）。工程不存在 → 404；清单读不出来 / `params` 不是数组 → 400。**只读**：不编译、不碰 git 写面、不提交。 |
 | `POST /v1/trigger-projects/rollback` | body 三件 `name` / `toVersion` / `requestId`；`git checkout <commit> -- <name>/` 后走**同一段**发布，回 `TriggerPublish` 同形状 `{committed, pushed, pushError, head, branch, ahead}`，**外加 `affected`**（#117，与 `/preflight` 同一份判据：盘上的声明对比目标版本那份）。`toVersion` 不存在 → **404**；同名触发器正在发布 → **409 + `stage:"lock"`**（不锁别的名字 / 别的仓）。`requestId` 必填，同锚重放回第一次的回执、不落第二条提交。**不**重排 `order.json`、**不**动 `categories.json`。 |
-| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（形状以引擎事件总线 `{"type":…}` 为准），`params` 是名→标量。回六格：`ok` / `exitCode` / `stdout` / `stderr` / `result` / `elapsedMs`。**跑工作区版**（不是 HEAD）：项目目录（属于 cargo workspace 时是整个 workspace 的必要部分，跳过 `target`/`.git`/隐藏项）复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` / `NOUS_PLUGINS_DB` 指向一次性临时目录，跑完连目录删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:"lock"`**（共用发布锁）。注入给产物的环境变量（**契约的一部分**）：`NOUS_TRIGGER_SANDBOX=1`（知道自己跑在试跑里）、`NOUS_TRIGGER_SCRATCH=<一次性沙箱目录>`（可写的临时落点，跑完删）、`NOUS_DB` / `NOUS_PLUGINS_DB`（指到同一临时目录）。 |
+| `POST /v1/trigger-projects/test` | 沙箱试跑：body `{name, event, params}`，`event` 是任意 JSON（引擎事件总线的那个事件对象，类型字段见「SSE」那节的「事件类型」表），`params` 是名→标量。回六格：`ok` / `exitCode` / `stdout` / `stderr` / `result` / `elapsedMs`。**跑工作区版**（不是 HEAD）：项目目录（属于 cargo workspace 时是整个 workspace 的必要部分，跳过 `target`/`.git`/隐藏项）复制到临时目录再 `cargo run`，`{event, params}` 以一行 JSON 走 stdin。**不落盘 · 不提交 · 不开会话 · 不写 inbox**（`NOUS_DB` / `NOUS_PLUGINS_DB` 指向一次性临时目录，跑完连目录删）。`ok` = 退出码为零，`result` = stdout 最后一行的 JSON（没有则 `null`），`stderr`/`exitCode` 原样透出。超时上限 60s（超时也回 200 + `ok:false`，`stderr` 说明原因）。`params` 值不是标量 → **400**；trigger 不存在 → **404**；同名触发器正在发布（publish/rollback 进行中）→ **409 + `stage:"lock"`**（共用发布锁）。注入给产物的环境变量（**契约的一部分**）：`NOUS_TRIGGER_SANDBOX=1`（知道自己跑在试跑里）、`NOUS_TRIGGER_SCRATCH=<一次性沙箱目录>`（可写的临时落点，跑完删）、`NOUS_DB` / `NOUS_PLUGINS_DB`（指到同一临时目录）。 |
 | `POST /v1/trigger-projects/archive` | `git mv` 进 `.archive/`，提交 + 推送。 |
 | `POST /v1/trigger-projects/restore` | 从 `.archive/` 搬回，提交 + 推送。 |
 | `POST /v1/trigger-projects/purge` | 真删备份；**先归档才能 purge**，否则 404。 |
