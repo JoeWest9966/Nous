@@ -33,6 +33,21 @@ fn conflict_without_current_omits_the_field() {
 }
 
 #[test]
+fn path_gone_is_404_with_kind_and_human_text() {
+    // #126：上游删了 / 改名 —— 这是漂移，不是「服务端算错了」。
+    let refusal = Refusal::from_repo(RepoError::PathGone {
+        source: "skills".into(),
+        path: "ask-matt".into(),
+    });
+    assert_eq!(refusal.status, 404);
+    let body = refusal.body();
+    assert_eq!(body["kind"], "path-gone");
+    assert_eq!(body["error"], "这条技能在当前上游版本里不存在（可能已删除或改名）");
+    let error = body["error"].as_str().unwrap();
+    assert!(!error.contains("fatal") && !error.contains("git "), "不许泄漏 git 原文：{error}");
+}
+
+#[test]
 fn statuses_match_the_old_http_table() {
     // 搬家前的 `server::repos::repo_error` 就是这张表，逐格钉住。
     let cases: Vec<(RepoError, u16)> = vec![
@@ -44,6 +59,8 @@ fn statuses_match_the_old_http_table() {
         (RepoError::Locked("x".into()), 423),
         (RepoError::Io("x".into()), 500),
         (RepoError::LockPoisoned, 500),
+        // #126：路径不在当前上游版本里是 404（不是 500）。
+        (RepoError::PathGone { source: "skills".into(), path: "ask-matt".into() }, 404),
     ];
     for (error, status) in cases {
         let refusal = Refusal::from_repo(error);

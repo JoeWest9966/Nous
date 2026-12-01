@@ -26,6 +26,11 @@ pub enum RepoError {
     /// #104：`pin` 的 tag 不合法（不在镜像清单里 / 指向别的 commit）→ 400，
     /// 回包带**现有 tag 清单**（客户端就地显示，不用再拉一次 tags 端点）。
     BadTag { source: String, tag: String, problem: String, tags: Vec<crate::upstream::Tag> },
+    /// #126：`path` 在当前上游 HEAD 的树里不存在 —— 上游删了 / 改名了 / 从来就没有。
+    /// 这是**上游漂移**，不是服务端算错了：回 404 + `kind:"path-gone"`，客户端拿它
+    /// 走「换地址 / 删除」那条出口。镜像坏了 / 盘满仍是 `Io`（判定只在
+    /// `upstream.rs::classify_path_gone` 一处，通用 git 出口不吞错）。
+    PathGone { source: String, path: String },
     /// git / IO 失败 → 500；push 失败不在这里冒 500，见 `CommitResult.pushed`。
     Io(String),
 }
@@ -41,6 +46,7 @@ impl std::fmt::Display for RepoError {
         match self {
             Self::BadRequest(m) | Self::NotFound(m) | Self::Busy(m) | Self::Io(m) | Self::InvalidPath(m) => f.write_str(m),
             Self::Upstream { message, .. } => f.write_str(message),
+            Self::PathGone { source, path } => write!(f, "{source}: {path} {PATH_GONE_MESSAGE}"),
             Self::BadTag { source, tag, problem, .. } => {
                 write!(f, "{source}: tag「{tag}」{problem}")
             }
@@ -55,6 +61,13 @@ impl std::fmt::Display for RepoError {
 impl std::error::Error for RepoError {}
 
 pub type Result<T> = std::result::Result<T, RepoError>;
+
+/// #126：`PathGone` 回包里给客户端看的那句话（判「这条技能没了」不靠 git 原文）。
+///
+/// 与 #102 的 `DeadReason` 同风格：`kind` 是封闭枚举里的 `path-gone`，
+/// 这句话只是人话，不放进程细节（不进 stderr / 不拼 stderr 原文）。
+pub const PATH_GONE_KIND: &str = "path-gone";
+pub const PATH_GONE_MESSAGE: &str = "这条技能在当前上游版本里不存在（可能已删除或改名）";
 
 /// 内容闸失败时给客户端的定位信息。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -179,6 +192,19 @@ impl Refusal {
                 content: None,
                 etag: None,
                 kind: Some(kind.as_str().to_string()),
+                source: Some(source),
+                tags: None,
+                tag: None,
+            },
+            // #126：路径不在当前上游版本里 —— 上游漂移回 **404**（不是「服务端算错了」），
+            // `kind` 是封闭枚举里的 `path-gone`，老客户端只读 `error` 也还能用。
+            RepoError::PathGone { source, .. } => Self {
+                status: 404,
+                message: PATH_GONE_MESSAGE.to_string(),
+                validation: None,
+                content: None,
+                etag: None,
+                kind: Some(PATH_GONE_KIND.to_string()),
                 source: Some(source),
                 tags: None,
                 tag: None,

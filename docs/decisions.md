@@ -2763,3 +2763,20 @@ build 只认 MANIFEST 16 条），回滚到老 build 时新名字（`Presets`、
 **反悔点**：若这两个 env 出现在 `desktop.toml` / 客户端配置 / 文档的「设置项」里，立刻删 ——
 那说明它被当成产品旋钮了。若将来有更快的验收 provider，判据 16 里那段 drop-in 应当删掉，
 不是留着当默认。
+
+## 2026-12-08 · 上游路径漂移：404 + `kind:"path-gone"`，归一判定只在 `upstream.rs` 一处（#126）
+
+**决定**：`upstream/tree|file|files` 的 `path` 不在镜像 HEAD 的树里时回 **404**，
+body 是那句人话（「这条技能在当前上游版本里不存在（可能已删除或改名）」）+ 封闭枚举
+`kind:"path-gone"`（命名照 #102 的 `dead_reason`：kebab-case、不放进程细节）。
+
+**为什么不是改 `git_ok_with`**：那条出口是**所有** git 调用的通用面，盘满 / 镜像对象库坏了 /
+盘只读都从那里冒出来，必须仍是 500（「服务端算错了」）。判定收在一个白名单函数
+`classify_path_gone`：只认 `Not a valid object name` / `does not exist in` /
+`exists on disk, but not in` 三种句子（`git.rs` 已把 stderr 钉成 C locale，中文机同口径）。
+
+**为什么 404 不是 409**：「这个路径现在没有」是资源不存在，客户端据此走「换地址 / 删除」，
+不是「你先改改再重试」。
+
+**反悔点**：Desk 若开始把 `path-gone` 当「上游整仓死了」用，立刻收回 —— 整仓死链那条腿是
+`dead_reason`（502 / 概览的 `dead:true`）。这两个 kind 不许合并。

@@ -671,6 +671,9 @@ fn repo_error(error: nous_repo::RepoError) -> Refusal {
         E::BadTag { source, tag, problem, .. } => {
             Refusal::BadRequest(format!("{source}: tag「{tag}」{problem}"))
         }
+        // #126：路径不在上游 HEAD 里（上游删了 / 改名）—— 语义上仍是 404；
+        // 这棵树里的端点不问上游，所以这一支在生产上走不到（枚举还是要闭合）。
+        E::PathGone { .. } => Refusal::NotFound(error.to_string()),
         E::LockPoisoned | E::Io(_) => Refusal::Internal(error.to_string()),
     }
 }

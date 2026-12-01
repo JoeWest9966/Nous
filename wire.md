@@ -1210,6 +1210,11 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 - `GET /v1/repos/:repo/upstream/file?name=&path=` → `{path,text}`（只读 upstream blob）。
 - `GET /v1/repos/:repo/upstream/files?name=&path=` → `{files:[{path,state,size}]}`；
   `state ∈ same|diff|missing`，按 git blob sha 比本地正文。
+- `upstream/tree|file|files` 的 `path` 在**镜像 HEAD 的树里不存在**时（上游删了 / 改名了 /
+  本来就没有）→ **404**，`error` 是那句人话「这条技能在当前上游版本里不存在（可能已删除或改名）」，
+  `kind` 是封闭枚举里的 `path-gone`（与 #102 的 `dead_reason` 同风格：只放分类，不放进程细节）。
+  回包里**不许**出现 git 原文（`fatal: …`）—— 那是实现细节，不是给人看的。镜像目录坏了 /
+  盘满仍是 500：归一判定只在 `upstream.rs::classify_path_gone` 一处，通用 git 出口不吞错。
 - `POST /v1/repos/:repo/upstream/{copy,adopt}` `{name,path,to?,requestId}`：
   抄一条上游技能（整目录 + 附件）；`adopt` 在 `nous.json` 写 `upstream` foot 标记
   `<source>/<path>@<sha>`，`copy` 只写 `copiedFrom` 便条、不写 foot。目标已存在 → 409，

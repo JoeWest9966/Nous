@@ -796,3 +796,16 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 
 **解**：`git::content_at(rev, path)` 是「某个提交里那一版」的**唯一写法**（`cat-file -p`），
 `pending_diff` / `history_diff` 都走它；契约里 `before` 仍是字符串，新文件回空串。
+
+## 2026-12-08 · 上游删了一条技能，`upstream/tree` 回 500 + git 英文原文
+
+**症状**：`GET …/upstream/tree?path=ask-matt`（上游已删该目录）回 500
+`{"error":"git ls-tree 失败：fatal: Not a valid object name <sha>:ask-matt"}`，
+客户端只能当引擎故障，没法引导人「换地址 / 删掉」。
+
+**根因**：`ls-tree` / `show` 对不存在的路径退 128，`git_ok_with` 把这行 stderr 原样拼进
+`RepoError::Io` → `Refusal::internal`（500）。「对象不在 HEAD 里」是上游漂移，不是服务端算错。
+
+**解**：`upstream.rs::classify_path_gone` 白名单三种句子（`Not a valid object name` /
+`does not exist in` / `exists on disk, but not in`）归一成 `RepoError::PathGone` → 404 +
+`kind:"path-gone"`；`git_ok_with` 不动，盘满 / 对象库坏了仍是 500。
