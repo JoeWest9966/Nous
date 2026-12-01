@@ -1,6 +1,6 @@
 name = "Device"
 vendor = "Nous"
-version = "0.14.0"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor
+version = "0.14.1"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor  # #123 capabilities 的 `resources.upload` 能力位（加法键，patch）
 layer = "app"
 crate = "nous-device"
 
