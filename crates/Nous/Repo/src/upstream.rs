@@ -24,6 +24,9 @@ const HEALTH_DIR: &str = "upstream/.health";
 /// `unreachable` 连续几次才升级成 `dead`：一次抖动不该让左栏红一星期。
 pub const DEAD_STRIKES: u32 = 3;
 
+/// #125：`upstream/diff` 单个回包最多列多少条文件；超了就截断（`summary` 仍给全量）。
+const DIFF_MAX_FILES: usize = 500;
+
 /// 上游死链的**封闭**四种证据（wire 上就是 `repo-gone` / `auth-failed` /
 /// `unreachable` / `moved`）。
 ///
@@ -303,6 +306,52 @@ pub struct ComparedFile {
     pub path: String,
     pub state: &'static str,
     pub size: usize,
+}
+
+/// #125：版本间 diff 的一个 ref（`from` / `to`）。`ref` 是用户给的原文（tag / 短 sha / 分支名），
+/// `sha` 是解析出的完整 40 位 commit。
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionDiffRef {
+    pub r#ref: String,
+    pub sha: String,
+}
+
+/// #125：版本间 diff 里的一条文件。
+///
+/// `state ∈ added|deleted|modified|renamed`；`renamed` 带 `from_path`。
+/// 二进制文件 `binary:true`、**不带** `added`/`deleted`（`git --numstat` 的 `-` 就是「没有行数」，
+/// 不是 0 —— 所以用 `Option`，别编成 0）。
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionDiffFile {
+    pub path: String,
+    pub state: &'static str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary: Option<bool>,
+}
+
+/// #125：diff 的汇总（`files` 是**全量**文件数，截断只砍 `files[]` 数组，不动这里）。
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionDiffSummary {
+    pub files: usize,
+    pub added: u64,
+    pub deleted: u64,
+}
+
+/// `GET …/upstream/diff` 的回包。
+#[derive(Debug, Clone, Serialize)]
+pub struct VersionDiff {
+    pub name: String,
+    pub from: VersionDiffRef,
+    pub to: VersionDiffRef,
+    pub summary: VersionDiffSummary,
+    pub files: Vec<VersionDiffFile>,
+    pub truncated: bool,
 }
 
 /// `POST /v1/repos/skills/upstream/preview` 的回包：**订之前先看货**。
@@ -1055,6 +1104,113 @@ impl Upstream {
             mirror: "ready",
             mirror_head: self.head_any(&dir),
             tags: self.mirror_tags(&dir)?,
+        })
+    }
+
+    /// `GET …/upstream/diff?name=&from=&to=`（#125）：两个版本之间差了多少、动了哪些文件。
+    ///
+    /// **纯只读、不出网**：只读 `data/upstream/<name>/` 镜像的 git 对象（`rev-parse` 解析 ref +
+    /// `git diff --numstat/--name-status`），绝不 fetch / clone。
+    ///
+    /// - 镜像不存在 → `NotFound`（404，「先 refresh」）；
+    /// - `from` 解析不出来 → `BadTag`（400 + 现有 tag 清单，与 #104 的 pin 400 同口径）；
+    /// - `to` 缺省 = 镜像当前 HEAD；`from == to` → 空数组 + 全 0（不是错）；
+    /// - 文件条目 > 500 → 截到 500、`truncated:true`（`summary` 仍给全量总数）。
+    pub fn diff(&self, name: &str, from: Option<&str>, to: Option<&str>) -> Result<VersionDiff> {
+        let name = clean_name(name)?.to_string();
+        let source = self.source(&name)?;
+        let from_raw = clean_git_arg("from", from)?
+            .ok_or_else(|| RepoError::BadRequest("diff 需要 from（tag / sha / 分支名）".into()))?;
+        let to_raw = clean_git_arg("to", to)?;
+        let to_label = to_raw.clone().unwrap_or_else(|| "HEAD".to_string());
+
+        let dir = self.data.join("upstream").join(&name);
+        if !dir.join(".git").is_dir() {
+            return Err(RepoError::NotFound(format!("{name}: 还没拉过镜像 —— 先 refresh")));
+        }
+        // 解析 ref → 完整 sha（与 pin 的 resolve_commit 同一套 `rev-parse --verify <ref>^{commit}`），
+        // 但**不触发任何拉取**：只认镜像里已经存在的对象。
+        let resolve = |raw: &str| -> Option<String> {
+            as_commit(&git::git_ok(&dir, &["rev-parse", "--verify", &format!("{raw}^{{commit}}")]).ok()?)
+        };
+        let tagged = |raw: &str| -> Result<String> {
+            match resolve(raw) {
+                Some(sha) => Ok(sha),
+                None => Err(RepoError::BadTag {
+                    source: source.name.clone(),
+                    tag: raw.to_string(),
+                    problem: "解析不出来（from / to 得是镜像里真实存在的 tag / sha / 分支名）".into(),
+                    tags: self.mirror_tags(&dir)?,
+                }),
+            }
+        };
+        let from_sha = tagged(&from_raw)?;
+        let to_sha = match &to_raw {
+            Some(raw) => tagged(raw)?,
+            None => self.head_any(&dir).ok_or_else(|| {
+                RepoError::NotFound(format!("{name}: 镜像里找不到 HEAD —— 先 refresh"))
+            })?,
+        };
+
+        if from_sha == to_sha {
+            return Ok(VersionDiff {
+                name: source.name.clone(),
+                from: VersionDiffRef { r#ref: from_raw, sha: from_sha },
+                to: VersionDiffRef { r#ref: to_label, sha: to_sha },
+                summary: VersionDiffSummary { files: 0, added: 0, deleted: 0 },
+                files: Vec::new(),
+                truncated: false,
+            });
+        }
+
+        // 两个提交都用完整 sha 传给 git，避免 ref 歧义 / 参数注入；`-M` 开重命名检测。
+        let name_status = git::git_ok(
+            &dir,
+            &["diff", "--name-status", "-z", "-M", &from_sha, &to_sha],
+        )?;
+        let numstat = git::git_ok(
+            &dir,
+            &["diff", "--numstat", "-z", "-M", &from_sha, &to_sha],
+        )?;
+        let counts = parse_numstat_z(&numstat);
+        let mut files = Vec::new();
+        for (code, from_path, path) in parse_name_status_z(&name_status) {
+            let (added, deleted) = counts.get(&path).copied().unwrap_or((Some(0), Some(0)));
+            let binary = (added.is_none() || deleted.is_none()).then_some(true);
+            let state = match code {
+                'A' => "added",
+                'D' => "deleted",
+                'R' => "renamed",
+                // 复制默认关，真出现就当「新增」报（别造一个票面没有的 state）。
+                'C' => "added",
+                _ => "modified",
+            };
+            files.push(VersionDiffFile {
+                path,
+                state,
+                from_path: (code == 'R').then_some(from_path).flatten(),
+                added: if binary.is_some() { None } else { added },
+                deleted: if binary.is_some() { None } else { deleted },
+                binary,
+            });
+        }
+        // summary 在截断**之前**算：确认层要的是「总共差了多少」，不是「列出来这几条」。
+        let summary = VersionDiffSummary {
+            files: files.len(),
+            added: files.iter().filter_map(|f| f.added).sum(),
+            deleted: files.iter().filter_map(|f| f.deleted).sum(),
+        };
+        let truncated = files.len() > DIFF_MAX_FILES;
+        if truncated {
+            files.truncate(DIFF_MAX_FILES);
+        }
+        Ok(VersionDiff {
+            name: source.name.clone(),
+            from: VersionDiffRef { r#ref: from_raw, sha: from_sha },
+            to: VersionDiffRef { r#ref: to_label, sha: to_sha },
+            summary,
+            files,
+            truncated,
         })
     }
 
@@ -2492,6 +2648,67 @@ fn local_to_str(path: &Path) -> &str {
 fn as_commit(raw: &str) -> Option<String> {
     let head = raw.trim().to_string();
     (head.len() == 40 && head.bytes().all(|b| b.is_ascii_hexdigit())).then_some(head)
+}
+
+/// `git diff --name-status -z -M` 的输出 → `[(状态字母, 旧路径?, 新路径)]`。
+///
+/// `-z` 下每条记录以 NUL 分隔：普通是 `X\0path\0`，重命名/复制是 `R<score>\0old\0new\0`。
+fn parse_name_status_z(raw: &str) -> Vec<(char, Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut it = raw.split('\0');
+    while let Some(status) = it.next() {
+        let status = status.trim();
+        if status.is_empty() {
+            continue;
+        }
+        let Some(code) = status.chars().next() else { continue };
+        if code == 'R' || code == 'C' {
+            let old = it.next().unwrap_or("");
+            let new = it.next().unwrap_or("");
+            if new.is_empty() {
+                continue;
+            }
+            out.push((code, Some(old.to_string()), new.to_string()));
+        } else {
+            let path = it.next().unwrap_or("");
+            if path.is_empty() {
+                continue;
+            }
+            out.push((code, None, path.to_string()));
+        }
+    }
+    out
+}
+
+/// `git diff --numstat -z -M` 的输出 → `新路径 -> (added, deleted)`。
+///
+/// `-z` 下普通行是 `added\tdeleted\tpath\0`；重命名行的路径位是空，
+/// 接着两段 NUL 分别是旧路径、新路径。`-`（二进制）解析成 `None` —— 就是「没有行数」。
+fn parse_numstat_z(raw: &str) -> std::collections::HashMap<String, (Option<u64>, Option<u64>)> {
+    let mut out = std::collections::HashMap::new();
+    let mut it = raw.split('\0');
+    while let Some(header) = it.next() {
+        if header.is_empty() {
+            continue;
+        }
+        let mut parts = header.splitn(3, '\t');
+        let add = parts.next().unwrap_or("");
+        let del = parts.next().unwrap_or("");
+        let third = parts.next().unwrap_or("");
+        let path = if third.is_empty() {
+            // 重命名：先旧路径、再新路径。
+            let _old = it.next().unwrap_or("");
+            it.next().unwrap_or("").to_string()
+        } else {
+            third.to_string()
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let count = |v: &str| v.parse::<u64>().ok();
+        out.insert(path, (count(add), count(del)));
+    }
+    out
 }
 
 fn dir_size(dir: &Path) -> u64 {

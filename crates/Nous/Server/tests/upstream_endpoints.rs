@@ -1964,3 +1964,66 @@ async fn sources_post_cannot_forge_license() {
     assert!(doc["sources"][0].get("license").is_none(), "没判过就不许带 verdict：{doc}");
     assert!(doc["sources"][0].get("license_file").is_none(), "没判过就不许带文件名：{doc}");
 }
+
+// ---------------------------------------------------------------- #125 版本间 diff
+
+/// 判据 5：镜像不存在 → 404「先 refresh」。
+#[tokio::test]
+async fn diff_missing_mirror_returns_404() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    // 不 refresh：镜像还没拉。
+    let (status, body) = call(&app, "GET",
+        "/v1/repos/skills/upstream/diff?name=skills&from=v1", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "镜像缺失应 404：{body}");
+    assert!(body["error"].as_str().unwrap_or("").contains("refresh"), "提示先 refresh：{body}");
+}
+
+/// 判据 4：`from` 解析不出来 → 400，回包带现有 tag 清单。
+#[tokio::test]
+async fn diff_unknown_ref_400_carries_tags() {
+    let f = Fixture::new();
+    let c1 = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nv1\n");
+    git(&f.upstream, &["tag", "v1", &c1]);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+
+    let (status, body) = call(&app, "GET",
+        "/v1/repos/skills/upstream/diff?name=skills&from=does-not-exist", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "未知 ref 应 400：{body}");
+    let tags = body["tags"].as_array().expect("400 要带 tag 清单");
+    assert!(tags.iter().any(|t| t["t"] == json!("v1")), "清单里应有 v1：{body}");
+}
+
+/// 判据 7：diff 全程不出网（只读镜像对象）。
+#[tokio::test]
+async fn diff_never_touches_network() {
+    let f = Fixture::new();
+    let c1 = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nv1\n");
+    git(&f.upstream, &["tag", "v1", &c1]);
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    let c2 = f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nv1\nv2\n");
+    git(&f.upstream, &["tag", "v2", &c2]);
+    // 把镜像里再抓一遍新 tag（也只读盘面后的结果；refresh 是明确会出网的，先做完）。
+    call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+
+    // 之后把这条源整体指向一个「打一次记一笔」的假上游：diff 若出网就会被记到。
+    let mock = MockAvatar::missing();
+    f.rehome(&mock.url);
+    let (status, body) = call(&app, "GET",
+        "/v1/repos/skills/upstream/diff?name=skills&from=v1&to=v2", None).await;
+    assert_eq!(status, StatusCode::OK, "diff 200：{body}");
+    assert_eq!(mock.hits(), 0, "diff 全程不许出网：{body}");
+    assert_eq!(body["summary"]["files"], json!(1), "v1→v2 一个文件：{body}");
+}
