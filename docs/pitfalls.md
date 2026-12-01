@@ -786,8 +786,16 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
 （`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
 `'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。
-- `GET /v1/models` 真装配回空表（`items:[]` + `catalog.state:"missing"`）｜真装配分支写了
-  `let _ = models; ModelsResponse::default()`，把 `config.catalog()` 的结果整份丢掉，且算编目的
-  位置在 `providers::build` 之前 ｜ 编目从**已绑定 provider** 投影（`providers::catalog_from_provider`），
-  一条都没绑上时用空切片（不许拿离线 faux provider 的 `models()` 顶上）；`current_catalog` 里
-  装配优先于元素组投影（`#129`）
+
+## 2026-12-09 · `GET /v1/models` 真装配回空表（`items:[]` + `catalog.state:"missing"`）
+
+**症状**：真装配（元素库有有效供应商 + 密钥可解）下 Desk 的 config 面板模型清单恒空，
+客户端没打错端点。
+
+**根因**：真装配分支写着 `let _ = models; ModelsResponse::default()`，把 `config.catalog()`
+的结果整份丢掉；且算编目的位置在 `providers::build` 之前，那时还没有已绑定集合。
+
+**解**：编目改成「元素组投影 ∩ 已绑定供应商」—— 用 `ProviderSet::models()` 的
+`provider/modelId` 过滤元素组投影（字段与 `/v1/models/elements` 同源，两条数据面不分叉），
+一条都没绑上时回诚实空表（不许拿离线 faux provider 的 `models()` 顶上）；
+`current_catalog` 里装配优先于元素组投影（`#129`）。

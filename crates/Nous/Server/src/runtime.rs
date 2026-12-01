@@ -93,7 +93,9 @@ pub fn faux_catalog() -> ModelsResponse {
             thinking_levels: Vec::new(),
             context_window: Some(128_000),
             max_tokens: Some(16_384),
-            input: vec!["text".into()],
+            // #129：faux 编目**形状不变** —— 故意留空（不写 `input` 键），与 #129 之前
+            // 逐字一致；`input` 只属于真装配那条线。
+            input: Vec::new(),
         }],
         catalog: nous_device::CatalogDiagnostics {
             state: "ok",
@@ -177,8 +179,11 @@ fn assemble_in(
     // 模型入口组优先：元素库里有 `element-models` 组就用它的组/包投影当宿主配置
     // （provider 键 / baseUrl / apiKey 引用 / models[]）；没有组就退回空配置，
     // 行为与没有这条线时一致（编目空表 + 凭证链只认 auth.json / env）。
-    let elements_path = elements.clone();
-    let (config, elements_note) = elements_runtime_config_at(elements);
+    //
+    // #129：读一次盘拿到**整份投影**（`config` + `default` + `items`）。编目、
+    // 盘上那只眼、供应商配置三者同源 —— 不许为了一个 `default` 再扫一遍元素库。
+    let (config, elements_note, elements_default, elements_items) =
+        elements_projection_at(elements.clone());
     let config = config.unwrap_or_else(nous_runtime::RuntimeConfig::default);
     if let Some(note) = elements_note {
         eprintln!("nous-server: model catalog: {note}");
@@ -209,16 +214,6 @@ fn assemble_in(
     for note in diagnostics {
         eprintln!("nous-server: model catalog: {note}");
     }
-    let catalog = if kind == "faux" {
-        let _ = models;
-        faux_catalog()
-    } else {
-        // #129：真装配的清单从**已绑定供应商运行时**投影，不是元素库原始投影。
-        // 没密钥被跳选的供应商不该出现在清单里（点了也 503，清单不许骗人）。
-        // 顺序被逼的：provider 绑定在下面 `providers::build`，所以这里先占位，
-        // 拿到 `real_provider` 后再投影（见下面 `let catalog = …` 那一行）。
-        ModelsResponse::default()
-    };
     let env = Arc::new(OsExecutionEnv::with_cwd(cwd.as_ref().to_path_buf()));
     let tool_ctx = ToolsExecutionToolContext::new(
         env.clone(),
@@ -270,35 +265,43 @@ fn assemble_in(
             crate::runtime::offline_provider()
         })
     };
-    // #129：真装配的清单 = 已绑定供应商登记的模型（含 `input` 能力位）。
+    // #129：真装配的清单 = **元素组投影 ∩ 已绑定供应商**。
     //
-    // 来源选「运行时已绑定集合」而非「元素库全集」：解不出密钥的供应商不在清单里，
-    // 客户端不会看到一个点了就 503 的模型（反悔点：`PUT /v1/default` 设一个
-    // 「在场但没密钥」的模型时 `/v1/models` 里看不见它；要「全集可见 + 密钥状态标注」
-    // 是加 `credentialState` 字段的新票，这里不预支）。
+    // 两个方向都不能少：
+    // - 用已绑定集合过滤 —— 解不出密钥被跳选的供应商不在清单里（点了也 503，
+    //   清单不许骗人）。
+    // - 字段取自元素组投影 —— `input` / `thinkingLevels` / `contextWindow` 与
+    //   `GET /v1/models/elements` 同一个出处（同一个模型在两条数据面上不会给出两套能力位）。
+    //
+    // 反悔点：`PUT /v1/default` 设一个「在场但没密钥」的模型时 `/v1/models` 里看不见它。
+    // 要「全集可见 + 密钥状态标注」是给 `items[]` 加 `credentialState` 字段的新票，本票不预支。
     //
     // **一条供应商都没绑上时必须回诚实空表**：这时 `faux_or_offline` 是离线 provider
     // （`FauxProvider::new()`），拿它的 `models()` 当清单会凭空造出一个 faux 模型，
-    // 而那台机器根本答不了 —— 所以只看 `real_provider`。
+    // 而那台机器根本答不了。
     //
-    // `default` 沿用元素组写在盘上的那个（它是盘上真相），但**必须真的在清单里**
-    // （否则客户端会把一个不可用的模型当默认模型发下去，然后 503）。
+    // `default` 是元素组写在盘上的那个（盘上真相），但**必须真的在清单里** —— 否则回
+    // `null`：一个指向不可用供应商的 `default` 被客户端当默认模型发下去就是一次必定的 503。
     let catalog = if kind == "faux" {
-        catalog
+        let _ = models;
+        faux_catalog()
     } else {
-        let default = elements_default(elements_path.as_path());
-        match real_provider.as_deref() {
-            Some(bound) => crate::providers::catalog_from_provider(
-                bound,
-                default,
-                elements_path.join("groups"),
-            ),
-            None => crate::providers::catalog_from_models(
-                &[],
-                None,
-                elements_path.join("groups"),
-            ),
-        }
+        let bound: Vec<String> = real_provider
+            .as_deref()
+            .map(|provider| {
+                provider
+                    .models()
+                    .iter()
+                    .map(|model| format!("{}/{}", model.provider, model.id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::providers::catalog_of_bound_models(
+            &elements_items,
+            &bound,
+            elements_default,
+            elements.join("groups"),
+        )
     };
     // #54：actor 从组装根显式传进每一条 driver（包括带 SSE sink 的那条），
     // 不经全局/线程局部。#51 的 provider 工厂语义原样保留：factory 每次现造脚本，
@@ -371,41 +374,34 @@ pub fn assemble_with_provider(
     }
 }
 
-/// 元素组写在盘上的 `default`（`"provider/modelId"`）→ wire 的 `ModelRef`。
-///
-/// #129：`default` 照现有解析顺序（编目 default / null）。这里只读元素库的约定组，
-/// 不读已绑定集合 —— 它是盘上真相，不因为那个供应商解不出密钥而抹掉。
-/// 组不存在 / 写错 → `None`（不是错误，`/v1/models` 回 `default:null`）。
-fn elements_default(root: &Path) -> Option<nous_device::ModelRef> {
-    let repo = nous_repo::Repo::open(root).ok()?;
-    let groups = element_core::scan(&repo, element_core::Kind::Groups).ok()?;
-    let group = element_models::find_group(&groups.items)?;
-    let packages = element_core::scan(&repo, element_core::Kind::Packages).ok()?;
-    let snapshot = element_models::load(group, &packages.items);
-    snapshot.default.map(|model| nous_device::ModelRef {
-        provider: model.provider,
-        model_id: model.model_id,
-    })
-}
-
 /// 元素库的模型入口组 → 宿主 `RuntimeConfig`。组不存在 / 私库打不开 → `(None, None)`。
 /// 密钥只在这里保持 `$ENV` / `!cmd` 引用字符串；展开发生在 runtime 的凭证链里。
-fn elements_runtime_config_at(
+///
+/// #129：一次扫盘同时交出三样 —— 供应商配置、盘上那只眼（`default`）、以及元素组的
+/// `items[]` 投影（`/v1/models` 的字段就取它，与 `/v1/models/elements` 同源）。
+/// 为了一个 `default` 再扫一遍元素库是两条真相。
+fn elements_projection_at(
     root: PathBuf,
-) -> (Option<nous_runtime::RuntimeConfig>, Option<String>) {
-    let repo = match nous_repo::Repo::open(root) {
-        Ok(repo) => repo,
-        Err(_) => return (None, None),
+) -> (
+    Option<nous_runtime::RuntimeConfig>,
+    Option<String>,
+    Option<nous_device::ModelRef>,
+    Vec<element_models::ModelItem>,
+) {
+    let empty = (None, None, None, Vec::new());
+    let Ok(repo) = nous_repo::Repo::open(root) else {
+        return empty;
     };
     let (Ok(groups), Ok(packages)) = (
         element_core::scan(&repo, element_core::Kind::Groups),
         element_core::scan(&repo, element_core::Kind::Packages),
     ) else {
-        return (None, None);
+        return empty;
     };
     let Some(group) = element_models::find_group(&groups.items) else {
-        return (None, None);
+        return empty;
     };
+    let snapshot = element_models::load(group, &packages.items);
     let models_config = element_models::runtime_config(group, &packages.items);
     let note = format!(
         "elements group `{}`: {} providers / {} models",
@@ -413,6 +409,10 @@ fn elements_runtime_config_at(
         models_config.providers.len(),
         models_config.providers.values().map(|p| p.models.len()).sum::<usize>(),
     );
+    let default = snapshot.default.map(|model| nous_device::ModelRef {
+        provider: model.provider,
+        model_id: model.model_id,
+    });
     (
         Some(nous_runtime::RuntimeConfig {
             models: models_config,
@@ -420,6 +420,8 @@ fn elements_runtime_config_at(
             settings: Default::default(),
         }),
         Some(note),
+        default,
+        snapshot.items,
     )
 }
 

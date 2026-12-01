@@ -159,6 +159,17 @@ fn faux_provider_answers_over_http_and_persists_a_done_entry() {
     assert!(models["items"].as_array().is_some_and(|items| items.iter().any(|item| {
         item["provider"] == json!("faux") && item["modelId"] == json!("echo")
     })), "faux/echo 必须在 /v1/models 可见：{models}");
+    // #129 判据 3：faux 装配回 faux echo 那条，**形状不变** —— 只有一条，
+    // 且不带真装配那条线的 `input` 键（空数组不序列化）。
+    let items = models["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "faux 编目只有 faux/echo 一条：{models}");
+    assert!(
+        items[0].get("input").is_none(),
+        "faux 编目的形状不许因为 #129 变：{models}"
+    );
+    assert_eq!(items[0]["thinkingLevels"], json!([]));
+    assert_eq!(items[0]["contextWindow"], json!(128_000));
+    assert_eq!(items[0]["maxTokens"], json!(16_384));
 
     let (code, created) = post_json(&server.url("/v1/sessions"), json!({
         "model": { "provider": "faux", "modelId": "echo" },

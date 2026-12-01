@@ -1,6 +1,6 @@
 {
  "release": "0.1.47",
- "generatedAt": "2026-12-01T10:39:14Z",
+ "generatedAt": "2026-12-01T11:43:18Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -25,7 +25,7 @@
   {
    "name": "Device",
    "crate": "nous-device",
-   "version": "0.14.0"
+   "version": "0.15.0"
   },
   {
    "name": "Dispatcher",

@@ -1,6 +1,6 @@
 name = "Device"
 vendor = "Nous"
-version = "0.14.0"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor
+version = "0.15.0"  # #113 capabilities 加 resumeOrphans + Host 加 resume_orphans() = minor；0.15.0 = #129 `ModelItem` 加 `input`（wire 形状加字段 = minor）+ `current_catalog` 顺序里装配优先于元素组投影
 layer = "app"
 crate = "nous-device"
 

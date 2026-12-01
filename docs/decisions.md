@@ -2781,3 +2781,10 @@ build 只认 MANIFEST 16 条），回滚到老 build 时新名字（`Presets`、
 **反悔点**：`PUT /v1/default` 设一个「在场但没密钥」的模型时，`/v1/models` 里看不见它。
 若产品要「全集可见 + 密钥状态标注」，那是给 `items[]` 加 `credentialState` 字段的新票，
 本票不预支。反悔信号：有客户端开始抱怨「配了默认模型但清单里找不到」。
+
+**破的是谁（wire 可见行为变更，规则 8）**：一条供应商都绑不上时，`POST /v1/sessions/:id/messages`
+从「202 受理 → submission 收敛成 `failed`」变成**当场 503 `没有可用模型`**。原因同上：
+`default` 不在清单里就回 `null`，`resolve_model_ref` 于是没有来源。#70 早就定了「没有可用模型
+503 不静默」，这里只是把那条规矩提前到了受理之前 —— 客户端看到的错误更早、更准，
+但确实是一次 wire 可见的行为变更。`tests/providers_elements.rs::a_turn_fails_loudly_when_the_provider_has_no_key`
+的断言跟着改了。
