@@ -80,120 +80,122 @@ pub fn fired_by_label(actor: &Actor) -> &str {
     &actor.id
 }
 
-/// 固定六步的点火函数。**不做调度、不读时钟**（`now_ms` 由调用方给）。
-///
-/// `store` 用 `Arc<Mutex<..>>` 包着：每个步骤一个同步的 `with_store` 闭包，绝不把
-/// `&Store`（rusqlite 的 Connection 不是 Sync）留到 `.await` 的另一边。
-pub async fn fire(
-    store: &Arc<tokio::sync::Mutex<TriggerStore>>,
-    durable: &Session,
-    lookup: &TemplateLookup,
-    definitions: &std::sync::RwLock<Vec<TriggerDefinition>>,
-    durable_db: &std::path::Path,
-    code: &str,
-    fired_by: &Actor,
-    now_ms: i64,
-    input: &FireInput<'_>,
-) -> Result<FireOutcome> {
-    let trigger = {
-        let definition = definitions.read().unwrap_or_else(|p| p.into_inner());
-        definition.iter().find(|definition| definition.code() == code).cloned()
-    };
-    let Some(trigger) = trigger else {
-        return Err(not_found(format!("trigger {code} not found")));
-    };
-    // ① 许可（纯值判断，不碰库）
-    if !trigger.permits(&map_actor(fired_by)) {
-        return Ok(FireOutcome::Denied {
-            slug: format!("fire-denied: {code} by {}", fired_by.id),
-        });
-    }
-    // ② 记账（唯一键去重）。#114：谁敲的 + 什么事件 + 什么参数一起落 ——
-    // 这三样在作用域里本来就有，只是以前没进库。
-    let inserted = {
-        let store = store.lock().await;
-        store
-            .record_fire(
-                code,
-                now_ms,
-                &nous_store::FireRecord {
-                    note: None,
-                    fired_by: Some(fired_by_label(fired_by)),
-                    event: input.event,
-                    params: input.params,
-                },
-            )
-            .map_err(internal)?
-    };
-    if inserted == Inserted::AlreadyThere {
-        return Ok(FireOutcome::AlreadyFired);
-    }
-    // ③ 串行策略：该会话有非终态 task 就 skipped。
-    if trigger.policy() == nous_store::Policy::Serial {
-        if let nous_store::Target::Conversation(conversation) = trigger.target() {
-            if task_busy(durable_db, *conversation)? {
-                let store = store.lock().await;
-                store.mark_skipped(code, now_ms).map_err(internal)?;
-                return Ok(FireOutcome::Skipped);
+impl TriggerRuntime {
+    /// 固定六步的点火本体。**不做调度、不读时钟**（`now_ms` 由调用方给）。
+    ///
+    /// 五份上下文（store / durable / lookup / definitions / durable_db）都来自 `self`，
+    /// 值参数只有 code / actor / now_ms / input 四个 —— 九个参数的函数没人读得动，
+    /// 拆成结构体只是多一层转手，所以收成方法。
+    ///
+    /// `store` 用 `Arc<Mutex<..>>` 包着：每个步骤一个同步的 `with_store` 闭包，绝不把
+    /// `&Store`（rusqlite 的 Connection 不是 Sync）留到 `.await` 的另一边。
+    pub async fn fire_steps(
+        &self,
+        code: &str,
+        fired_by: &Actor,
+        now_ms: i64,
+        input: &FireInput<'_>,
+    ) -> Result<FireOutcome> {
+        let trigger = {
+            let definition = self.definitions.read().unwrap_or_else(|p| p.into_inner());
+            definition.iter().find(|definition| definition.code() == code).cloned()
+        };
+        let Some(trigger) = trigger else {
+            return Err(not_found(format!("trigger {code} not found")));
+        };
+        // ① 许可（纯值判断，不碰库）
+        if !trigger.permits(&map_actor(fired_by)) {
+            return Ok(FireOutcome::Denied {
+                slug: format!("fire-denied: {code} by {}", fired_by.id),
+            });
+        }
+        // ② 记账（唯一键去重）。#114：谁敲的 + 什么事件 + 什么参数一起落 ——
+        // 这三样在作用域里本来就有，只是以前没进库。
+        let inserted = {
+            let store = self.store.lock().await;
+            store
+                .record_fire(
+                    code,
+                    now_ms,
+                    &nous_store::FireRecord {
+                        note: None,
+                        fired_by: Some(fired_by_label(fired_by)),
+                        event: input.event,
+                        params: input.params,
+                    },
+                )
+                .map_err(internal)?
+        };
+        if inserted == Inserted::AlreadyThere {
+            return Ok(FireOutcome::AlreadyFired);
+        }
+        // ③ 串行策略：该会话有非终态 task 就 skipped。
+        if trigger.policy() == nous_store::Policy::Serial {
+            if let nous_store::Target::Conversation(conversation) = trigger.target() {
+                if task_busy(&self.durable_db, *conversation)? {
+                    let store = self.store.lock().await;
+                    store.mark_skipped(code, now_ms).map_err(internal)?;
+                    return Ok(FireOutcome::Skipped);
+                }
             }
         }
-    }
-    // ④ 目标会话
-    let conversation = match trigger.target() {
-        nous_store::Target::Conversation(id) => *id,
-        nous_store::Target::New => {
-            let value = durable
-                .create_conversation(json!({ "name": format!("trigger:{code}") }))
-                .await
-                .map_err(internal)?;
-            value.get("id").and_then(Value::as_i64).ok_or(internal("create_conversation 没回 id".to_string()))?
+        // ④ 目标会话
+        let conversation = match trigger.target() {
+            nous_store::Target::Conversation(id) => *id,
+            nous_store::Target::New => {
+                let value = self.durable
+                    .create_conversation(json!({ "name": format!("trigger:{code}") }))
+                    .await
+                    .map_err(internal)?;
+                value.get("id").and_then(Value::as_i64).ok_or(internal("create_conversation 没回 id".to_string()))?
+            }
+        };
+        // 模板渲染：只替换 {{code}} / {{fire_at}} 两个占位符。
+        let ref_name = trigger.template_ref().ref_name().to_string();
+        let Some(text) = (self.lookup)(&ref_name) else {
+            let store = self.store.lock().await;
+            store.mark_orphaned_with_note(code, now_ms, "template-missing").map_err(internal)?;
+            return Ok(FireOutcome::TemplateMissingOrphaned);
+        };
+        let prompt = text.replace("{{code}}", code).replace("{{fire_at}}", &now_ms.to_string());
+        // ⑤ 提交
+        let trigger_actor = Actor::system(format!("trigger:{code}"));
+        let outcome = submit_message(
+            &self.durable,
+            SubmitRequest {
+                conversation,
+                content: Value::String(prompt),
+                request_id: Some(nous_store::request_id(code, now_ms)),
+            },
+            &trigger_actor,
+        )
+        .await
+        .map_err(|error| internal(format!("submit_message: {error}")))?;
+        // ⑥ 血缘：与目标会话同在一个 durable 库里（`qrd3wh.sessions.origins`），不建表。
+        // 模板 ref 就是「终极模板」的名字；`forced` 只给手动 launch，这里恒 false。
+        record_origin(
+            &self.durable,
+            OriginRecord {
+                id: conversation,
+                ultimate: ref_name.clone(),
+                trigger: code.to_string(),
+                at: now_ms,
+                forced: false,
+            },
+        )
+        .await
+        .map_err(|error| internal(format!("record_origin: {error}")))?;
+        // ⑦ 落账 done（又是同步片段）
+        {
+            let store = self.store.lock().await;
+            store.mark_done(code, now_ms).map_err(internal)?;
         }
-    };
-    // 模板渲染：只替换 {{code}} / {{fire_at}} 两个占位符。
-    let ref_name = trigger.template_ref().ref_name().to_string();
-    let Some(text) = lookup(&ref_name) else {
-        let store = store.lock().await;
-        store.mark_orphaned_with_note(code, now_ms, "template-missing").map_err(internal)?;
-        return Ok(FireOutcome::TemplateMissingOrphaned);
-    };
-    let prompt = text.replace("{{code}}", code).replace("{{fire_at}}", &now_ms.to_string());
-    // ⑤ 提交
-    let trigger_actor = Actor::system(format!("trigger:{code}"));
-    let outcome = submit_message(
-        durable,
-        SubmitRequest {
-            conversation,
-            content: Value::String(prompt),
-            request_id: Some(nous_store::request_id(code, now_ms)),
-        },
-        &trigger_actor,
-    )
-    .await
-    .map_err(|error| internal(format!("submit_message: {error}")))?;
-    // ⑥ 血缘：与目标会话同在一个 durable 库里（`qrd3wh.sessions.origins`），不建表。
-    // 模板 ref 就是「终极模板」的名字；`forced` 只给手动 launch，这里恒 false。
-    record_origin(
-        durable,
-        OriginRecord {
-            id: conversation,
-            ultimate: ref_name.clone(),
-            trigger: code.to_string(),
-            at: now_ms,
-            forced: false,
-        },
-    )
-    .await
-    .map_err(|error| internal(format!("record_origin: {error}")))?;
-    // ⑦ 落账 done（又是同步片段）
-    {
-        let store = store.lock().await;
-        store.mark_done(code, now_ms).map_err(internal)?;
+        Ok(FireOutcome::Fired {
+            session: conversation,
+            submission: outcome.submission_id,
+            entry: outcome.entry_id,
+        })
     }
-    Ok(FireOutcome::Fired {
-        session: conversation,
-        submission: outcome.submission_id,
-        entry: outcome.entry_id,
-    })
 }
 
 /// 该会话里有没有非终态 task（只读，走 durable 的只读句柄）。
@@ -466,7 +468,7 @@ impl TriggerRuntime {
         input: &FireInput<'_>,
     ) -> Result<FireOutcome> {
         // 每一步单独取/放锁：rusqlite 的 Connection 不是 Sync，MutexGuard 不许跨 await。
-        let outcome = fire(&self.store, &self.durable, &self.lookup, &self.definitions, &self.durable_db, code, fired_by, now_ms, input).await?;
+        let outcome = self.fire_steps(code, fired_by, now_ms, input).await?;
         if let FireOutcome::Fired { session, submission, entry } = &outcome {
             let submitted = submission_to_turn(&self.durable_db, *session, *submission, *entry).await?;
             let trigger_actor = Actor::system(format!("trigger:{code}"));
