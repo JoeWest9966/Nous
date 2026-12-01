@@ -330,7 +330,11 @@ async fn run() -> Result<(), RunError> {
     // （kernel 不读墙钟）；接管本身在 `assemble` 之后（它要 provider 与工具表）。
     // 这一毫秒也当接管屏障的锚（`startedAt >= 它` = 这一轮已经落过第一次提交）。
     let scan_now_ms = nous_server::clock::system_clock().now_ms();
-    let orphan_scan = state.reclaim_orphans(scan_now_ms).await?;
+    // #122：接管旋钮在这里读一次（kernel 不读 env）。缺省 = 10 分钟 / 3 次，行为一字不变；
+    // 只给验收脚本用（判据 16 靠它把「重启」落进窗口里）。非默认值会打一行日志。
+    let takeover_limits = nous_server::takeover::limits_from_env();
+    nous_server::takeover::announce(&takeover_limits);
+    let orphan_scan = state.reclaim_orphans(scan_now_ms, takeover_limits).await?;
     if orphan_scan.abandoned > 0 || !orphan_scan.takeover.is_empty() {
         eprintln!(
             "nous-server: 启动扫描：abandoned {} 条，待接管 {} 条",

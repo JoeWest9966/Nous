@@ -2568,3 +2568,26 @@ build 只认 MANIFEST 16 条），回滚到老 build 时新名字（`Presets`、
 
 **反悔点**：若版本目录数量以后不再由 `prune` 收敛到 2，改成「只铺 current + 上一版」；
 若铺文档开始需要清理（旧名文件造成误命中），先回到票面确认 overlay 这条边界。
+
+## 2026-12-07 · #122 接管窗口 / 次数上限做成验收旋钮（env），不是产品设置
+
+**决定**：`TAKEOVER_WINDOW_MS`（10 分钟）与 `TAKEOVER_MAX_ATTEMPTS`（3）收进
+`pi_durable::session::commands::TakeoverLimits`（`Default` 逐字等于今天的常量），由装配根
+`crates/Nous/Server/src/main.rs` 从 `NOUS_TAKEOVER_WINDOW_MS` / `NOUS_TAKEOVER_MAX_ATTEMPTS`
+读一次注入。读法照 `Trigger/Dispatcher` 的 `interval_from_env()`：解析失败、≤0、缺省 → 退回默认，
+绝不 panic；`takeover_limit`（每次启动最多接几条）**不**开放（动了就是改产品语义）。
+
+**为什么不是产品旋钮**：这两个值的口径是「多久以前的断点还算这一辈子」「同一个会话最多救几次」。
+改成用户可配 = 让用户自己决定「重启后要不要替他把话打完」，那是产品决策，不是配置项；
+客户端也不读这两个 env（只有一个来源：装配根）。
+
+**为什么还是要留注入口**：判据 16 要验「续写是接着写、不是从头重跑」。j1900 上那个 provider
+在重启前会 thinking 几分钟才吐第一段正文，脚本为了等正文会把重启推到 10 分钟窗口之外 ——
+引擎**按设计**把断点定稿成 `abandoned`，于是判据假红（2026-12-01 实测 `abandoned 1 条，待接管 0 条`）。
+两条路：换更快的 provider（要真模型预算），或让验收把窗口放宽。选后者：`deploy-check.sh`
+判据 16 用 systemd drop-in 临时把窗口放宽到 30 分钟、跑完摘掉并重启回默认；放宽没生效
+（老产物不认这个 env）就退回 90 秒等正文，并在输出里说明，不静默。
+
+**反悔点**：若这两个 env 出现在 `desktop.toml` / 客户端配置 / 文档的「设置项」里，立刻删 ——
+那说明它被当成产品旋钮了。若将来有更快的验收 provider，判据 16 里那段 drop-in 应当删掉，
+不是留着当默认。

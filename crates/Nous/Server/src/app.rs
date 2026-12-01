@@ -361,16 +361,18 @@ impl AppState {
     pub async fn reclaim_orphans(
         &self,
         now_ms: u64,
+        limits: pi_durable::session::commands::TakeoverLimits,
     ) -> Result<pi_durable::session::commands::ScanOutcome> {
-        self.commands.reclaim_orphans(now_ms).await.map_err(Into::into)
+        self.commands.reclaim_orphans(now_ms, limits).await.map_err(Into::into)
     }
 
     /// #113：只列「现在启动会接管谁」（同一次扫描的诊断视图；启动路径不用它）。
     pub async fn takeover_orphans(
         &self,
         now_ms: u64,
+        limits: pi_durable::session::commands::TakeoverLimits,
     ) -> Result<Vec<pi_durable::session::commands::TakeoverPlan>> {
-        self.commands.takeover_orphans(now_ms).await.map_err(Into::into)
+        self.commands.takeover_orphans(now_ms, limits).await.map_err(Into::into)
     }
 
     /// 装上组装根（provider / tool 注册表），只在 `main` 里做一次。

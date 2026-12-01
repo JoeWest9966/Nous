@@ -249,7 +249,7 @@ async fn a_restart_resumes_the_half_written_answer_on_the_same_submission() {
     let app = router(state.clone());
 
     // 「重启后先问一句：会接管谁」—— 诊断入口也是判据：清单里必须真有这条断点。
-    let plans = state.takeover_orphans(now_ms()).await.expect("扫描成功");
+    let plans = state.takeover_orphans(now_ms(), Default::default()).await.expect("扫描成功");
     assert_eq!(plans.len(), 1, "{plans:?}");
     let plan = &plans[0];
     assert_eq!(plan.conversation, 1);
@@ -446,7 +446,7 @@ async fn a_restart_resumes_the_half_written_answer_on_the_same_submission() {
     );
 
     // 再启动一次扫描：没有任何孤儿可接管/可定稿。
-    let again = state.takeover_orphans(now_ms()).await.expect("扫描成功");
+    let again = state.takeover_orphans(now_ms(), Default::default()).await.expect("扫描成功");
     assert!(again.is_empty(), "续写完成后不该再有接管计划：{again:?}");
 }
 
