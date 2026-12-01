@@ -2,7 +2,7 @@
   "contract": 1,
   "server": {
     "name": "nous",
-    "version": "0.1.47"
+    "version": "0.1.48"
   },
   "modules": [
     {
