@@ -1828,10 +1828,8 @@ pub async fn restore_conversation(
     let rows = closure.rows;
     generations::restore_into(storage, &closure).map_err(archive_error)?;
     let write = generations::tombstone_write(storage, id, at, &gen, false, true).map_err(archive_error)?;
-    if let Err(error) = commit_and_publish(session, &mut guard, vec![write]).await {
-        // 抹墓碑失败 → 库里行已写回、墓碑还在（下次可重试）；generation 文件是恢复的
-        // 唯一来源，**必须保留**，不能删 —— 与 archive 的补偿方向相反。
-        return Err(error);
-    }
+    // 抹墓碑失败 → 库里行已写回、墓碑还在（下次可重试）；generation 文件是恢复的
+    // 唯一来源，**必须保留**，不能删 —— 与 archive 的补偿方向相反。
+    commit_and_publish(session, &mut guard, vec![write]).await?;
     Ok(RestoreResult { restored: vec![id], gen, rows })
 }

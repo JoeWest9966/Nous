@@ -177,6 +177,9 @@ fn message_json(message: &AssistantMessage) -> Result<Value, HarnessError> {
 }
 
 /// 等一个事件，或者等节拍到点。到点返回 `None`。
+/// 两个变体、热循环里每次 `await` 都造一个，装箱省下的栈不值得一次堆分配 —— 放行
+/// `large_enum_variant`。
+#[allow(clippy::large_enum_variant)]
 enum Tick {
     Event(Option<AssistantMessageEvent>),
     Interval,
@@ -300,7 +303,7 @@ async fn flush(
     // 上游 `live.generation ??= { attempt }`。**必须写进 draft**，不能先塞进 base 的拷贝里：
     // 塞进 base 会让这一截「凭空存在」，diff 看不到它，产出的 op 就会引用一个库里没有的路径
     // （第一次绕这个坑时读回来直接 `unresolvable path: [Key("generation")]`）。
-    if snapshot.value.get("generation").map_or(true, Value::is_null) {
+    if snapshot.value.get("generation").is_none_or(Value::is_null) {
         draft
             .set(&[Seg::key("generation")], json!({ "attempt": request.attempt }))
             .map_err(|error| HarnessError::Ops(error.to_string()))?;

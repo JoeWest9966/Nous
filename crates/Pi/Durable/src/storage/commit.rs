@@ -430,7 +430,7 @@ impl PendingWrites {
                 .collect();
             insert_rows(
                 executor,
-                &schema.table("record_ids"),
+                schema.table("record_ids"),
                 RECORD_ID_COLUMNS,
                 &rows,
                 "ON CONFLICT(id) DO NOTHING",
@@ -439,20 +439,20 @@ impl PendingWrites {
         if !self.conversations.is_empty() {
             insert_rows(
                 executor,
-                &schema.table("conversations"),
+                schema.table("conversations"),
                 CONVERSATION_COLUMNS,
                 &self.conversations,
                 "",
             )?;
         }
         if !self.entries.is_empty() {
-            insert_rows(executor, &schema.table("entries"), ENTRY_COLUMNS, &self.entries, "")?;
+            insert_rows(executor, schema.table("entries"), ENTRY_COLUMNS, &self.entries, "")?;
         }
         if !self.tasks.is_empty() {
             let rows: Vec<Vec<Cell>> = self.tasks.values().cloned().collect();
             insert_rows(
                 executor,
-                &schema.table("tasks"),
+                schema.table("tasks"),
                 TASK_COLUMNS,
                 &rows,
                 "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id,
@@ -465,7 +465,7 @@ impl PendingWrites {
             let rows: Vec<Vec<Cell>> = self.submissions.values().cloned().collect();
             insert_rows(
                 executor,
-                &schema.table("submissions"),
+                schema.table("submissions"),
                 SUBMISSION_COLUMNS,
                 &rows,
                 "ON CONFLICT(id) DO UPDATE SET conversation_id = excluded.conversation_id,
@@ -482,7 +482,7 @@ impl PendingWrites {
                 .collect::<Result<_>>()?;
             insert_rows(
                 executor,
-                &schema.table("documents"),
+                schema.table("documents"),
                 DOCUMENT_COLUMNS,
                 &rows,
                 "ON CONFLICT(id) DO UPDATE SET retired_at = excluded.retired_at, record = excluded.record",
@@ -502,7 +502,7 @@ impl PendingWrites {
         if !self.revisions.is_empty() {
             insert_rows(
                 executor,
-                &schema.table("document_revisions"),
+                schema.table("document_revisions"),
                 DOCUMENT_REVISION_COLUMNS,
                 &self.revisions,
                 "",
@@ -559,7 +559,7 @@ pub(crate) fn stored_batch(
                         ))
                     })?,
                 record,
-                source: copy.clone(),
+                source: *copy,
             }
         } else if action.retire {
             // 退役只发退役：这一批同时改了内容也不发内容（上游 observeCommits 的同一句话）。

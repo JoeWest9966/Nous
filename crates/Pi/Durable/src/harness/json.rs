@@ -130,12 +130,12 @@ pub fn assign_json(
                 let tail = wanted[current.len()..].to_vec();
                 draft.splice(path, current.len(), 0, tail)?;
             }
-            for index in 0..current.len() {
+            for (index, want) in wanted.iter().take(current.len()).enumerate() {
                 let segment = Seg::index(index);
                 assign_json(
                     draft,
                     &child(path, &segment),
-                    &wanted[index],
+                    want,
                     fields.and_then(|fields| fields.get(&segment)),
                 )?;
             }

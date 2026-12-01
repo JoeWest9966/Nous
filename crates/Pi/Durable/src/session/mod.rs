@@ -445,7 +445,7 @@ fn publication_of(batch: &StoredBatch) -> Result<CommitPublication, SessionError
                 } => DocumentCommitChange::Copy {
                     record: typed(record, "document")?,
                     conversation_id: *conversation_id,
-                    source: source.clone(),
+                    source: *source,
                 },
             }),
         });

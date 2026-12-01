@@ -1,8 +1,8 @@
 //! `durable` 的语义自己写（`AGENTS.md` §一：**只借语义和坑，不借结构**）。
 //!
-//! 已落地：`storage`（只读导入 + 九张表的行/语句 + 会话树渲染 + 提交语义 + 文档修订重放
-//! + 一致性套件）、`types`（记录与草稿的形状）、`session`（#13）。
-//! `harness`（#14）已落齐：`json` / `partial` / `live`（类型 + 九个 draft 变更函数 +
+//! 已落地：`storage`（只读导入、九张表的行/语句、会话树渲染、提交语义、文档修订重放、
+//! 一致性套件）、`types`（记录与草稿的形状）、`session`（#13）。
+//! `harness`（#14）已落齐：`json` / `partial` / `live`（类型、九个 draft 变更函数、
 //! `checkpoint_when`）/ `generation` / `abort` / `project`（8 类 `MessageChange` 的投影，`#22`
 //! 与它共用 `docs/harness.md` §2 那张表）。
 //!

@@ -22,6 +22,9 @@ pub mod import;
 pub mod scans;
 pub mod search;
 pub mod sessions;
+// `storage` 里再有一个 `storage`（storage/storage.rs）是刻意的：外层是模块门面，
+// 内层是 `Storage` 本体，改名会连坐一片调用点 —— 放行 `module_inception`。
+#[allow(clippy::module_inception)]
 pub mod storage;
 pub mod writes;
 pub mod sqlite;

@@ -36,6 +36,9 @@ use super::sqlite::rows::{document_row, encode_indexed_string, encode_json, pars
 use super::sqlite::schema::SqliteSchema;
 use super::writes::{Refusal, Seq, StorageWrite};
 use super::SqliteStore;
+
+/// 提交事务的产出：新 seq 序列、第一处拒绝、候选 next_id、成批写入。
+type CommitTxn = (Vec<Seq>, Option<Refusal>, i64, Vec<StoredBatch>);
 use crate::error::{Result, StorageError};
 use crate::Id;
 
@@ -263,7 +266,7 @@ impl Storage {
     /// 取一个 id。**不落盘**：跟着下一次 [`commit`](Self::commit) 一起推上去。
     pub fn mint_id(&mut self) -> Result<i64> {
         self.ensure_open()?;
-        if self.next_id >= i64::MAX {
+        if self.next_id == i64::MAX {
             return Err(StorageError::Shape("ID space is exhausted".to_string()));
         }
         let id = self.next_id;
@@ -313,7 +316,7 @@ impl Storage {
         let base_next_id = self.next_id;
 
         let (seqs, refused, candidate_next_id, batches) = self.store.db_mut().transaction(
-            |tx| -> Result<(Vec<Seq>, Option<Refusal>, i64, Vec<StoredBatch>)> {
+            |tx| -> Result<CommitTxn> {
                 let (stored_next_id, mut next_seq) = read_metadata(tx, &schema)?;
                 let floor = seq_floor(tx, &schema)?;
                 // 负例二：seq 绝不倒退、绝不复用。

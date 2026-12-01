@@ -90,8 +90,8 @@ impl SqliteSchema {
         lookup(&self.tables, key)
     }
 
-    /// 渲染好的索引名。
-    pub fn index(&self, key: &str) -> &str {
+    /// 渲染好的索引名（不叫 `index`：避免被误认成 `std::ops::Index::index`）。
+    pub fn index_name(&self, key: &str) -> &str {
         lookup(&self.indexes, key)
     }
 }
@@ -115,7 +115,7 @@ mod tests {
             assert_eq!(schema.table(key), *name);
         }
         for (key, name) in INDEX_NAMES {
-            assert_eq!(schema.index(key), *name);
+            assert_eq!(schema.index_name(key), *name);
         }
         // 九张表、十七个索引 —— 与 `docs/storage.md` §10.1 一致（`entry_heads` 与
         // `entry_terminals` 都是部分索引，不是表；后者是 #38 为终态热路径加的）。
@@ -127,7 +127,7 @@ mod tests {
     fn a_prefix_applies_to_every_identifier_and_is_validated() {
         let schema = SqliteSchema::with_prefix("agent_").unwrap();
         assert_eq!(schema.table("entries"), "agent_entries");
-        assert_eq!(schema.index("entries_by_conversation"), "agent_entries_by_conversation");
+        assert_eq!(schema.index_name("entries_by_conversation"), "agent_entries_by_conversation");
         assert_eq!(SqliteSchema::with_prefix("bad name").unwrap_err().kind,
             pi_chord::sqlite::SqliteErrorKind::InvalidPrefix);
     }

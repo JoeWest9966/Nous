@@ -154,7 +154,7 @@ pub fn render_sessions_with_levels(
         });
     }
     // 新的在前。
-    items.sort_by(|left, right| right.id.cmp(&left.id));
+    items.sort_by_key(|item| std::cmp::Reverse(item.id));
     // 置顶按 `pins.ids` 的先后顺序；未置顶保持原顺序（新的在前）。
     items.sort_by_key(|item| {
         pins.iter()
@@ -307,11 +307,15 @@ pub fn render_sessions_query(
 }
 
 /// [`legacy_session_state`] 的直查版：只读 `qrd3wh.sessions` 那一份文档，
+/// 旧引擎会话状态的四元组：id → 名字、置顶顺序、id → 归档墓碑、id → #72 模板。
+type LegacySessionState =
+    (BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>);
+
 /// 过滤下推到 `kind` / `scope` 列。
 fn legacy_session_state_query(
     db: &dyn pi_chord::sqlite::SqliteExecutor,
     schema: &super::sqlite::schema::SqliteSchema,
-) -> Result<(BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>)> {
+) -> Result<LegacySessionState> {
     use pi_chord::sqlite::SqliteValue as Cell;
     let mut names = BTreeMap::new();
     let mut pins = Vec::new();
@@ -595,7 +599,7 @@ fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, 
         let id = integer(row, "id")?;
         items.push((id, entry_item(id, &record_of(row)?)));
     }
-    items.sort_by(|left, right| right.0.cmp(&left.0));
+    items.sort_by_key(|item| std::cmp::Reverse(item.0));
     Ok(items)
 }
 
@@ -697,7 +701,7 @@ pub fn render_live_message_query(
 /// 旧引擎的 `names` 表：会话 id → 名字，外加同一份文档里的置顶 id 顺序、归档墓碑与 #72 模板。
 pub(crate) fn legacy_session_state(
     store: &ImportedStore,
-) -> Result<(BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>)> {
+) -> Result<LegacySessionState> {
     let mut names = BTreeMap::new();
     let mut pins = Vec::new();
     let mut archived = BTreeMap::new();

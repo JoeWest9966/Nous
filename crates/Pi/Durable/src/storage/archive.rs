@@ -139,7 +139,7 @@ pub(crate) fn session_document(storage: &Storage) -> ArchiveResult<(Option<i64>,
 }
 
 pub(crate) fn tombstone(value: &Value, id: i64) -> Option<ArchivedTombstone> {
-    let entry = value.get("archived")?.get(&id.to_string())?;
+    let entry = value.get("archived")?.get(id.to_string())?;
     Some(ArchivedTombstone {
         at: entry.get("at")?.as_i64()?,
         gen: entry.get("gen")?.as_str()?.to_string(),
@@ -163,8 +163,6 @@ pub(crate) struct Closure {
 fn row_i64(row: &SqliteRow, key: &str) -> Option<i64> {
     row.get(key).and_then(Cell::as_i64)
 }
-
-pub(crate) fn row_id(row: &SqliteRow) -> Option<i64> { row_i64(row, "id") }
 
 fn record_of(row: &SqliteRow) -> ArchiveResult<Value> {
     Ok(parse_json(row.get("record").and_then(Cell::as_str)
@@ -203,32 +201,31 @@ pub(crate) fn ancestor_ids(all: &ImportedStore, root: i64) -> ArchiveResult<BTre
 }
 
 pub(crate) fn closure_from(all: &ImportedStore, ids: &BTreeSet<i64>) -> ArchiveResult<Closure> {
-    let mut closure = Closure::default();
-    closure.conversations = all.conversations.iter()
+    let conversations: Vec<SqliteRow> = all.conversations.iter()
         .filter(|row| row_i64(row, "id").is_some_and(|id| ids.contains(&id)))
         .cloned().collect();
-    closure.entries = all.entries.iter()
+    let entries: Vec<SqliteRow> = all.entries.iter()
         .filter(|row| owner_of(row).ok().flatten().is_some_and(|id| ids.contains(&id)))
         .cloned().collect();
-    closure.tasks = all.tasks.iter()
+    let tasks: Vec<SqliteRow> = all.tasks.iter()
         .filter(|row| owner_of(row).ok().flatten().is_some_and(|id| ids.contains(&id)))
         .cloned().collect();
-    closure.submissions = all.submissions.iter()
+    let submissions: Vec<SqliteRow> = all.submissions.iter()
         .filter(|row| owner_of(row).ok().flatten().is_some_and(|id| ids.contains(&id)))
         .cloned().collect();
     let document_ids: BTreeSet<i64> = all.documents.iter()
         .filter(|row| document_owner(row).ok().flatten().is_some_and(|id| ids.contains(&id)))
         .filter_map(|row| row_i64(row, "id")).collect();
-    closure.documents = all.documents.iter()
+    let documents: Vec<SqliteRow> = all.documents.iter()
         .filter(|row| row_i64(row, "id").is_some_and(|id| document_ids.contains(&id)))
         .cloned().collect();
-    closure.revisions = all.document_revisions.iter()
+    let revisions: Vec<SqliteRow> = all.document_revisions.iter()
         .filter(|row| row_i64(row, "document_id").is_some_and(|id| document_ids.contains(&id)))
         .cloned().collect();
-    let entry_ids: BTreeSet<i64> = closure.entries.iter().filter_map(|r| row_i64(r, "id")).collect();
-    let task_ids: BTreeSet<i64> = closure.tasks.iter().filter_map(|r| row_i64(r, "id")).collect();
-    let submission_ids: BTreeSet<i64> = closure.submissions.iter().filter_map(|r| row_i64(r, "id")).collect();
-    closure.record_ids = all.record_ids.iter().filter_map(|row| {
+    let entry_ids: BTreeSet<i64> = entries.iter().filter_map(|r| row_i64(r, "id")).collect();
+    let task_ids: BTreeSet<i64> = tasks.iter().filter_map(|r| row_i64(r, "id")).collect();
+    let submission_ids: BTreeSet<i64> = submissions.iter().filter_map(|r| row_i64(r, "id")).collect();
+    let record_ids: BTreeSet<(i64, String)> = all.record_ids.iter().filter_map(|row| {
         let id = row_i64(row, "id")?;
         let kind = row.get("record_type")?.as_str()?.to_string();
         let keep = match kind.as_str() {
@@ -241,10 +238,10 @@ pub(crate) fn closure_from(all: &ImportedStore, ids: &BTreeSet<i64>) -> ArchiveR
         };
         keep.then_some((id, kind))
     }).collect();
-    closure.rows = closure.conversations.len() + closure.entries.len() + closure.tasks.len()
-        + closure.submissions.len() + closure.documents.len() + closure.revisions.len()
-        + closure.record_ids.len();
-    Ok(closure)
+    let rows = conversations.len() + entries.len() + tasks.len()
+        + submissions.len() + documents.len() + revisions.len()
+        + record_ids.len();
+    Ok(Closure { conversations, entries, tasks, submissions, documents, revisions, record_ids, rows })
 }
 
 /// 写入任意库：按 id 先清后写，保证同日二次归档不产生重复行。
@@ -358,10 +355,7 @@ pub(crate) fn tombstone_write(
     Ok(match existing {
         Some(doc_id) => StorageWrite::DocumentChange { id: doc_id, content },
         None => StorageWrite::DocumentCreate {
-            id: {
-                let id = storage.mint_id()?;
-                id
-            },
+            id: storage.mint_id()?,
             record: json!({ "id": storage.next_id() - 1, "kind": "qrd3wh.sessions", "scope": { "kind": "session" } }),
             content,
         },

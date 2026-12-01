@@ -29,7 +29,7 @@ pub const CURRENT_VERSION: u32 = 2;
 /// 就是它俩的最终结果。改这里的任何一句 = 改表结构 = 先改 `docs/storage.md`。
 pub fn migrations(schema: &SqliteSchema) -> Vec<SqliteMigration> {
     let t = |key: &str| schema.table(key).to_string();
-    let i = |key: &str| schema.index(key).to_string();
+    let i = |key: &str| schema.index_name(key).to_string();
     let mut chain = vec![SqliteMigration::new(
         1,
         [
