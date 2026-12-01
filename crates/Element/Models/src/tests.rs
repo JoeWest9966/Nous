@@ -70,6 +70,7 @@ fn one_group_one_provider_projects_items_and_default() {
             thinking_levels: vec!["off".into()],
             context_window: Some(256000),
             max_tokens: Some(32000),
+            input: vec!["text".into()],
         }
     );
     // 没有 name 的模型用 id 顶上，不许留空。

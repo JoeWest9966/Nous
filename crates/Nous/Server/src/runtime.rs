@@ -93,6 +93,7 @@ pub fn faux_catalog() -> ModelsResponse {
             thinking_levels: Vec::new(),
             context_window: Some(128_000),
             max_tokens: Some(16_384),
+            input: vec!["text".into()],
         }],
         catalog: nous_device::CatalogDiagnostics {
             state: "ok",
@@ -176,6 +177,7 @@ fn assemble_in(
     // 模型入口组优先：元素库里有 `element-models` 组就用它的组/包投影当宿主配置
     // （provider 键 / baseUrl / apiKey 引用 / models[]）；没有组就退回空配置，
     // 行为与没有这条线时一致（编目空表 + 凭证链只认 auth.json / env）。
+    let elements_path = elements.clone();
     let (config, elements_note) = elements_runtime_config_at(elements);
     let config = config.unwrap_or_else(nous_runtime::RuntimeConfig::default);
     if let Some(note) = elements_note {
@@ -211,8 +213,10 @@ fn assemble_in(
         let _ = models;
         faux_catalog()
     } else {
-        // 真装配沿用原来的空编目：本票不替 #47/#42 决定真模型清单。
-        let _ = models;
+        // #129：真装配的清单从**已绑定供应商运行时**投影，不是元素库原始投影。
+        // 没密钥被跳选的供应商不该出现在清单里（点了也 503，清单不许骗人）。
+        // 顺序被逼的：provider 绑定在下面 `providers::build`，所以这里先占位，
+        // 拿到 `real_provider` 后再投影（见下面 `let catalog = …` 那一行）。
         ModelsResponse::default()
     };
     let env = Arc::new(OsExecutionEnv::with_cwd(cwd.as_ref().to_path_buf()));
@@ -258,13 +262,43 @@ fn assemble_in(
     let faux_or_offline: Arc<dyn pi_ai::Provider> = if kind == "faux" {
         faux_provider()
     } else {
-        real_provider.unwrap_or_else(|| {
+        real_provider.clone().unwrap_or_else(|| {
             eprintln!(
                 "nous-server: provider: 没有可用的真供应商（元素包的 apiKey 引用都解不出来），\
                  轮次会走离线 provider，不会有回答"
             );
             crate::runtime::offline_provider()
         })
+    };
+    // #129：真装配的清单 = 已绑定供应商登记的模型（含 `input` 能力位）。
+    //
+    // 来源选「运行时已绑定集合」而非「元素库全集」：解不出密钥的供应商不在清单里，
+    // 客户端不会看到一个点了就 503 的模型（反悔点：`PUT /v1/default` 设一个
+    // 「在场但没密钥」的模型时 `/v1/models` 里看不见它；要「全集可见 + 密钥状态标注」
+    // 是加 `credentialState` 字段的新票，这里不预支）。
+    //
+    // **一条供应商都没绑上时必须回诚实空表**：这时 `faux_or_offline` 是离线 provider
+    // （`FauxProvider::new()`），拿它的 `models()` 当清单会凭空造出一个 faux 模型，
+    // 而那台机器根本答不了 —— 所以只看 `real_provider`。
+    //
+    // `default` 沿用元素组写在盘上的那个（它是盘上真相），但**必须真的在清单里**
+    // （否则客户端会把一个不可用的模型当默认模型发下去，然后 503）。
+    let catalog = if kind == "faux" {
+        catalog
+    } else {
+        let default = elements_default(elements_path.as_path());
+        match real_provider.as_deref() {
+            Some(bound) => crate::providers::catalog_from_provider(
+                bound,
+                default,
+                elements_path.join("groups"),
+            ),
+            None => crate::providers::catalog_from_models(
+                &[],
+                None,
+                elements_path.join("groups"),
+            ),
+        }
     };
     // #54：actor 从组装根显式传进每一条 driver（包括带 SSE sink 的那条），
     // 不经全局/线程局部。#51 的 provider 工厂语义原样保留：factory 每次现造脚本，
@@ -335,6 +369,23 @@ pub fn assemble_with_provider(
         provider_kind: "faux",
         completions: tokio::sync::broadcast::channel(64).0,
     }
+}
+
+/// 元素组写在盘上的 `default`（`"provider/modelId"`）→ wire 的 `ModelRef`。
+///
+/// #129：`default` 照现有解析顺序（编目 default / null）。这里只读元素库的约定组，
+/// 不读已绑定集合 —— 它是盘上真相，不因为那个供应商解不出密钥而抹掉。
+/// 组不存在 / 写错 → `None`（不是错误，`/v1/models` 回 `default:null`）。
+fn elements_default(root: &Path) -> Option<nous_device::ModelRef> {
+    let repo = nous_repo::Repo::open(root).ok()?;
+    let groups = element_core::scan(&repo, element_core::Kind::Groups).ok()?;
+    let group = element_models::find_group(&groups.items)?;
+    let packages = element_core::scan(&repo, element_core::Kind::Packages).ok()?;
+    let snapshot = element_models::load(group, &packages.items);
+    snapshot.default.map(|model| nous_device::ModelRef {
+        provider: model.provider,
+        model_id: model.model_id,
+    })
 }
 
 /// 元素库的模型入口组 → 宿主 `RuntimeConfig`。组不存在 / 私库打不开 → `(None, None)`。

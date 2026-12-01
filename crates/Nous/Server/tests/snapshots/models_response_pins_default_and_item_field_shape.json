@@ -14,7 +14,10 @@
         "high"
       ],
       "contextWindow": 200000,
-      "maxTokens": 16384
+      "maxTokens": 16384,
+      "input": [
+        "text"
+      ]
     },
     {
       "provider": "snapshot",
@@ -24,7 +27,11 @@
         "off"
       ],
       "contextWindow": null,
-      "maxTokens": null
+      "maxTokens": null,
+      "input": [
+        "text",
+        "image"
+      ]
     }
   ],
   "catalog": {

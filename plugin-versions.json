@@ -1,6 +1,6 @@
 {
  "release": "0.1.47",
- "generatedAt": "2026-12-01T08:39:53Z",
+ "generatedAt": "2026-12-01T10:39:14Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -60,7 +60,7 @@
   {
    "name": "Models",
    "crate": "element-models",
-   "version": "0.3.1"
+   "version": "0.4.0"
   },
   {
    "name": "Presets",
@@ -95,7 +95,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.6.2"
+   "version": "0.7.0"
   },
   {
    "name": "Sessions",

@@ -50,6 +50,7 @@ fn durable_with_test_models(path: &Path) -> std::sync::Arc<AppState> {
             thinking_levels: vec![],
             context_window: None,
             max_tokens: None,
+            input: Vec::new(),
         }],
         catalog: CatalogDiagnostics {
             state: "inline",

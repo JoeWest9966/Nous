@@ -28,6 +28,13 @@ pub struct ModelItem {
     pub thinking_levels: Vec<String>,
     pub context_window: Option<u64>,
     pub max_tokens: Option<u64>,
+    /// 输入模态（`["text"]` / `["text","image"]`）。
+    ///
+    /// #129：真装配的清单从**已绑定供应商**投影，模型自己登记的 `input` 能力位要如实带；
+    /// 没写就是纯文本（`pi_ai::Model::new` 的默认）。`#[serde(default)]` 让老来源（文件 /
+    /// 内联编目）不必写这个键 —— 缺省是空数组，客户端按「只说 text」读。
+    #[serde(default)]
+    pub input: Vec<String>,
 }
 
 /// `default` / `PUT /v1/default` 请求里的模型引用。
