@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use pi_durable::storage::cursor::{Cursor, ScanOrder};
 use pi_durable::storage::import::ImportedStore;
-use pi_durable::storage::sessions::{render_live_message, SessionItem};
+use pi_durable::storage::sessions::SessionItem;
 pub use pi_durable::SearchItem;
 use serde_json::{json, Value};
 
@@ -153,9 +153,12 @@ impl SessionSource for ImportedSource {
             Self::fold_levels(models);
     }
 
+    /// **直查**：每张表都把过滤下推到 SQL（名字/置顶读一份文档、每个会话的
+    /// agent/last/busy 各一条索引查询），成本只跟会话数有关，跟库里堆了多少
+    /// `document_revisions`（partial 100ms 一条）无关。
     fn sessions(&self) -> Result<Vec<SessionItem>> {
         let levels = self.model_levels.lock().unwrap_or_else(|e| e.into_inner());
-        pi_durable::storage::sessions::render_sessions_with_levels(&self.store()?, &levels)
+        pi_durable::storage::sessions::render_sessions_query(&self.db()?, &Self::schema(), &levels)
         .map_err(|error| SessionError::Internal(format!("render /v1/sessions: {error}")))
     }
 
@@ -193,8 +196,10 @@ impl SessionSource for ImportedSource {
             .map_err(|error| SessionError::Internal(format!("exists {session}: {error}")))
     }
 
+    /// **直查**：`pi.live` 按地址下推，重放只读本文档的 revision —— 整张
+    /// `document_revisions` 表（partial 100ms 一条）不再逐行筛一遍。
     fn live_message(&self, session: i64) -> Result<Option<Value>> {
-        render_live_message(&self.store()?, session)
+        pi_durable::storage::sessions::render_live_message_query(&self.db()?, &Self::schema(), session)
             .map_err(|error| SessionError::Internal(format!("render live message: {error}")))
     }
 

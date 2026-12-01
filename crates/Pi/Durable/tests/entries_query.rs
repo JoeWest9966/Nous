@@ -124,3 +124,71 @@ fn an_empty_conversation_renders_as_no_entries() {
     assert!(page.is_empty());
     assert!(next.is_none());
 }
+#[test]
+fn sessions_query_matches_the_import_projection_item_for_item() {
+    use std::collections::BTreeMap;
+    use pi_durable::storage::sessions::{render_sessions_query, render_sessions_with_levels};
+
+    let path = fixture();
+    let store = ImportedStore::read(&path).expect("老库读得出来");
+    let db = LocalDatabase::open_read_only(&path).expect("只读打开");
+    let schema = SqliteSchema::unprefixed();
+
+    let exported = render_sessions_with_levels(&store, &BTreeMap::new()).expect("导出版渲染");
+    let queried = render_sessions_query(&db, &schema, &BTreeMap::new()).expect("直查版渲染");
+    assert_eq!(
+        serde_json::to_value(&queried).unwrap(),
+        serde_json::to_value(&exported).unwrap(),
+        "两条读法渲染出的会话树必须逐字节相同"
+    );
+    assert!(!queried.is_empty(), "fixture 里要有会话");
+}
+
+#[test]
+fn sessions_query_injects_model_levels_like_the_import_projection() {
+    use std::collections::BTreeMap;
+    use pi_durable::storage::sessions::render_sessions_query;
+
+    let path = fixture();
+    let db = LocalDatabase::open_read_only(&path).expect("只读打开");
+    let schema = SqliteSchema::unprefixed();
+
+    // 档位注入的键是 "provider/modelId"：找一个真有 pi.agent 模型的会话，喂它一个编目。
+    let items = render_sessions_query(&db, &schema, &BTreeMap::new()).expect("渲染");
+    let Some(model) = items.iter().find_map(|item| item.model.clone()) else {
+        return; // fixture 没有 agent 文档时不判注入（导出版同样的空路径）
+    };
+    let levels: BTreeMap<String, Vec<String>> =
+        [(model.clone(), vec!["high".to_string(), "low".to_string()])]
+            .into_iter()
+            .collect();
+    let with = render_sessions_query(&db, &schema, &levels).expect("带档位渲染");
+    assert!(
+        with.iter()
+            .any(|item| item.model.as_deref() == Some(model.as_str())
+                && item.thinking_levels == vec!["high".to_string(), "low".to_string()]),
+        "该会话必须带上注入的档位表"
+    );
+}
+
+#[test]
+fn live_message_query_matches_the_import_projection() {
+    use pi_durable::storage::sessions::{render_live_message, render_live_message_query};
+
+    let path = fixture();
+    let store = ImportedStore::read(&path).expect("老库读得出来");
+    let db = LocalDatabase::open_read_only(&path).expect("只读打开");
+    let schema = SqliteSchema::unprefixed();
+
+    let conversations: Vec<i64> = store
+        .conversations
+        .iter()
+        .filter_map(|row| row.get("id").and_then(|cell| cell.as_i64()))
+        .collect();
+    for id in conversations {
+        let exported = render_live_message(&store, id).expect("导出版 live message");
+        let queried =
+            render_live_message_query(&db, &schema, id).expect("直查版 live message");
+        assert_eq!(queried, exported, "会话 {id} 的 live message 两条读法必须相同");
+    }
+}
