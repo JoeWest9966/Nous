@@ -574,9 +574,9 @@ fn disk_schema(dir: &Path) -> Result<crate::affected::Schema> {
 
 /// HEAD 里那一版 `nous.json` 的参数声明（发布前的基线）。
 ///
-/// **不用 `pending_diff`**：它的 `before` 走 `git HEAD:<path>`（少一个 `show`），恒为空串
-/// —— 拿它当基线会把「HEAD 里有声明」错读成「还没有基线」。这里走 `history_diff`，
-/// 它用的是 `git cat-file -p <hash>:<path>`，与 `history` / `diff` 同一个读法。
+/// 走 `history_diff` 读 `status().head` 那一版（内部是 `cat-file -p <hash>:<path>`），
+/// 与 `pending_diff` 的 HEAD 侧（#124 修完同一个读法）等价；这里要的是**指定提交**，
+/// 所以直接点名 hash，不去赌 HEAD 此刻还是读数时的那个。
 ///
 /// 工程还没进过 HEAD（新建未发布）时：**没有基线**，`Ok(None)` —— 调用方把这次发布
 /// 当成「从零开始」，而不是拿空声明去把每个组合都判成「参数新版没有了」。
