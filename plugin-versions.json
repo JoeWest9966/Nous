@@ -1,6 +1,6 @@
 {
  "release": "0.1.47",
- "generatedAt": "2026-12-01T06:05:36Z",
+ "generatedAt": "2026-12-01T07:17:35Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -10,7 +10,7 @@
   {
    "name": "Combos",
    "crate": "nous-combos",
-   "version": "0.3.0"
+   "version": "0.3.1"
   },
   {
    "name": "Data_Archive",
@@ -80,7 +80,7 @@
   {
    "name": "Repo",
    "crate": "nous-repo",
-   "version": "0.15.0"
+   "version": "0.16.0"
   },
   {
    "name": "Routes",
@@ -110,7 +110,7 @@
   {
    "name": "Store",
    "crate": "nous-store",
-   "version": "0.3.2"
+   "version": "0.3.5"
   },
   {
    "name": "Telemetry",
@@ -120,12 +120,12 @@
   {
    "name": "Tools",
    "crate": "nous-tools",
-   "version": "0.3.0"
+   "version": "0.3.5"
   },
   {
    "name": "Trigger_Core",
    "crate": "trigger-core",
-   "version": "0.6.1"
+   "version": "0.10.0"
   },
   {
    "name": "Wire",

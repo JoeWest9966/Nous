@@ -226,7 +226,9 @@ impl ComboStore {
             .collect())
     }
 
-    pub(crate) fn roster(&self, section: &str) -> Result<Value, HttpRefusal> {
+    /// 组合名册（`GET /v1/combos/:section` 的回包）。`pub`：触发器插件的「谁会坏」
+    /// 拿同一份回包挑 `trigger == code`，不另造第二份名单（#117）。
+    pub fn roster(&self, section: &str) -> Result<Value, HttpRefusal> {
         let triggers = self.trigger_names();
         let sessions = self.session_names()?;
         let items = self.scan(section)?

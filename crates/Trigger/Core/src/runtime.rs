@@ -57,107 +57,145 @@ fn map_actor(actor: &Actor) -> FireActor {
 /// 这里用闭包把它包起来：函数只认「按 ref 取文本」。
 pub type TemplateLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// 固定六步的点火函数。**不做调度、不读时钟**（`now_ms` 由调用方给）。
+/// #114：点火时**外面带进来的两件事**（事件与参数），原样落账本。
 ///
-/// `store` 用 `Arc<Mutex<..>>` 包着：每个步骤一个同步的 `with_store` 闭包，绝不把
-/// `&Store`（rusqlite 的 Connection 不是 Sync）留到 `.await` 的另一边。
-pub async fn fire(
-    store: &Arc<tokio::sync::Mutex<TriggerStore>>,
-    durable: &Session,
-    lookup: &TemplateLookup,
-    definitions: &std::sync::RwLock<Vec<TriggerDefinition>>,
-    durable_db: &std::path::Path,
-    code: &str,
-    fired_by: &Actor,
-    now_ms: i64,
-) -> Result<FireOutcome> {
-    let trigger = {
-        let definition = definitions.read().unwrap_or_else(|p| p.into_inner());
-        definition.iter().find(|definition| definition.code() == code).cloned()
-    };
-    let Some(trigger) = trigger else {
-        return Err(not_found(format!("trigger {code} not found")));
-    };
-    // ① 许可（纯值判断，不碰库）
-    if !trigger.permits(&map_actor(fired_by)) {
-        return Ok(FireOutcome::Denied {
-            slug: format!("fire-denied: {code} by {}", fired_by.id),
-        });
-    }
-    // ② 记账（唯一键去重）
-    let inserted = {
-        let store = store.lock().await;
-        store.record_fire(code, now_ms, None).map_err(internal)?
-    };
-    if inserted == Inserted::AlreadyThere {
-        return Ok(FireOutcome::AlreadyFired);
-    }
-    // ③ 串行策略：该会话有非终态 task 就 skipped。
-    if trigger.policy() == nous_store::Policy::Serial {
-        if let nous_store::Target::Conversation(conversation) = trigger.target() {
-            if task_busy(durable_db, *conversation)? {
-                let store = store.lock().await;
-                store.mark_skipped(code, now_ms).map_err(internal)?;
-                return Ok(FireOutcome::Skipped);
+/// 为什么是「两段 JSON 字符串」而不是 `Value`：账本只负责记，不解释语义；
+/// 存原文就不会因为我们哪天改了解析就把历史账读成另一个意思。
+/// `params` 超过 `nous_store::fires::PARAMS_MAX_BYTES` 由 store 在写入路径上截断。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FireInput<'a> {
+    /// 点火事件的**短标签**（`git.push`，或 `{"kind":"event","ref":"git.push"}` 这种一行 JSON）。
+    /// 它是「哪一类事件」，不是 payload —— 大的东西走 `params`，4KB 上限才有的放矢。
+    /// 定时点火没有（`None`）。
+    pub event: Option<&'a str>,
+    /// 收到的参数 JSON 原文；没有就是 `None`。
+    pub params: Option<&'a str>,
+}
+
+/// 账本里的 `firedBy` 字符串：**actor 的 id 原样**。
+///
+/// 不拼 `kind:id`：账本回答的是「谁敲的」（`webhook:github` / `tick:09:00` / 用户 id），
+/// 而 kind 的三值语义已经记在 durable 的 entry 上，这里再拼一份就是第二份真相。
+pub fn fired_by_label(actor: &Actor) -> &str {
+    &actor.id
+}
+
+impl TriggerRuntime {
+    /// 固定六步的点火本体。**不做调度、不读时钟**（`now_ms` 由调用方给）。
+    ///
+    /// 五份上下文（store / durable / lookup / definitions / durable_db）都来自 `self`，
+    /// 值参数只有 code / actor / now_ms / input 四个 —— 九个参数的函数没人读得动，
+    /// 拆成结构体只是多一层转手，所以收成方法。
+    ///
+    /// `store` 用 `Arc<Mutex<..>>` 包着：每个步骤一个同步的 `with_store` 闭包，绝不把
+    /// `&Store`（rusqlite 的 Connection 不是 Sync）留到 `.await` 的另一边。
+    pub async fn fire_steps(
+        &self,
+        code: &str,
+        fired_by: &Actor,
+        now_ms: i64,
+        input: &FireInput<'_>,
+    ) -> Result<FireOutcome> {
+        let trigger = {
+            let definition = self.definitions.read().unwrap_or_else(|p| p.into_inner());
+            definition.iter().find(|definition| definition.code() == code).cloned()
+        };
+        let Some(trigger) = trigger else {
+            return Err(not_found(format!("trigger {code} not found")));
+        };
+        // ① 许可（纯值判断，不碰库）
+        if !trigger.permits(&map_actor(fired_by)) {
+            return Ok(FireOutcome::Denied {
+                slug: format!("fire-denied: {code} by {}", fired_by.id),
+            });
+        }
+        // ② 记账（唯一键去重）。#114：谁敲的 + 什么事件 + 什么参数一起落 ——
+        // 这三样在作用域里本来就有，只是以前没进库。
+        let inserted = {
+            let store = self.store.lock().await;
+            store
+                .record_fire(
+                    code,
+                    now_ms,
+                    &nous_store::FireRecord {
+                        note: None,
+                        fired_by: Some(fired_by_label(fired_by)),
+                        event: input.event,
+                        params: input.params,
+                    },
+                )
+                .map_err(internal)?
+        };
+        if inserted == Inserted::AlreadyThere {
+            return Ok(FireOutcome::AlreadyFired);
+        }
+        // ③ 串行策略：该会话有非终态 task 就 skipped。
+        if trigger.policy() == nous_store::Policy::Serial {
+            if let nous_store::Target::Conversation(conversation) = trigger.target() {
+                if task_busy(&self.durable_db, *conversation)? {
+                    let store = self.store.lock().await;
+                    store.mark_skipped(code, now_ms).map_err(internal)?;
+                    return Ok(FireOutcome::Skipped);
+                }
             }
         }
-    }
-    // ④ 目标会话
-    let conversation = match trigger.target() {
-        nous_store::Target::Conversation(id) => *id,
-        nous_store::Target::New => {
-            let value = durable
-                .create_conversation(json!({ "name": format!("trigger:{code}") }))
-                .await
-                .map_err(internal)?;
-            value.get("id").and_then(Value::as_i64).ok_or(internal("create_conversation 没回 id".to_string()))?
+        // ④ 目标会话
+        let conversation = match trigger.target() {
+            nous_store::Target::Conversation(id) => *id,
+            nous_store::Target::New => {
+                let value = self.durable
+                    .create_conversation(json!({ "name": format!("trigger:{code}") }))
+                    .await
+                    .map_err(internal)?;
+                value.get("id").and_then(Value::as_i64).ok_or(internal("create_conversation 没回 id".to_string()))?
+            }
+        };
+        // 模板渲染：只替换 {{code}} / {{fire_at}} 两个占位符。
+        let ref_name = trigger.template_ref().ref_name().to_string();
+        let Some(text) = (self.lookup)(&ref_name) else {
+            let store = self.store.lock().await;
+            store.mark_orphaned_with_note(code, now_ms, "template-missing").map_err(internal)?;
+            return Ok(FireOutcome::TemplateMissingOrphaned);
+        };
+        let prompt = text.replace("{{code}}", code).replace("{{fire_at}}", &now_ms.to_string());
+        // ⑤ 提交
+        let trigger_actor = Actor::system(format!("trigger:{code}"));
+        let outcome = submit_message(
+            &self.durable,
+            SubmitRequest {
+                conversation,
+                content: Value::String(prompt),
+                request_id: Some(nous_store::request_id(code, now_ms)),
+            },
+            &trigger_actor,
+        )
+        .await
+        .map_err(|error| internal(format!("submit_message: {error}")))?;
+        // ⑥ 血缘：与目标会话同在一个 durable 库里（`qrd3wh.sessions.origins`），不建表。
+        // 模板 ref 就是「终极模板」的名字；`forced` 只给手动 launch，这里恒 false。
+        record_origin(
+            &self.durable,
+            OriginRecord {
+                id: conversation,
+                ultimate: ref_name.clone(),
+                trigger: code.to_string(),
+                at: now_ms,
+                forced: false,
+            },
+        )
+        .await
+        .map_err(|error| internal(format!("record_origin: {error}")))?;
+        // ⑦ 落账 done（又是同步片段）
+        {
+            let store = self.store.lock().await;
+            store.mark_done(code, now_ms).map_err(internal)?;
         }
-    };
-    // 模板渲染：只替换 {{code}} / {{fire_at}} 两个占位符。
-    let ref_name = trigger.template_ref().ref_name().to_string();
-    let Some(text) = lookup(&ref_name) else {
-        let store = store.lock().await;
-        store.mark_orphaned_with_note(code, now_ms, "template-missing").map_err(internal)?;
-        return Ok(FireOutcome::TemplateMissingOrphaned);
-    };
-    let prompt = text.replace("{{code}}", code).replace("{{fire_at}}", &now_ms.to_string());
-    // ⑤ 提交
-    let trigger_actor = Actor::system(format!("trigger:{code}"));
-    let outcome = submit_message(
-        durable,
-        SubmitRequest {
-            conversation,
-            content: Value::String(prompt),
-            request_id: Some(nous_store::request_id(code, now_ms)),
-        },
-        &trigger_actor,
-    )
-    .await
-    .map_err(|error| internal(format!("submit_message: {error}")))?;
-    // ⑥ 血缘：与目标会话同在一个 durable 库里（`qrd3wh.sessions.origins`），不建表。
-    // 模板 ref 就是「终极模板」的名字；`forced` 只给手动 launch，这里恒 false。
-    record_origin(
-        durable,
-        OriginRecord {
-            id: conversation,
-            ultimate: ref_name.clone(),
-            trigger: code.to_string(),
-            at: now_ms,
-            forced: false,
-        },
-    )
-    .await
-    .map_err(|error| internal(format!("record_origin: {error}")))?;
-    // ⑦ 落账 done（又是同步片段）
-    {
-        let store = store.lock().await;
-        store.mark_done(code, now_ms).map_err(internal)?;
+        Ok(FireOutcome::Fired {
+            session: conversation,
+            submission: outcome.submission_id,
+            entry: outcome.entry_id,
+        })
     }
-    Ok(FireOutcome::Fired {
-        session: conversation,
-        submission: outcome.submission_id,
-        entry: outcome.entry_id,
-    })
 }
 
 /// 该会话里有没有非终态 task（只读，走 durable 的只读句柄）。
@@ -205,6 +243,9 @@ pub fn observation_report(
                 "state": fire.state.as_str(),
             })),
             "counts": counts_json(&counts),
+            // #117：定义面与工程面同一份引用（同一个方法，不各算一套）。
+            "templateRef": template_ref_json(trigger),
+            "firesAllowedBy": fires_allowed_by_json(trigger),
         }));
     }
     Ok(json!({
@@ -219,19 +260,26 @@ pub fn observation_report(
 
 /// 一个触发器最近的账（#58 的 `GET /v1/triggers/:code/fires`），时间倒序。
 /// 与 [`observation_report`] 同一条接缝：`&Store` 进，JSON 出。
+///
+/// #114：`since` 是 `fire_at` 游标（`fire_at < since`），`counts` 并进同一回包 ——
+/// 引擎本来就 `GROUP BY` 过一次，省 Desk 一次往返。**`counts` 永远是整个账本的**，
+/// 不随游标缩水：否则「共 N 条」会跟着翻页变，读的人没法判断翻到头了没有。
 pub fn fire_history(
     store: &TriggerStore,
     definitions: &[TriggerDefinition],
     code: &str,
     limit: i64,
+    since: Option<i64>,
 ) -> Result<Value> {
     if !definitions.iter().any(|trigger| trigger.code() == code) {
         return Err(not_found(format!("trigger {code} not found")));
     }
-    let rows = store.recent_fires(code, limit).map_err(internal)?;
+    let rows = store.recent_fires_since(code, limit, since).map_err(internal)?;
+    let counts = store.fire_counts(code).map_err(internal)?;
     Ok(json!({
         "code": code,
-        "fires": rows.iter().map(|fire| fire_row_json(fire)).collect::<Vec<_>>(),
+        "counts": counts_json(&counts),
+        "fires": rows.iter().map(fire_row_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -239,8 +287,14 @@ fn fire_row_json(fire: &nous_store::Fire) -> Value {
     json!({
         "fireAt": fire.fire_at,
         "state": fire.state.as_str(),
-        "requestId": fire.request_id,
+        "firedBy": fire.fired_by,
+        "event": fire.event,
+        "params": fire.params,
         "note": fire.note,
+        "requestId": fire.request_id,
+        // 恒在的布尔：`true` = 落库时被砍过尾巴（正文只有前 4KB）。
+        // `false` 不等于「没参数」—— 那个看 `params` 是不是 null。
+        "paramsTruncated": fire.params_truncated,
     })
 }
 
@@ -271,7 +325,12 @@ pub async fn fire_state(store: &tokio::sync::Mutex<TriggerStore>, code: &str, no
 }
 
 /// 一行定义 → 对外 JSON（`/v1/triggers` 与 CLI 观测读口共用同一个形状）。
+///
+/// #117：正向引用面两格 —— `templateRef`（`{kind, ref}`）与 `firesAllowedBy`
+/// （`["<kind>:<id>", …]`，顺序即库里的顺序）。两者都从**定义行**读，不从盘上猜。
 pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
+    // 引用面两格来自同一份解析：`reference_json` 会把定义反序列化一次，别拿两格调两次。
+    let (template_ref, fires_allowed_by) = reference_json(row);
     json!({
         "code": row.code,
         "name": row.name,
@@ -279,7 +338,37 @@ pub(crate) fn definition_json(row: &nous_store::triggers::Trigger) -> Value {
         "nextFireAt": row.next_fire_at,
         "version": row.version,
         "spec": serde_json::from_str::<Value>(&row.spec).unwrap_or(Value::Null),
+        "templateRef": template_ref,
+        "firesAllowedBy": fires_allowed_by,
     })
+}
+
+/// 定义行的两格引用面（`templateRef` / `firesAllowedBy`）。
+///
+/// 取法是**把行还原成领域定义再问它** —— 清单、观测、`/v1/triggers` 三处只有这一份拼法。
+/// 行读不回来（坏定义）就 `null` / `[]`，不猜、不 500。
+fn reference_json(row: &nous_store::triggers::Trigger) -> (Value, Value) {
+    match nous_store::Trigger::from_row(row, &row.spec) {
+        Ok(definition) => (template_ref_json(&definition), fires_allowed_by_json(&definition)),
+        Err(_) => (Value::Null, Value::Array(Vec::new())),
+    }
+}
+
+/// 正向引用面（#117）：`templateRef` 的 wire 形状 `{"kind":"preset","ref":"…"}`。
+pub fn template_ref_json(trigger: &nous_store::Trigger) -> Value {
+    json!({ "kind": "preset", "ref": trigger.template_ref().ref_name() })
+}
+
+/// 正向引用面（#117）：点火许可名单摊平成 `["<kind>:<id>", …]`（顺序即定义里的顺序）。
+/// 写法与 `FireActor::display()` 同一套，客户端只显示、不解析。
+pub fn fires_allowed_by_json(trigger: &nous_store::Trigger) -> Value {
+    Value::Array(
+        trigger
+            .fires_allowed_by()
+            .iter()
+            .map(|actor| Value::String(actor.display()))
+            .collect(),
+    )
 }
 
 
@@ -366,8 +455,20 @@ impl TriggerRuntime {
 
     /// 经统一六步点火；成功时若有 faux 装配就顺手跑一轮 assistant。
     pub async fn fire(&self, code: &str, fired_by: &Actor, now_ms: i64) -> Result<FireOutcome> {
+        self.fire_with(code, fired_by, now_ms, &FireInput::default()).await
+    }
+
+    /// #114：带事件/参数的点火。定时与手动点火走 [`Self::fire`]（没有事件参数），
+    /// 事件源（webhook / ext）走这条 —— 两条都在同一个六步里，**不是第二条写通道**。
+    pub async fn fire_with(
+        &self,
+        code: &str,
+        fired_by: &Actor,
+        now_ms: i64,
+        input: &FireInput<'_>,
+    ) -> Result<FireOutcome> {
         // 每一步单独取/放锁：rusqlite 的 Connection 不是 Sync，MutexGuard 不许跨 await。
-        let outcome = fire(&self.store, &self.durable, &self.lookup, &self.definitions, &self.durable_db, code, fired_by, now_ms).await?;
+        let outcome = self.fire_steps(code, fired_by, now_ms, input).await?;
         if let FireOutcome::Fired { session, submission, entry } = &outcome {
             let submitted = submission_to_turn(&self.durable_db, *session, *submission, *entry).await?;
             let trigger_actor = Actor::system(format!("trigger:{code}"));

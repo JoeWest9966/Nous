@@ -27,8 +27,9 @@ pub use error::{Refusal, RepoError, Result};
 pub use git::materialize_head_dir;
 pub use files::{sha256, WriteFile, WrittenFile, MAX_FILE_BYTES};
 pub use publish::{
-    validate_manifest, CommitDetail, CommitFile, CommitResult, HistoryItem, LifecycleResult,
-    ProjectHistoryItem, Pushed, RollbackResult, WriteCommit, WriteCommitResult,
+    manifest_issues, param_expectation, param_value_ok, validate_manifest, CommitDetail,
+    CommitFile, CommitResult, HistoryItem, LifecycleResult, ManifestIssue, ProjectHistoryItem,
+    Pushed, RollbackResult, WriteCommit, WriteCommitResult, PARAM_TYPES,
 };
 pub use upstream::{
     AdoptNeighbor, AdoptRecord, AdoptResult, CheckCache, CheckReport, CheckSkill, ComparedFile,

@@ -31,6 +31,10 @@ fn fire(state: FireState, fire_at: i64) -> Fire {
         state,
         request_id: request_id("nightly_digest", fire_at),
         note: None,
+        fired_by: None,
+        event: None,
+        params: None,
+        params_truncated: false,
     }
 }
 
@@ -40,18 +44,18 @@ fn same_pair_twice_is_still_one_row() {
     // 判据 3（唯一键 = 幂等的物理保证）：同 (code, fire_at) 再来一次不是错误，
     // 是「已经有了」。去掉 PRIMARY KEY → 行数 2 → 这条红。
     assert_eq!(
-        store.record_fire("nightly_digest", 1_700_000_060_000, None).expect("first"),
+        store.record_fire("nightly_digest", 1_700_000_060_000, &nous_store::FireRecord::default()).expect("first"),
         Inserted::New
     );
     assert_eq!(
-        store.record_fire("nightly_digest", 1_700_000_060_000, None).expect("second"),
+        store.record_fire("nightly_digest", 1_700_000_060_000, &nous_store::FireRecord::default()).expect("second"),
         Inserted::AlreadyThere
     );
     assert_eq!(count(&store), 1, "唯一键去掉 → 这里变 2");
 
     // 不同的 fire_at 是新的一笔账。
     assert_eq!(
-        store.record_fire("nightly_digest", 1_700_000_120_000, None).expect("third"),
+        store.record_fire("nightly_digest", 1_700_000_120_000, &nous_store::FireRecord::default()).expect("third"),
         Inserted::New
     );
     assert_eq!(count(&store), 2);
@@ -171,9 +175,9 @@ fn reclaim_is_pure_and_keeps_input_order() {
 #[test]
 fn the_scan_sees_pending_and_orphaned_but_not_done() {
     let (_dir, store) = open();
-    store.record_fire("nightly_digest", 100, None).expect("pending");
-    store.record_fire("nightly_digest", 200, None).expect("orphaned");
-    store.record_fire("nightly_digest", 300, None).expect("done");
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::default()).expect("pending");
+    store.record_fire("nightly_digest", 200, &nous_store::FireRecord::default()).expect("orphaned");
+    store.record_fire("nightly_digest", 300, &nous_store::FireRecord::default()).expect("done");
     store.mark_orphaned("nightly_digest", 200).expect("mark");
     store.mark_done("nightly_digest", 300).expect("mark");
 
@@ -192,7 +196,7 @@ fn done_is_terminal_a_later_scan_cannot_downgrade_it() {
     // 判据 4 的另一半：`done` 不只是「这一轮不重放」，而是**任何一轮都碰不到**。
     // `mark_orphaned` 的 `AND state = 'pending'` 就是这条保证；去掉它 → 重放同一条消息 → 红。
     let (_dir, store) = open();
-    store.record_fire("nightly_digest", 100, None).expect("fire");
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::default()).expect("fire");
     store.mark_done("nightly_digest", 100).expect("done");
 
     store.mark_orphaned("nightly_digest", 100).expect("no-op");
@@ -201,7 +205,7 @@ fn done_is_terminal_a_later_scan_cannot_downgrade_it() {
 
     // 再记账（同一拍敲两次）也不许把它退回 pending。
     assert_eq!(
-        store.record_fire("nightly_digest", 100, None).expect("dup"),
+        store.record_fire("nightly_digest", 100, &nous_store::FireRecord::default()).expect("dup"),
         Inserted::AlreadyThere
     );
     assert_eq!(
@@ -217,7 +221,7 @@ fn done_is_terminal_a_later_scan_cannot_downgrade_it() {
 #[test]
 fn mark_done_and_mark_orphaned_are_idempotent() {
     let (_dir, store) = open();
-    store.record_fire("nightly_digest", 100, Some("首轮")).expect("fire");
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::note("首轮")).expect("fire");
 
     store.mark_orphaned("nightly_digest", 100).expect("orphaned");
     store.mark_orphaned("nightly_digest", 100).expect("orphaned again");
@@ -239,15 +243,15 @@ fn mark_done_and_mark_orphaned_are_idempotent() {
 fn fire_counts_groups_by_state_from_the_ledger() {
     let (_dir, store) = open();
     // done×2、skipped×1、orphaned×1、pending×1 —— 逐项对上 `GROUP BY state`。
-    store.record_fire("nightly_digest", 100, None).expect("fire");
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::default()).expect("fire");
     store.mark_done("nightly_digest", 100).expect("done");
-    store.record_fire("nightly_digest", 200, None).expect("fire");
+    store.record_fire("nightly_digest", 200, &nous_store::FireRecord::default()).expect("fire");
     store.mark_done("nightly_digest", 200).expect("done");
-    store.record_fire("nightly_digest", 300, None).expect("fire");
+    store.record_fire("nightly_digest", 300, &nous_store::FireRecord::default()).expect("fire");
     store.mark_skipped("nightly_digest", 300).expect("skipped");
-    store.record_fire("nightly_digest", 400, None).expect("fire");
+    store.record_fire("nightly_digest", 400, &nous_store::FireRecord::default()).expect("fire");
     store.mark_orphaned("nightly_digest", 400).expect("orphaned");
-    store.record_fire("nightly_digest", 500, None).expect("fire");
+    store.record_fire("nightly_digest", 500, &nous_store::FireRecord::default()).expect("fire");
 
     let counts = store.fire_counts("nightly_digest").expect("fire_counts");
     assert_eq!(counts.done, 2);
@@ -283,12 +287,12 @@ fn last_resolved_fire_skips_pending_and_orders_desc() {
     let (_dir, store) = open();
     assert!(store.last_resolved_fire("nightly_digest").expect("r").is_none());
 
-    store.record_fire("nightly_digest", 100, None).expect("fire");
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::default()).expect("fire");
     store.mark_skipped("nightly_digest", 100).expect("skipped");
-    store.record_fire("nightly_digest", 200, None).expect("fire");
+    store.record_fire("nightly_digest", 200, &nous_store::FireRecord::default()).expect("fire");
     store.mark_done("nightly_digest", 200).expect("done");
     // pending 的 300 不算「上次点火」。
-    store.record_fire("nightly_digest", 300, None).expect("fire");
+    store.record_fire("nightly_digest", 300, &nous_store::FireRecord::default()).expect("fire");
 
     let last = store.last_resolved_fire("nightly_digest").expect("r").expect("行");
     assert_eq!(last.fire_at, 200);
@@ -299,7 +303,7 @@ fn last_resolved_fire_skips_pending_and_orders_desc() {
 fn recent_fires_orders_desc_and_limits() {
     let (_dir, store) = open();
     for at in [100, 200, 300] {
-        store.record_fire("nightly_digest", at, None).expect("fire");
+        store.record_fire("nightly_digest", at, &nous_store::FireRecord::default()).expect("fire");
     }
     let recent = store.recent_fires("nightly_digest", 2).expect("recent");
     let ats: Vec<i64> = recent.iter().map(|fire| fire.fire_at).collect();
@@ -335,4 +339,206 @@ fn scheduler_lag_grows_when_the_heartbeat_stalls() {
     );
     // 一拍都没响过（刚启动）：0，不是无限大。
     assert_eq!(nous_store::scheduler_lag(600_000, None, tick), 0);
+}
+
+// ── #114：账本补「被谁 / 什么参数」（fired_by / event / params）+ since 游标 ──────
+
+#[test]
+fn a_fire_records_who_fired_it_and_with_what_params() {
+    // 排障第一问「谁敲的」：actor 字符串原样落库，读回来一个字不差。
+    let (_dir, store) = open();
+    let inserted = store
+        .record_fire(
+            "nightly_digest",
+            1_700_000_060_000,
+            &nous_store::FireRecord {
+                note: None,
+                fired_by: Some("webhook:github"),
+                event: Some("git.push"),
+                params: Some(r#"{"repo":"nous","commits":2}"#),
+            },
+        )
+        .expect("fire");
+    assert_eq!(inserted, Inserted::New);
+
+    let row = store
+        .fire("nightly_digest", 1_700_000_060_000)
+        .expect("read")
+        .expect("行");
+    assert_eq!(row.fired_by.as_deref(), Some("webhook:github"), "谁敲的");
+    assert_eq!(row.event.as_deref(), Some("git.push"), "什么事件");
+    assert_eq!(
+        row.params.as_deref(),
+        Some(r#"{"repo":"nous","commits":2}"#),
+        "参数原样落（JSON 字符串，不在这里解释语义）"
+    );
+    assert!(!row.params_truncated, "没超 4KB 就不许标截断");
+}
+
+#[test]
+fn a_fire_without_an_actor_or_params_keeps_nulls() {
+    // 老调用方（`record_fire`）只有 note：其余三列是 null，不是空串。
+    let (_dir, store) = open();
+    store.record_fire("nightly_digest", 100, &nous_store::FireRecord::note("首轮")).expect("fire");
+    let row = store.fire("nightly_digest", 100).expect("read").expect("行");
+    assert_eq!(row.note.as_deref(), Some("首轮"));
+    assert_eq!(row.fired_by, None);
+    assert_eq!(row.event, None);
+    assert_eq!(row.params, None);
+    assert!(!row.params_truncated);
+}
+
+#[test]
+fn params_larger_than_4kb_are_truncated_on_the_way_in() {
+    // 一条大 webhook 不许撑爆账本：落库前截到 4KB，并留下「截过」的标记。
+    let (_dir, store) = open();
+    let huge = format!("{{\"body\":\"{}\"}}", "x".repeat(8 * 1024));
+    store
+        .record_fire(
+            "nightly_digest",
+            100,
+            &nous_store::FireRecord {
+                note: None,
+                fired_by: Some("webhook:github"),
+                event: Some("git.push"),
+                params: Some(&huge),
+            },
+        )
+        .expect("fire");
+
+    let row = store.fire("nightly_digest", 100).expect("read").expect("行");
+    let stored = row.params.expect("params");
+    assert!(
+        stored.len() <= nous_store::fires::PARAMS_MAX_BYTES,
+        "落库长度 {} 超过 {} 字节上限",
+        stored.len(),
+        nous_store::fires::PARAMS_MAX_BYTES
+    );
+    assert!(row.params_truncated, "截断了就要在回包里说清楚");
+    // 截断后的正文是原文的前缀（不是另一份数据）。
+    assert!(huge.starts_with(&stored), "截断只许砍尾巴，不许改写正文");
+
+    // 对照库：`length(params)` 也是同一个上限 —— 上限在写入路径上，不只在读的时候。
+    let in_db: i64 = store
+        .conn()
+        .query_row("SELECT length(params) FROM fires WHERE trigger_code = 'nightly_digest'", [], |row| row.get(0))
+        .expect("length");
+    assert_eq!(in_db as usize, nous_store::fires::PARAMS_MAX_BYTES);
+}
+
+#[test]
+fn an_event_larger_than_4kb_is_truncated_too() {
+    // #114 的票面：事件本身也可能很大 —— event 与 params 各有各的 4KB 上限，
+    // `params_truncated` 是「任一被截」，不是「params 被截」。
+    let (_dir, store) = open();
+    let huge_event = format!("{{\"kind\":\"event\",\"body\":\"{}\"}}", "e".repeat(8 * 1024));
+    store
+        .record_fire(
+            "nightly_digest",
+            101,
+            &nous_store::FireRecord {
+                note: None,
+                fired_by: Some("webhook:github"),
+                event: Some(&huge_event),
+                params: Some(r#"{"repo":"nous"}"#),
+            },
+        )
+        .expect("fire");
+
+    let row = store.fire("nightly_digest", 101).expect("read").expect("行");
+    let stored_event = row.event.expect("event");
+    assert!(
+        stored_event.len() <= nous_store::fires::PARAMS_MAX_BYTES,
+        "event 落库长度 {} 超过 {} 字节上限",
+        stored_event.len(),
+        nous_store::fires::PARAMS_MAX_BYTES
+    );
+    assert!(huge_event.starts_with(&stored_event), "截断只许砍尾巴，不许改写正文");
+    assert!(row.params_truncated, "event 被截了也要说：标记是「任一被截」");
+    assert_eq!(
+        row.params.as_deref(),
+        Some(r#"{"repo":"nous"}"#),
+        "params 自己没超上限就不许动它"
+    );
+}
+
+#[test]
+fn params_exactly_at_the_limit_are_not_marked_truncated() {
+    // 边界：恰好 4KB 不算超（严格大于才截），免得「刚好够」被当成坏账。
+    let (_dir, store) = open();
+    let exact = "y".repeat(nous_store::fires::PARAMS_MAX_BYTES);
+    store
+        .record_fire(
+            "nightly_digest",
+            100,
+            &nous_store::FireRecord { note: None, fired_by: None, event: None, params: Some(&exact) },
+        )
+        .expect("fire");
+    let row = store.fire("nightly_digest", 100).expect("read").expect("行");
+    assert_eq!(row.params.as_deref(), Some(exact.as_str()));
+    assert!(!row.params_truncated);
+}
+
+#[test]
+fn since_is_a_strict_fire_at_cursor_and_pages_do_not_overlap() {
+    // Desk 宽层「再拉更早 20 条」：第二页与第一页不重叠。
+    let (_dir, store) = open();
+    for at in [100, 200, 300, 400, 500] {
+        store.record_fire("nightly_digest", at, &nous_store::FireRecord::default()).expect("fire");
+    }
+    let first = store.recent_fires_since("nightly_digest", 2, None).expect("page1");
+    let ats: Vec<i64> = first.iter().map(|fire| fire.fire_at).collect();
+    assert_eq!(ats, vec![500, 400], "第一页时间倒序");
+
+    let cursor = *ats.last().expect("有游标");
+    let second = store.recent_fires_since("nightly_digest", 2, Some(cursor)).expect("page2");
+    let ats2: Vec<i64> = second.iter().map(|fire| fire.fire_at).collect();
+    assert_eq!(ats2, vec![300, 200], "第二页从游标往前，不与第一页重叠");
+    assert!(!ats2.contains(&cursor), "游标那一行只出现一次（严格小于）");
+
+    let third = store.recent_fires_since("nightly_digest", 2, Some(200)).expect("page3");
+    assert_eq!(third.iter().map(|f| f.fire_at).collect::<Vec<_>>(), vec![100]);
+    let fourth = store.recent_fires_since("nightly_digest", 2, Some(100)).expect("page4");
+    assert!(fourth.is_empty(), "翻到头就是空，不是回到第一页");
+}
+
+#[test]
+fn since_without_a_cursor_behaves_like_the_old_limit_query() {
+    let (_dir, store) = open();
+    for at in [100, 200, 300] {
+        store.record_fire("nightly_digest", at, &nous_store::FireRecord::default()).expect("fire");
+    }
+    let with_none = store.recent_fires_since("nightly_digest", 2, None).expect("none");
+    let old = store.recent_fires("nightly_digest", 2).expect("old");
+    assert_eq!(with_none, old, "since 缺省 == 老端点的 limit 语义");
+}
+
+#[test]
+fn ledger_rows_written_before_the_columns_existed_still_read_back() {
+    // 补列之前的老账：`firedBy`/`params` 为 null，读口照常回（不回填、不报错）。
+    let dir = tempfile::tempdir().expect("临时目录");
+    let path = dir.path().join("nous.db");
+    {
+        let store = Store::open(&path).expect("open");
+        store
+            .create_trigger(NewTrigger { code: "nightly_digest", name: "夜报", spec: "{}" }, 1_000)
+            .expect("create");
+        // 按**补列前**的形状写一行：只有老五列（新列走 DEFAULT NULL）。
+        store
+            .conn()
+            .execute(
+                "INSERT INTO fires (trigger_code, fire_at, state, request_id, note)
+                 VALUES ('nightly_digest', 7000, 'done', 'trigger:nightly_digest:7000', NULL)",
+                [],
+            )
+            .expect("老形状");
+    }
+    let store = Store::open(&path).expect("reopen");
+    let row = store.fire("nightly_digest", 7000).expect("read").expect("行");
+    assert_eq!(row.state, FireState::Done);
+    assert_eq!(row.fired_by, None, "老账就当没记");
+    assert_eq!(row.event, None);
+    assert_eq!(row.params, None);
+    assert!(!row.params_truncated, "没截过就是 false，不是 null");
+    assert_eq!(store.recent_fires_since("nightly_digest", 10, None).expect("page").len(), 1);
 }

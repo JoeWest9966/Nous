@@ -20,6 +20,8 @@ nous-repo = { workspace = true }
 nous-tools = { workspace = true }
 # 端点：Route 声明 + HTTP 回包壳。
 nous-routes = { workspace = true }
+# #117：影响面按 `trigger == code` 从组合名册里挑（组合插件是那条回包的主人）。
+nous-combos = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

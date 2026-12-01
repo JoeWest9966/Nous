@@ -213,9 +213,9 @@ fn triggers_cli_prints_the_same_json_as_the_endpoint_reader() {
     )
     .unwrap();
     store.update_definition(trigger.code(), &trigger.definition_json()).unwrap();
-    store.record_fire("nightly_digest", 7_000, None).unwrap();
+    store.record_fire("nightly_digest", 7_000, &nous_store::FireRecord::default()).unwrap();
     store.mark_done("nightly_digest", 7_000).unwrap();
-    store.record_fire("nightly_digest", 8_000, None).unwrap();
+    store.record_fire("nightly_digest", 8_000, &nous_store::FireRecord::default()).unwrap();
     store.mark_skipped("nightly_digest", 8_000).unwrap();
 
     let output = app()
