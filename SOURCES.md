@@ -164,3 +164,9 @@ pi-rust: crates/{rpi-harness, rpi-cli, rpi-tui, rpi-extensions, rpi-plugin-sdk}
 | 本库路径 | 来源 | 上下游路径 | 改动 | 状态 |
 |---|---|---|---|---|
 | `crates/Nous/Store/**` | 自写 | — | 自写：Nous 自己的库（`nous.db`）。语义出自票面 #56（表形状逐字照抄）+ `docs/decisions.md` 2026-11-18（存储分离 = 两个文件）。两张表 `triggers` / `fires`、一条自己的迁移链（`schema_version`，`CURRENT_VERSION = 1`）、`reclaim` 纯函数 + `backup_to` / `schema_version` 两个薄接口。**没有上游**：触发器的概念在 pi 里不存在，所以不上台账的提货口径 —— 判据在 `crates/Nous/Store/tests/` 与 `scripts/check-separation.sh` | 自写 |
+
+## 九、#123 附件依赖记录（追加，不改上文任何一行）
+
+| 本库路径 | 来源 | 上下游路径 | 改动 | 状态 |
+|---|---|---|---|---|
+| `crates/Nous/Sessions/src/resources.rs`（`sha256_hex`） | 自写 | — | 自写：40 行 SHA-256 摘要计算 + hex，把附件正文的摘要落进回包/元数据，来源形状是 `wire.md` 的 `sha256` 字段。保留根 `Cargo.toml` 的 `sha2 = "0.10"`（workspace 依赖）与 `nous-sessions/Cargo.toml` 的一行引用。**为什么不用 `nous_server::version::sha256`**：那个纯 Rust 实现在 `nous-server`（app 层，二进制身份模块），`Sessions` 依赖它会与 `Server → Sessions` 成环；`nous-wire` 是 kernel 契约层，只允许 serde + serde_json，也不放哈希。两件哈希用途（产物自哈希 / 附件摘要）各自持有同一算法的独立实现，判据用系统 `sha256sum` 从不同源比对 | 自写 |
