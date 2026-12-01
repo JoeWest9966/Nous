@@ -786,3 +786,13 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
 （`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
 `'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。
+
+## 2026-12-04 · `pending_diff` 的 `before` 已由 #124 修成 `cat-file -p`
+
+**症状**：同上一条；修完后「HEAD 里有这个文件」才第一次真的被读出来 —— 改过的文件不再
+被算成新增，`has_changes` / 文件面 `added`/`removed` 也跟着对了。
+
+**根因**：同一条（`git_ok(root, &["HEAD:<path>"])` 少子命令，错误被 `unwrap_or_default()` 吞掉）。
+
+**解**：`git::content_at(rev, path)` 是「某个提交里那一版」的**唯一写法**（`cat-file -p`），
+`pending_diff` / `history_diff` 都走它；契约里 `before` 仍是字符串，新文件回空串。

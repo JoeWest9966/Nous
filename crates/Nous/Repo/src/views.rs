@@ -251,7 +251,8 @@ pub fn remote_url(root: &Path) -> Result<Option<String>> {
 
 pub fn pending_diff(root: &Path, path: &str) -> Result<Diff> {
     let safe = crate::files::safe_path(root, path)?;
-    let before = git::git_ok(root, &[&format!("HEAD:{path}")]).unwrap_or_default();
+    // 契约里 `before` 是字符串（`wire.md`：`{before, after}` 全文）：HEAD 里没有就是空串。
+    let before = git::content_at(root, "HEAD", path).unwrap_or_default();
     let after = std::fs::read_to_string(safe).unwrap_or_default();
     Ok(Diff { before, after })
 }
@@ -267,10 +268,8 @@ pub fn history_diff(root: &Path, name: &str, hash: &str, path: &str) -> Result<D
         return Err(crate::RepoError::BadRequest("hash 非法".into()));
     }
     let full = format!("{name}/{path}");
-    let before_ref = format!("{hash}^:{full}");
-    let after_ref = format!("{hash}:{full}");
-    let before = git::git_ok(root, &["cat-file", "-p", &before_ref]).unwrap_or_default();
-    let after = git::git_ok(root, &["cat-file", "-p", &after_ref]).unwrap_or_default();
+    let before = git::content_at(root, &format!("{hash}^"), &full).unwrap_or_default();
+    let after = git::content_at(root, hash, &full).unwrap_or_default();
     Ok(Diff { before, after })
 }
 
