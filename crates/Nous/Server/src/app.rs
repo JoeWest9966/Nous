@@ -83,6 +83,47 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// 从一个已装配的 `AppState` 派生出只改一个（或几个）字段的新值。
+    ///
+    /// #123 review K8：原来的 `with_*` 各有 20 行字段复制，加一个字段要在每处各补一行；
+    /// 这里把「逐个 clone 到新值」收成唯一一处。`refreshed` / `runtime` 是 `Mutex`，
+    /// **先拿锁 clone 里面那份内容**（不是 clone 锁本身），这样两边状态一致、不共享锁。
+    /// `route_owners` 按原来每一个调用点的语义保持（默认重建或沿用）。
+    fn rebuild(&self, f: impl FnOnce(&mut Self)) -> Arc<Self> {
+        let mut next = Self {
+            source: self.source.clone(),
+            commands: self.commands.clone(),
+            hub: self.hub.clone(),
+            models: self.models.clone(),
+            refreshed: std::sync::Mutex::new(
+                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            ),
+            catalog_env: self.catalog_env.clone(),
+            injected_models: self.injected_models,
+            runtime: std::sync::Mutex::new(
+                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            ),
+            origin: self.origin.clone(),
+            triggers: self.triggers.clone(),
+            upstream_data: self.upstream_data.clone(),
+            avatar_base: self.avatar_base.clone(),
+            repos: self.repos.clone(),
+            variant_tables: self.variant_tables.clone(),
+            presets: self.presets.clone(),
+            stats: self.stats.clone(),
+            plugins_db: self.plugins_db.clone(),
+            ext: self.ext.clone(),
+            ext_admin: self.ext_admin.clone(),
+            combos: self.combos.clone(),
+            combo_action: self.combo_action.clone(),
+            resources: self.resources.clone(),
+            module_toggles: self.module_toggles.clone(),
+            route_owners: self.route_owners.clone(),
+        };
+        f(&mut next);
+        Arc::new(next)
+    }
+
     pub fn new(
         source: Arc<dyn SessionSource>,
         commands: Arc<dyn CommandSource>,
@@ -121,33 +162,9 @@ impl AppState {
 
     /// 把 presets 写者接上（main 装配一次；测试按临时目录注入）。
     pub fn with_presets(self: Arc<Self>, sources: nous_presets_admin::routes::Sources) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(
-                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: Some(sources),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        self.rebuild(|this| {
+            this.presets = Some(sources);
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -233,33 +250,10 @@ impl AppState {
     /// 换入真编目：默认 catalog 是空的，宿主填进来才有内容。
     pub fn with_models(self: Arc<Self>, models: nous_device::ModelsResponse) -> Arc<Self> {
         self.source.set_model_levels(&models);
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models,
-            catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: true,
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        self.rebuild(|this| {
+            this.models = models;
+            this.injected_models = true;
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -288,33 +282,9 @@ impl AppState {
 
     /// 换入编目来源快照（测试/入口一次性注入；运行时不读全局环境）。
     pub fn with_catalog_env(self: Arc<Self>, catalog_env: nous_device::CatalogEnvironment) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            catalog_env,
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        self.rebuild(|this| {
+            this.catalog_env = catalog_env;
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -330,36 +300,10 @@ impl AppState {
     /// 绑定完成后把实际监听地址告诉 state；返回新的 `Arc` 供 router 使用。
     pub fn with_origin(self: Arc<Self>, origin: impl Into<String>) -> Arc<Self> {
         let origin = origin.into();
-        if origin == self.origin {
-            return self;
-        }
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin,
-            triggers: self.triggers.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        if origin == self.origin { return self; }
+        self.rebuild(|this| {
+            this.origin = origin;
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -415,21 +359,8 @@ impl AppState {
         self: Arc<Self>,
         toggles: nous_device::toggles::ModuleToggles,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(), presets: self.presets.clone(),
-            stats: self.stats.clone(), plugins_db: self.plugins_db.clone(), ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
-            combos: self.combos.clone(), combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: Arc::new(toggles),
-            route_owners: self.route_owners.clone(),
+        self.rebuild(|this| {
+            this.module_toggles = Arc::new(toggles);
         })
     }
 
@@ -462,41 +393,14 @@ impl AppState {
 
     /// #123：接上附件库（main 装配一次；测试按临时目录注入）。
     ///
-    /// 与 `with_presets` 同一形状（整份字段复制一遍，只有一个字段不一样）：`AppState`
-    /// 不是 `Clone`，也不打算变成 `Clone` —— 那次复制正是「什么时候换装配」的唯一出口。
+    /// 走 [`Self::rebuild`]：换一个装配字段就是一次明确的 `this.resources = …`，
+    /// 不再复制一整份字段清单；`Mutex` 字段由 rebuild 取锁 clone 内容。
     pub fn with_resources(
         self: Arc<Self>,
         store: Arc<nous_sessions::resources::ResourceStore>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(
-                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            repos: self.repos.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: Some(store),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: self.route_owners.clone(),
+        self.rebuild(|this| {
+            this.resources = Some(store);
         })
     }
 
@@ -517,51 +421,17 @@ impl AppState {
 
     /// #101：测试注入头像上游基地址（只用于进程内 Router 测试；真机不改）。
     pub fn with_avatar_base_for_test(self: Arc<Self>, base: impl Into<String>) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
-            avatar_base: Some(base.into()),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.avatar_base = Some(base.into());
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
     /// #77：测试注入 data 根（只用于进程内 Router 测试）。
     pub fn with_upstream_data_for_test(self: Arc<Self>, data: impl AsRef<std::path::Path>) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: self.repos.clone(), upstream_data: Some(data.as_ref().to_path_buf()),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.upstream_data = Some(data.as_ref().to_path_buf());
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -573,27 +443,9 @@ impl AppState {
         for (name, repo) in crate::repos::from_path(kind, root.as_ref()) {
             repos.insert(name, repo);
         }
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos,
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.repos = repos;
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -605,22 +457,9 @@ impl AppState {
         let mut tables = self.variant_tables.clone();
         tables.insert("skills".into(), path.as_ref().to_path_buf());
         tables.insert("extend".into(), path.as_ref().to_path_buf());
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(), variant_tables: tables,
-            avatar_base: self.avatar_base.clone(),
-            presets: self.presets.clone(), stats: self.stats.clone(), plugins_db: self.plugins_db.clone(), ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        self.rebuild(|this| {
+            this.variant_tables = tables;
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -629,28 +468,10 @@ impl AppState {
         self.variant_tables.get(kind).cloned()
     }
 
-    // 注：这一族 `with_*` 是 13 段几乎一样的 `Arc::new(Self { … })`。**故意不抽**：
-    // `AppState` 不是 `Clone`，收成一个 builder 就得把 13 份字段清单藏进一个闭包，
-    // 将来加字段时编译器不会再逐个结构体字面量报错（漏一处 = 静默丢状态）。
-    // 重复在这里是编译器能查的代价，不是懒。
-
     /// #110：插件库路径（只读 refs 用；生产由 main 与触发器共用同一份推导）。
     pub fn with_plugins_db(self: Arc<Self>, path: impl Into<std::path::PathBuf>) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            catalog_env: self.catalog_env.clone(), injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            plugins_db: Some(path.into()),
-            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(), variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(), stats: self.stats.clone(),
-            combos: self.combos.clone(), combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(), route_owners: self.route_owners.clone(),
-            ext: self.ext.clone(), ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.plugins_db = Some(path.into());
         })
     }
 
@@ -660,31 +481,9 @@ impl AppState {
 
     /// #57 的点火装配（只有 main 注入一次）。
     pub fn with_triggers(self: Arc<Self>, triggers: trigger_core::TriggerRuntime) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(),
-            triggers: Some(triggers),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.triggers = Some(triggers);
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -699,31 +498,9 @@ impl AppState {
         root: impl Into<std::path::PathBuf>,
         triggers: impl Into<std::path::PathBuf>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: Some(nous_combos::ComboStore::new(root, triggers)),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.combos = Some(nous_combos::ComboStore::new(root, triggers));
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -733,35 +510,9 @@ impl AppState {
         clock: Arc<dyn pi_durable::harness::clock::Clock>,
         clock_allowed: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            refreshed: std::sync::Mutex::new(
-                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: Some(nous_combos::Clock { clock, clock_allowed }),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.combo_action = Some(nous_combos::Clock { clock, clock_allowed });
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -780,35 +531,9 @@ impl AppState {
 
     /// #81：把扩展运行时接到端点层（生产入口只调一次）。
     pub fn with_ext(self: Arc<Self>, runtime: Arc<library_extend::Runtime>) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            refreshed: std::sync::Mutex::new(
-                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            presets: self.presets.clone(),
-            stats: self.stats.clone(),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: Some(runtime),
-            ext_admin: self.ext_admin.clone(),
+        self.rebuild(|this| {
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
+            this.ext = Some(runtime);
         })
     }
 
@@ -822,31 +547,15 @@ impl AppState {
         root: impl Into<std::path::PathBuf>,
         trash: impl Into<std::path::PathBuf>,
     ) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(), commands: self.commands.clone(), hub: self.hub.clone(),
-            models: self.models.clone(), catalog_env: self.catalog_env.clone(),
-            refreshed: std::sync::Mutex::new(self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            injected_models: self.injected_models,
-            runtime: std::sync::Mutex::new(self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone()),
-            origin: self.origin.clone(), triggers: self.triggers.clone(),
-            repos: self.repos.clone(), upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(), stats: self.stats.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: Some({
+        self.rebuild(|this| {
+            this.ext_admin = Some({
                 let mut admin = library_extend::AdminStore::new(root, trash);
                 admin.head_restore = Some(library_extend::HeadRestore(std::sync::Arc::new(|root: &std::path::Path, name: &str| {
                     nous_repo::materialize_head_dir(root, name).map_err(|e| e.to_string())
                 })));
                 admin
-            }),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            });
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
@@ -856,35 +565,9 @@ impl AppState {
 
     /// 装上 stats 的只读句柄（生产装配只调一次；测试用它打真 Router）。
     pub fn with_stats(self: Arc<Self>, runtime: data_data_manager::routes::Paths) -> Arc<Self> {
-        Arc::new(Self {
-            source: self.source.clone(),
-            commands: self.commands.clone(),
-            hub: self.hub.clone(),
-            models: self.models.clone(),
-            runtime: std::sync::Mutex::new(
-                self.runtime.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            catalog_env: self.catalog_env.clone(),
-            injected_models: self.injected_models,
-            refreshed: std::sync::Mutex::new(
-                self.refreshed.lock().unwrap_or_else(|p| p.into_inner()).clone(),
-            ),
-            origin: self.origin.clone(),
-            triggers: self.triggers.clone(),
-            plugins_db: self.plugins_db.clone(),
-            ext: self.ext.clone(),
-            ext_admin: self.ext_admin.clone(),
-            repos: self.repos.clone(),
-            upstream_data: self.upstream_data.clone(),
-            avatar_base: self.avatar_base.clone(),
-            variant_tables: self.variant_tables.clone(),
-            presets: self.presets.clone(),
-            stats: Some(runtime),
-            combos: self.combos.clone(),
-            combo_action: self.combo_action.clone(),
-            resources: self.resources.clone(),
-            module_toggles: self.module_toggles.clone(),
-            route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+        self.rebuild(|this| {
+            this.stats = Some(runtime);
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
 
