@@ -15,6 +15,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        // 判据 1 解析 `git diff --stat` 的英文汇总行（"… changed"）；钉 LC_ALL=C
+        // 与生产出口 `git.rs` 一致，否则中文 locale 机器上文案是中文、解析会 panic。
+        .env("LC_ALL", "C")
         .output()
         .unwrap();
     assert!(
@@ -861,4 +864,88 @@ fn diff_unknown_ref_carries_tag_list() {
         }
         other => panic!("未知 ref 应是 BadTag（400 + tag 清单），得到 {other:?}"),
     }
+}
+
+/// 判据 2 的补（#125 review）：rename 的唯一特殊分支（`git mv`）此前从没被执行过。
+/// 格式认错时 rename 会静默变成「modified，+0 −0」回出去 —— 不红、不报错。这里真跑一次
+/// `git mv`（并改内容），断言 `state=="renamed"`、`from_path` 是旧路径、行数是真实增删。
+#[test]
+fn diff_reports_rename_with_true_line_counts() {
+    let f = Fixture::new();
+    f.commit("dir/old-name.md", "a\nb\nc\n");
+    let v1 = git(&f.upstream, &["rev-parse", "HEAD"]);
+    git(&f.upstream, &["tag", "v1", &v1]);
+
+    git(&f.upstream, &["mv", "dir/old-name.md", "dir/new-name.md"]);
+    // 同时加一行，确保 rename 与内容变更一起被识别（-M 相似度仍过阈值）。
+    fs::write(f.upstream.join("dir/new-name.md"), "a\nb\nc\nd\n").unwrap();
+    git(&f.upstream, &["add", "dir/new-name.md"]);
+    git(&f.upstream, &["commit", "-qm", "rename + grow"]);
+    let v2 = git(&f.upstream, &["rev-parse", "HEAD"]);
+    git(&f.upstream, &["tag", "v2", &v2]);
+
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+    let diff = up.diff("skills", Some("v1"), Some("v2")).unwrap();
+
+    assert_eq!(diff.summary.files, 1, "一次 rename 只算一条：{:?}", diff.files);
+    let file = &diff.files[0];
+    assert_eq!(file.state, "renamed", "mv 要识别成 renamed，不是 modified：{file:?}");
+    assert_eq!(file.path, "dir/new-name.md", "新路径");
+    assert_eq!(file.from_path.as_deref(), Some("dir/old-name.md"), "要带旧路径");
+    // a,b,c → a,b,c,d：加 1 行、删 0 行（真实行数，不是 0/0 兜底）。
+    assert_eq!((file.added, file.deleted), (Some(1), Some(0)), "rename 的行数要是真实的");
+}
+
+/// 判据 6 覆盖（#125 review）：`to` 缺省 = 镜像当前 HEAD。
+#[test]
+fn diff_to_defaults_to_mirror_head() {
+    let f = Fixture::new();
+    let (v1, v2) = seed_two_versions(&f);
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    let by_head = up.diff("skills", Some("v1"), None).unwrap();
+    assert_eq!(by_head.to.r#ref, "HEAD", "缺 to 时回包 ref 记作 HEAD");
+    assert_eq!(by_head.to.sha, v2, "缺 to 时解析到镜像 HEAD（= v2）");
+
+    let explicit = up.diff("skills", Some("v1"), Some("v2")).unwrap();
+    assert_eq!(by_head.summary.files, explicit.summary.files, "缺 to 与显式 v2 结果一致");
+    assert_eq!(by_head.summary.added, explicit.summary.added);
+    assert_eq!(by_head.summary.deleted, explicit.summary.deleted);
+}
+
+/// 判据 6 覆盖（#125 review）：`to` 解析失败 → 400 且带现有 tag 清单（与 pin 同口径）。
+#[test]
+fn diff_unknown_to_carries_tag_list() {
+    let f = Fixture::new();
+    seed_two_versions(&f);
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    let err = up.diff("skills", Some("v1"), Some("nope-not-a-ref")).unwrap_err();
+    match err {
+        nous_repo::RepoError::BadTag { tags, .. } => {
+            assert!(tags.iter().any(|t| t.t == "v1"), "to 解析失败也要带 tag 清单：{tags:?}");
+        }
+        other => panic!("未知 to 应是 BadTag（400 + tag 清单），得到 {other:?}"),
+    }
+}
+
+/// 判据 6 覆盖（#125 review）：`from == to` 也覆盖「to 缺省走 HEAD」的路径 —— 当 from 就是
+/// 镜像 HEAD、to 又不给时，两者相等，应走空数组 + 全 0 的早退，而不是报错。
+#[test]
+fn diff_from_head_with_default_to_is_empty() {
+    let f = Fixture::new();
+    let (_v1, v2) = seed_two_versions(&f);
+    let up = f.subscribe();
+    up.refresh("skills").unwrap();
+
+    // from 直接给 HEAD 的完整 sha，to 缺省（= HEAD）→ from == to。
+    let diff = up.diff("skills", Some(&v2), None).unwrap();
+    assert!(diff.files.is_empty(), "from==to 不该有文件：{:?}", diff.files);
+    assert_eq!(diff.summary.files, 0);
+    assert_eq!(diff.summary.added, 0);
+    assert_eq!(diff.summary.deleted, 0);
+    assert!(!diff.truncated);
 }

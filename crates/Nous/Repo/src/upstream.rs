@@ -1173,10 +1173,28 @@ impl Upstream {
             &["diff", "--numstat", "-z", "-M", &from_sha, &to_sha],
         )?;
         let counts = parse_numstat_z(&numstat);
+        // 遍历时只保留前 DIFF_MAX_FILES 条，别为了列全部文件把整份 diff 都 push 进内存
+        // （票面动机：确认层只取前几条 + 总数，不该吃满内存）；summary 用累加计数器算全量，
+        // `summary.files` 仍是全量总数。
         let mut files = Vec::new();
+        let mut total: usize = 0;
+        let mut added_total: u64 = 0;
+        let mut deleted_total: u64 = 0;
         for (code, from_path, path) in parse_name_status_z(&name_status) {
-            let (added, deleted) = counts.get(&path).copied().unwrap_or((Some(0), Some(0)));
-            let binary = (added.is_none() || deleted.is_none()).then_some(true);
+            total += 1;
+            // numstat 与 name-status 是同一次 diff 的两条输出，理论上逐条对得上（rename 的
+            // numstat key 是新路径）。对不上时**不拿 0 冒充「没变化」**——那会把「行数未知」
+            // 谎报成「改 0 行」。留 None 让 added/deleted 走「未知」，`binary` 也不硬判 true
+            // （缺条目 ≠ 二进制；二进制只认 numstat 明确给的 `-`）。
+            let (added, deleted, binary) = match counts.get(&path).copied() {
+                Some((a, d)) => {
+                    let binary = (a.is_none() || d.is_none()).then_some(true);
+                    (a, d, binary)
+                }
+                None => (None, None, None),
+            };
+            added_total += added.unwrap_or(0);
+            deleted_total += deleted.unwrap_or(0);
             let state = match code {
                 'A' => "added",
                 'D' => "deleted",
@@ -1185,25 +1203,24 @@ impl Upstream {
                 'C' => "added",
                 _ => "modified",
             };
-            files.push(VersionDiffFile {
-                path,
-                state,
-                from_path: (code == 'R').then_some(from_path).flatten(),
-                added: if binary.is_some() { None } else { added },
-                deleted: if binary.is_some() { None } else { deleted },
-                binary,
-            });
+            if files.len() < DIFF_MAX_FILES {
+                files.push(VersionDiffFile {
+                    path,
+                    state,
+                    from_path: (code == 'R').then_some(from_path).flatten(),
+                    added,
+                    deleted,
+                    binary,
+                });
+            }
         }
-        // summary 在截断**之前**算：确认层要的是「总共差了多少」，不是「列出来这几条」。
+        // summary 是全量：确认层要的是「总共差了多少」，不是「列出来这几条」。
         let summary = VersionDiffSummary {
-            files: files.len(),
-            added: files.iter().filter_map(|f| f.added).sum(),
-            deleted: files.iter().filter_map(|f| f.deleted).sum(),
+            files: total,
+            added: added_total,
+            deleted: deleted_total,
         };
-        let truncated = files.len() > DIFF_MAX_FILES;
-        if truncated {
-            files.truncate(DIFF_MAX_FILES);
-        }
+        let truncated = total > DIFF_MAX_FILES;
         Ok(VersionDiff {
             name: source.name.clone(),
             from: VersionDiffRef { r#ref: from_raw, sha: from_sha },
