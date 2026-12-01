@@ -79,6 +79,10 @@ pub trait Host {
     /// 附件库（#123）。`None` = 这个进程没装配存储（只读装配 / 没 data 根），
     /// 那时 `/v1/resources*` 回 503 而不是假装成功，`capabilities.resources.upload` 也是 false。
     fn resources(&self) -> Option<Arc<crate::resources::ResourceStore>>;
+
+    /// 当前时钟（epoch 毫秒，#123 review K5）：附件 `createdAt` 与 `/v1/device` 的 `startedAt`
+    /// 同一口径 —— 由宿主注入，插件（app 层）不自己读墙钟，测试可控。
+    fn now_ms(&self) -> u64;
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -103,6 +107,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn resources(&self) -> Option<Arc<crate::resources::ResourceStore>> {
         (**self).resources()
+    }
+    fn now_ms(&self) -> u64 {
+        (**self).now_ms()
     }
 }
 
@@ -721,7 +728,7 @@ async fn put_resource<H: Host>(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string);
-    let meta = store.put(&name, mime.as_deref(), &body, now_ms())?;
+    let meta = store.put(&name, mime.as_deref(), &body, host.now_ms())?;
     Ok((StatusCode::CREATED, Json(meta.to_json())))
 }
 
@@ -759,14 +766,6 @@ async fn resource_body<H: Host>(
 struct ResourceQuery {
     #[serde(default)]
     name: Option<String>,
-}
-
-/// 附件的时间戳由宿主注入（kernel 不读墙钟）：与 `/v1/device` 的 `startedAt` 同一口径。
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// 端点唯一真相：`/v1/_routes`、`/v1/capabilities`、`docs/plugin-versions.md`

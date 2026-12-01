@@ -26,12 +26,20 @@
 //! `r-<n>` 的 `n` 来自 `.seq`（原子递增），进程重启后从盘上读回来 —— 不是进程内计数器，
 //! 所以「重启后引用仍可解析」是结构保证，不靠重放。`.seq` 落后于盘上最大 id 时（例如手工
 //! 拷进来的文件）以盘上为准，避免覆盖别人的 id。
+//!
+//! ## 额度与序号是同一临界区（#123 review K1）
+//!
+//! `total_bytes()` 在锁外算、锁只护 id 自增时，两个并发上传各自读到「还剩 12 MB」都能过闸，
+//! 落盘后总量越限。所以这里用一把 `Mutex<Reservation>` 同时护「已占字节 / 件数 / 序号」：
+//! 算总量 → 判闸 → 占额度 → 铸 id 全在持锁期间完成，**先记账再落盘**；写正文 / 元数据失败
+//! 必须把额度和序号还回去（序号回退只在「本次写的文件都清掉」之后做，避免撞别人的 id）。
+//! 落盘 IO 仍在锁外，锁里不做文件写。
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::error::SessionError;
 
@@ -40,6 +48,9 @@ pub const MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// 盘上全部附件总字节上限（512 MB）：到顶回 `413`，不靠运维偶发发现盘满。
 pub const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 盘上附件件数上限（5000 件）：小文件的 `read_dir` 与 inode 也不能无限涨，与字节上限同档 413。
+pub const MAX_COUNT: usize = 5000;
 
 /// 名字长度上限（字节）。与常见文件系统 255 的约束对齐，别在跨盘拷贝时才发现。
 pub const MAX_NAME_BYTES: usize = 255;
@@ -94,21 +105,30 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     if name.chars().any(|c| c == '\0' || c.is_control()) {
         return Err("name 含控制字符".to_string());
     }
-    // `/` 与 `\` 都拒（后者在别人眼里是分隔符），`..` 单独拒 —— 不靠「拼完再规范化」，
-    // 「先拼再检查」的写法一旦漏一个分支就是穿越。
+    // `/` 与 `\` 都拒（后者在别人眼里是分隔符）；`.` / `..` 整名拒 —— 不靠「拼完再规范化」，
+    // 「先拼再检查」的写法一旦漏一个分支就是穿越。`a..b.log` 是正常文件名，不能因为
+    // 字符串里恰好有两个点就拒掉（那是「静默拒绝正常输入」，和静默改名一样坏）。
     if name.contains('/') || name.contains('\\') {
         return Err("name 不能含路径分隔符（不静默改名，换一个名字）".to_string());
     }
-    if name == "." || name == ".." || name.contains("..") {
-        return Err("name 不能含 `..`".to_string());
+    if name == "." || name == ".." {
+        return Err("name 不能是 `.` 或 `..`".to_string());
     }
     Ok(())
 }
 
-/// 磁盘上的附件库。**一个进程一份**（内部 `Mutex` 只护序号与总量，不护 IO）。
+/// 磁盘上的附件库。**一个进程一份**（内部 `Mutex` 只护预留账与序号，不护 IO）。
 pub struct ResourceStore {
     root: PathBuf,
-    seq: Mutex<u64>,
+    state: Mutex<Reservation>,
+}
+
+/// 锁内的预留账：已占字节 / 件数与将发的 id 出自同一把锁、同一次读盘。
+#[derive(Debug, Default)]
+struct Reservation {
+    bytes: u64,
+    count: usize,
+    seq: u64,
 }
 
 impl ResourceStore {
@@ -141,8 +161,12 @@ impl ResourceStore {
             }
         }
         let on_disk = read_seq(&root).unwrap_or(0).max(max_id);
-        let store = Self { root, seq: Mutex::new(on_disk) };
-        store.write_seq()?;
+        let used = resumed_bytes(&root);
+        let store = Self {
+            root,
+            state: Mutex::new(Reservation { bytes: used.0, count: used.1, seq: on_disk }),
+        };
+        store.write_seq(on_disk)?;
         Ok(store)
     }
 
@@ -154,8 +178,7 @@ impl ResourceStore {
         self.root.join(".seq")
     }
 
-    fn write_seq(&self) -> std::io::Result<()> {
-        let seq = *self.seq.lock().unwrap_or_else(|poison| poison.into_inner());
+    fn write_seq(&self, seq: u64) -> std::io::Result<()> {
         let tmp = self.root.join(".seq.tmp");
         fs::write(&tmp, seq.to_string().into_bytes())?;
         fs::rename(&tmp, self.seq_path())?;
@@ -170,20 +193,15 @@ impl ResourceStore {
         self.root.join(format!("{id}.json"))
     }
 
-    /// 已用总字节（每次算一遍盘面：附件数量本来就有上限，别为它再维护一份可能漂的账）。
-    fn total_bytes(&self) -> u64 {
-        let mut total = 0;
-        if let Ok(entries) = fs::read_dir(&self.root) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.ends_with(".bin") {
-                    if let Ok(meta) = entry.metadata() {
-                        total += meta.len();
-                    }
-                }
-            }
+    /// 预留失败时把刚才占下的额度还回去（序号也回退到这次没用过的那个值）。
+    fn release(&self, bytes: u64, seq: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.bytes = state.bytes.saturating_sub(bytes);
+        state.count = state.count.saturating_sub(1);
+        // 只有没人继续往前发号才回退；后面的 id 已经发出去时留个洞比撞号好。
+        if state.seq == seq + 1 {
+            state.seq = seq;
         }
-        total
     }
 
     /// 收一个附件。返回元数据；**任何失败都不落盘**（先写 tmp 再 rename）。
@@ -201,17 +219,26 @@ impl ResourceStore {
                 body.len()
             )));
         }
-        let used = self.total_bytes();
-        if used + body.len() as u64 > MAX_TOTAL_BYTES {
-            return Err(SessionError::TooLarge(format!(
-                "附件存储已用 {used} 字节，再加 {} 会超过总上限 {MAX_TOTAL_BYTES}",
-                body.len()
-            )));
-        }
-        let id = {
-            let mut seq = self.seq.lock().unwrap_or_else(|poison| poison.into_inner());
-            *seq += 1;
-            format!("r-{seq}")
+        let (id, reserved_seq) = {
+            let mut state = self.state.lock().unwrap_or_else(|poison| poison.into_inner());
+            if state.count >= MAX_COUNT {
+                return Err(SessionError::TooLarge(format!(
+                    "附件已有 {} 件，达到件数上限 {MAX_COUNT}",
+                    state.count
+                )));
+            }
+            if state.bytes.saturating_add(body.len() as u64) > MAX_TOTAL_BYTES {
+                return Err(SessionError::TooLarge(format!(
+                    "附件存储已用 {} 字节，再加 {} 会超过总上限 {MAX_TOTAL_BYTES}",
+                    state.bytes,
+                    body.len()
+                )));
+            }
+            // 先记账再落盘：并发的两个上传在同一个锁里看到彼此 reserved 的额度。
+            state.bytes += body.len() as u64;
+            state.count += 1;
+            state.seq += 1;
+            (format!("r-{}", state.seq), state.seq)
         };
         let sha256 = sha256_hex(body);
         let meta = ResourceMeta {
@@ -225,21 +252,35 @@ impl ResourceStore {
         // 正文先落（tmp + rename），再落元数据：任何一刻被读到，`.json` 存在就意味着
         // `.bin` 存在（反过来残留 `.bin` 由 `open()` 清）。
         let bin_tmp = self.root.join(format!("{id}.bin.tmp"));
-        fs::write(&bin_tmp, body)
+        if let Err(error) = fs::write(&bin_tmp, body)
             .and_then(|_| fs::rename(&bin_tmp, self.bin_path(&id)))
-            .map_err(|error| SessionError::Internal(format!("写附件失败：{error}")))?;
+        {
+            let _ = fs::remove_file(&bin_tmp);
+            self.release(body.len() as u64, reserved_seq);
+            return Err(SessionError::Internal(format!("写附件失败：{error}")));
+        }
         let meta_tmp = self.root.join(format!("{id}.json.tmp"));
-        let encoded = serde_json::to_vec(&meta.mime_json())
-            .map_err(|error| SessionError::Internal(format!("编码元数据失败：{error}")))?;
+        let encoded = match serde_json::to_vec(&meta.mime_json()) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                let _ = fs::remove_file(self.bin_path(&id));
+                self.release(body.len() as u64, reserved_seq);
+                return Err(SessionError::Internal(format!("编码元数据失败：{error}")));
+            }
+        };
         if let Err(error) =
             fs::write(&meta_tmp, encoded).and_then(|_| fs::rename(&meta_tmp, self.meta_path(&id)))
         {
-            // 元数据没落成 = 这个附件不存在：把正文清掉，别留孤儿。
+            // 元数据没落成 = 这个附件不存在：把正文清掉，别留孤儿，也把额度还回去。
             let _ = fs::remove_file(self.bin_path(&id));
+            self.release(body.len() as u64, reserved_seq);
             return Err(SessionError::Internal(format!("写元数据失败：{error}")));
         }
-        self.write_seq()
-            .map_err(|error| SessionError::Internal(format!("写序号失败：{error}")))?;
+        if let Err(error) = self.write_seq(reserved_seq) {
+            // 序号没落盘但正文/元数据已经在盘上：额度不能退（资源确实存在），只在内存中
+            // 保持当前 seq；下次 open 会从盘上 `.json` 抬回正确序号。
+            return Err(SessionError::Internal(format!("写序号失败：{error}")));
+        }
         Ok(meta)
     }
 
@@ -280,6 +321,26 @@ fn is_resource_id(id: &str) -> bool {
 
 fn read_seq(root: &Path) -> Option<u64> {
     fs::read_to_string(root.join(".seq")).ok()?.trim().parse().ok()
+}
+
+/// 启动时的已用字节 / 件数：只数有 `.json` 的正文（与 `open()` 的孤儿清理同一口径）。
+fn resumed_bytes(root: &Path) -> (u64, usize) {
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".bin") {
+                if root.join(format!("{stem}.json")).is_file() {
+                    if let Ok(meta) = entry.metadata() {
+                        bytes += meta.len();
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    (bytes, count)
 }
 
 /// sha256（十六进制）。只在这里算一次：回包与盘上校验用它，不做第二种摘要。
@@ -360,6 +421,62 @@ mod tests {
         let error = store.put("big.bin", None, &big, 1).unwrap_err();
         assert!(matches!(error, SessionError::TooLarge(_)), "{error:?}");
         assert!(store.meta("r-1").is_err(), "超限的附件不许落盘");
+    }
+
+    #[test]
+    fn a_dot_dot_inside_the_name_is_allowed() {
+        let (_dir, store) = store();
+        let meta = store.put("a..b.log", None, b"x", 1).unwrap();
+        assert_eq!(meta.name, "a..b.log");
+    }
+
+    #[test]
+    fn count_limit_accepts_exactly_max_count_and_refuses_one_more() {
+        let (_dir, store) = store();
+        for i in 0..MAX_COUNT {
+            store.put(&format!("f-{i}.txt"), None, b"x", 1).unwrap();
+        }
+        let error = store.put("one-more.txt", None, b"x", 1).unwrap_err();
+        assert!(matches!(error, SessionError::TooLarge(_)), "{error:?}");
+        assert!(store.meta(&format!("r-{}", MAX_COUNT)).is_ok(), "第 N 件必须允许");
+        assert!(store.meta(&format!("r-{}", MAX_COUNT + 1)).is_err(), "第 N+1 件必须拒绝");
+    }
+
+    #[test]
+    fn concurrent_uploads_cannot_exceed_the_total_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("resources");
+        // 先手工放一条 510 MB 的「老附件」（单文件上限只管新上传，手造的种子绕过它），
+        // 让 open() 从盘上把额度读回来；再并发塞 8 × 2 MB。旧实现在锁外算总量，8 个都能过闸。
+        fs::create_dir_all(&root).unwrap();
+        let seed_bytes = MAX_TOTAL_BYTES - 2 * 1024 * 1024;
+        fs::write(root.join("r-1.bin"), vec![0u8; seed_bytes as usize]).unwrap();
+        fs::write(
+            root.join("r-1.json"),
+            serde_json::to_vec(&ResourceMeta {
+                id: "r-1".into(), name: "seed.bin".into(), bytes: seed_bytes,
+                sha256: String::new(), mime: "application/octet-stream".into(), created_at: 1,
+            }.mime_json()).unwrap(),
+        ).unwrap();
+        let store = Arc::new(ResourceStore::open(&root).unwrap());
+        let payload = Arc::new(vec![7u8; 2 * 1024 * 1024]);
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            let payload = payload.clone();
+            handles.push(std::thread::spawn(move || {
+                store.put(&format!("c-{i}.bin"), None, &payload, 2).is_ok()
+            }));
+        }
+        let succeeded = handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().filter(|ok| *ok))
+            .count();
+        assert!(succeeded <= 1, "最多只能成功 1 条，实得 {succeeded}");
+        // 盘面上真文件也不能越限（不是只在内存里记账）。
+        let on_disk = resumed_bytes(&root).0;
+        assert!(on_disk <= MAX_TOTAL_BYTES, "盘上总量越限：{on_disk}");
+        assert_eq!(on_disk, seed_bytes + 2 * 1024 * 1024 * succeeded as u64);
     }
 
     #[test]

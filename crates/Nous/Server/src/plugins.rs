@@ -317,6 +317,14 @@ impl nous_sessions::routes::Host for AppState {
     fn resources(&self) -> Option<Arc<nous_sessions::resources::ResourceStore>> {
         AppState::resources(self)
     }
+
+    /// #123 review K5：附件 `createdAt` 与 `/v1/device` 的 `startedAt` 同一口径 ——
+    /// 都从装配根的时钟读；插件不自己调 `SystemTime::now()`。
+    fn now_ms(&self) -> u64 {
+        <crate::clock::SystemClock as pi_durable::harness::clock::Clock>::now_ms(
+            &crate::clock::SystemClock,
+        )
+    }
 }
 
 /// `repo` 插件要的四件事：仓库句柄、变体绑定表、上游镜像根、变体引用反查。
