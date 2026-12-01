@@ -211,6 +211,381 @@ pub fn render_entries_page(
 /// `wire.md` 的 `/v1/entries` 单条上限。超了**截断不报错**。
 pub const ENTRIES_MAX_LIMIT: usize = 1000;
 
+/// 一条 entry 行 → `wire.md` 的形状（两条读法共用同一份投影）。
+///
+/// 导出（[`entry_items`]）与按会话查询（[`render_entries_query`]）**必须**走同一个函数：
+/// 否则两条路会悄悄漂成两种 JSON，而这种漂移只有在客户端上才看得出来。
+fn entry_item(id: i64, record: &Value) -> Value {
+    let mut item = serde_json::Map::new();
+    item.insert("id".into(), Value::from(id));
+    item.insert(
+        "kind".into(),
+        Value::from(record.get("kind").and_then(Value::as_str).unwrap_or_default()),
+    );
+    item.insert("text".into(), Value::from(entry_text(record)));
+    item.insert(
+        "parent".into(),
+        record.get("head").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(model) = record.get("model") {
+        item.insert("model".into(), model.clone());
+    }
+    Value::Object(item)
+}
+
+/// 一份会话的**整段**历史，新的在前 —— 按 `conversation_id` 直查。
+///
+/// ## 为什么要有这条路
+///
+/// 直查版：从库渲染全部会话树，**与 [`render_sessions_with_levels`] 同一形状**，
+/// 但每张表都把过滤下推到 SQL —— 成本只跟会话数和它们自己的行数有关，
+/// 跟库里堆了多少 `document_revisions`（partial 100ms 一条）全都无关。
+///
+/// 差别在 `pi.live` 的当前值：导出版用 [`replayed_content`]（整张 revisions 表逐行筛）；
+/// 这里按 `document_id` 下推，只读本文档的 base + delta 尾巴 ——
+/// 与 `storage/documents.rs` 的 `materialize_inner` 同一条重放规则，不是两套约定。
+pub fn render_sessions_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    model_levels: &BTreeMap<String, Vec<String>>,
+) -> Result<Vec<SessionItem>> {
+
+    let conversations: Vec<(i64, Value)> = db
+        .all(&format!(
+            "SELECT id, record FROM {} ORDER BY id",
+            schema.table("conversations")
+        ), &[])?
+        .iter()
+        .map(|row| Ok((integer(row, "id")?, record_of(row)?)))
+        .collect::<Result<_>>()?;
+
+    // 名字/置顶/归档/模板：同一份 session 作用域单例文档。
+    let (names, pins, archived, templates) =
+        legacy_session_state_query(db, schema)?;
+
+    let mut items = Vec::with_capacity(conversations.len());
+    for (id, record) in &conversations {
+        let agent = agent_state_query(db, schema, *id)?;
+        items.push(SessionItem {
+            id: *id,
+            name: names.get(id).cloned().unwrap_or_default(),
+            parent: record.get("parent").and_then(|parent| {
+                Some(SessionParent {
+                    id: parent.get("conversationId")?.as_i64()?,
+                    at: parent.get("at")?.as_i64()?,
+                })
+            }),
+            owner: record.get("owner").and_then(|owner| {
+                Some(SessionOwner {
+                    conversation_id: owner.get("conversationId")?.as_i64()?,
+                    task_id: owner.get("taskId")?.as_i64()?,
+                })
+            }),
+            model: agent.model.clone(),
+            thinking_level: agent.thinking_level,
+            thinking_levels: agent.model.as_ref()
+                .and_then(|model| model_levels.get(model))
+                .cloned()
+                .unwrap_or_default(),
+            skills: Vec::new(),
+            template: templates.get(id).cloned(),
+            read_only: false,
+            busy: busy_query(db, schema, *id)?,
+            updated_at: latest_entry_timestamp_query(db, schema, *id)?,
+            last: last_entry_query(db, schema, *id)?,
+            archived: archived.get(id).cloned(),
+            pinned: pins.iter().any(|pin| pin.parse::<i64>() == Ok(*id)),
+        });
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.id));
+    items.sort_by_key(|item| {
+        pins.iter()
+            .position(|pin| pin.parse::<i64>() == Ok(item.id))
+            .unwrap_or(pins.len())
+    });
+    Ok(items)
+}
+
+/// [`legacy_session_state`] 的直查版：只读 `qrd3wh.sessions` 那一份文档，
+/// 过滤下推到 `kind` / `scope` 列。
+fn legacy_session_state_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+) -> Result<(BTreeMap<i64, String>, Vec<String>, BTreeMap<i64, SessionArchived>, BTreeMap<i64, String>)> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let mut names = BTreeMap::new();
+    let mut pins = Vec::new();
+    let mut archived = BTreeMap::new();
+    let mut templates = BTreeMap::new();
+    for row in db.all(
+        &format!(
+            "SELECT id FROM {} WHERE kind = ? AND scope_kind = 'session'",
+            schema.table("documents")
+        ),
+        &[Cell::Text(super::sqlite::rows::encode_indexed_string(
+            LEGACY_NAMES_DOCUMENT_KIND,
+        ))],
+    )? {
+        let id = integer(&row, "id")?;
+        let Some(content) = latest_base_content_query(db, schema, id)? else {
+            continue;
+        };
+        if let Some(map) = content.get("names").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let (Ok(id), Some(name)) = (key.parse::<i64>(), value.as_str()) {
+                    names.insert(id, name.to_string());
+                }
+            }
+        }
+        if let Some(ids) = content
+            .get("pins")
+            .and_then(|pins| pins.get("ids"))
+            .and_then(Value::as_array)
+        {
+            pins.extend(ids.iter().filter_map(Value::as_str).map(str::to_string));
+        }
+        if let Some(tombstones) = content.get("archived").and_then(Value::as_object) {
+            for (key, value) in tombstones {
+                let Ok(id) = key.parse::<i64>() else { continue };
+                let Some(at) = value.get("at").and_then(Value::as_i64) else { continue };
+                let Some(gen) = value.get("gen").and_then(Value::as_str) else { continue };
+                let Some(purged) = value.get("purged").and_then(Value::as_bool) else { continue };
+                archived.insert(id, SessionArchived { at, gen: gen.to_string(), purged });
+            }
+        }
+        if let Some(map) = content.get("templates").and_then(Value::as_object) {
+            for (key, value) in map {
+                if let (Ok(id), Some(template)) = (key.parse::<i64>(), value.as_str()) {
+                    templates.insert(id, template.to_string());
+                }
+            }
+        }
+    }
+    Ok((names, pins, archived, templates))
+}
+
+/// [`agent_state`] 的直查版：`pi.agent` 按地址（kind + 作用域）下推。
+fn agent_state_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<AgentState> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT id FROM {} WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ?",
+            schema.table("documents")
+        ),
+        &[
+            Cell::Text(super::sqlite::rows::encode_indexed_string(AGENT_DOCUMENT_KIND)),
+            Cell::Integer(conversation_id),
+        ],
+    )?;
+    for row in rows {
+        let Some(content) =
+            latest_base_content_query(db, schema, integer(&row, "id")?)?
+        else {
+            continue;
+        };
+        let model = content.get("model").and_then(|model| {
+            let provider = model.get("provider")?.as_str()?;
+            let model_id = model.get("modelId")?.as_str()?;
+            Some(format!("{provider}/{model_id}"))
+        });
+        let thinking_level = content
+            .get("thinkingLevel")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        return Ok(AgentState {
+            model,
+            thinking_level,
+        });
+    }
+    Ok(AgentState::default())
+}
+
+/// [`latest_base_content`] 的直查版：只读本文档最新一条 revision，
+/// 按 `document_id` 下推。最新是 delta 时同样**明确失败**（同一条规矩，不拿旧 base 冒充）。
+fn latest_base_content_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    document_id: i64,
+) -> Result<Option<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let row = db.get(
+        &format!(
+            "SELECT kind, content FROM {} WHERE document_id = ? ORDER BY seq DESC LIMIT 1",
+            schema.table("document_revisions")
+        ),
+        &[Cell::Integer(document_id)],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let kind = text(&row, "kind")?.to_string();
+    if kind != "base" {
+        return Err(StorageError::UndecodedDelta { document_id });
+    }
+    Ok(Some(serde_json::from_str(text(&row, "content")?)?))
+}
+
+/// [`busy`] 的直查版。
+fn busy_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Option<String>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let row = db.get(
+        &format!(
+            "SELECT status FROM {} WHERE conversation_id = ? AND status != 'terminal' \
+             ORDER BY id DESC LIMIT 1",
+            schema.table("tasks")
+        ),
+        &[Cell::Integer(conversation_id)],
+    )?;
+    row.map(|row| text(&row, "status").map(str::to_string)).transpose()
+}
+
+/// [`latest_entry_timestamp`] 的直查版：最新一条带时间戳的 entry。
+fn latest_entry_timestamp_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Option<i64>> {
+    // 时间戳在 record 里，不能在 SQL 里筛；取最新若干条逐条向后找（极小概率要回退几条）。
+    for row in db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? ORDER BY id DESC LIMIT 32",
+            schema.table("entries")
+        ),
+        &[pi_chord::sqlite::SqliteValue::Integer(conversation_id)],
+    )? {
+        let record = record_of(&row)?;
+        if let Some(timestamp) = record
+            .get("model")
+            .and_then(Value::as_array)
+            .and_then(|model| model.first())
+            .and_then(|message| message.get("timestamp"))
+            .and_then(Value::as_i64)
+        {
+            return Ok(Some(timestamp));
+        }
+    }
+    Ok(None)
+}
+
+/// [`last_entry`] 的直查版：id 最大的那条 entry 的摘要。
+fn last_entry_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Option<SessionLast>> {
+    let row = db.get(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? ORDER BY id DESC LIMIT 1",
+            schema.table("entries")
+        ),
+        &[pi_chord::sqlite::SqliteValue::Integer(conversation_id)],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id = integer(&row, "id")?;
+    let record = record_of(&row)?;
+    Ok(Some(SessionLast {
+        id,
+        kind: record
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        text: entry_text(&record),
+    }))
+}
+
+/// [`render_entries`] 是**导入器**的读法：它拿到的是一份已经全库读进内存的
+/// [`ImportedStore`]，只能逐行过滤。拿它当端点读路径，成本就是「整库 × 每次请求」——
+/// 线上 13 万行心跳把 `/v1/sessions/:id/entries` 拖到了 5 秒（客户端 10 秒超时 →
+/// 「拉历史失败」）。这里走 `entries(conversation_id)` 的索引，成本只跟**这一条会话**
+/// 的历史行数有关，跟别的会话、跟库里堆了多少东西全都无关。
+///
+/// `entries` 表有 `conversation_id` 上的索引（见 `docs/storage.md` §2 的拆列约定）。
+pub fn render_entries_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<Value>> {
+    let rows = db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? ORDER BY id DESC",
+            schema.table("entries")
+        ),
+        &[pi_chord::sqlite::SqliteValue::Integer(conversation_id)],
+    )?;
+    rows.iter()
+        .map(|row| Ok(entry_item(integer(row, "id")?, &record_of(row)?)))
+        .collect()
+}
+
+/// `GET /v1/sessions/:id/entries` 的一页，直查版：新的在前，`limit + 1` 取一条探底。
+pub fn render_entries_page_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+    limit: usize,
+    cursor: Option<&crate::storage::cursor::Cursor>,
+) -> Result<(Vec<Value>, Option<crate::storage::cursor::Cursor>)> {
+    use crate::storage::cursor::{Cursor, ScanOrder};
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let after = cursor.map(|cursor| cursor.after).unwrap_or(i64::MAX);
+    let rows = db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? AND id < ? \
+             ORDER BY id DESC LIMIT ?",
+            schema.table("entries")
+        ),
+        &[
+            Cell::Integer(conversation_id),
+            Cell::Integer(after),
+            Cell::Integer(limit as i64 + 1),
+        ],
+    )?;
+    let mut items: Vec<(i64, Value)> = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = integer(row, "id")?;
+        items.push((id, entry_item(id, &record_of(row)?)));
+    }
+    let next = if items.len() > limit {
+        items.truncate(limit);
+        items
+            .last()
+            .map(|(id, _)| Cursor::new(*id, ScanOrder::Descending))
+    } else {
+        None
+    };
+    Ok((items.into_iter().map(|(_, item)| item).collect(), next))
+}
+
+/// 会话在不在 —— 一条 `SELECT 1`，不是「把全部会话渲染出来再找」。
+///
+/// 端点层用它判 404（`routes.rs` 的 `entries` / `messages`）。早先的实现走
+/// [`SessionSource::sessions`](crate::storage::sessions)，于是每个 `entries` 请求
+/// 都把整库读两遍（一次 exists、一次取页）—— 实测 5 秒里有 2.5 秒是这条布尔值。
+pub fn conversation_exists(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<bool> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    Ok(db
+        .get(
+            &format!("SELECT 1 AS present FROM {} WHERE id = ?", schema.table("conversations")),
+            &[Cell::Integer(conversation_id)],
+        )?
+        .is_some())
+}
+
 fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, Value)>> {
     let mut items: Vec<(i64, Value)> = Vec::new();
     for row in &store.entries {
@@ -218,22 +593,7 @@ fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, 
             continue;
         }
         let id = integer(row, "id")?;
-        let record = record_of(row)?;
-        let mut item = serde_json::Map::new();
-        item.insert("id".into(), Value::from(id));
-        item.insert(
-            "kind".into(),
-            Value::from(record.get("kind").and_then(Value::as_str).unwrap_or_default()),
-        );
-        item.insert("text".into(), Value::from(entry_text(&record)));
-        item.insert(
-            "parent".into(),
-            record.get("head").cloned().unwrap_or(Value::Null),
-        );
-        if let Some(model) = record.get("model") {
-            item.insert("model".into(), model.clone());
-        }
-        items.push((id, Value::Object(item)));
+        items.push((id, entry_item(id, &record_of(row)?)));
     }
     items.sort_by(|left, right| right.0.cmp(&left.0));
     Ok(items)
@@ -257,6 +617,76 @@ pub fn render_live_message(store: &ImportedStore, conversation_id: i64) -> Resul
             .get("generation")
             .and_then(|generation| generation.get("message"))
             .cloned();
+        if message.is_some() {
+            return Ok(message);
+        }
+    }
+    Ok(None)
+}
+
+/// [`render_live_message`] 的直查版：`pi.live` 按地址下推到 `documents` 表，
+/// 重放只读本文档的 revision（按 `document_id` 下推，`ORDER BY seq`）。
+///
+/// 重放规则与导出版（[`replayed_content`]）、与 `storage/documents.rs` 的
+/// `materialize_inner` 是同一条：base + 按 seq 升序的 delta，不是两套约定。
+pub fn render_live_message_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Option<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT id FROM {} WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ?",
+            schema.table("documents")
+        ),
+        &[
+            Cell::Text(super::sqlite::rows::encode_indexed_string(
+                LIVE_DOCUMENT_KIND,
+            )),
+            Cell::Integer(conversation_id),
+        ],
+    )?;
+    for row in rows {
+        let document_id = integer(&row, "id")?;
+        let mut value: Option<Value> = None;
+        let tail = db.all(
+            &format!(
+                "SELECT kind, content FROM {} WHERE document_id = ? ORDER BY seq",
+                schema.table("document_revisions")
+            ),
+            &[Cell::Integer(document_id)],
+        )?;
+        let mut saw_any = false;
+        for revision in tail {
+            saw_any = true;
+            let kind = text(&revision, "kind")?;
+            let content = text(&revision, "content")?;
+            if kind == "base" {
+                value = Some(serde_json::from_str(content)?);
+                continue;
+            }
+            let Some(current) = value.as_mut() else {
+                return Err(StorageError::UndecodedDelta { document_id });
+            };
+            let wire: Vec<Value> = serde_json::from_str(content)?;
+            let mut decoder = pi_chord::delta::codec::Decoder::new();
+            let ops = decoder
+                .decode(&wire)
+                .map_err(|error| StorageError::Shape(format!("delta decode: {error:?}")))?;
+            pi_chord::delta::apply::apply_in_place(current, &ops)
+                .map_err(|error| StorageError::Shape(format!("delta apply: {error:?}")))?;
+        }
+        // 没读过任何 revision 的文档没有值，跳过（与导出版同判）。
+        if !saw_any {
+            continue;
+        }
+        let message = value.and_then(|content: Value| {
+            content
+                .get("generation")
+                .and_then(|generation| generation.get("message"))
+                .cloned()
+        });
         if message.is_some() {
             return Ok(message);
         }

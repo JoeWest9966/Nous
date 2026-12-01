@@ -29,6 +29,9 @@ pub use storage::scans::{DocumentQuery, SubmissionQuery, TaskQuery};
 pub use storage::search::{ext_refs, search_documents, search_sessions, usage, SearchItem};
 pub use storage::storage::{EntryQuery, Storage};
 pub use storage::documents::{DocumentPoint, StoredDocument};
+/// 只读直查的共用面（`nous-sessions` 的 `ImportedSource` 用它）：库、schema、查询版渲染。
+pub use pi_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
+pub use storage::sqlite::schema::SqliteSchema;
 pub use storage::writes::{
     CopySource, DocumentAction, DocumentContent, Id, Refusal, Seq, StorageWrite, TableName,
 };
