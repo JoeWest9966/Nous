@@ -786,3 +786,16 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：让远端自己把 stderr 并进 stdout —— 给 rbuild 多传一个**带引号**的 `'2>&1'` 参数
 （`rbuild.sh … check --workspace '2>&1'`），它在远端命令行里就成了重定向；长任务再
 `'>' <log> '2>&1' '&'` 落到 `/workspace/<名>.log` 轮询，别拿空输出当判据。
+
+## 2026-12-08 · 上游删了一条技能，`upstream/tree` 回 500 + git 英文原文
+
+**症状**：`GET …/upstream/tree?path=ask-matt`（上游已删该目录）回 500
+`{"error":"git ls-tree 失败：fatal: Not a valid object name <sha>:ask-matt"}`，
+客户端只能当引擎故障，没法引导人「换地址 / 删掉」。
+
+**根因**：`ls-tree` / `show` 对不存在的路径退 128，`git_ok_with` 把这行 stderr 原样拼进
+`RepoError::Io` → `Refusal::internal`（500）。「对象不在 HEAD 里」是上游漂移，不是服务端算错。
+
+**解**：`upstream.rs::classify_path_gone` 白名单三种句子（`Not a valid object name` /
+`does not exist in` / `exists on disk, but not in`）归一成 `RepoError::PathGone` → 404 +
+`kind:"path-gone"`；`git_ok_with` 不动，盘满 / 对象库坏了仍是 500。
