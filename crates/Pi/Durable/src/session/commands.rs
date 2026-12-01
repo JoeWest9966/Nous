@@ -419,6 +419,32 @@ pub const TAKEOVER_LIMIT: usize = 3;
 /// `takeovers_are_capped_at_three_then_the_orphan_is_abandoned`。
 pub const TAKEOVER_MAX_ATTEMPTS: u64 = 3;
 
+/// 接管的三个旋钮：窗口、每次启动最多接几条、同一会话最多接管几次。
+///
+/// **默认值就是上面那三个常量**，`Default` 逐字等于产品语义 —— 装配根不给值就是今天的行为。
+/// 存在的理由不是「做成设置项」，而是验收（#122）：判据 16 要验「续写接着写、不是从头重跑」，
+/// 而慢 provider 会让重启落在 10 分钟窗口外，引擎**按设计**把断点定稿成 `abandoned`。
+/// 把窗口做成可注入的，验收脚本才能让「重启」落在窗口里，而不必去等一个更快的 provider。
+///
+/// 边界：**只有装配根（`nous-server` 的 `main`）从环境读**，kernel 不读 env（与 `Clock` 同理）。
+/// 它不许被当成产品旋钮 —— 用户侧没有这个配置项（`docs/decisions.md` 的反悔点）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TakeoverLimits {
+    pub window_ms: u64,
+    pub takeover_limit: usize,
+    pub max_attempts: u64,
+}
+
+impl Default for TakeoverLimits {
+    fn default() -> Self {
+        Self {
+            window_ms: TAKEOVER_WINDOW_MS,
+            takeover_limit: TAKEOVER_LIMIT,
+            max_attempts: TAKEOVER_MAX_ATTEMPTS,
+        }
+    }
+}
+
 /// 启动扫描一页取多少条（会话 / 文档 / entry 三处同一个数）。
 ///
 /// 撞到上限**必须打印**：截断不吭声的扫描就是「重启三次只多一条」这类假绿的温床。
@@ -462,7 +488,8 @@ pub struct ScanOutcome {
 /// **幂等**：分支 2 先写终态 entry（first-wins）再清 `generation`，下次启动看不到
 /// 「有正文无终态」的 live，就不会再补。连重启三次只多一条。
 /// 分支 1 不写 entry，所以同一份断点会被**下一次启动**再看一次 —— 那正是 `attempt`
-/// 计数器存在的理由（接管 [`TAKEOVER_MAX_ATTEMPTS`] 次之后转成 abandoned）。
+/// 计数器存在的理由（接管 [`TAKEOVER_MAX_ATTEMPTS`] 次之后转成 abandoned；旋钮见
+/// [`TakeoverLimits`] —— 默认值就是这些常量，验收可注入）。
 ///
 /// **世界 B**（没有 `generation.message`：`pi.live` 不存在，或它在但还没落过半截）也走
 /// 接管：`partial = None`，等于重跑整轮（R9）。这里**不看**这个会话有没有 assistant 历史 ——
@@ -479,9 +506,10 @@ pub struct ScanOutcome {
 pub async fn scan_orphans(
     session: &Session,
     now_ms: u64,
-    window_ms: u64,
-    takeover_limit: usize,
+    limits: TakeoverLimits,
 ) -> Result<ScanOutcome, CommandError> {
+    let window_ms = limits.window_ms;
+    let takeover_limit = limits.takeover_limit;
     let mut guard = session.storage.lock().await;
     let (writes, abandoned, takeover, settles) = {
         let storage = storage_mut(&mut guard)?;
@@ -578,7 +606,7 @@ pub async fn scan_orphans(
                 let in_window = anchor.is_some_and(|at| window_allows(at, now_ms, window_ms));
                 let eligible = !taken
                     && in_window
-                    && attempt <= TAKEOVER_MAX_ATTEMPTS
+                    && attempt <= limits.max_attempts
                     && takeover.len() < takeover_limit;
                 // `in_window` 只有在算过锚时为真，而锚只在 `pending` 存在时算 —— 所以这里
                 // 的 `Some` 是结构保证，不靠 `expect("checked above")` 那种非局部不变量

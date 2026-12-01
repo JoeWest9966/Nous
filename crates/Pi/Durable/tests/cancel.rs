@@ -6,8 +6,8 @@
 use pi_chord::context::with_cancel;
 use pi_chord::sqlite::SqliteExecutor;
 use pi_durable::session::commands::{
-    abort, cancel, scan_orphans, CancelOutcome, CancelRequest, CommandError, TAKEOVER_LIMIT,
-    TAKEOVER_MAX_ATTEMPTS, TAKEOVER_WINDOW_MS,
+    abort, cancel, scan_orphans, CancelOutcome, CancelRequest, CommandError, TakeoverLimits,
+    TAKEOVER_LIMIT, TAKEOVER_MAX_ATTEMPTS, TAKEOVER_WINDOW_MS,
 };
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::types::TerminalReason;
@@ -232,7 +232,7 @@ async fn startup_scan_adds_exactly_one_abandoned_and_stays_idempotent() {
     for round in 0..3 {
         let session = Session::open(&path).unwrap();
         let started = std::time::Instant::now();
-        let outcome = scan_orphans(&session, 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        let outcome = scan_orphans(&session, 1_000, TakeoverLimits::default())
             .await
             .expect("扫描成功");
         let count = outcome.abandoned;
@@ -535,7 +535,7 @@ async fn an_orphan_inside_the_window_is_planned_for_takeover_and_keeps_its_parti
     let ts = 1_000_000u64;
     let path = seed_midturn("takeover-window", 1, ts).await;
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(
@@ -590,8 +590,7 @@ async fn an_orphan_outside_the_window_is_still_abandoned() {
     let outcome = scan_orphans(
         &session,
         ts + TAKEOVER_WINDOW_MS + 1,
-        TAKEOVER_WINDOW_MS,
-        TAKEOVER_LIMIT,
+        TakeoverLimits::default(),
     )
     .await
     .expect("扫描成功");
@@ -615,7 +614,7 @@ async fn a_poison_orphan_at_the_attempt_cap_is_abandoned() {
     // `attempt == TAKEOVER_MAX_ATTEMPTS + 1` 就是「已经接管过 3 次」。
     let path = seed_midturn("takeover-poison", TAKEOVER_MAX_ATTEMPTS + 1, ts).await;
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(outcome.abandoned, 1, "{outcome:?}");
@@ -652,7 +651,7 @@ async fn an_orphan_without_any_live_document_is_planned_as_a_whole_rerun() {
         session.close().await.unwrap();
     }
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(outcome.abandoned, 0, "{outcome:?}");
@@ -707,7 +706,7 @@ async fn a_done_entry_with_a_queued_submission_is_settled_not_replayed() {
         session.close().await.unwrap();
     }
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, 2_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, 2_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(outcome.abandoned, 0);
@@ -745,7 +744,7 @@ async fn takeovers_are_capped_at_three_then_the_orphan_is_abandoned() {
     let path = seed_midturn("takeover-cap", 1, ts).await;
     for round in 1..=TAKEOVER_MAX_ATTEMPTS {
         let session = Session::open(&path).unwrap();
-        let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+        let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
             .await
             .expect("扫描成功");
         assert_eq!(
@@ -763,10 +762,59 @@ async fn takeovers_are_capped_at_three_then_the_orphan_is_abandoned() {
     }
     // 第 4 次启动：次数用满 → 定稿 abandoned，不再撞 provider。
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(outcome.takeover.len(), 0, "{outcome:?}");
+    assert_eq!(outcome.abandoned, 1, "{outcome:?}");
+    session.close().await.unwrap();
+    assert_eq!(assistant_entries(&path)[0]["reason"], json!("abandoned"));
+}
+
+/// #122：窗口是**参数**，不是只有常量一条路。
+///
+/// 同一份断点，注入 30 秒的窗口时「10 秒前死的」在窗口内（该接管）、「60 秒前死的」在窗口外
+/// （该定稿 abandoned）。验收脚本就是靠这条把「重启 → 接着写」落进窗口里（判据 16）。
+#[tokio::test]
+async fn an_injected_window_decides_inside_vs_outside() {
+    let ts = 1_000_000u64;
+    let short = TakeoverLimits { window_ms: 30_000, ..Default::default() };
+
+    let path = seed_midturn("takeover-window-30s-inside", 1, ts).await;
+    let session = Session::open(&path).unwrap();
+    let inside = scan_orphans(&session, ts + 10_000, short).await.expect("扫描成功");
+    assert_eq!(inside.takeover.len(), 1, "30s 窗口内 10s 前死的断点必须接管：{inside:?}");
+    assert_eq!(inside.abandoned, 0, "{inside:?}");
+    session.close().await.unwrap();
+
+    let path = seed_midturn("takeover-window-30s-outside", 1, ts).await;
+    let session = Session::open(&path).unwrap();
+    let outside = scan_orphans(&session, ts + 60_000, short).await.expect("扫描成功");
+    assert_eq!(outside.takeover.len(), 0, "30s 窗口外 60s 前死的断点不许接管：{outside:?}");
+    assert_eq!(outside.abandoned, 1, "{outside:?}");
+    session.close().await.unwrap();
+
+    // 同一个 60s 的断点，按**产品默认**（10 分钟）就该接管 —— 证明上面那条红是注入值造成的，
+    // 不是断点本身不合格。
+    let path = seed_midturn("takeover-window-default-inside", 1, ts).await;
+    let session = Session::open(&path).unwrap();
+    let default = scan_orphans(&session, ts + 60_000, TakeoverLimits::default())
+        .await
+        .expect("扫描成功");
+    assert_eq!(default.takeover.len(), 1, "默认 10 分钟窗口内 60s 前死的断点必须接管：{default:?}");
+    session.close().await.unwrap();
+}
+
+/// #122：接管次数上限也是参数。`max_attempts: 1` 时，已经接管过 1 次（`attempt == 2`）
+/// 的断点必须定稿 —— 与 `takeovers_are_capped_at_three_…` 同一条语义，只是旋钮不同。
+#[tokio::test]
+async fn an_injected_attempt_cap_stops_takeovers_early() {
+    let ts = 1_000_000u64;
+    let path = seed_midturn("takeover-cap-injected", 2, ts).await;
+    let session = Session::open(&path).unwrap();
+    let capped = TakeoverLimits { max_attempts: 1, ..Default::default() };
+    let outcome = scan_orphans(&session, ts + 1_000, capped).await.expect("扫描成功");
+    assert_eq!(outcome.takeover.len(), 0, "attempt=2 超过注入的上限 1，不许再接管：{outcome:?}");
     assert_eq!(outcome.abandoned, 1, "{outcome:?}");
     session.close().await.unwrap();
     assert_eq!(assistant_entries(&path)[0]["reason"], json!("abandoned"));
@@ -783,7 +831,7 @@ async fn a_long_generation_is_anchored_on_its_own_start_not_on_the_user_turn() {
     let started_at = now - 60 * 1000; // 这一轮 1 分钟前才开始（长生成）
     let path = seed_midturn_at("takeover-long-run", 1, asked_at, Some(started_at)).await;
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, now, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, now, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(
@@ -803,7 +851,7 @@ async fn a_long_generation_is_anchored_on_its_own_start_not_on_the_user_turn() {
     )
     .await;
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, now, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, now, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert!(outcome.takeover.is_empty(), "{outcome:?}");
@@ -856,7 +904,7 @@ async fn an_orphan_with_history_but_no_terminal_entry_is_still_taken_over() {
         session.close().await.unwrap();
     }
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(outcome.takeover.len(), 1, "有历史也要接管：{outcome:?}");
@@ -915,7 +963,7 @@ async fn only_the_first_three_windowed_orphans_are_taken_over() {
         session.close().await.unwrap();
     }
     let session = Session::open(&path).unwrap();
-    let outcome = scan_orphans(&session, ts + 1_000, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    let outcome = scan_orphans(&session, ts + 1_000, TakeoverLimits::default())
         .await
         .expect("扫描成功");
     assert_eq!(

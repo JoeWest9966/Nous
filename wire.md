@@ -49,6 +49,22 @@
 `NOUS_DISPATCHER_INTERVAL_MS` 缩短间隔（默认 60000，毫秒），不改产品默认值。
 进程退出时节拍任务随 Tokio runtime 收敛，不留下孤儿 tick。
 
+### 接管旋钮（#122，只给验收）
+
+启动扫描接管断点（`#113`）的两个旋钮可在 env 里注入，**只由装配根读一次**
+（`crates/Nous/Server/src/takeover.rs`，kernel 不读 env），缺省就是产品语义：
+
+| env | 默认 | 作用 |
+| --- | --- | --- |
+| `NOUS_TAKEOVER_WINDOW_MS` | `600000`（10 分钟） | 断点「死了多久」超过它 → 定稿 `abandoned`，不再续写 |
+| `NOUS_TAKEOVER_MAX_ATTEMPTS` | `3` | 同一会话最多接管几次（含第一次） |
+
+**它们不是产品旋钮**：用户侧没有这两个配置项，客户端也不许读（理由与反悔点见
+`docs/decisions.md` 2026-12-01 条）。`deploy-check.sh` 判据 16 靠窗口那个把「重启」落进
+窗口里 —— provider thinking 几分钟时，等正文会把重启推到 10 分钟之外，引擎按设计把断点
+定稿成 `abandoned`，判据就会假红。非默认值会在启动日志里打一行
+`nous-server: 接管窗口 NOUS_TAKEOVER_WINDOW_MS=…（验收旋钮；默认 600000）`。
+
 ## 幂等回执的提交边界（review #10）
 
 `requestId` 的回执必须与它描述的变更在**同一提交 / 同一临界区**：

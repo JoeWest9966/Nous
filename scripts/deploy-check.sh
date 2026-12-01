@@ -243,6 +243,29 @@ step '判据 16（#113）：生成中途重启 → 接管孤儿 live，字接着
 if ! wait_api; then
 	bad '判据 2c 之后服务 60 秒内没接上 /v1/device（不是「没装 #113」，是本轮服务没起来）'
 fi
+
+# #122：判据 16 要验的是「续写接着写」，而 provider 可能 thinking 几分钟才吐第一段正文。
+# 为了等正文把重启推到 10 分钟接管窗口之外，引擎就会**按设计**把断点定稿成 abandoned
+# （2026-12-01 j1900 实测：`启动扫描：abandoned 1 条，待接管 0 条`，判据 16 假红）。
+# 解法：用 #122 的验收旋钮把窗口临时放宽到 30 分钟（systemd drop-in），判据跑完摘掉并
+# 重启回默认值。老产物（没有 #122）不认这个 env —— 那时日志里没有那行，等正文的上限退回
+# 90 秒，判据照跑（只是仍然可能 SKIP），并如实说明。
+TAKEOVER_DROPIN_DIR=/etc/systemd/system/nous-app.service.d
+TAKEOVER_DROPIN=$TAKEOVER_DROPIN_DIR/99-deploy-check-takeover.conf
+TAKEOVER_WINDOW_WIDE=1800000
+TAKEOVER_WIDENED=0
+takeover_restore() {
+	[ "$TAKEOVER_WIDENED" = 1 ] || return 0
+	rm -f "$TAKEOVER_DROPIN"
+	rmdir "$TAKEOVER_DROPIN_DIR" 2>/dev/null || true
+	systemctl daemon-reload 2>/dev/null || true
+	systemctl restart nous-app 2>/dev/null || true
+	wait_api || true
+	TAKEOVER_WIDENED=0
+	printf '  接管窗口已摘掉（drop-in 删除 + 重启回默认 10 分钟）\n'
+}
+# 脚本被 Ctrl-C / 提前退出也要摘掉 drop-in：留着它 = 悄悄把产品语义改成 30 分钟。
+trap 'takeover_restore' EXIT
 # 票面要求：#113 的验收形态就是这一条 —— 真起一轮生成、生成中途 systemctl restart、
 # 重连 SSE 之后 partial 还在跳、entries 里没有 reason:"abandoned"、submission 最终 done。
 # 探针会话是**新建的一次性会话**（不碰线上会话记录；只读那条红线说的是读，不是不许建）。
@@ -325,12 +348,31 @@ PROBE
 				# 那段时间库里一条 `text_delta` 都没有（2026-12-01 j1900 连跑三次都是这样）。
 				SSE0=/tmp/nous-113-pre.log
 				: > "$SSE0"
-				# 预读只占一小段（90 秒）：整个判据必须在引擎的 10 分钟接管窗口内收尾，
-				# 等太久会被按设计定稿成 abandoned。锚取不到就 SKIP，不硬等。
-				curl -sS -N --max-time 120 "${CURL_AUTH[@]}" \
+				# 预读窗口（#122）：先把接管窗口放宽到 30 分钟，再决定等正文多久。
+				# 放宽成功 → 最多等 8 分钟（provider thinking 再久也落在窗口里）；
+				# 老产物不认 env → 退回 90 秒（那时整条判据必须在 10 分钟窗口内收尾）。
+				mkdir -p "$TAKEOVER_DROPIN_DIR"
+				printf '[Service]\nEnvironment=NOUS_TAKEOVER_WINDOW_MS=%s\n' "$TAKEOVER_WINDOW_WIDE" \
+					> "$TAKEOVER_DROPIN" || true
+				systemctl daemon-reload 2>/dev/null || true
+				systemctl restart nous-app 2>/dev/null || true
+				wait_api || true
+				if journalctl -u nous-app -n 120 --no-pager 2>/dev/null \
+					| grep -q "接管窗口 NOUS_TAKEOVER_WINDOW_MS=$TAKEOVER_WINDOW_WIDE"; then
+					TAKEOVER_WIDENED=1
+					WAIT_TEXT_RUNS=240
+					printf '  接管窗口已放宽到 %s ms（#122 旋钮生效，最多等正文 8 分钟）\n' "$TAKEOVER_WINDOW_WIDE"
+				else
+					rm -f "$TAKEOVER_DROPIN"
+					rmdir "$TAKEOVER_DROPIN_DIR" 2>/dev/null || true
+					systemctl daemon-reload 2>/dev/null || true
+					WAIT_TEXT_RUNS=45
+					printf '  本产物不认 NOUS_TAKEOVER_WINDOW_MS（没有 #122）：等正文上限保持 90 秒\n'
+				fi
+				curl -sS -N --max-time 700 "${CURL_AUTH[@]}" \
 					"$BASE_URL/v1/sessions/$PROBE/events" > "$SSE0" 2>/dev/null &
 				SSE0_PID=$!
-				for _ in $(seq 1 45); do
+				for _ in $(seq 1 "$WAIT_TEXT_RUNS"); do
 					HALF_BEFORE=$(grep '^data: ' "$SSE0" 2>/dev/null \
 						| sed 's/^data: //' \
 						| jq -r 'select(.type=="message_update") | .changes[]? | select(.type=="text_delta") | .delta' 2>/dev/null \
@@ -482,6 +524,7 @@ VERDICT
 			else
 				skip 'DELTAS=0：重启前没有断点，续写判据不成立（不拿后面的绿盖过去）'
 			fi
+			takeover_restore
 			rm -f "$SEND" "$SSE"
 		fi
 	fi

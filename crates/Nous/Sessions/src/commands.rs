@@ -15,7 +15,7 @@ use pi_durable::actor::Actor;
 use pi_durable::session::commands::{
     abort, configure_session, fork, mark_read, purge_session, read_selection, rename_session,
     scan_orphans, set_pin, set_selection, submit_message, unread_map, CommandError, ScanOutcome,
-    TakeoverPlan, TAKEOVER_LIMIT, TAKEOVER_WINDOW_MS,
+    TakeoverLimits, TakeoverPlan,
     ConfigResult, ForkRequest, PinOutcome, PinRequest, PurgeResult, SelectionResult,
     SubmitRequest,
     archive_conversation, list_archives, restore_conversation, ArchiveResult, RestoreResult,
@@ -152,7 +152,11 @@ pub trait CommandSource: Send + Sync {
     ///
     /// #113：返回值从 `usize` 变成 [`ScanOutcome`] —— 除了「补了几条 `abandoned`」，
     /// 还带「该接管哪些断点」。`now_ms` 由组装根注入（kernel 不读墙钟）。
-    async fn reclaim_orphans(&self, now_ms: u64) -> Result<ScanOutcome>;
+    ///
+    /// #122：接管旋钮（窗口 / 每次启动上限 / 同一会话上限）由装配根注入
+    /// （`pi_durable::session::commands::TakeoverLimits`，默认值 == 产品语义）；
+    /// kernel 自己不读 env。
+    async fn reclaim_orphans(&self, now_ms: u64, limits: TakeoverLimits) -> Result<ScanOutcome>;
 
     /// #113：这次启动会接管哪几条断点（诊断用的视图）。
     ///
@@ -163,7 +167,7 @@ pub trait CommandSource: Send + Sync {
     /// 与 [`CommandSource::reclaim_orphans`] 是**同一次扫描**的两个视图，所以启动路径只调
     /// `reclaim_orphans`，**别两个都调** —— 那会把计数器一次走两遍（同一份断点被当成续过
     /// 两次，少接管一条）。这个入口留给诊断与判据（例如部署后问一句「重启会接着写哪几条」）。
-    async fn takeover_orphans(&self, now_ms: u64) -> Result<Vec<TakeoverPlan>>;
+    async fn takeover_orphans(&self, now_ms: u64, limits: TakeoverLimits) -> Result<Vec<TakeoverPlan>>;
 }
 
 /// 生产写后端：一条 `Session` + 它的观察者名单。
@@ -288,14 +292,16 @@ impl CommandSource for DurableCommands {
             .await.map_err(command_error)
     }
 
-    async fn reclaim_orphans(&self, now_ms: u64) -> Result<ScanOutcome> {
-        scan_orphans(&self.session, now_ms, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
-            .await
-            .map_err(command_error)
+    async fn reclaim_orphans(&self, now_ms: u64, limits: TakeoverLimits) -> Result<ScanOutcome> {
+        scan_orphans(&self.session, now_ms, limits).await.map_err(command_error)
     }
 
-    async fn takeover_orphans(&self, now_ms: u64) -> Result<Vec<TakeoverPlan>> {
-        let outcome = scan_orphans(&self.session, now_ms, TAKEOVER_WINDOW_MS, TAKEOVER_LIMIT)
+    async fn takeover_orphans(
+        &self,
+        now_ms: u64,
+        limits: TakeoverLimits,
+    ) -> Result<Vec<TakeoverPlan>> {
+        let outcome = scan_orphans(&self.session, now_ms, limits)
             .await
             .map_err(command_error)?;
         Ok(outcome.takeover)
@@ -474,11 +480,15 @@ impl CommandSource for ReadOnlyCommands {
     }
 
     /// 只读装配没有写者，也就没有孤儿要补/要接管：明确返回空账，不报错。
-    async fn reclaim_orphans(&self, _now_ms: u64) -> Result<ScanOutcome> {
+    async fn reclaim_orphans(&self, _now_ms: u64, _limits: TakeoverLimits) -> Result<ScanOutcome> {
         Ok(ScanOutcome::default())
     }
 
-    async fn takeover_orphans(&self, _now_ms: u64) -> Result<Vec<TakeoverPlan>> {
+    async fn takeover_orphans(
+        &self,
+        _now_ms: u64,
+        _limits: TakeoverLimits,
+    ) -> Result<Vec<TakeoverPlan>> {
         Ok(Vec::new())
     }
 }

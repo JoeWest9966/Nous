@@ -1,6 +1,6 @@
 name = "Server"
 vendor = "Nous"
-version = "0.6.1"  # 插件自己的版本（0.6.1 同时收进：#117 装配 trigger-core 的第三条宿主能力 combo_roots；#113 评审收口（续写起轮归位 sessions（resume_orphan）、接管屏障与时钟去重，都动实现）；#116 扩展回滚的判据落进来（新端点归 Repo，Server 侧只多测试与端点登记）；#116 评审修复只动 tests/ext_rollback_endpoints.rs；0.6.0 起 semver 独立演进，docs/plugins.md 规则 8；0.5.1 只动测试；0.5.0 合并两条 minor（Element_Core 改名 + 装配 AboutME 端点）；0.3.30 含 Library vendor 迁移 + Models 改名；0.5.2 只接 readme 白名单到盘上全集（#97 任务 A））
+version = "0.6.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8；#117 装配 trigger-core 的第三条宿主能力 combo_roots；#116 评审修复只动 tests/ext_rollback_endpoints.rs（大写 hex → 400、404 文案逐字、filesChanged 四条、空串带键），无契约变更 → patch；#113 评审收口：续写起轮归位 sessions（resume_orphan）、接管屏障与时钟去重（都动实现）；0.6.0 = #116 扩展回滚端点的判据落进来（新端点归 Repo，Server 侧只多测试与端点登记）；0.5.1 只动测试（root 死字段的断言）；0.5.0 合并两条 minor：Element_Core 模块改名（manifest 身份行变了）+ 装配 AboutME_ModuleRelationshipNetwork 的端点；0.3.30 含 Library vendor 迁移 + Models 改名；0.5.2 只接 readme 白名单到盘上全集（#97 任务 A））；0.6.2 = #122 装配根读 `NOUS_TAKEOVER_WINDOW_MS` / `NOUS_TAKEOVER_MAX_ATTEMPTS`（没有新端点，patch）
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-server"
 
