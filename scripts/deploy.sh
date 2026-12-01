@@ -421,6 +421,9 @@ docs_fanout_command() {
 #   ② 回退之后，失败那版目录还在盘上（同 sha 同名）：下一次同 sha 部署不许被幂等判据跳过。
 selftest_rollback() {
 	local tmp rc=0 root backups unit_dst got
+	# jq 缺了就只能退回 mtime 判定 —— 那正是这条判据要防的东西。缺依赖就明说，
+	# 不许静默降级（判据空转 = 绿）。deploy.sh 的两条主路径本来也都 require jq。
+	command -v jq >/dev/null 2>&1 || { printf '\n✗ 自测需要 jq（判 reads manifest 链）；缺 jq 时回退目标会退回 mtime\n' >&2; return 1; }
 	tmp=$(mktemp -d) || return 1
 	root=$tmp/opt-nous-app
 	backups=$tmp/backups
