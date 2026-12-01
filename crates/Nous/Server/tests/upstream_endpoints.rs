@@ -1838,6 +1838,57 @@ async fn broken_mirror_objects_still_return_500() {
     assert!(body["kind"].is_null(), "本地错误不许带 path-gone：{body}");
 }
 
+// ---------------------------------------------------------------- #126 负面判据（本地错误不许归一成 path-gone）
+
+/// #126 负面判据：**镜像目录被删**（`rm -rf <data>/upstream/<name>`）后问 tree —— 本地
+/// 「还没拉过」不是上游漂移，**不许**回 404 + `kind:"path-gone"`。
+///
+/// 票面 #126 写的是「仍是 500」，实测是既有语义的 400（`mirror()` 说「还没拉过镜像 —— 先 refresh」）。
+/// 不为迁就票面把 400 改成 500；这里只钉「不许被归一成 404 / path-gone」。
+/// （差已记进 `docs/pitfalls.md` 2026-12-08 那条，交给人类拍板要不要改票面/语义。）
+#[tokio::test]
+async fn missing_mirror_is_not_path_gone() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    fs::remove_dir_all(f.data.join("upstream/skills")).unwrap();
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    assert_ne!(status, StatusCode::NOT_FOUND, "镜像没拉过不是 path-gone（实际 {status}）：{body}");
+    assert_ne!(body["kind"], json!("path-gone"), "本地错误不许带 path-gone（实际 {status}）：{body}");
+}
+
+/// #126 负面判据：**数据目录只读**（`chmod a-w`）后问 tree —— 同上，不许被归一成 404 / path-gone。
+///
+/// 只读只影响写（refresh / pin），读盘照旧 —— 实测这一段回 200（`tree` 只读，不以只读失败）。
+/// 这条的价值是**负向哨兵**：只读绝不能被算成「上游删了这条路径」。
+/// 权限在断言前**先还原**，否则 TempDir 删不干净。
+#[tokio::test]
+async fn read_only_data_dir_is_not_path_gone() {
+    let f = Fixture::new();
+    f.commit("demo/SKILL.md", "---\nname: demo\ndescription: d\n---\nbody\n");
+    let app = f.app();
+    call(&app, "POST", "/v1/repos/skills/sources",
+        Some(json!({ "sources": [source(&f.upstream.to_string_lossy())] }))).await;
+    let (status, refreshed) = call(&app, "POST", "/v1/repos/skills/upstream/refresh",
+        Some(json!({ "name": "skills" }))).await;
+    assert_eq!(status, StatusCode::OK, "refresh 200：{refreshed}");
+
+    let original = fs::metadata(&f.data).unwrap().permissions();
+    let mut readonly = original.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&f.data, readonly).unwrap();
+    let (status, body) = call(&app, "GET", "/v1/repos/skills/upstream/tree?name=skills&path=demo", None).await;
+    fs::set_permissions(&f.data, original).unwrap();
+    assert_ne!(status, StatusCode::NOT_FOUND, "只读不是 path-gone（实际 {status}）：{body}");
+    assert_ne!(body["kind"], json!("path-gone"), "本地错误不许带 path-gone（实际 {status}）：{body}");
+}
+
 // ---------------------------------------------------------------- #106 导入历史 / 邻居
 
 #[tokio::test]

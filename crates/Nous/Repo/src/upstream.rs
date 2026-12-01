@@ -1388,6 +1388,9 @@ impl Upstream {
             if source.is_empty() || home.is_empty() {
                 continue;
             }
+            // 脚标在 `nous.json` 里（用户可以手改）：这里是**唯一**先过 `clean_rel` 的边界 ——
+            // 下游的 `tree_at` 假定入参已清，坏路径在这一步就按「这条跳过」处理（与旧行为一致）。
+            let Ok(home) = clean_rel("path", &home) else { continue };
             out.push((dir_name.to_string(), source.to_string(), home));
         }
         out.sort();
@@ -1822,30 +1825,26 @@ impl Upstream {
     }
 
     fn tree(&self, name: &str, path: &str) -> Result<Vec<TreeItem>> {
+        // 端点上清一次就够：往里传的都是已清过的路径。
+        let path = clean_rel("path", path)?;
+        self.tree_clean(name, &path)
+    }
+
+    /// `path` **已过 [`clean_rel`]** 时的 tree 本体：`tree` / `compare` / `adopt` 共用，
+    /// 各自在入口清一次，这里不再清第二遍。
+    fn tree_clean(&self, name: &str, path: &str) -> Result<Vec<TreeItem>> {
         let source = self.source(name)?;
         let dir = self.mirror(name)?;
         let head = self.head(&dir, &source)?;
-        let path = clean_rel("path", path)?;
-        self.tree_at(&dir, &head, &path)
-            .map_err(|error| Self::path_gone(&source.name, &path, error))
-    }
-
-    /// #126：把「git 说这个对象不在 HEAD 的树里」归一成 `PathGone`（404），其余原样冒出去。
-    ///
-    /// **判定只在这一处**（三个端点共用）：`tree` 覆盖 `tree` 与 `files`（`compare` 走它），
-    /// `file` 是另一条 git 出口。`git_ok_with` 那条通用出口不吞错 —— 盘满 / 镜像坏了 / git
-    /// 起不来仍走 `Io` → 500（那才是「服务端算错了」）。
-    fn path_gone(source: &str, path: &str, error: RepoError) -> RepoError {
-        if classify_path_gone(&error.to_string()) {
-            RepoError::PathGone { source: source.to_string(), path: path.to_string() }
-        } else {
-            error
-        }
+        self.tree_at(&dir, &head, path)
+            .map_err(|error| path_gone(&source.name, path, error))
     }
 
     /// 在**给定 commit**上列目录（不 checkout）。`check` 拿它比「远端最新那一版」。
+    ///
+    /// **前提**：`path` 必须已过 [`clean_rel`]（空串 = 仓根）。清洗只发生在入口那一次，
+    /// 这里不再重复。
     fn tree_at(&self, dir: &Path, head: &str, path: &str) -> Result<Vec<TreeItem>> {
-        let path = clean_rel("path", path)?;
         let spec = if path.is_empty() { head.to_string() } else { format!("{head}:{path}") };
         let out = git::git_ok(dir, &["ls-tree", "-r", "-l", &spec])?;
         let mut items = Vec::new();
@@ -1882,7 +1881,7 @@ impl Upstream {
             return Err(RepoError::BadRequest("file 的 path 不能空".into()));
         }
         let text = git::git_ok(&dir, &["show", &format!("{head}:{path}")])
-            .map_err(|error| Self::path_gone(&source.name, &path, error))?;
+            .map_err(|error| path_gone(&source.name, &path, error))?;
         Ok(UpstreamFile { path, text })
     }
 
@@ -1892,7 +1891,7 @@ impl Upstream {
         let home = clean_rel("path", path)?;
         let dir = self.mirror(&source.name)?;
         let head = self.head(&dir, &source)?;
-        self.compare_at(&source.name, &home, &dir, &head, &self.tree(&source.name, &home)?)
+        self.compare_at(&source.name, &home, &dir, &head, &self.tree_clean(&source.name, &home)?)
     }
 
     /// 同一套算术，但树是**给定的 commit** —— `check` 用它比「本地 vs 远端最新」，
@@ -1969,7 +1968,7 @@ impl Upstream {
                 etag: None,
             });
         }
-        let items = self.tree(&source.name, &home)?;
+        let items = self.tree_clean(&source.name, &home)?;
         let mirror = self.mirror(&source.name)?;
         let commit = self.head(&mirror, &source)?;
         let skill_sha = git::git_ok(&mirror, &["rev-parse", &format!("{commit}:{home}")])
@@ -2298,6 +2297,21 @@ fn detect_license(text: &str) -> &'static str {
         return "MIT";
     }
     "custom"
+}
+
+/// #126：把「git 说这个对象不在 HEAD 的树里」归一成 `PathGone`（404），其余原样冒出去。
+///
+/// **判定只在这一处**（三个端点共用）：`tree` 覆盖 `tree` 与 `files`（`compare` 走它），
+/// `file` 是另一条 git 出口。`git_ok_with` 那条通用出口不吞错 —— 盘满 / 镜像坏了 / git
+/// 起不来仍走 `Io` → 500（那才是「服务端算错了」）。
+///
+/// 自由函数而不是方法：它不读 `self`，挂进 `impl Upstream` 里是个假的方法。
+fn path_gone(source: &str, path: &str, error: RepoError) -> RepoError {
+    if classify_path_gone(&error.to_string()) {
+        RepoError::PathGone { source: source.to_string(), path: path.to_string() }
+    } else {
+        error
+    }
 }
 
 /// #126：「这个对象不在当前 HEAD 的树里」的归一判据（`tree` / `file` / `files` 三处共用）。
