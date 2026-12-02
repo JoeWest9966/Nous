@@ -29,6 +29,7 @@ pub fn group_catalog(state: &AppState) -> Option<nous_device::ModelsResponse> {
             thinking_levels: item.thinking_levels.clone(),
             context_window: item.context_window,
             max_tokens: item.max_tokens,
+            input: item.input.clone(),
         })
         .collect();
     Some(nous_device::ModelsResponse {

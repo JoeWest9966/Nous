@@ -133,11 +133,15 @@ async fn group_projects_into_catalog_with_override_and_diagnostics() {
     assert_eq!(items[0]["provider"], "wb2api");
     assert_eq!(items[0]["modelId"], "cn:fast");
     assert_eq!(items[0]["thinkingLevels"], json!(["off"]));
+    // #129：输入模态与 `GET /v1/models` 的 items[] 同形，没写就是纯文本。
+    assert_eq!(items[0]["input"], json!(["text"]));
 
     // 覆盖包把 contextWindow 压上去了（逐键合并，其余字段留着）。
     let vl = items.iter().find(|item| item["modelId"] == "cn:vl").unwrap();
     assert_eq!(vl["contextWindow"], 131072);
     assert_eq!(vl["name"], "VL");
+    // 覆盖包的 `input` 逐键替换，两条数据面都看得见。
+    assert_eq!(vl["input"], json!(["text", "image"]));
 
     // default 走供应商键。
     assert_eq!(body["default"], json!({ "provider": "wb2api", "modelId": "cn:fast" }));

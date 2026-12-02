@@ -275,6 +275,7 @@ fn catalog_with_default(provider: &str, id: &str) -> nous_device::ModelsResponse
             thinking_levels: vec![],
             context_window: None,
             max_tokens: None,
+            input: Vec::new(),
         }],
         catalog: nous_device::CatalogDiagnostics {
             state: "ok",

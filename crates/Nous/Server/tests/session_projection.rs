@@ -55,6 +55,7 @@ fn catalog() -> ModelsResponse {
             thinking_levels: vec!["low".into(), "high".into()],
             context_window: None,
             max_tokens: None,
+            input: Vec::new(),
         }],
         catalog: CatalogDiagnostics {
             state: "ok",

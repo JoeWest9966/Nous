@@ -1,6 +1,7 @@
 name = "Repo"
 vendor = "Nous"
 version = "0.18.0"  # 0.18.0 = #125 版本间 diff（GET …/upstream/diff，只读镜像对象、不出网，from/to 解析 + 400 带 tag 清单 + 404 先 refresh + >500 截断）；0.17.0 = #126 upstream tree/file/files 的 path 不在当前 HEAD → 404 + kind:"path-gone"（端点契约改状态码 = minor）；参数声明判据公开成唯一来源（PARAM_TYPES / param_value_ok / param_expectation），发布闸与 `affected` 共用；公开 API 扩展 = minor；#116 扩展回滚（`POST /v1/repos/extend/rollback`，checkout 停在盘上不 commit / 不 push；history 每条多 `version?`/`summary?`）同段落地，跨两笔 minor 合流取 0.16.0；0.15.0 = #115 清单判据抽出 `manifest_issues`（一次回全部问题 + 草稿行号）；0.14.1（#120）= views 的测试夹具 git 走生产出口；0.14.0 = #104 版本管理；0.13.0 = #105 license；0.12.0 = #106 neighbors/history；0.11.0 = #103 credential；0.10.0 = #101 头像；0.9.0 = #100 purge/states；0.8.0 = #99 模块改名 Repo
+layer = "platform"
 crate = "nous-repo"
 
 [requires]

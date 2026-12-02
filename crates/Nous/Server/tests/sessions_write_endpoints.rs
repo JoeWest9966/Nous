@@ -102,6 +102,7 @@ fn app(path: &PathBuf) -> Router {
                 thinking_levels: vec!["off".into(), "medium".into(), "high".into(), "max".into()],
                 context_window: None,
                 max_tokens: None,
+                input: Vec::new(),
             },
             ModelItem {
                 provider: "p".into(),
@@ -110,6 +111,7 @@ fn app(path: &PathBuf) -> Router {
                 thinking_levels: vec!["off".into(), "low".into()],
                 context_window: None,
                 max_tokens: None,
+                input: Vec::new(),
             },
         ],
     });
