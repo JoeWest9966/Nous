@@ -121,7 +121,7 @@ impl Sandbox {
             hash: library_extend::sha256::hex(&bytes),
             built_from: git_short(),
             build_machine: hostname(),
-            protocol: 3,
+            protocol: 4,
             triple: "x86_64-unknown-linux-gnu".to_string(),
         };
         self.write_meta(&manifest_typed.file, &meta);
@@ -231,6 +231,14 @@ impl Sandbox {
 
     pub fn runtime_with(&self, config: RuntimeConfig) -> std::sync::Arc<Runtime> {
         Runtime::new_with_push(config, None)
+    }
+
+    /// 带注入钟的运行时（C2 #145：`Snapshot.now` 只跟注入钟走）。
+    pub fn runtime_with_clock(
+        &self,
+        clock: std::sync::Arc<dyn pi_durable::harness::clock::Clock>,
+    ) -> std::sync::Arc<Runtime> {
+        Runtime::new_with_clock(self.config(), None, clock)
     }
 
     pub fn provenance(&self, file: &str) -> Option<Provenance> {

@@ -28,9 +28,9 @@ use serde_json::{json, Value};
 
 use crate::actor::Actor;
 use crate::harness::generation::LIVE_KIND;
-use crate::storage::writes::StorageWrite;
+use crate::storage::writes::{CopySource, StorageWrite};
 use crate::types::{EntryRecord, TerminalReason};
-use crate::{DocumentContent, DocumentPoint, Id, Storage, StorageError};
+use crate::{DocumentContent, DocumentPoint, DocumentQuery, Id, Storage, StorageError};
 
 use super::session_document::{merge_session_document, session_scope_document, upsert_session_document};
 use super::{publication_of, CommitPublication, Session, SessionEnd, SessionError};
@@ -846,6 +846,12 @@ pub async fn fork(session: &Session, request: ForkRequest) -> Result<ForkOutcome
         });
 
         let mut writes = vec![StorageWrite::Conversation(record)];
+        // #145（C2）：父会话的 conversation 文档按各自的 fork 策略复制到子会话。
+        // `asOf` 拿分叉点那条 entry 所属提交处的值（spec §3.7），`current` 拿父当前值，
+        // `initial` 不复制（子会话首次访问时才由定义造）。`pi.ext`（扩展状态）就是靠这条
+        // 让子会话从分叉点的状态起走、父后续改动不泄漏。
+        let mut document_copies = fork_document_writes(storage, request.conversation, id, at)?;
+        writes.append(&mut document_copies);
         let name = request.name.unwrap_or_default();
         if !name.is_empty() {
             // 同 create/rename：改单例文档的 names 一个键，pins / origins 等别的键原样留着。
@@ -860,6 +866,80 @@ pub async fn fork(session: &Session, request: ForkRequest) -> Result<ForkOutcome
 
     commit_and_publish(session, &mut guard, writes).await?;
     Ok(ForkOutcome { id, at })
+}
+
+/// 分叉时的文档复制写（spec §3.7）。
+///
+/// 只碰父会话**当前在世**的 conversation 作用域文档；每份按记录里的 `fork` 策略：
+/// - `asOf`：复制父在该 `at` entry 所属提交处（`DocumentPoint::At(seq)`）的值；
+/// - `current`：复制父当前的值；
+/// - `initial`：不复制（子会话首次访问时由定义造）。
+///
+/// 源在该点读不到（已退役 / 尚无历史）就跳过 —— 不拿一个读不到的值硬塞进复制批次，
+/// 那会让整批被 `resolve_copies` 拒掉。子记录保留 `kind` / `key` / `history` / `fork`，
+/// 只换 `id` 与 `scope`，`createdAt` / `retiredAt` 交给提交盖章。
+fn fork_document_writes(
+    storage: &mut Storage,
+    parent: Id,
+    child: Id,
+    at: Id,
+) -> Result<Vec<StorageWrite>, CommandError> {
+    let query = DocumentQuery {
+        scope: json!({ "kind": "conversation", "conversationId": parent }),
+        kind: None,
+        at: DocumentPoint::Current,
+    };
+    let page = storage
+        .scan_documents(&query, 100_000, None)?
+        .map_err(|refusal| CommandError::Conflict(format!("scan refused: {refusal:?}")))?;
+
+    // `asOf` 的点是 `at` 那条 entry 所属提交的 seq（文档状态在“包含 E 的提交”末尾）。
+    let at_seq = if at > 0 {
+        storage.entry(at)?.map(|(_, seq)| seq)
+    } else {
+        None
+    };
+
+    let mut writes = Vec::new();
+    for record in page.items {
+        let Some(fork) = record.get("fork").and_then(Value::as_str) else {
+            continue;
+        };
+        let point = match fork {
+            "initial" => continue,
+            "current" => DocumentPoint::Current,
+            "asOf" => {
+                let Some(seq) = at_seq else { continue };
+                DocumentPoint::At(seq)
+            }
+            _ => continue,
+        };
+        let Some(source_id) = record.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        // 源在该点读不到就不复制（退役 / 尚无 base）。读不到硬复制会让整批被拒。
+        if storage.materialize(source_id, point)?.is_none()
+        {
+            continue;
+        }
+        let new_id = storage.mint_id()?;
+        let mut child_record = record.clone();
+        child_record["id"] = json!(new_id);
+        child_record["scope"] = json!({ "kind": "conversation", "conversationId": child });
+        if let Some(object) = child_record.as_object_mut() {
+            object.remove("createdAt");
+            object.remove("retiredAt");
+        }
+        writes.push(StorageWrite::DocumentCopy {
+            id: new_id,
+            record: child_record,
+            source: CopySource {
+                id: source_id,
+                at: point,
+            },
+        });
+    }
+    Ok(writes)
 }
 
 // ---------------------------------------------------------------------------

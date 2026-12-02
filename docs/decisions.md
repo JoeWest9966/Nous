@@ -2993,3 +2993,43 @@ C2/C3 与既有 EX-21 载体（用 `u64` 101），收益为零。这里只换**�
 
 **引用**：决定票 `#13`（`DeferredUnsupported` 的行为与测试）· 本票 `#154`（D5/6，文档闭环）
 · 总票 `#132`（agent 对齐 pi-durable）。数据指向 `docs/bench-commit.md`。
+
+---
+
+## 2026-12-05 · 扩展状态搬进提交 + 帧协议 v3 → v4（#145 C2）
+
+**决定**：`pi.ext` 文档成为扩展私有状态的唯一落点（每会话每扩展一份，`key` = 扩展名，
+`history: "rewindable"`、`fork: "asOf"`、值是全量 `{version, state}`）；新状态与本次
+`pi.tool-result` 在**同一个 commit**（禁止先写 entry 后补 state）。帧协议 `PROTOCOL` 从 3 升到 4：
+host→ext 的 `section` / `tool` 帧多带 `state` / `snapshot`（`now` 来自注入的 Harness 钟）/
+`memo` 三条通道，握手回复多带 `stateVersion`。
+
+**为什么不是沿用旧的 `pi.extension.<key>` latest/current**：那是 side channel —— 扩展状态落在
+Harness 的提交序列之外，违反「nothing is shown before its commit is stored」。`pi.ext` 与
+`pi.agent` 同级（都是 conversation 作用域文档），但用 `rewindable` / `asOf` 让 fork 拿到分叉
+点的状态；`latest` / `current` 做不到 as-of 读，也留不住历史。
+
+**为什么全量值不是 delta**：delta 需要宿主能执行一个 apply 函数，那是第二层解释器；全量值是
+`f(已提交状态, 事件) -> (决定, 新状态)` 的直接产物，宿主只负责原子写。状态没变就不重写文档
+（连 revision 都不涨），所以「同输入连调两次」是幂等查询。
+
+**升级路径（已装扩展要重编）**：协议版本是帧握手两侧比对的硬闸。旧扩展二进制（SDK 编进 v3）
+在 v4 宿主上握手即拒，报 `reason=protocol_host=4 protocol_ext=3`，不静默降级。现场升级 =
+用 v4 SDK 重编扩展产物、`POST /v1/extensions/reload`（或重启）。`nous.json` 的 `protocol` 是
+清单元数据、不当帧协议用；真闸在握手帧。
+
+**schema 版本闸**：已提交 `pi.ext.version` 比扩展自报 `stateVersion` 新 → 拒绝（
+`reason=task_too_old stored=… supported=…`，与任务定义比记录旧时的 `task_too_old` 同构）。
+不拿新状态喂旧代码，也不静默丢字段。
+
+**fork 复制**：`session::commands::fork` 现在按每份 conversation 文档的 `fork` 策略复制
+（`asOf` = 分叉点 entry 所属提交处的值、`current` = 父当前值、`initial` = 不复制）。读不到源的
+跳过，不硬塞进复制批次（否则整批被 `DocumentCopy` 的源校验拒掉）。
+
+**反悔点**：① 若扩展状态普遍很大、全量重写成本成问题，再评估在 `pi.ext` 上叠 delta（需要宿主
+内建 apply 或让扩展声明一个纯 apply 函数）；② 若出现跨进程并发写同一会话，`commit_tool` 的
+扫库判重会退化，届时按 `(conversation, 扩展名)` 建唯一索引并在事务内判重；③ proto 加字段的
+纪律不变：先改 `wire.md` 再改类型。
+
+**引用**：总票 `#132` · 本票 `#145`（C2）· 依赖 `#144`（C1：工具调用身份 durable 化）·
+`docs/spec-from-pi-durable.md` §3 / §5.2 / §7.2。

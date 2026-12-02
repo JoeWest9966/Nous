@@ -1024,6 +1024,41 @@ dev 的 `nous-ext-probe` 是场景判据，复用同一批真动作（manifest �
 退干净；teardown 失败本身就是一步红。同名探针进行中 → `409`。
 **30s 硬上限**（握手与调用预算被压到这个上限内）；超时按失败回，不挂死。
 
+### 扩展状态文档 `pi.ext` 与帧协议 v4（#145 C2）
+
+**「状态搬进提交，进程留在外面」**：扩展私有状态不再落在扩展进程自己的存储里，而是落成
+会话里的 `pi.ext` 文档，与本次 tool-result **同一个 commit**。扩展进程只读宿主投影的已提交状态、
+只返回新状态，不持跨调用可变状态。
+
+文档 kind：`pi.ext`，与 `pi.agent` **同级**（都是 conversation 作用域文档）。
+
+| 字段 | 值 |
+|---|---|
+| `kind` | `pi.ext` |
+| `key` | 扩展名（每会话每扩展一份） |
+| `scope` | `{kind: "conversation", conversationId}` |
+| `history` | `rewindable` |
+| `fork` | `asOf`（子会话从分叉点的状态起走，父后续改动不泄漏） |
+| 值 | 全量 `{version, state}`（不是 delta；`version` 是扩展声明的状态 schema 版本） |
+
+**帧协议 v4**（`PROTOCOL` 3 → 4）：host→ext 的 `section` / `tool` 帧多了三样通道：
+`state`（本会话本扩展已提交的 `{version,state}`，没有就是 `null`）、
+`snapshot`（等价 `api.snapshot()`：`{now, agent:{selected}, state}`，其中 `now` 是**注入的
+Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；hook memo 与任务 memo
+共享一个命名空间，hook 作者给名字加前缀）。tool 的终帧 `result` 可带 `state`（新全量状态）
+与 `stateVersion`（扩展 schema 版本），宿主把它们与 `pi.tool-result` 放进同一次提交。
+握手回复带 `stateVersion`，宿主拿它与已提交文档的 `version` 比：**存的比支持的新就拒**
+（`task_too_old` 同构，不静默降级）。
+
+- **升级路径**：已装扩展要用 v4 SDK **重编**（旧二进制自报 v3，宿主 v4 握手即拒，
+  `reason=protocol_host=4 protocol_ext=3`）。决定见 `docs/decisions.md` 2026-12-05 条。
+- **fork**：`POST /v1/sessions/:id/fork` 现在会按每份 conversation 文档的 `fork` 策略复制
+  （`asOf` 拿分叉点 entry 所属提交处的值、`current` 拿当前值、`initial` 不复制）；`pi.ext`
+  用 `asOf`。
+- **纯度纪律**：扩展只允许读宿主喂的已提交状态与注入的 `now`；**不许**持跨调用可变状态、
+  取进程时钟 / 随机 / 环境变量。写在 SDK 的 `Section` / `Tool` 文档与探针判据里
+  （`nous-ext-probe state-purity` / `state-resume` / `state-idempotent`）。
+
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 
 人手动作都写在 `NOUS_EXTEND` 这份私库里，git 发布与 pending 一律复用 #75 的
