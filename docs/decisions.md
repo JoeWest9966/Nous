@@ -2876,3 +2876,28 @@ Desk 侧可以把那个 `default` 去掉（另一张票，不在本票范围）�
 
 **反悔点**：若将来出现「一次改多条会话」的批量端点，回包的 `id` 就从「会话锚」退化成「单条
 回执」的噪音 —— 那时改成回 `{ items: [{ id, value }] }`，不要在这里塞数组。
+
+
+## 2026-12-02 · `pi.live` 复用单例化身（第二轮起轮的 get-or-create）
+
+**背景**：同一会话只能成功跑一轮 —— 第二轮起轮 `DocumentCreate` 撞
+`AddressAlreadyCurrent`，submission 全收敛成 `model_error`（j1900 会话 138864：
+1 done + 5 unanswered）。备选是「收尾退役 live、下一轮再建」，查了上游
+（pi 官方 `packages/durable`）后弃掉。
+
+**决定**：照上游做 —— live 是会话级**单例**，起轮 get-or-create：
+
+- durable 加 `session::commands::current_live_document`（按地址查在世化身，
+  走现成的 `find_document`，不加 `Session` 的第七个方法，A3 判据不破）；
+- `seed_live` 先问地址：有在世化身就**复用**（返回实际 id，run() 后续全用它），
+  没有才用候选 id 新建；`TurnRequest.live` 降格为「候选 id」；
+- 收尾语义不变：只清 `generation`、**从不退役**。
+
+**为什么不是「每轮退役+新建」**：上游从不退役（`retireDoc` 是显式独立操作，live
+不走）；`history:"latest"` + 空闲 base 快照（`checkpointWhen`）本来就设计成单例上
+delta 链不跨轮累积；退役方案还要重对孤儿扫描、`fork:"initial"` 语义，且每轮多一倍
+文档行。
+
+**反悔点**：若哪天要给 live 加「多代并存」（例如会话级并行轮次、每轮一份 live 的
+世界），这里的单例假设就破了 —— 那时地址要带 key（family），本条连同
+`current_live_document` 一起重写，不要在单例上打补丁。

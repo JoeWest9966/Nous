@@ -28,6 +28,8 @@ pub struct TurnRequest {
     pub entry_id: Id,
     /// 这一轮的受理 id，写进终态 entry 的 `submissionId`。
     pub submission: pi_durable::Id,
+    /// live 文档的**候选** id：地址里没有在世 `pi.live` 时才用它新建（live 是会话级
+    /// 单例，`seed_live` 会按地址解析出实际要用的那份并返回，见那里）。
     pub live: i64,
     pub model: Model,
     pub context: Context,
@@ -156,8 +158,8 @@ impl HarnessTurnDriver {
         self
     }
 
-    /// 起轮的第一件事：把 `pi.live.generation` 摆成这一轮的**起点**，返回 live 的快照
-    /// （不存在就是新建的那份 base）。
+    /// 起轮的第一件事：把 `pi.live.generation` 摆成这一轮的**起点**，返回实际使用的
+    /// live 文档 id（地址里已有在世化身时与传入的候选 id 不同 —— 见函数体里的单例注释）。
     ///
     /// 三件事，一次提交：
     ///
@@ -172,12 +174,21 @@ impl HarnessTurnDriver {
     ///    `Block`（整块替换），客户端上的正文会被抹掉再从零长回来，中途再崩就永久只剩片段。
     async fn seed_live(
         &self,
-        live: Id,
+        candidate: Id,
         conversation: i64,
         attempt: u64,
         prefill: Option<&str>,
         started_at: u64,
-    ) -> Result<(), String> {
+    ) -> Result<Id, String> {
+        // get-or-create 的「get」半边：地址里有在世化身就复用它，没有才走候选 id。
+        // live 是会话级单例（上游 `tx.doc(LiveDoc, conversation)`）：每轮收尾只清
+        // `generation`、从不退役，所以从第二轮起必须复用同一份文档 —— 再拿新 id 去
+        // `DocumentCreate` 会被 `AddressAlreadyCurrent` 拒（那曾让一个会话只能成功跑
+        // 一轮：第二轮起 `live commit refused` → submission 全收敛成 `model_error`）。
+        let live = pi_durable::session::commands::current_live_document(&self.session, conversation)
+            .await
+            .map_err(|error| error.to_string())?
+            .unwrap_or(candidate);
         let existing = self
             .session
             .snapshot(live)
@@ -235,7 +246,7 @@ impl HarnessTurnDriver {
         if committed.stored == 0 {
             return Err(format!("live commit refused: {:?}", committed.refused));
         }
-        Ok(())
+        Ok(live)
     }
 }
 
@@ -328,14 +339,17 @@ impl TurnDriver for HarnessTurnDriver {
         // （文档 + `startedAt` + 续写基线，见 `seed_live`）。没有这份文档 `flush` 拿不到快照
         // （`MissingDocument`），半截回答就一个字节都不会落库，重启后「续写」没有断点可接。
         let clock = self.runtime.clock.clone();
-        self.seed_live(
-            live,
-            conversation,
-            attempt,
-            Some(prefill_text.as_str()),
-            clock.now_ms(),
-        )
-        .await?;
+        // `seed_live` 返回实际使用的 live 文档 id：地址里有在世化身（第二轮起）时它
+        // 与 `live` 不同，后续 flush / 终态 / 清 generation 都必须用这份。
+        let live = self
+            .seed_live(
+                live,
+                conversation,
+                attempt,
+                Some(prefill_text.as_str()),
+                clock.now_ms(),
+            )
+            .await?;
 
         let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
         let stream = self

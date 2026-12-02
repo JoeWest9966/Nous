@@ -619,3 +619,138 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
     assert_eq!(assistants.len(), 1, "partial 不落 entry：一轮仍只有一条终态");
     assert_eq!(assistants[0]["reason"], json!("done"));
 }
+
+/// **live 是会话级单例**（上游 `tx.doc(LiveDoc, conversation)` 的 get-or-create）：
+/// 同一会话连发两轮，第二轮起轮必须**复用**第一轮留下的 `pi.live` 文档（收尾只清
+/// `generation`、从不退役）。回归判据：曾经每轮拿 `entry_id + 3` 的新 id 去
+/// `DocumentCreate`，第二轮必被 `AddressAlreadyCurrent` 拒 → `live commit refused`
+/// → submission 收敛成 `model_error`，一个会话只能成功跑一轮。
+#[tokio::test]
+async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() {
+    let path = temp_db("second-turn-live");
+    let session = Arc::new(Session::open(&path).unwrap());
+    session
+        .commit(
+            vec![
+                StorageWrite::Conversation(json!({ "id": 1 })),
+                StorageWrite::Task(json!({
+                    "id": 10,
+                    "conversationId": 1,
+                    "kind": "pi.generation",
+                    "version": 1,
+                    "input": {},
+                    "background": false,
+                    "abortRequested": false,
+                    "state": { "status": "running" },
+                })),
+            ],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let script = FauxScript::new().with_text("first answer");
+    let provider = FauxProvider::new(script.clone());
+    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
+    let runtime = TurnRuntime {
+        providers: provider.clone(),
+        tools,
+        clock: Arc::new(TickingClock),
+    };
+    let driver = HarnessTurnDriver::new(session.clone(), runtime);
+
+    // 两轮各自受理一条 submission（requestId 不同才各算一轮）。
+    let mut rounds = Vec::new();
+    for turn in 1..=2u32 {
+        if turn == 2 {
+            // faux 的脚本队列一次一条：第二轮跑之前补上第二条响应。
+            script.append_responses(vec![pi_ai::providers::faux::FauxStep::text("second answer")]);
+        }
+        let submitted = pi_durable::session::commands::submit_message(
+            &session,
+            pi_durable::session::commands::SubmitRequest {
+                conversation: 1,
+                content: json!(format!("message {turn}")),
+                request_id: Some(format!("req-{turn}")),
+            },
+            &Actor::system("nous-app"),
+        )
+        .await
+        .unwrap();
+        // 候选 live id 故意按生产那套隐式算术递增 —— `seed_live` 必须无视它、
+        // 解析回同一份在世文档，而不是拿候选 id 去撞地址。
+        let candidate_live = 100 + turn as i64;
+        let outcome = driver
+            .run(TurnRequest {
+                conversation: 1,
+                submission: submitted.submission_id,
+                // 生产同款的 id 算术：submit 同批铸 user entry + submission 两个
+                // id，mint 从库里 max+1 起 —— 终态 entry 用 entry_id+2 才与 mint
+                // 交错不撞（贴 mint 发过的 id 会 IdAlreadyBelongs 假红）。
+                entry_id: submitted.entry_id + 2,
+                live: candidate_live,
+                model: provider.default_model().clone(),
+                context: Context::new(Vec::new()),
+                attempt: 1,
+                prefill: None,
+            })
+            .await
+            .unwrap_or_else(|error| panic!("第 {turn} 轮必须跑完：{error}"));
+        assert_eq!(
+            outcome.terminal,
+            pi_durable::types::TerminalReason::Done,
+            "第 {turn} 轮必须是 done，不是 model_error"
+        );
+        rounds.push(submitted.submission_id);
+    }
+    assert_ne!(rounds[0], rounds[1], "两轮是两条独立 submission");
+
+    drop(session);
+    let storage = Storage::open_read_only(&path).unwrap();
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 1,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let assistants: Vec<_> = entries
+        .items
+        .iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(
+        assistants.len(),
+        2,
+        "两轮各落一条 assistant entry（回归：第二轮曾收敛成 model_error）"
+    );
+    for entry in &assistants {
+        assert_eq!(entry["reason"], json!("done"), "两条终态都是 done");
+    }
+
+    // 地址里只有一份在世的 pi.live：两轮复用同一份文档（candidates 100+1/100+2 都没被用上）。
+    let live_documents: Vec<_> = storage
+        .scan_documents(
+            &pi_durable::DocumentQuery {
+                scope: json!({ "kind": "conversation", "conversationId": 1 }),
+                kind: Some("pi.live".to_string()),
+                at: pi_durable::DocumentPoint::Current,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items;
+    assert_eq!(
+        live_documents.len(),
+        1,
+        "pi.live 是会话级单例：两轮共用一份（现状是 1 份，不是 2 份）"
+    );
+}
