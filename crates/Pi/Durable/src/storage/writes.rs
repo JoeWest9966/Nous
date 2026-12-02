@@ -88,12 +88,34 @@ impl DocumentContent {
 }
 
 /// 一次提交里的一条写。上游 `StorageWrite`，去掉 `document.copy`（见模块注释）。
+///
+/// ## `ConversationPurge`：真删一条会话的跨表写
+///
+/// 「撕原件」要在一个事务里删掉会话行、它的 entry / task / submission、它的全部
+/// conversation 作用域文档（含 revision），**并**把墓碑写回 `qrd3wh.sessions`。
+/// 早先这是 `Storage::purge_conversation` 自己开事务手搭的（见 `storage/storage.rs` 的
+/// 墓碑注释），绕开了 `commit` 的两件事：**`publication` 生成**与 **observer 扇出** ——
+/// 命令层只好补发一份 `CommitPublication::new(at, vec![])`，于是「撕原件」在 SSE 上
+/// 什么都看不见（`nous-sessions` 的 observer 只吃 `advance(publication)`）。
+///
+/// 缓存不在其列：`materialize_cached` 每次都先查 `current_pointer`，`documents` 那行被删了
+/// 就直接回 `None`，缓存端不出旧值（`tests/purge_pipeline.rs` 那条缓存判据把这件事钉住，
+/// 负向哨兵证明它对手搓事务不红 —— 所以它是**回归哨兵**，不是这条改造的动机）。
+///
+/// 现在它是一条写：删行由提交管线做（它本来就是唯一的写入口），墓碑仍然是同一条写批次里的
+/// `DocumentChange`，所以 seq 与发布都不需要再各写一份。
+///
+/// `id` 是**会话 id**（不是文档 id）；它不 `claim` 任何 id —— 删一条记录不占用 id 空间。
+/// `record_ids` 里的行**不删**：id 一旦铸出就永不复用（模块顶部那条规矩）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageWrite {
     Conversation(Value),
     Entry(Value),
     Task(Value),
     Submission(Value),
+    /// 真删这条会话的全部活库行（会话 / entry / task / submission / conversation 作用域文档
+    /// 与它们的 revision）。墓碑由同一批里的 `DocumentChange` 写，不在这里。
+    ConversationPurge { id: Id },
     /// 新造一份文档。`record` 里**没有** `createdAt` / `retiredAt`，由提交盖章。
     DocumentCreate {
         id: Id,
@@ -125,7 +147,10 @@ impl StorageWrite {
             StorageWrite::DocumentCreate { id, .. } | StorageWrite::DocumentCopy { id, .. } => {
                 Some((*id, TableName::Document))
             }
-            StorageWrite::DocumentChange { .. } | StorageWrite::DocumentRetire { .. } => None,
+            // 删一条记录不占 id 空间（`record_ids` 也不删，见变体文档）。
+            StorageWrite::ConversationPurge { .. }
+            | StorageWrite::DocumentChange { .. }
+            | StorageWrite::DocumentRetire { .. } => None,
         })
     }
 }
@@ -228,6 +253,10 @@ pub enum Refusal {
     CopyRejected { document_id: Id, reason: String },
     /// 同一个地址（kind + scope + key）已经有在世的化身了。
     AddressAlreadyCurrent { address: String },
+    /// 一批里既要建 / 改一条会话，又要真删它 —— 净效果是「建完立刻删」，几乎肯定是写错了。
+    /// `ConversationPurge` 不 `claim` id（删不占 id 空间），所以 `check_ids` 的
+    /// `IdWrittenTwice` 拦不住它，这条专门补上。
+    PurgedAndWritten { id: Id },
     /// 游标不是本库编出来的。
     InvalidCursor,
     /// 游标接着的是另一个方向。
@@ -268,6 +297,10 @@ impl fmt::Display for Refusal {
             Refusal::AddressAlreadyCurrent { address } => {
                 write!(f, "Document address already has a current incarnation: {address}")
             }
+            Refusal::PurgedAndWritten { id } => write!(
+                f,
+                "Conversation {id} is both written and purged in the same batch"
+            ),
             Refusal::InvalidCursor => f.write_str("Invalid storage cursor"),
             Refusal::CursorOrderMismatch => {
                 f.write_str("The cursor continues a scan in another order")
@@ -286,11 +319,25 @@ pub(crate) fn check_ids(
     writes: &[StorageWrite],
     existing: &HashMap<Id, TableName>,
 ) -> crate::error::Result<Option<Refusal>> {
+    // `ConversationPurge` 删的是「库里已有的会话」，它的目标 id 不能被当成
+    // `IdAlreadyBelongs`（那正是它的合法状态），所以单独收一份，只跟同批的会话写比对。
+    let purged: Vec<Id> = writes
+        .iter()
+        .filter_map(|write| match write {
+            StorageWrite::ConversationPurge { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+
     let mut claimed: HashMap<Id, TableName> = HashMap::new();
     for write in writes {
         let Some((id, table)) = write.claim()? else {
             continue;
         };
+        // 同一批里既写会话又撕它 = 净效果「建完立刻删」，拒绝（见 `Refusal::PurgedAndWritten`）。
+        if table == TableName::Conversation && purged.contains(&id) {
+            return Ok(Some(Refusal::PurgedAndWritten { id }));
+        }
         let earlier = claimed.get(&id).copied();
         match table {
             // 这几张表的 id 是「一条记录一个 id」，重复就是错。
@@ -497,6 +544,35 @@ mod tests {
             check_documents(&actions, &existing, &HashMap::from([(5, 2)]), &HashMap::new()),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn a_batch_may_not_create_and_purge_the_same_conversation() {
+        // `ConversationPurge` 不 claim id（删不占 id 空间），所以 `IdWrittenTwice` 拦不住它 ——
+        // 这条钉住专门的守卫：净效果「建完立刻删」必须被拒，否则调用方写错会静默丢数据。
+        let writes = vec![
+            conversation(2),
+            StorageWrite::ConversationPurge { id: 2 },
+        ];
+        assert_eq!(
+            check_ids(&writes, &HashMap::new()),
+            Ok(Some(Refusal::PurgedAndWritten { id: 2 }))
+        );
+        // 顺序反过来也要拒。
+        let writes = vec![
+            StorageWrite::ConversationPurge { id: 2 },
+            conversation(2),
+        ];
+        assert_eq!(
+            check_ids(&writes, &HashMap::new()),
+            Ok(Some(Refusal::PurgedAndWritten { id: 2 }))
+        );
+        // 撕 A、写 B：合法（不同 id）。
+        let writes = vec![
+            StorageWrite::ConversationPurge { id: 2 },
+            conversation(3),
+        ];
+        assert_eq!(check_ids(&writes, &HashMap::new()), Ok(None));
     }
 
     #[test]

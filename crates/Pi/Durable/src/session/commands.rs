@@ -1509,6 +1509,11 @@ pub struct PurgeResult {
 
 /// 真删一条会话：一次事务删干净九张表里属于它的行，墓碑翻 purged=true。
 /// 会话不存在 → 404；未归档 / 已 purged → 409（#67：purge 必须先有墓碑）。
+///
+/// **走 `commit_and_publish`**（和 `rename` / `pin` / `archive` 同一条）：删行是一条
+/// [`StorageWrite::ConversationPurge`]，墓碑与未读水位是同一批里的 `DocumentChange`。
+/// 于是事务边界、`DocumentCache` 失效、`publication` 与 observer 扇出都由提交管线负责 ——
+/// 早先手搓事务时这三样全被绕过去了（撕掉的会话在缓存里还读得到，SSE 收不到墓碑变化）。
 pub async fn purge_session(
     session: &Session,
     id: Id,
@@ -1533,12 +1538,9 @@ pub async fn purge_session(
     }
     let gen = tomb.map(|t| t.gen).unwrap_or_default();
     let at = now_ms();
-    storage.purge_conversation(id, at, &gen)?;
-    drop(guard);
-    session.observers.publish(
-        &CommitPublication::new(at, vec![]),
-        &Context::new(),
-    );
+    // 造写（只读）→ 同一把写锁下的一个事务 → 发布。`purge_writes` 不再自己落盘。
+    let writes = storage.purge_writes(id, at, &gen)?;
+    commit_and_publish(session, &mut guard, writes).await?;
     Ok(PurgeResult { id, at })
 }
 

@@ -32,9 +32,9 @@ use super::commit::{
 };
 use super::documents::{materialize_cached, DocumentCache, DocumentPoint, StoredDocument};
 use super::cursor::{cut_page, scan_start, Cursor, Page, ScanOrder};
-use super::sqlite::rows::{document_row, encode_indexed_string, encode_json, parse_json, required_i64};
+use super::sqlite::rows::{parse_json, required_i64};
 use super::sqlite::schema::SqliteSchema;
-use super::writes::{Refusal, Seq, StorageWrite};
+use super::writes::{DocumentContent, Refusal, Seq, StorageWrite};
 use super::SqliteStore;
 
 /// 提交事务的产出：新 seq 序列、第一处拒绝、候选 next_id、成批写入。
@@ -112,33 +112,47 @@ impl Storage {
         &mut self.store
     }
 
-    /// #64 + #67：一次事务真删一条会话及其全部从属行，墓碑改写成 `archived[id].purged=true`。
+    /// #64 + #67：真删一条会话及其全部从属行，墓碑改写成 `archived[id].purged=true`。
     /// 调用方（`purge_session`）必须先确认 `archived[id]` 存在（先归档）。
     ///
-    /// 墓碑住在 session 作用域的单例文档里（和 names / pins 同一份）。`record_ids`
-    /// 不删：id 一旦铸出就永不复用（见模块顶部规矩），删掉会让 `next_id` 重新分配同一个
-    /// id，撞上别处对旧 id 的引用。
+    /// 墓碑住在 session 作用域的单例文档里（和 names / pins / templates / selection /
+    /// origins 同一份）。`record_ids` 不删：id 一旦铸出就永不复用（见模块顶部规矩），
+    /// 删掉会让 `next_id` 重新分配同一个 id，撞上别处对旧 id 的引用。
+    ///
+    /// ## 两件事：只改自己那个键 + 走提交管线
+    ///
+    /// **① 墓碑只改 `archived` 与 `pins`。** 早先这里从 `documents.record`（**地址元数据**，
+    /// 只有 `{id, kind, scope, createdAt}`）里读值，塞个 `archived` 再整份覆盖
+    /// `document_revisions` —— 于是撕一条会话就把同一份文档里的 `names` / `pins` /
+    /// `templates` / `selection` / `origins` 一起抹掉（线上事故：撕完原件，所有会话都没名字）。
+    /// 现在和 `archive` / `restore` / `rename` / `pin` 同一条路：先把**当前值** materialize
+    /// 出来，只改自己管的键，整份写回；`documents` 那行（含真实 `createdAt`）不动。
+    ///
+    /// **② 删行不自己开事务。** 这里只**造写**（[`StorageWrite::ConversationPurge`] +
+    /// 墓碑 `DocumentChange`），落库交给 [`commit`](Self::commit) —— 事务边界、`DocumentCache`
+    /// 失效、`publication` 与 observer 扇出本来就归它管。早先手搓事务时这三样都绕过去了：
+    /// 撕掉的会话在缓存里还读得到，SSE 上也没有墓碑变化。
     pub fn purge_conversation(&mut self, id: Id, at: i64, gen: &str) -> Result<()> {
-        self.ensure_open()?;
-        let schema = self.store.schema().clone();
-        let (_, next_seq) = self.store.metadata()?;
-        let seq = next_seq + 1;
+        let writes = self.purge_writes(id, at, gen)?;
+        let result = self.commit(&[writes], |_, _| {})?;
+        if let Some(refusal) = result.refused {
+            return Err(StorageError::Shape(refusal.to_string()));
+        }
+        Ok(())
+    }
 
-        let session_doc = self.store.db().get(
-            &format!(
-                "SELECT id, record FROM {} WHERE kind = ? AND scope_kind = 'session' LIMIT 1",
-                schema.table("documents")
-            ),
-            &[Cell::Text(encode_indexed_string("qrd3wh.sessions"))],
-        )?;
-        let existing_id = session_doc
-            .as_ref()
-            .and_then(|row| row.get("id").and_then(Cell::as_i64));
-        let mut value = session_doc
-            .as_ref()
-            .and_then(|row| row.get("record").and_then(Cell::as_str))
-            .and_then(|text| parse_json::<Value>(text).ok())
-            .unwrap_or_else(|| json!({}));
+    /// [`purge_conversation`](Self::purge_conversation) 的「造写」那一半：**只读不写**。
+    ///
+    /// 命令层要在同一个 `commit` 里带上别的写（比如以后要一起发通知），所以造写与落库分开。
+    /// 返回的一批写是：
+    ///
+    /// - [`StorageWrite::ConversationPurge`]：真删活库行；
+    /// - 墓碑 `DocumentChange`（`qrd3wh.sessions`：`archived[id]` 翻 `purged=true`、去掉置顶）；
+    /// - 未读水位 `DocumentChange`（`qrd3wh.unread`：只删这一条 `marks` 键）。
+    pub fn purge_writes(&mut self, id: Id, at: i64, gen: &str) -> Result<Vec<StorageWrite>> {
+        self.ensure_open()?;
+        // 当前值（base + delta 重放），不是 `documents.record` 那份地址元数据。
+        let (existing_id, mut value) = super::archive::session_document(self)?;
         if !value.is_object() {
             value = json!({});
         }
@@ -157,106 +171,48 @@ impl Storage {
                 requests.retain(|_, outcome| outcome.get("id").and_then(Value::as_i64) != Some(id));
             }
         }
+        let mut writes = vec![StorageWrite::ConversationPurge { id }];
+        writes.push(match existing_id {
+            Some(doc_id) => StorageWrite::DocumentChange {
+                id: doc_id,
+                content: DocumentContent::Base { version: 1, value },
+            },
+            None => StorageWrite::DocumentCreate {
+                id: self.mint_id()?,
+                record: json!({
+                    "id": self.next_id - 1,
+                    "kind": "qrd3wh.sessions",
+                    "scope": { "kind": "session" },
+                }),
+                content: DocumentContent::Base { version: 1, value },
+            },
+        });
 
-        let unread_doc = self.store.db().get(
-            &format!(
-                "SELECT id, record FROM {} WHERE kind = ? AND scope_kind = 'session' LIMIT 1",
-                schema.table("documents")
-            ),
-            &[Cell::Text(encode_indexed_string("qrd3wh.unread"))],
-        )?;
-        let mut unread = unread_doc
-            .as_ref()
-            .and_then(|row| row.get("record").and_then(Cell::as_str))
-            .and_then(|text| parse_json::<Value>(text).ok())
-            .unwrap_or_else(|| json!({}));
+        // 未读水位：同样读**值**，只删这一个键。
+        let (unread_id, unread) = super::archive::session_document_of(self, "qrd3wh.unread")?;
+        let mut unread = unread.unwrap_or_else(|| json!({}));
+        if !unread.is_object() {
+            unread = json!({});
+        }
         if let Some(marks) = unread.get_mut("marks").and_then(Value::as_object_mut) {
             marks.remove(&id.to_string());
         }
-
-        let doc_id = match existing_id {
-            Some(doc_id) => doc_id,
-            None => {
-                let minted = self.mint_id()?;
-                self.base_next_id = self.base_next_id.max(minted + 1);
-                minted
-            }
-        };
-
-        let documents = schema.table("documents").to_string();
-        let revisions = schema.table("document_revisions").to_string();
-        self.store.db_mut().transaction(|tx| -> Result<()> {
-            let owned: Vec<i64> = tx
-                .all(
-                    &format!(
-                        "SELECT id FROM {documents} WHERE scope_kind = 'conversation' AND owner_id = ?"
-                    ),
-                    &[Cell::Integer(id)],
-                )?
-                .into_iter()
-                .filter_map(|row| row.get("id").and_then(Cell::as_i64))
-                .collect();
-            for doc in owned {
-                tx.run(
-                    &format!("DELETE FROM {revisions} WHERE document_id = ?"),
-                    &[Cell::Integer(doc)],
-                )?;
-            }
-            tx.run(
-                &format!("DELETE FROM {documents} WHERE scope_kind = 'conversation' AND owner_id = ?"),
-                &[Cell::Integer(id)],
-            )?;
-            // #64：属于这条会话的从属行一次删干净；record_ids 不在其中（id 永不复用）。
-            for table in ["entries", "tasks", "submissions"] {
-                tx.run(
-                    &format!("DELETE FROM {} WHERE conversation_id = ?", schema.table(table)),
-                    &[Cell::Integer(id)],
-                )?;
-            }
-            tx.run(
-                &format!("DELETE FROM {} WHERE id = ?", schema.table("conversations")),
-                &[Cell::Integer(id)],
-            )?;
-
-            // 墓碑文档（和 names / pins 同一份）：整份 base 覆盖 + 一条 base revision。
-            let record = json!({
-                "id": doc_id,
-                "kind": "qrd3wh.sessions",
-                "scope": { "kind": "session" },
-                "createdAt": seq,
-            });
-            let row = document_row(&record)?;
-            let storage_row: Vec<Cell> = row
-                .into_iter()
-                .enumerate()
-                .map(|(index, cell)| if index == 6 { Cell::Integer(seq) } else { cell })
-                .collect();
-            tx.run(
-                &format!(
-                    "INSERT OR REPLACE INTO {documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                ),
-                &storage_row,
-            )?;
-            tx.run(
-                &format!(
-                    "INSERT OR REPLACE INTO {revisions} (document_id, seq, kind, version, content) VALUES (?, ?, 'base', 1, ?)"
-                ),
-                &[Cell::Integer(doc_id), Cell::Integer(seq), Cell::Text(encode_json(&value))],
-            )?;
-
-            if let Some(unread_id) = unread_doc
-                .as_ref()
-                .and_then(|row| row.get("id").and_then(Cell::as_i64))
-            {
-                tx.run(
-                    &format!("UPDATE {documents} SET record = ? WHERE id = ?"),
-                    &[Cell::Text(encode_json(&unread)), Cell::Integer(unread_id)],
-                )?;
-            }
-            write_metadata(tx, &schema, self.next_id.max(self.base_next_id), seq + 1)?;
-            Ok(())
-        })?;
-        Ok(())
+        writes.push(match unread_id {
+            Some(doc_id) => StorageWrite::DocumentChange {
+                id: doc_id,
+                content: DocumentContent::Base { version: 1, value: unread },
+            },
+            None => StorageWrite::DocumentCreate {
+                id: self.mint_id()?,
+                record: json!({
+                    "id": self.next_id - 1,
+                    "kind": "qrd3wh.unread",
+                    "scope": { "kind": "session" },
+                }),
+                content: DocumentContent::Base { version: 1, value: unread },
+            },
+        });
+        Ok(writes)
     }
 
     pub fn next_id(&self) -> i64 {

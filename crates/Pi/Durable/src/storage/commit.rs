@@ -344,6 +344,11 @@ pub struct PendingWrites {
     cleared: HashSet<Id>,
     /// 每份文档的新 revision，按加入顺序。
     revisions: Vec<Vec<Cell>>,
+    /// 这一批要真删的会话（`StorageWrite::ConversationPurge`）。
+    ///
+    /// 删行不能和「插入 / upsert 同一张表」挤在一个 `insert_rows` 里：删必须在写之后跑，
+    /// 否则同一批里「先删后写」会被 upsert 复活。所以攒成一组，在 `flush` 的最末尾统一执行。
+    purged: Vec<Id>,
 }
 
 impl PendingWrites {
@@ -380,6 +385,10 @@ impl PendingWrites {
             StorageWrite::Submission(record) => {
                 self.submissions
                     .insert(required_i64(record, "id")?, submission_row(record)?);
+            }
+            // 真删：记下来，`flush` 末尾统一跑（写完了再删，顺序反了会被 upsert 复活）。
+            StorageWrite::ConversationPurge { id } if !self.purged.contains(id) => {
+                self.purged.push(*id);
             }
             _ => {}
         }
@@ -508,6 +517,9 @@ impl PendingWrites {
                 "",
             )?;
         }
+        for id in &self.purged {
+            delete_conversation_rows(executor, schema, *id)?;
+        }
         self.record_ids.clear();
         self.conversations.clear();
         self.entries.clear();
@@ -516,8 +528,54 @@ impl PendingWrites {
         self.documents.clear();
         self.cleared.clear();
         self.revisions.clear();
+        self.purged.clear();
         Ok(())
     }
+}
+
+/// 真删一条会话在活库里的全部行（`StorageWrite::ConversationPurge` 的落库那一半）。
+///
+/// 删六处：会话行、它的 entry / task / submission、它的 **conversation 作用域**文档
+/// （含 revision）。`record_ids` **不删** —— id 一旦铸出就永不复用（`writes.rs` 模块顶部），
+/// 删掉会让 `next_id` 重新分配同一个 id，撞上别处对旧 id 的引用。
+///
+/// 顺序按外键松紧来（文档先删 revision 再删 documents），一个事务里由调用方保证。
+pub(crate) fn delete_conversation_rows(
+    executor: &dyn SqliteExecutor,
+    schema: &SqliteSchema,
+    id: Id,
+) -> Result<()> {
+    let documents = schema.table("documents");
+    let revisions = schema.table("document_revisions");
+    let owned: Vec<i64> = executor
+        .all(
+            &format!("SELECT id FROM {documents} WHERE scope_kind = 'conversation' AND owner_id = ?"),
+            &[Cell::Integer(id)],
+        )?
+        .into_iter()
+        .filter_map(|row| row.get("id").and_then(Cell::as_i64))
+        .collect();
+    for doc in owned {
+        executor.run(
+            &format!("DELETE FROM {revisions} WHERE document_id = ?"),
+            &[Cell::Integer(doc)],
+        )?;
+    }
+    executor.run(
+        &format!("DELETE FROM {documents} WHERE scope_kind = 'conversation' AND owner_id = ?"),
+        &[Cell::Integer(id)],
+    )?;
+    for table in ["entries", "tasks", "submissions"] {
+        executor.run(
+            &format!("DELETE FROM {} WHERE conversation_id = ?", schema.table(table)),
+            &[Cell::Integer(id)],
+        )?;
+    }
+    executor.run(
+        &format!("DELETE FROM {} WHERE id = ?", schema.table("conversations")),
+        &[Cell::Integer(id)],
+    )?;
+    Ok(())
 }
 
 /// 这一批**存进去的样子**（[`StoredBatch`]）。调用前这一批必须已经 flush：delta 的值要从库里读回来。
