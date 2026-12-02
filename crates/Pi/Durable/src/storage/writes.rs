@@ -253,6 +253,10 @@ pub enum Refusal {
     CopyRejected { document_id: Id, reason: String },
     /// 同一个地址（kind + scope + key）已经有在世的化身了。
     AddressAlreadyCurrent { address: String },
+    /// 一批里既要建 / 改一条会话，又要真删它 —— 净效果是「建完立刻删」，几乎肯定是写错了。
+    /// `ConversationPurge` 不 `claim` id（删不占 id 空间），所以 `check_ids` 的
+    /// `IdWrittenTwice` 拦不住它，这条专门补上。
+    PurgedAndWritten { id: Id },
     /// 游标不是本库编出来的。
     InvalidCursor,
     /// 游标接着的是另一个方向。
@@ -293,6 +297,10 @@ impl fmt::Display for Refusal {
             Refusal::AddressAlreadyCurrent { address } => {
                 write!(f, "Document address already has a current incarnation: {address}")
             }
+            Refusal::PurgedAndWritten { id } => write!(
+                f,
+                "Conversation {id} is both written and purged in the same batch"
+            ),
             Refusal::InvalidCursor => f.write_str("Invalid storage cursor"),
             Refusal::CursorOrderMismatch => {
                 f.write_str("The cursor continues a scan in another order")
@@ -311,11 +319,25 @@ pub(crate) fn check_ids(
     writes: &[StorageWrite],
     existing: &HashMap<Id, TableName>,
 ) -> crate::error::Result<Option<Refusal>> {
+    // `ConversationPurge` 删的是「库里已有的会话」，它的目标 id 不能被当成
+    // `IdAlreadyBelongs`（那正是它的合法状态），所以单独收一份，只跟同批的会话写比对。
+    let purged: Vec<Id> = writes
+        .iter()
+        .filter_map(|write| match write {
+            StorageWrite::ConversationPurge { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+
     let mut claimed: HashMap<Id, TableName> = HashMap::new();
     for write in writes {
         let Some((id, table)) = write.claim()? else {
             continue;
         };
+        // 同一批里既写会话又撕它 = 净效果「建完立刻删」，拒绝（见 `Refusal::PurgedAndWritten`）。
+        if table == TableName::Conversation && purged.contains(&id) {
+            return Ok(Some(Refusal::PurgedAndWritten { id }));
+        }
         let earlier = claimed.get(&id).copied();
         match table {
             // 这几张表的 id 是「一条记录一个 id」，重复就是错。
@@ -522,6 +544,35 @@ mod tests {
             check_documents(&actions, &existing, &HashMap::from([(5, 2)]), &HashMap::new()),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn a_batch_may_not_create_and_purge_the_same_conversation() {
+        // `ConversationPurge` 不 claim id（删不占 id 空间），所以 `IdWrittenTwice` 拦不住它 ——
+        // 这条钉住专门的守卫：净效果「建完立刻删」必须被拒，否则调用方写错会静默丢数据。
+        let writes = vec![
+            conversation(2),
+            StorageWrite::ConversationPurge { id: 2 },
+        ];
+        assert_eq!(
+            check_ids(&writes, &HashMap::new()),
+            Ok(Some(Refusal::PurgedAndWritten { id: 2 }))
+        );
+        // 顺序反过来也要拒。
+        let writes = vec![
+            StorageWrite::ConversationPurge { id: 2 },
+            conversation(2),
+        ];
+        assert_eq!(
+            check_ids(&writes, &HashMap::new()),
+            Ok(Some(Refusal::PurgedAndWritten { id: 2 }))
+        );
+        // 撕 A、写 B：合法（不同 id）。
+        let writes = vec![
+            StorageWrite::ConversationPurge { id: 2 },
+            conversation(3),
+        ];
+        assert_eq!(check_ids(&writes, &HashMap::new()), Ok(None));
     }
 
     #[test]
