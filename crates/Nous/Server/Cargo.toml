@@ -32,6 +32,7 @@ nous-presets-admin = { workspace = true }
 nous-prompts = { workspace = true }
 library-skill = { workspace = true }
 nous-env-ssh = { workspace = true }
+nous-env-local = { workspace = true }
 library-extend = { workspace = true }
 trigger-core = { workspace = true }
 nous-sessions = { workspace = true }

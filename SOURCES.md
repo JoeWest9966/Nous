@@ -124,6 +124,7 @@
 | `crates/nous-durable/src/types/records.rs`（`ContextEdit` 手写 `Deserialize`） | pi@v1.5.2 | `packages/durable/src/types.ts` | 已改：上游靠 `messages?: never` 表达的两条约束，serde 的内部标签枚举不认 `deny_unknown_fields`，所以手写反序列化，`omit` 带 `messages` / `replace` 不带都直接报错 | 已改 |
 | `crates/nous-durable/tests/records_domains.rs` | pi@v1.5.2 | `packages/durable/src/types.ts` | 自写判据：取值域逐格验（合法值往返 + 非法组合明确报错），格子取自上游类型定义，不是自创 | 已改 |
 | `crates/nous-durable/conformance/storage_conformance.rs` | pi@v1.5.2 | `packages/durable/src/testing/storage-conformance.ts` | 已改：上游 32 个 `createCase(` 里**抄了 20 个**，案名逐字照抄（`FLOOR.tsv` 记 20，可复算）；剩下 12 个的判定与理由在票 #21，票 #12 有一张 32 行的对照表。改写方式：`createCase` 函数 → 一条 `#[test]`，`storage` 夹具 → 临时文件真后端，`receive` 回执 → 闭包。**四条变异实测记在文件头**（改坏 `storage.rs:160` / `writes.rs:301-303` / `documents.rs:427` / `cursor.rs:89`，分别红 8 / 2 / 2 / 1 条，改完即还原）；`FLOOR.tsv` 只留这一行，其余七个上游文件的判定写在它的文件头（两个规范文件里 `env_conformance.rs` 决定不做，理由见 `docs/not-ported.md`） | 已改 |
+| `crates/Nous/EnvLocal/conformance/env_conformance.rs` | pi@v1.5.2 | `packages/durable/src/testing/env-conformance.ts` | 已改：上游 20 个 `createCase` 逐条改写为 `#[test]`（`createCase` → `#[test]`，`withEnv` 夹具 → 每个用例现造一个 `LocalExecutionEnv` + 空临时目录），在 `nous-env-local` 真后端上跑绿；9 个 `watchCase` 不搬（`watch` 可选能力，见 `docs/not-ported.md`）；删掉三条 Rust 无法表达的 JS 类型断言（负数 offset / 小数 length / 负 maxEntries）。票 #142 | 已改 |
 | `crates/nous-fixture/src/main.rs` | 无 | 无 | **自写**：`verify.sh` 第 2/3 段的那个 bin。只干一件事 —— 读 `agent.sqlite`（只读）→ 打 `/v1/sessions` 形状的 JSON → exit 0；没有子命令、没有 flag、不写库（票 #16） | 自写 |
 
 ## 四、只用不改

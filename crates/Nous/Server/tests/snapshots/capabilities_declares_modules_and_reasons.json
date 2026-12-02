@@ -7,7 +7,7 @@
   "modules": [
     {
       "name": "Sessions",
-      "version": "0.12.1",
+      "version": "0.12.2",
       "kind": "编译期",
       "layer": "app",
       "required": true,
