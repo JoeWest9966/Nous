@@ -162,41 +162,6 @@ pub(crate) fn session_document_of(
     Ok((Some(id), value))
 }
 
-/// 保证 `documents` 里有这一行（地址元数据），**已有就不动** —— 尤其不盖 `created_at`。
-///
-/// 只给「写一条 base revision」的那几条路用：revision 有外键意味的 `document_id`，
-/// 但 `documents.record` 里的 `createdAt` 是 `alive_at(At(seq))` 的可见区间起点，
-/// 拿新 seq 去覆盖它 = 把这份文档的过去读成「不在世」（2026-12-02）。
-pub(crate) fn ensure_document_row(
-    tx: &dyn SqliteExecutor,
-    documents: &str,
-    id: i64,
-    kind: &str,
-    seq: i64,
-) -> ArchiveResult<()> {
-    let existing = tx.get(
-        &format!("SELECT id FROM {documents} WHERE id = ?"),
-        &[Cell::Integer(id)],
-    )?;
-    if existing.is_some() {
-        return Ok(());
-    }
-    let record = json!({
-        "id": id,
-        "kind": kind,
-        "scope": { "kind": "session" },
-        "createdAt": seq,
-    });
-    let row = document_row(&record)?;
-    tx.run(
-        &format!(
-            "INSERT INTO {documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ),
-        &row,
-    )?;
-    Ok(())
-}
-
 pub(crate) fn tombstone(value: &Value, id: i64) -> Option<ArchivedTombstone> {
     let entry = value.get("archived")?.get(id.to_string())?;
     Some(ArchivedTombstone {

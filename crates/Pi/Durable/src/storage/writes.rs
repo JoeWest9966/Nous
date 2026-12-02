@@ -88,12 +88,34 @@ impl DocumentContent {
 }
 
 /// 一次提交里的一条写。上游 `StorageWrite`，去掉 `document.copy`（见模块注释）。
+///
+/// ## `ConversationPurge`：真删一条会话的跨表写
+///
+/// 「撕原件」要在一个事务里删掉会话行、它的 entry / task / submission、它的全部
+/// conversation 作用域文档（含 revision），**并**把墓碑写回 `qrd3wh.sessions`。
+/// 早先这是 `Storage::purge_conversation` 自己开事务手搭的（见 `storage/storage.rs` 的
+/// 墓碑注释），绕开了 `commit` 的两件事：**`publication` 生成**与 **observer 扇出** ——
+/// 命令层只好补发一份 `CommitPublication::new(at, vec![])`，于是「撕原件」在 SSE 上
+/// 什么都看不见（`nous-sessions` 的 observer 只吃 `advance(publication)`）。
+///
+/// 缓存不在其列：`materialize_cached` 每次都先查 `current_pointer`，`documents` 那行被删了
+/// 就直接回 `None`，缓存端不出旧值（`tests/purge_pipeline.rs` 那条缓存判据把这件事钉住，
+/// 负向哨兵证明它对手搓事务不红 —— 所以它是**回归哨兵**，不是这条改造的动机）。
+///
+/// 现在它是一条写：删行由提交管线做（它本来就是唯一的写入口），墓碑仍然是同一条写批次里的
+/// `DocumentChange`，所以 seq 与发布都不需要再各写一份。
+///
+/// `id` 是**会话 id**（不是文档 id）；它不 `claim` 任何 id —— 删一条记录不占用 id 空间。
+/// `record_ids` 里的行**不删**：id 一旦铸出就永不复用（模块顶部那条规矩）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum StorageWrite {
     Conversation(Value),
     Entry(Value),
     Task(Value),
     Submission(Value),
+    /// 真删这条会话的全部活库行（会话 / entry / task / submission / conversation 作用域文档
+    /// 与它们的 revision）。墓碑由同一批里的 `DocumentChange` 写，不在这里。
+    ConversationPurge { id: Id },
     /// 新造一份文档。`record` 里**没有** `createdAt` / `retiredAt`，由提交盖章。
     DocumentCreate {
         id: Id,
@@ -125,7 +147,10 @@ impl StorageWrite {
             StorageWrite::DocumentCreate { id, .. } | StorageWrite::DocumentCopy { id, .. } => {
                 Some((*id, TableName::Document))
             }
-            StorageWrite::DocumentChange { .. } | StorageWrite::DocumentRetire { .. } => None,
+            // 删一条记录不占 id 空间（`record_ids` 也不删，见变体文档）。
+            StorageWrite::ConversationPurge { .. }
+            | StorageWrite::DocumentChange { .. }
+            | StorageWrite::DocumentRetire { .. } => None,
         })
     }
 }
