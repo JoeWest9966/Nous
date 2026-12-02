@@ -517,7 +517,9 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 逐键覆盖会话配置：`readOnly` / `model`（`provider/modelId`）/ `thinkingLevel` / `skills` /
 `extensions` / `template`（单值或 `null`）/ `machine` / `cwd`。**未出现的键不动**；
 `skills` / `extensions` 是相对增删，不是整份覆盖。换模型按新模型的 `thinkingLevels` 重新夹
-档位（`off` 一定要在表里，没有就退成 `off`）。回包是生效值。
+档位（`off` 一定要在表里，没有就退成 `off`）。回包是生效值，**并带 `id`（放在最前，就是路径里
+那条会话）** —— 客户端拿回包覆盖本地会话时靠它确认覆盖的是哪条；除 `id` 外的键与「只有生效值」
+时一字不变（#130）。
 
 ### GET /v1/unread
 
