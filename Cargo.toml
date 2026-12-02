@@ -60,6 +60,7 @@ nous-prompts = { path = "crates/Library/Prompts", version = "0.1.0" }
 nous-presets-admin = { path = "crates/Template/PresetsAdmin", version = "0.1.0" }
 nous-presets = { path = "crates/Template/Presets", version = "0.1.0" }
 nous-env-ssh = { path = "crates/Nous/EnvSsh", version = "0.1.0" }
+nous-env-local = { path = "crates/Nous/EnvLocal", version = "0.1.0" }
 pi-durable = { path = "crates/Pi/Durable", version = "0.1.0" }
 nous-ai-types = { path = "crates/Nous/AiTypes", version = "0.1.0" }
 pi-ai = { path = "crates/Pi/Ai", version = "0.1.0" }

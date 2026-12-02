@@ -3105,6 +3105,40 @@ B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」�
 届时 `Wake` / `due_sleeps` / `wakeup_at` 三条纯函数照用，只是喂进来的记录来源从扫描换成
 内存视图。若某天要求「睡眠用墙钟而非会话钟」，先推翻的是本条第 2 点（并要重议跨进程一致）。
 
+## 2026-12-10 · B5 #142：ExecutionEnv 接入工具执行（每会话环境 + env-conformance）
+
+**拍了什么**
+
+1. **真后端落成独立 crate `nous-env-local`**（`crates/Nous/EnvLocal`），实现
+   `nous_env::FileSystem` + `nous_env::Shell`：真实 `std::fs` + `tokio::process`，含
+   `open_binary_reader`（字节区间 / `scan_lines` 的 BOM 口径）、`open_dir_reader`（分页）、
+   `exec`（`Line` 走 `sh -c`、`Argv` 直接 exec，逐块标流）、可选 `list_files`（任意深度、
+   跳 git ignore、到界 `truncated`）。`watch` 仍 `not_supported`（可选能力）。
+2. **每次工具执行前用 `CallMaterials` 现造环境**（上游 `HarnessOptions.env` 的接缝，
+   spec §2.2 / §8.4）。`HarnessTurnDriver::with_materials` 装上后，工具循环对每个 tool call
+   先 `build` 一次；`Err` 或 `Ok(None)` → **该调用收敛成错误结果**（模型收到），run 不崩。
+   没装 `materials` 时沿用装配时那张固定工具表（老调用点零改动）。
+3. **`id` 语义靠 `EnvBridge` + 进程内按 id 共享的写队列**：内置工具收的是旧的
+   `LegacyExecutionEnv`/`MutatingEnv`，`EnvBridge` 把 `nous_env::ExecutionEnv` 翻译过去；
+   `edit`/`write` 的写队列按 `env.id()`（本地 = 绝对 cwd）共享，于是 fresh-per-call 也串行化
+   同一文件的修改。
+4. **组装根默认行为不变**：`LocalMaterials` 的 cwd = 装配时的 cwd；「每会话一个目录 /
+   容器」只需改这一处（按 `conversation` 派生 dir），是 28-sandbox 的形态。
+5. **env-conformance 兑现**：上游 20 个 `createCase` 改写进
+   `crates/Nous/EnvLocal/conformance/env_conformance.rs`，在 `nous-env-local` 真后端上跑绿。
+
+**边界 / 偏离**
+
+- 9 个 `watchCase` 不搬：`watch` 是可选能力，本票不做原生文件监听（`not-ported.md` 记一条）。
+- `exec` 的 `window`（只留尾巴、按速率限速）本票未做真实丢弃：`on_output` 逐块全量送出
+  （`skipped` 恒 `None`）。一致性套件对总量的断言通过，但「内存有界地丢中段」留后续。
+- “section 渲染与 `runtime.env()` 同一个函数”只落了**接缝**：本仓的段渲染器尚未存在
+  （吃文档与写路径合并归 C5 #148），故先只统一了工具执行侧的 env 构造。
+
+**反悔点**：若某天 `nous-env-local` 需要和 `os_env.rs` 合流（后者仍服务旧工具路径），
+把两个真后端合成一处、`os_env` 改为 `LocalExecutionEnv` 的实现体；在那之前两套并存是
+「新旧契约各一份」的过渡，不是长期形态。`window` 的真实丢弃一旦被下游需要，回到上游
+`env-conformance` 的 `windowed exec` 语义实现采样与 `skipped` 计数。
 ## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
 
 **背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
