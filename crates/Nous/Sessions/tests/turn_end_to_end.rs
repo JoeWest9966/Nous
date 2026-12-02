@@ -684,7 +684,10 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
             .run(TurnRequest {
                 conversation: 1,
                 submission: submitted.submission_id,
-                entry_id: 200 + turn as i64,
+                // 远离 mint 序列：submit 每轮铸两个 id（从库里 max+1 起），
+                // 手写 entry_id 贴近它就会撞 IdAlreadyBelongs（生产里同理用
+                // entry_id+2 预留）。这里取 300+turn，只测 live 的复用。
+                entry_id: 300 + turn as i64,
                 live: candidate_live,
                 model: provider.default_model().clone(),
                 context: Context::new(Vec::new()),
