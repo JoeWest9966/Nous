@@ -190,6 +190,44 @@ impl Scheduler {
         &self.registry
     }
 
+    pub fn restart_limit(&self) -> crate::tasks::limit::RestartLimit {
+        self.host.restart_limit()
+    }
+
+    /// 构造一个**只驱动指定任务**的调度器：不跑全局 `open()` 对账（那会扫全库的 running）。
+    /// A3 的 `GenerationRunner` 用它按会话里的「一轮」跑一个 generation 任务，而不是常驻调度。
+    pub async fn open_scoped(
+        session: Arc<Session>,
+        clock: Arc<dyn Clock>,
+        registry: Arc<dyn TaskRegistry>,
+        limit: crate::tasks::limit::RestartLimit,
+    ) -> Result<Arc<Self>, SchedulerError> {
+        let host = Arc::new(TaskHost::new(session.clone(), clock.clone()).with_restart_limit(limit));
+        Ok(Arc::new(Self {
+            session,
+            host,
+            registry,
+            state: Mutex::new(SchedulerState {
+                closing: false,
+                first_pass_pending: false,
+            }),
+        }))
+    }
+
+    /// 对单条任务做打开对账（崩溃后 `running` → `pending` + `restarts` + 1）。
+    pub async fn reconcile_task(&self, id: Id) -> Result<TaskRecord, SchedulerError> {
+        self.host.reconcile_one(id).await.map_err(Into::into)
+    }
+
+    /// 跑**指定这一条**任务的 run / abort invocation（不扫描别的任务）。
+    pub async fn run_task_now(
+        self: &Arc<Self>,
+        id: Id,
+        mode: InvocationMode,
+    ) -> Result<bool, SchedulerError> {
+        self.run_task(id, mode).await
+    }
+
     pub fn now_ms(&self) -> i64 {
         self.host.now_ms()
     }
@@ -850,6 +888,47 @@ impl Scheduler {
 
     pub(crate) async fn runtime_get_task(&self, id: Id) -> Result<Option<TaskRecord>, CommitError> {
         self.host.load(id).await.map_err(commit_from_host)
+    }
+
+    pub(crate) async fn runtime_document(
+        &self,
+        id: Id,
+    ) -> Result<Option<crate::StoredDocument>, CommitError> {
+        self.session
+            .snapshot(id)
+            .await
+            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))
+    }
+
+    pub(crate) async fn runtime_entries(
+        &self,
+        conversation_id: Id,
+        limit: usize,
+    ) -> Result<Vec<Value>, CommitError> {
+        let entries = crate::session::transcript::entries_in(&self.session, conversation_id, limit)
+            .await
+            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+        let mut out = Vec::with_capacity(entries.len());
+        for entry in entries {
+            out.push(
+                serde_json::to_value(entry)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?,
+            );
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn runtime_commit_with(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        next: Option<NextState>,
+        entries: Vec<crate::tasks::runtime::EntryDraft>,
+        extra: Vec<StorageWrite>,
+    ) -> Result<crate::tasks::runtime::Committed, CommitError> {
+        self.host
+            .runtime_commit_with(id, next, entries, extra, mode == InvocationMode::Run)
+            .await
     }
 
     pub(crate) async fn runtime_outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {

@@ -29,6 +29,7 @@ use crate::storage::commit::ConversationQuery;
 use crate::storage::documents::DocumentPoint;
 use crate::storage::scans::{DocumentQuery, TaskQuery};
 use crate::storage::writes::StorageWrite;
+use crate::tasks::runtime::{Committed, EntryDraft};
 use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
@@ -540,6 +541,132 @@ impl TaskHost {
                 .map_err(|error| host_commit(TaskHostError::Command(error)))?;
         }
         Ok(staged)
+    }
+
+    /// 单条任务的打开对账（崩溃后 `running` → `pending` + `restarts` + 1）。A3 的 scoped runner
+    /// 用它只对「这一轮」的 generation 做对账，而不是扫全库。
+    pub async fn reconcile_one(&self, id: Id) -> Result<TaskRecord, TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id)?;
+        let next = machine::reconcile_open(&current)?;
+        let next = machine::stamp_lifecycle(&next, Some(&current), self.now_ms());
+        if next != current {
+            self.write_record(&mut guard, &next).await?;
+        }
+        Ok(next)
+    }
+
+    /// 同 [`runtime_commit`](Self::runtime_commit)，但**在同一次事务里**追加若干 entry：
+    /// entry id 在存储锁内 mint，与任务记录同批落库（不会与别的写者撞 id）。
+    pub async fn runtime_commit_with(
+        &self,
+        id: Id,
+        next: Option<NextState>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+    ) -> Result<Committed, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        let current_status = state::status(&current).map_err(CommitError::Task)?;
+        if current_status.is_terminal() {
+            return Err(CommitError::Terminal);
+        }
+        if abort_mark_rejects && current.abort_requested {
+            return Err(CommitError::AbortMarked);
+        }
+        let mut writes = Vec::new();
+        let mut staged = current.clone();
+        if let Some(next) = next {
+            if current_status != TaskStatus::Running {
+                return Err(CommitError::NotRunning(current_status));
+            }
+            if let NextState::Waiting { on, policy, .. } = &next {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                for member in on {
+                    if storage
+                        .task(*member)
+                        .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                        .is_none()
+                    {
+                        return Err(CommitError::Task(TaskError::Shape(format!(
+                            "task {id} wait names a missing task: {member}"
+                        ))));
+                    }
+                }
+                if matches!(policy, JoinPolicy::FailFast) {
+                    for member in on {
+                        let value = storage
+                            .task(*member)
+                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                            .expect("checked above");
+                        let owner = value.get("owner").and_then(Value::as_i64);
+                        if owner != Some(id) {
+                            return Err(CommitError::Task(TaskError::Shape(format!(
+                                "task {id} can wait failFast only on tasks it owns; {member} is not one"
+                            ))));
+                        }
+                    }
+                }
+            }
+            let next = match next {
+                NextState::Terminal { outcome } => {
+                    let held = {
+                        let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                        let index = OwnershipIndex::load(storage)
+                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+                        index.has_owned_live(id)
+                    };
+                    if held {
+                        NextState::Completing { outcome }
+                    } else {
+                        NextState::Terminal { outcome }
+                    }
+                }
+                other => other,
+            };
+            staged = machine::commit_state(&current, &next).map_err(CommitError::Task)?;
+            staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+            writes.push(StorageWrite::Task(
+                to_value(&staged).map_err(CommitError::Task)?,
+            ));
+            if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
+                let docs = {
+                    let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                    task_scoped_documents(storage, id).map_err(host_commit)?
+                };
+                for doc in docs {
+                    writes.push(StorageWrite::DocumentRetire { id: doc });
+                }
+            }
+        }
+        // entry 草稿：在锁内 mint id，与任务记录同批写。
+        let mut entry_ids = Vec::with_capacity(entries.len());
+        for draft in entries {
+            let entry_id = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                storage.mint_id().map_err(|error| host_commit(TaskHostError::Command(CommandError::from(error))))?
+            };
+            let mut entry = serde_json::Map::new();
+            entry.insert("id".to_string(), json!(entry_id));
+            entry.insert("conversationId".to_string(), json!(current.conversation_id));
+            entry.insert("kind".to_string(), json!(draft.kind));
+            for (key, value) in draft.fields {
+                entry.insert(key, value);
+            }
+            writes.push(StorageWrite::Entry(Value::Object(entry)));
+            entry_ids.push(entry_id);
+        }
+        writes.extend(extra);
+        if !writes.is_empty() {
+            commit_and_publish(&self.session, &mut guard, writes)
+                .await
+                .map_err(|error| host_commit(TaskHostError::Command(error)))?;
+        }
+        Ok(Committed {
+            record: staged,
+            entry_ids,
+        })
     }
 
     /// 写一条**调度器定的** outcome（`faulted` / `orphaned`）或收尾一条 `completing`。

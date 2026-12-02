@@ -10,6 +10,7 @@
 pub mod coalesce;
 pub mod commands;
 pub mod error;
+pub mod generation_backend;
 pub mod hub;
 pub mod observer;
 pub mod project;

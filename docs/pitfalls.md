@@ -900,3 +900,16 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **解**：A2 的最小实现里 `TaskHost::runtime_commit` 在处理 `Terminal` 前重读一次、用
 `OwnershipIndex` 判；**同一批里创建的子任务**这条（候选 overlay）还没做，留 TODO——A3 的
 `finish`/`drain` 在同一提交里建 afterRun 任务时要补。
+
+## 2026-12-13 · A3：`pi.assistant` entry 的 `reason` 只能是 TerminalReason 五值
+
+**症状**：generation 相位给工具调用那条 assistant entry 写 `reason:"tool_use"`，提交报
+`stored entry record does not fit its type: unknown variant tool_use`；存储失败会**关掉 Session**，
+于是下一次提交只报 `session is closed`，把真正的原因盖住了。
+
+**根因**：`pi.assistant` 的 `reason` 反序列化到 `TerminalReason`（done/user_cancel/timeout/
+extension_crash/abandoned 五值），中途的工具调用轮不是终态，不该带 `reason`。且 `Session::commit`
+一旦存储失败就 `guard.take()` 收场，后续调用一律 `Closed`，故障信息只剩最后一句。
+
+**解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
+`session is closed` 误导。
