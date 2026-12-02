@@ -456,7 +456,7 @@ RSM
 
 				# 落库判据：没有 abandoned、只有一个气泡、submission 收口到 done。
 				for _ in $(seq 1 15); do
-					ANCHOR=${SNAP_TEXT:-$HALF_BEFORE}
+					ANCHOR=${SNAP_TEXT:-}
 				VERDICT=$(python3 - "$DATA_DIR/nous.db" "$PROBE" "$SUBMISSION" "$ANCHOR" <<'VERDICT'
 import json, sqlite3, sys
 c = sqlite3.connect("file:" + sys.argv[1] + "?mode=ro", uri=True)
@@ -510,12 +510,18 @@ VERDICT
 				fi
 				# 内容判据（AGENTS：「只验有帧」是空转）：续写后的正文必须以重连快照里的半截开头 ——
 				# 那证明这一轮是**接着写**；整轮重跑从第一句开始，这里立刻红。
+				#
+				# 锚点**只认 SNAP_TEXT**（重连快照里那段，一定是从正文第一句起的）。
+				# 早先这里回退到 HALF_BEFORE（从 SSE 攒的片段），但 SSE 是在生成**中途**才连上的，
+				# 那段从正文中段开始 —— `answer.startswith(中段)` 永远 false，于是每次部署都假红
+				# （2026-12-02 三个产物 4b680cb5 / 6e51f89c / 7c1184c8 全红，产品其实正常）。
+				# 快照里没抓到半截 = 真的判不了，走下面的 skip 分支，不许拿 necessarily-false 冒充红。
 				case "$(printf '%s' "$VERDICT" | jq -r '.starts_with_half')" in
 				true)
 					ok "续写后的正文以半截开头（接着写，不是从头重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')"
 					;;
 				false)
-					bad "续写后的正文不以半截开头（像整轮重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')／半截：$(printf '%s' "$ANCHOR" | head -c 40)"
+					bad "续写后的正文不以快照里的半截开头（像整轮重跑）：$(printf '%s' "$VERDICT" | jq -r '.answer_head')／半截：$(printf '%s' "$ANCHOR" | head -c 40)"
 					;;
 				*)
 					skip '快照和库里都取不到半截正文（探针没吐出文本就被重启），内容判据这次判不了'
