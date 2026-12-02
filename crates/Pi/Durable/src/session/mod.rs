@@ -31,6 +31,7 @@
 
 pub mod commands;
 pub mod entries;
+pub mod tasks;
 pub mod transcript;
 pub mod publish;
 mod session_document;

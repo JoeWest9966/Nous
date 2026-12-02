@@ -1,0 +1,55 @@
+//! `tasks`：**任务记录的机器**（上游 spec §2 / §5.1 / §5.3 / §5.4 的记录部分，票 #133 / A1）。
+//!
+//! 这一层只回答「一条 `TaskRecord` 在某个事件之后该长什么样」：
+//!
+//! | 事件 | 入口 | 判据 |
+//! |---|---|---|
+//! | 打开一条会话 | [`machine::reconcile_open`] | 活着的 `running` 记 `pending`，`restarts` +1，checkpoint 不变 |
+//! | 正常关闭 | [`machine::close_stopped`] | 写回 `pending`，**不加**计数 |
+//! | 预留 | [`machine::reserve_state`] + [`stamp_lifecycle`] | 第一次进 `running` 盖 `startedAt` |
+//! | 任务提交状态 | [`machine::commit_state`] | 同一 checkpoint 不算进度；换状态清 `restarts`；结局摘 `memos` |
+//! | abort 标记 | [`machine::set_abort_mark`] | 计数重新开始；请求替换 `restart` 标记 |
+//! | 到重启上限 | [`limit`] | 扩展 kind faulted；`afterTool` 不再跑；run 按 `runFailure` 结算 |
+//! | 定义版本变化 | [`version::resolve`] | 定义旧 → `task_too_old`；定义新 → 只走相邻迁移链 |
+//!
+//! ## 边界（票面原话）
+//!
+//! **不做调度器（A2 #135）、不做 effect sandwich（A5 #134）、不做 sleep / signal（B1/B2）。**
+//! 所以这里没有预留循环、没有 ownership 图、没有 wake 的写入、没有 abort 级联。`pending` 也不
+//! 从 [`state::NextState`] 走 —— 只有对账与交接会写它。
+//!
+//! ## 存储层的不透明约定没变
+//!
+//! `TaskRecord.state` / `memos` 在**存储层**仍然原样存、原样取（`docs/storage.md` §12.5）；
+//! 解释它们的是本模块。判据「写进去的 JSON 与读出来的一字不差」仍由存储层那侧的测试钉着，
+//! 这里只钉语义。
+//!
+//! ## 生命周期章来自注入的钟
+//!
+//! [`machine::stamp_lifecycle`] 收 `now_ms`，不读 `SystemTime`。提交点
+//! [`crate::session::tasks::TaskHost`] 在打开时拿一个 [`crate::harness::clock::Clock`]，
+//! 整条会话的章都从它来（上游 `HarnessOptions.now` 的同一条纪律）。
+
+pub mod limit;
+pub mod machine;
+pub mod state;
+pub mod version;
+
+pub use limit::{
+    abort_handler_cut_off_message, after_tool_runs, cut_off_count, cut_off_too_often,
+    faulted_outcome, generation_cut_off_message, restart_limit_outcome,
+    restart_limit_run_failure, task_cut_off_message, tool_cut_off_message, RestartLimit,
+    DEFAULT_RESTART_LIMIT, LIMITS_RESTARTS,
+};
+pub use machine::{
+    close_stopped, commit_state, is_terminal, progressed, reconcile_open, reserve_state,
+    set_abort_mark, stamp_lifecycle, waiting_on, with_state,
+};
+pub use state::{
+    checkpoint, memo, memos, outcome, state_without_wake, status, wake,
+    BlockedReason, JoinPolicy, NextState, TaskError, TaskStatus,
+};
+pub use version::{
+    check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,
+    TaskMigrator,
+};
