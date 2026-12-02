@@ -1,6 +1,7 @@
 name = "Tools"
 vendor = "Nous"
-version = "0.3.5"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.3.6"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                   # 0.3.6：新增 EnvBridge（nous_env::ExecutionEnv → 内置工具的 Legacy*/MutatingEnv 适配 + 按 id 共享写队列，B5 #142）
                    # 0.3.5：run_capture_async_with 早退（超时 / wait 失败）先 abort 再等两个 drain 任务，修任务泄漏
                    # 0.3.3 → 0.3.4：run_capture_async_with（喂 stdin + 逐条 env 的执行面入口，#108）
 layer = "platform"          # 必须 == docs/plugins.md 的 layer 列

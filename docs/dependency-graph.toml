@@ -17,7 +17,11 @@ nous-env = ["pi-chord", "nous-routes"]
 # 端点住在本 crate（`/v1/repos/*` 三十四条）：路径解析走 nous-env，声明走 nous-routes。
 nous-repo = ["nous-env", "nous-routes"]
 pi-ai = ["nous-telemetry", "nous-ai-types"]
-nous-tools = ["pi-ai", "nous-env"]
+nous-tools = ["pi-ai", "nous-env", "nous-env-local"]
+# 轮次驱动器：B5 #142 加一条到 nous-env（每调用环境）。
+nous-sessions = ["pi-durable", "nous-device", "nous-routes", "nous-wire", "nous-env", "nous-runtime", "nous-tools", "nous-env-local"]
+# 本地执行环境实现（B5 #142）：只实现 nous-env 的两张 trait 面。
+nous-env-local = ["nous-env"]
 nous-runtime = ["pi-ai"]
 pi-durable = ["pi-chord", "pi-ai", "nous-wire", "nous-telemetry", "nous-env", "nous-ai-types"]
 
@@ -59,6 +63,8 @@ nous-server = [
   "nous-device",
   # #78 远端执行环境
   "nous-env-ssh",
+  # B5 #142 每调用本地执行环境（组装根给驱动器装 CallMaterials）
+  "nous-env-local",
   # #81 扩展管理面（create/duplicate/install/类别词表/usage）
   "library-extend",
   # #57/#58/#73/#80 触发器：定义面 + 工程面（26 条 /v1/triggers* 与 /v1/trigger-projects*，含 order）

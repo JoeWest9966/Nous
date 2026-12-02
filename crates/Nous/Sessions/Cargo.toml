@@ -13,6 +13,8 @@ pi-ai = { workspace = true }
 # `set_model_levels` 与 `CreateSessionRequest.model` 的形状（编目是 platform 层）。
 nous-device = { workspace = true }
 nous-routes = { workspace = true }
+# B5 #142：工具任务的每调用环境（`HarnessOptions.env`）用 `nous_env::ExecutionEnv`。
+nous-env = { workspace = true }
 
 # 端点住在本 crate（Magento 2「模块自带 controller」）：`/v1/sessions*` 的 17 条。
 axum = { workspace = true }
@@ -26,6 +28,7 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+nous-env-local = { workspace = true }
 nous-runtime = { workspace = true }
 nous-tools = { workspace = true }
 pi-ai = { workspace = true, features = ["providers"] }

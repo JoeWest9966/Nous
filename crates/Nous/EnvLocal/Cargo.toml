@@ -1,0 +1,26 @@
+[package]
+name = "nous-env-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ExecutionEnv 的本地实现：真实文件系统 + 真实进程（B5 #142 把 nous-env 的 trait 落到真后端，env-conformance 在此跑绿）"
+readme = "README.md"
+
+[dependencies]
+nous-env = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+futures = { workspace = true }
+tempfile = { workspace = true }
+
+# env-conformance 套件按 `crates/Pi/Durable/conformance` 的同一形状放这里：
+# 文件名由 verify.sh 的用例数下限判据钉住，不混进 `tests/`。
+[[test]]
+name = "conformance"
+path = "conformance/env_conformance.rs"
