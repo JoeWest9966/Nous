@@ -474,6 +474,39 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 返回 `{ status: "aborted" }`。当前这轮生成停下。
 
+### POST /v1/tasks/:id/signal —— 投递 signal（#139 B2）
+
+把一个 typed JSON 值投给一条活任务，任务在某个 key 上睡着等它（upstream spec §5.7）。这是
+「外围工具 ↔ agent」的正式接缝：触发器插件、桌面审批都走这里。**发送方鉴权归宿主** —— 这条端点
+与其他 `/v1/*` 一样受 Bearer token 保护（`auth.rs`），而 `pi-durable` 的 `Harness.signal()` 只认
+任务 id、不检查谁在发（鉴权是宿主的事，不是 durable 的事）。
+
+请求体：
+
+```json
+{ "signal": "app.answer", "version": 1, "key": "answer", "value": { "text": "..." }, "schema": { "type": "object" } }
+```
+
+- `signal`：signal 名，非空且不含 `/`。`version`：正整数，缺省 `1`。
+- `key`：一次等待的键（空串 → `invalid`）。
+- `value`：任意 JSON。`schema`：可选 JSON Schema，给了就按它校验 `value`（不符 → `invalid`）。
+  **本票没有进程内 signal 注册表**（扩展住在进程外，signal 由宿主转投），所以 schema 由已鉴权的
+  宿主随请求给出；注册表落地后改为按 `signal` 名查表，不再从请求取 schema。
+
+回包 `{ "result": <结果> }`，`result` **逐字**是 upstream `SignalResult` 的五个值之一（HTTP 状态码
+只是这张表的镜像，客户端以 `result` 为准）：
+
+| result | HTTP | 含义 |
+|---|---|---|
+| `delivered` | 200 | durable 已落库（值先到也保留，稍后睡在该 key 上立即唤醒） |
+| `duplicate` | 200 | 该 key 已有值（webhook 重试即此），不重复唤醒 |
+| `invalid` | 400 | key 为空，或值不符 schema |
+| `closed` | 409 | 任务已终态 / `completing` / 已标 abort，或该 sleep 的 `until` 先到（同一次提交把 key 标 expired） |
+| `not_found` | 404 | 没有这条任务 |
+
+`duplicate` 与 `closed` 是**最终答复**：宿主原样回给发送方，不重试。请求体本身不合法（缺字段 /
+`signal` 带 `/` / `version` 非正整数）回 400 `{ error }`（与其它端点的错误形状一致）。
+
 ### GET /v1/device
 
 `{ self, origin, node, startedAt, model, faux, data, catalog, available }`。

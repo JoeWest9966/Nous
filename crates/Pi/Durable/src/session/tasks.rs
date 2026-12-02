@@ -33,9 +33,12 @@ use crate::tasks::runtime::{Committed, EntryDraft};
 use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
+use crate::tasks::signals::{self, SignalKey, SignalResult, SignalState, SignalToken};
 use crate::tasks::ownership::OwnershipIndex;
 use crate::tasks::sleep::{self, Wake};
-use crate::tasks::state::{self, BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus};
+use crate::tasks::state::{
+    self, BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
+};
 use crate::tasks::version::{self, Resolution, TaskDefinition, TaskMigrator};
 use crate::types::{AbortReason, TaskRecord};
 use crate::{Id, ScanOrder, Storage, StorageError};
@@ -402,8 +405,36 @@ impl TaskHost {
         until: u64,
         checkpoint: Value,
     ) -> Result<TaskRecord, TaskHostError> {
-        self.commit_state(id, NextState::Sleeping { checkpoint, until })
-            .await
+        self.commit_state(
+            id,
+            NextState::Sleeping {
+                checkpoint,
+                until: Some(until),
+                signals: Vec::new(),
+            },
+        )
+        .await
+    }
+
+    /// **睡在 signal 上（可选同时等时间）**（spec §5.7）。`until` 为 `None` 时只等 signal；
+    /// `signals` 为空时只等时间（等价 [`sleep_until`](Self::sleep_until)）。两个都空由
+    /// [`machine::commit_state`] 拒绝。
+    pub async fn sleep_signals(
+        &self,
+        id: Id,
+        signals: Vec<SignalKey>,
+        until: Option<u64>,
+        checkpoint: Value,
+    ) -> Result<TaskRecord, TaskHostError> {
+        self.commit_state(
+            id,
+            NextState::Sleeping {
+                checkpoint,
+                until,
+                signals,
+            },
+        )
+        .await
     }
 
     /// [`sleep_until`](Self::sleep_until) 的便利形：从现在起睡 `ms` 毫秒。deadline 由注入钟
@@ -416,6 +447,116 @@ impl TaskHost {
     ) -> Result<TaskRecord, TaskHostError> {
         let until = (self.now_ms().max(0) as u64).saturating_add(ms);
         self.sleep_until(id, until, checkpoint).await
+    }
+
+    // ── Signals（B2 #139） ────────────────────────────────────────────────────────
+
+    /// **`harness.signal()` 的记录面**：在自己的 commit 里把一个值投给一条活任务，返回
+    /// [`SignalResult`] 的五个值之一。值不存在时 `not_found`（不报错）。
+    ///
+    /// 读改写与提交在同一把存储锁里，所以两个并发投递不会都读到「还没有」。
+    pub async fn signal(
+        &self,
+        id: Id,
+        token: &SignalToken,
+        key: &str,
+        value: Value,
+    ) -> Result<SignalResult, TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = {
+            let storage = storage_mut(&mut guard)?;
+            match storage.task(id)? {
+                None => return Ok(SignalResult::NotFound),
+                Some(value) => record_of(value, id)?,
+            }
+        };
+        let delivery = signals::deliver(
+            &current,
+            token,
+            key,
+            &value,
+            self.now_ms().max(0) as u64,
+        )?;
+        if let Some(staged) = delivery.record {
+            let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+            self.write_record(&mut guard, &staged).await?;
+        }
+        Ok(delivery.result)
+    }
+
+    /// **`tx.signal()`**：在自己的 commit 里算好投递，**只构造不提交**，把任务记录写交回给调用点
+    /// —— 调用点把它放在该 commit 的**第一个表写**之前（与上游「`tx.signal()` comes before the
+    /// commit's first table write」一致；之后再做读会抛 `ReadAfterWrite`）。没有改变（
+    /// `duplicate` / `invalid` / `closed` / `not_found`）时写列表为空。
+    pub async fn signal_writes(
+        &self,
+        token: &SignalToken,
+        id: Id,
+        key: &str,
+        value: Value,
+    ) -> Result<(SignalResult, Vec<StorageWrite>), TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = {
+            let storage = storage_mut(&mut guard)?;
+            match storage.task(id)? {
+                None => return Ok((SignalResult::NotFound, Vec::new())),
+                Some(value) => record_of(value, id)?,
+            }
+        };
+        let delivery = signals::deliver(
+            &current,
+            token,
+            key,
+            &value,
+            self.now_ms().max(0) as u64,
+        )?;
+        let writes = match delivery.record {
+            None => Vec::new(),
+            Some(staged) => {
+                let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+                vec![StorageWrite::Task(to_value(&staged)?)]
+            }
+        };
+        Ok((delivery.result, writes))
+    }
+
+    /// **`readSignal()`**（spec §5.7 Reading）：读一个 key 已提交的状态，不等。没东西来时
+    /// `None`；过期是 [`SignalState::Expired`]；有值且版本相同、合 schema 是
+    /// [`SignalState::Value`]。版本不一致（没有 migrator 这一票）或不合 schema 报错。
+    pub async fn read_signal(
+        &self,
+        id: Id,
+        token: &SignalToken,
+        key: &str,
+    ) -> Result<Option<SignalState>, TaskHostError> {
+        let record = self.load(id).await?.ok_or(TaskError::MissingTask(id))?;
+        let name = token.memo_name(key);
+        let Some(entry) = state::memo(&record, &name).cloned() else {
+            return Ok(None);
+        };
+        if entry.get("expired").and_then(Value::as_bool) == Some(true) {
+            return Ok(Some(SignalState::Expired));
+        }
+        let Some(value) = entry.get("value").cloned() else {
+            return Ok(None);
+        };
+        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(0);
+        if version != token.version() {
+            return Err(TaskError::Shape(format!(
+                "signal {} at {name} is version {version}; token is version {} (no migrator in this ticket)",
+                token.name(),
+                token.version()
+            ))
+            .into());
+        }
+        if !signals::value_matches_schema(token, &value) {
+            return Err(TaskError::Shape(format!(
+                "signal {} at {name} does not match its schema",
+                token.name()
+            ))
+            .into());
+        }
+        Ok(Some(SignalState::Value(value)))
     }
 
     /// 这条会话现在的宿主唤醒点（上游 `Harness.wake()` 的记录面版本，B1 子集）。
@@ -823,7 +964,31 @@ impl TaskHost {
             }),
             Resolution::Ready(migrated) => {
                 version::check_migrated(&current, &migrated)?;
-                let staged = machine::reserve_state(&migrated)?;
+                let staged = match state::status(&migrated)? {
+                    TaskStatus::Sleeping => {
+                        // 能醒（有 signal-ready 的值 / 到点）就把 wake 写下来；否则这可能是
+                        // abort 预留（abort handler 不等信号/deadline），退回旧行为：直接换 running。
+                        let now = self.now_ms().max(0) as u64;
+                        match signals::wake_sleeping(&migrated, now)? {
+                            Some(woken) => {
+                                machine::reserve_parked(&migrated, woken.wake, woken.memos)?
+                            }
+                            None => machine::reserve_state(&migrated)?,
+                        }
+                    }
+                    TaskStatus::Waiting => {
+                        let wake = {
+                            let storage = storage_mut(&mut guard)?;
+                            waiting_wake(storage, &migrated)?
+                        };
+                        match wake {
+                            Some(wake) => machine::reserve_parked(&migrated, wake, None)?,
+                            // 等条件未满足：可能是 abort 预留（abort handler 不等 join），退回旧行为。
+                            None => machine::reserve_state(&migrated)?,
+                        }
+                    }
+                    _ => machine::reserve_state(&migrated)?,
+                };
                 let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
                 self.write_record(&mut guard, &staged).await?;
                 Ok(ReserveOutcome::Running(staged))
@@ -1150,6 +1315,46 @@ fn record_of(value: Value, id: Id) -> Result<TaskRecord, TaskError> {
 fn to_value(record: &TaskRecord) -> Result<Value, TaskError> {
     serde_json::to_value(record)
         .map_err(|error| TaskError::Shape(format!("task {} cannot be encoded: {error}", record.id)))
+}
+
+/// 一条 `waiting` 任务现在能不能醒、醒来的 `wake`（spec §5.6 Wakes 的 `tasks` 那条）。
+///
+/// `any`：`on` 里任一任务终态即可（`ended` = 所有已终态的 id）；其余策略：`on` 全部终态。
+/// 还没满足就返回 `None`（调用点退回 reserve_state —— 例如 abort 预留不等 join）。
+fn waiting_wake(storage: &Storage, record: &TaskRecord) -> Result<Option<Value>, TaskHostError> {
+    let on = machine::waiting_on(record).unwrap_or_default();
+    let policy = record
+        .state
+        .get("policy")
+        .and_then(Value::as_str)
+        .and_then(JoinPolicy::parse)
+        .unwrap_or(JoinPolicy::AllSettled);
+    let mut ended = Vec::new();
+    let mut all_terminal = !on.is_empty();
+    for task_id in &on {
+        let terminal = match storage.task(*task_id)? {
+            None => true,
+            Some(value) => {
+                let dep = record_of(value, *task_id)?;
+                state::status(&dep)
+                    .map(|status| status.is_terminal())
+                    .unwrap_or(false)
+            }
+        };
+        if terminal {
+            ended.push(*task_id);
+        } else {
+            all_terminal = false;
+        }
+    }
+    let ready = match policy {
+        JoinPolicy::Any => !ended.is_empty(),
+        JoinPolicy::FailFast | JoinPolicy::AllSettled => all_terminal,
+    };
+    if !ready {
+        return Ok(None);
+    }
+    Ok(Some(json!({ "reason": "tasks", "ended": ended })))
 }
 
 /// 按状态扫全库（分页）。只用来做打开 / 关闭的对账。

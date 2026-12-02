@@ -1,0 +1,432 @@
+//! **Signals**：外部世界打进活任务的 typed JSON 值（upstream spec §5.7，票 #139 / B2）。
+//!
+//! 这一层是**纯函数 + 类型**：`SignalToken`（`defineSignal` 的对应物）、等待键、投递与
+//! 唤醒的判定。提交点、存储扫描、钟在 [`crate::session::tasks::TaskHost`] 与
+//! [`crate::session::harness::Harness`]。本模块不碰库、不读 `SystemTime`。
+//!
+//! ## 值住在任务 record 里
+//!
+//! 一个 key 的状态存在任务 `memos` 的 `pi.signal.<signal 名>/<key>`：`{ version, value }`，
+//! 被一次唤醒消费后加 `consumed: true`；过期则 `{ expired: true }`。signal 名不含 `/`，
+//! 所以名字不会互相撞；`pi.` 前缀归 Harness。值跟 memos 走同一条寿命（跨 checkpoint /
+//! 对账 / 交接 / 迁移都在，进 `terminal` / `completing` 才消失）。
+//!
+//! ## 投递的结果域（逐字对齐）
+//!
+//! `delivered` / `duplicate` / `invalid` / `closed` / `not_found`。**不检查谁在发**。
+//!
+//! ## 一个 key 只等一次
+//!
+//! 消费它的那次唤醒把 memo 标 `consumed`；第二次在同 key 上睡，[`crate::tasks::machine::commit_state`]
+//! 会拒绝。同种 signal 的第二次等待用新 key（`ci-1` / `ci-2`）。webhook 重试打同一个 key 得
+//! `duplicate`，不重复唤醒。
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::types::TaskRecord;
+
+use super::state::{self, sleep_deadline, TaskError, TaskStatus};
+
+/// signal memo 名的前缀。`pi.` 归 Harness（spec §5.7 Storage）。
+pub const SIGNAL_MEMO_PREFIX: &str = "pi.signal.";
+
+/// `defineSignal()` 的失败。schema / 名字 / 版本不合法时抛。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignalError {
+    /// 名字为空或含 `/`。
+    BadName(String),
+    /// 版本不是正整数。
+    BadVersion(i64),
+    /// schema 编不过（不是合法 JSON Schema）。
+    BadSchema(String),
+    /// `key()` 收了空键。
+    EmptyKey,
+}
+
+impl std::fmt::Display for SignalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadName(name) => write!(
+                f,
+                "signal name must be non-empty and contain no '/': {name:?}"
+            ),
+            Self::BadVersion(version) => {
+                write!(f, "signal version must be a positive integer: {version}")
+            }
+            Self::BadSchema(message) => write!(f, "signal schema is not valid JSON Schema: {message}"),
+            Self::EmptyKey => f.write_str("signal key must be non-empty"),
+        }
+    }
+}
+
+impl std::error::Error for SignalError {}
+
+/// `defineSignal({name, version, schema})` 的产物。上游 `SignalToken<T>`。
+///
+/// `T`（值的静态类型）在 Rust 里由调用点自己的类型承担，不塞进这个 token；token 只持
+/// 名字 / 版本 / schema，这三样是投递与读取时真正用得着的。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SignalToken {
+    name: String,
+    version: i64,
+    schema: Value,
+}
+
+impl SignalToken {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn version(&self) -> i64 {
+        self.version
+    }
+
+    pub fn schema(&self) -> &Value {
+        &self.schema
+    }
+
+    /// 一次等待的键。空键抛（spec §5.7「`key(key)` throws for an empty key」）。
+    pub fn key(&self, key: &str) -> Result<SignalKey, SignalError> {
+        if key.is_empty() {
+            return Err(SignalError::EmptyKey);
+        }
+        Ok(SignalKey {
+            signal: self.name.clone(),
+            key: key.to_string(),
+        })
+    }
+
+    /// 这个 key 的 memo 名：`pi.signal.<name>/<key>`。
+    pub fn memo_name(&self, key: &str) -> String {
+        memo_name(&self.name, key)
+    }
+}
+
+/// 构造一个 `SignalToken`。上游 `defineSignal()`。
+///
+/// 抛：名字为空或含 `/`；版本不是正整数；schema 编不过（不是合法 JSON Schema）。
+/// pi-schema 的 `bigint()` / `bytes()` 会承认非 JSON 值，但我们收的是 JSON Schema
+/// （`serde_json::Value`），非 JSON 值根本表达不出来 —— 这条检查在类型层就满足了。
+pub fn define_signal(
+    name: impl Into<String>,
+    version: i64,
+    schema: Value,
+) -> Result<SignalToken, SignalError> {
+    let name = name.into();
+    if name.is_empty() || name.contains('/') {
+        return Err(SignalError::BadName(name));
+    }
+    if version <= 0 {
+        return Err(SignalError::BadVersion(version));
+    }
+    // 空对象 / true / null 都当「接受任意 JSON」；其余必须能编译成一个 validator。
+    if !schema_accepts_anything(&schema) {
+        jsonschema::JSONSchema::compile(&schema)
+            .map_err(|error| SignalError::BadSchema(error.to_string()))?;
+    }
+    Ok(SignalToken {
+        name,
+        version,
+        schema,
+    })
+}
+
+/// 一个等待键。上游 `SignalKey<T>`：JSON 上是 `{signal, key}`（`~value` 是幻影类型、不落库）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignalKey {
+    pub signal: String,
+    pub key: String,
+}
+
+/// key 的状态：一个值，或因 deadline 先到而过期。上游 `SignalState<T>`。
+#[derive(Clone, Debug, PartialEq)]
+pub enum SignalState {
+    Value(Value),
+    Expired,
+}
+
+/// 投递结果。上游 `SignalResult`，**逐字**是这五个词。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalResult {
+    Delivered,
+    Duplicate,
+    Invalid,
+    Closed,
+    NotFound,
+}
+
+impl SignalResult {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Duplicate => "duplicate",
+            Self::Invalid => "invalid",
+            Self::Closed => "closed",
+            Self::NotFound => "not_found",
+        }
+    }
+}
+
+/// 一次投递的判定结果：结果词 + 需要落库的记录（没有改变时为 `None`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Delivery {
+    pub result: SignalResult,
+    pub record: Option<TaskRecord>,
+}
+
+/// `tx.signal()` 的纯判定（spec §5.7 Delivery 的顺序）：
+///
+/// 1. `closed`：终态 / `completing` / 已标 abort；
+/// 2. `invalid`：空 key，或值不符 schema；
+/// 3. `duplicate`：key 上已有值（消费没消费都算）；`closed`：key 已 expired；
+/// 4. `closed`：任务正睡在这个 key 上且它的 `until` 已过（同一次提交把 key 标 expired）；
+/// 5. 否则 `delivered`：把值连同 token 的版本存进 memos。
+///
+/// 任务**不必已经睡在这个 key 上**：跑着时 / 睡在别的 key 上时投进来的值会留着，之后睡在这个
+/// key 上立即醒。`delivered` 只表示 durable 收下了，不表示被消费。
+pub fn deliver(
+    record: &TaskRecord,
+    token: &SignalToken,
+    key: &str,
+    value: &Value,
+    now_ms: u64,
+) -> Result<Delivery, TaskError> {
+    let status = state::status(record)?;
+    if status.is_terminal() || status == TaskStatus::Completing || record.abort_requested {
+        return Ok(Delivery {
+            result: SignalResult::Closed,
+            record: None,
+        });
+    }
+    if key.is_empty() || !matches_schema(&token.schema, value) {
+        return Ok(Delivery {
+            result: SignalResult::Invalid,
+            record: None,
+        });
+    }
+    let name = token.memo_name(key);
+    match state::memo(record, &name) {
+        Some(entry) if entry_expired(entry) => {
+            return Ok(Delivery {
+                result: SignalResult::Closed,
+                record: None,
+            });
+        }
+        Some(entry) if entry_has_value(entry) => {
+            return Ok(Delivery {
+                result: SignalResult::Duplicate,
+                record: None,
+            });
+        }
+        _ => {}
+    }
+    // 步骤 4：正睡在这个 key 上，且 deadline 先到了。
+    if status == TaskStatus::Sleeping && sleeping_on(record, &token.name, key) {
+        if let Some(until) = sleep_deadline(record) {
+            if until <= now_ms {
+                let mut memos = memos_map(record)?;
+                memos.insert(name, json!({ "expired": true }));
+                return Ok(Delivery {
+                    result: SignalResult::Closed,
+                    record: Some(with_memos(record, memos)),
+                });
+            }
+        }
+    }
+    // 步骤 5：存值。
+    let mut memos = memos_map(record)?;
+    memos.insert(
+        name,
+        json!({ "version": token.version, "value": value }),
+    );
+    Ok(Delivery {
+        result: SignalResult::Delivered,
+        record: Some(with_memos(record, memos)),
+    })
+}
+
+/// 预留一条 `sleeping` 记录时算出的唤醒 + 需要合进 memos 的 `consumed` / `expired` 标记。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WokenSleep {
+    /// 写进 `task.state.wake`：`{reason:"signal",signal,key}` / `{reason:"expired"}` / `{reason:"time"}`。
+    pub wake: Value,
+    /// 要合进记录的最新 memos；没有改变时为 `None`。
+    pub memos: Option<Value>,
+}
+
+/// 一条 sleeping 任务能不能醒、醒来的原因（spec §5.6 Wakes）。
+///
+/// - 第一个「列出的 key 上有未被消费的值」→ `signal`，同一次提交把该 key 标 `consumed`；
+/// - 否则 `until` 到了：有 signals → `expired`，同一次提交把**所有没有值的 listed key** 标
+///   `expired`；没有 signals → `time`；
+/// - 都没到 → `None`（这条睡眠还不能被预留）。
+pub fn wake_sleeping(
+    record: &TaskRecord,
+    now_ms: u64,
+) -> Result<Option<WokenSleep>, TaskError> {
+    let keys = signal_keys(record);
+    let mut memos = memos_map(record)?;
+    for sk in &keys {
+        let name = memo_name(&sk.signal, &sk.key);
+        if let Some(entry) = memos.get(&name).cloned() {
+            if entry_has_value(&entry) && !entry_consumed(&entry) {
+                let mut marked = entry;
+                if let Some(obj) = marked.as_object_mut() {
+                    obj.insert("consumed".to_string(), json!(true));
+                }
+                memos.insert(name, marked);
+                return Ok(Some(WokenSleep {
+                    wake: json!({
+                        "reason": "signal",
+                        "signal": sk.signal,
+                        "key": sk.key,
+                    }),
+                    memos: Some(Value::Object(memos)),
+                }));
+            }
+        }
+    }
+    if let Some(until) = sleep_deadline(record) {
+        if until <= now_ms {
+            if keys.is_empty() {
+                return Ok(Some(WokenSleep {
+                    wake: json!({ "reason": "time" }),
+                    memos: None,
+                }));
+            }
+            for sk in &keys {
+                let name = memo_name(&sk.signal, &sk.key);
+                let has_value = memos
+                    .get(&name)
+                    .map(entry_has_value)
+                    .unwrap_or(false);
+                if !has_value {
+                    memos.insert(name, json!({ "expired": true }));
+                }
+            }
+            return Ok(Some(WokenSleep {
+                wake: json!({ "reason": "expired" }),
+                memos: Some(Value::Object(memos)),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// 一条睡眠里列出的、第一个「有未被消费的值」的 key（`wake_of` 用它判 active）。纯读。
+pub fn ready_signal(record: &TaskRecord) -> Option<SignalKey> {
+    for sk in signal_keys(record) {
+        let name = memo_name(&sk.signal, &sk.key);
+        if let Some(entry) = state::memo(record, &name) {
+            if entry_has_value(entry) && !entry_consumed(entry) {
+                return Some(sk);
+            }
+        }
+    }
+    None
+}
+
+/// 一条记录里 `state.signals` 的键集合。形状不对（比如旧测试里的 `{k:true}`）按空处理。
+pub fn signal_keys(record: &TaskRecord) -> Vec<SignalKey> {
+    record
+        .state
+        .get("signals")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 这条记录里有没有一个 memo，`pi.signal.<name>/<key>` 上有值（不管消费没消费）。给判据读。
+pub fn has_value(record: &TaskRecord, signal: &str, key: &str) -> bool {
+    state::memo(record, &memo_name(signal, key))
+        .map(entry_has_value)
+        .unwrap_or(false)
+}
+
+/// 这条记录里某个 key 的 memo 是否已被消费。
+pub fn is_consumed(record: &TaskRecord, signal: &str, key: &str) -> bool {
+    state::memo(record, &memo_name(signal, key))
+        .map(entry_consumed)
+        .unwrap_or(false)
+}
+
+/// 这条记录里某个 key 的 memo 是否已过期。
+pub fn is_expired(record: &TaskRecord, signal: &str, key: &str) -> bool {
+    state::memo(record, &memo_name(signal, key))
+        .map(entry_expired)
+        .unwrap_or(false)
+}
+
+pub fn memo_name(signal: &str, key: &str) -> String {
+    format!("{SIGNAL_MEMO_PREFIX}{signal}/{key}")
+}
+
+fn memos_map(record: &TaskRecord) -> Result<Map<String, Value>, TaskError> {
+    match &record.memos {
+        None => Ok(Map::new()),
+        Some(Value::Object(memos)) => Ok(memos.clone()),
+        Some(other) => Err(TaskError::Shape(format!(
+            "task {} has memos that are not an object: {other}",
+            record.id
+        ))),
+    }
+}
+
+fn with_memos(record: &TaskRecord, memos: Map<String, Value>) -> TaskRecord {
+    let mut next = record.clone();
+    next.memos = Some(Value::Object(memos));
+    next
+}
+
+fn entry_has_value(entry: &Value) -> bool {
+    entry
+        .as_object()
+        .map(|obj| obj.contains_key("value"))
+        .unwrap_or(false)
+}
+
+fn entry_consumed(entry: &Value) -> bool {
+    entry.get("consumed").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn entry_expired(entry: &Value) -> bool {
+    entry.get("expired").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn sleeping_on(record: &TaskRecord, signal: &str, key: &str) -> bool {
+    signal_keys(record)
+        .iter()
+        .any(|sk| sk.signal == signal && sk.key == key)
+}
+
+/// schema 是不是「接受任意 JSON」：`{}` / `true` / `null` 都算。
+fn schema_accepts_anything(schema: &Value) -> bool {
+    match schema {
+        Value::Null => true,
+        Value::Bool(true) => true,
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+/// 值符不符合 schema。schema 是「接受任意」时恒真；编不过的 schema 当不匹配（投递 `invalid`）。
+fn matches_schema(schema: &Value, value: &Value) -> bool {
+    if schema_accepts_anything(schema) {
+        return true;
+    }
+    match jsonschema::JSONSchema::compile(schema) {
+        Ok(validator) => validator.is_valid(value),
+        Err(_) => false,
+    }
+}
+
+/// 公开给 `read_signal` 的 schema 校验口（与投递同一个校验器）。
+pub fn value_matches_schema(token: &SignalToken, value: &Value) -> bool {
+    matches_schema(&token.schema, value)
+}

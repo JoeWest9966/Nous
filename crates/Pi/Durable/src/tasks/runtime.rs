@@ -223,8 +223,27 @@ impl TaskRuntime {
 
     /// 睡到 `until`（注入钟的 epoch ms）再从 `checkpoint` 续跑。
     pub async fn sleep_until(&self, until: u64, checkpoint: Value) -> Result<TaskRecord, CommitError> {
-        self.commit_state(NextState::Sleeping { checkpoint, until })
-            .await
+        self.commit_state(NextState::Sleeping {
+            checkpoint,
+            until: Some(until),
+            signals: Vec::new(),
+        })
+        .await
+    }
+
+    /// 睡在 signal 上（可选同时等时间，B2 #139）。
+    pub async fn sleep_signals(
+        &self,
+        signals: Vec<crate::tasks::signals::SignalKey>,
+        until: Option<u64>,
+        checkpoint: Value,
+    ) -> Result<TaskRecord, CommitError> {
+        self.commit_state(NextState::Sleeping {
+            checkpoint,
+            until,
+            signals,
+        })
+        .await
     }
 
     /// 这条会话的 `restartLimit`（内置任务自己判「到上限没」，见 [`crate::tasks::limit`]）。

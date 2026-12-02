@@ -24,6 +24,8 @@ use serde_json::{json, Map, Value};
 use crate::types::TaskRecord;
 use crate::Id;
 
+use super::signals::SignalKey;
+
 /// 任务状态。上游 `TaskState.status` 的六个值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -97,21 +99,35 @@ impl JoinPolicy {
             Self::Any => "any",
         }
     }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "failFast" => Self::FailFast,
+            "allSettled" => Self::AllSettled,
+            "any" => Self::Any,
+            _ => return None,
+        })
+    }
 }
 
 /// 任务自己可以提交的下一状态。上游 `NextTaskState`。
 ///
-/// **没有 `pending`，也没有 `wake`**：前者只有对账与交接写；后者由唤醒那次预留写（B1）。
-/// `signals` 属 B2，这一票的 `sleeping` 只带 `until`（等时间）。
+/// **没有 `pending`，也没有 `wake`**：前者只有对账与交接写；后者由唤醒那次预留写。
+/// `sleeping` 可以等时间（`until`）、等 signal（非空 `signals`），或两者都等 —— spec §5.7。
 #[derive(Clone, Debug, PartialEq)]
 pub enum NextState {
     /// 换了一个 checkpoint（或把同一个 checkpoint 再写一次当 intent）。
     Running { checkpoint: Value },
-    /// 睡到 Harness 钟到 `until`（epoch ms，**存的是注入钟的值**）再从 `checkpoint` 续跑。
+    /// 睡到 Harness 钟到 `until`（epoch ms，**存的是注入钟的值**）或某个 listed signal
+    /// key 上出现一个未被消费的值，再从 `checkpoint` 续跑。
     ///
     /// 一个 phase 只能以它收尾：没有「phase 中间睡」，重开后 phase 从顶部重跑，等待之后的
-    /// 活进下一个 phase，需要的东西进 checkpoint（spec §5.6）。
-    Sleeping { checkpoint: Value, until: u64 },
+    /// 活进下一个 phase，需要的东西进 checkpoint（spec §5.6）。`until` 与 `signals` 至少有一个。
+    Sleeping {
+        checkpoint: Value,
+        until: Option<u64>,
+        signals: Vec<SignalKey>,
+    },
     /// 挂起等别的任务（`on` / `policy` 的校验是 A2 的事，这里只负责形状）。
     Waiting {
         checkpoint: Value,
@@ -141,11 +157,26 @@ impl NextState {
             Self::Running { checkpoint } => {
                 json!({ "status": "running", "checkpoint": checkpoint })
             }
-            Self::Sleeping { checkpoint, until } => json!({
-                "status": "sleeping",
-                "checkpoint": checkpoint,
-                "until": until,
-            }),
+            Self::Sleeping {
+                checkpoint,
+                until,
+                signals,
+            } => {
+                let mut value = json!({ "status": "sleeping", "checkpoint": checkpoint });
+                if let Some(until) = until {
+                    value
+                        .as_object_mut()
+                        .expect("sleeping state is an object")
+                        .insert("until".to_string(), json!(until));
+                }
+                if !signals.is_empty() {
+                    value
+                        .as_object_mut()
+                        .expect("sleeping state is an object")
+                        .insert("signals".to_string(), json!(signals));
+                }
+                value
+            }
             Self::Waiting {
                 checkpoint,
                 on,

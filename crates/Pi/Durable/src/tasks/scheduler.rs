@@ -42,7 +42,7 @@ use crate::session::Session;
 use crate::tasks::state::{
     outcome, sleep_deadline, status, BlockedReason, CommitError, NextState, TaskError, TaskStatus,
 };
-use crate::tasks::{sleep, version};
+use crate::tasks::{signals, sleep, version};
 use crate::types::{AbortReason, TaskRecord};
 use crate::{Id, StorageWrite};
 
@@ -474,11 +474,18 @@ impl Scheduler {
                         active = true;
                     }
                 }
-                Ok(TaskStatus::Sleeping) => match sleep_deadline(record) {
-                    Some(until) if until <= now => active = true,
-                    Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
-                    None => {}
-                },
+                Ok(TaskStatus::Sleeping) => {
+                    // signal-ready（列出的 key 上有未消费的值）也是「现在能跑」，不看 until。
+                    if signals::ready_signal(record).is_some() {
+                        active = true;
+                        continue;
+                    }
+                    match sleep_deadline(record) {
+                        Some(until) if until <= now => active = true,
+                        Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
+                        None => {}
+                    }
+                }
                 Ok(TaskStatus::Waiting) | Ok(TaskStatus::Completing) => {}
                 _ => {}
             }
@@ -521,7 +528,8 @@ impl Scheduler {
                     let due = sleep_deadline(record)
                         .map(|until| until <= now)
                         .unwrap_or(false);
-                    if !due {
+                    // 到点，或某个 listed key 上已有未消费的值（signal-ready）都能跑。
+                    if !due && signals::ready_signal(record).is_none() {
                         continue;
                     }
                 }
