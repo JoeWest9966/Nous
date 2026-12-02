@@ -3174,3 +3174,40 @@ signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::c
 **反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
 文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
 checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
+
+## 2026-12-12 · A2（#135）：调度器 / abort 级联 / 结构化并发落在 `tasks::{ownership,scheduler,runtime,defs}`
+
+**背景**：上游 `scheduler.ts`（3,401 行）是任务机器的驱动。A1 落了记录机器（`TaskHost`），A5 落了
+effect sandwich；缺的是**驱动**：预留循环、phase 边界、abort 四步、ownership 遍历、结构化并发。
+票 #135 把这一层补上；总票 #132 已推翻「不取 checkpoint 机器」。
+
+**决定**：
+
+1. **不新建 crate**：四个文件放 `crates/Pi/Durable/src/tasks/`（A1 已开的目录）。`ownership` 只读
+   一批记录，`scheduler` 只持 `Session` + `TaskHost` + 注入 `Clock` + `TaskRegistry`，`runtime` 是
+   handler 手里带 gate 的运行时，`defs` 是 `TaskSpec` / `TaskRegistry`（C0 #143 来替换实现）。
+2. **驱动是串行的（本票的已知弱化）**：`run_once` 一次跑一轮，同一时刻至多一个写者；invocation
+   在 `run_task` 里「同步跑到停」。**不**用常驻 tokio task + `signal/join`。这样做的代价是
+   「上游决策区读到未发布写就等它重跑」与「abort 时 join 一个真并发的 run」在本库退化成「串行，
+   窗口观察不到」。**四步 abort 协议仍然成立**：mark 先落 → run 循环每个 phase 前重读、见 mark 就
+   `signal.end()` 不再提交 → owned 工作排干后才起 abort invocation；结构性 gate 在
+   `TaskHost::runtime_commit`（run 模式带 mark → `CommitError::AbortMarked`），不靠调用方自觉。
+3. **ownership 每次决策重建**（扫全部任务 + 全部会话），不抄上游的惰性装载 / overlay / sweep /
+   group commit。判据不看性能（笔记 §4.1 明说「最小实现可以每次决策重建」）。
+4. **`completing` hold 复用 A5 的判据**：`TaskHost::runtime_commit` 收到 `Terminal` 而
+   `OwnershipIndex::has_owned_live` 为真时改写成 `Completing`；`reconcile` 每次都重评、排干后
+   `finalize_completing`。scheduler 自写的 `faulted` / `orphaned` 走 `commit_outcome`，同样 hold。
+5. **`abandonOnRestart` 由第一次调度 pass 标 `restart`**（`open` 只对账、不标任何任务）；定义在时
+   abort handler 才跑（restart 标记等定义），定义缺失时保持 blocked / `orphaned`。owner 是 `pi.tool`
+   且 checkpoint 在 `call` / `parked` 时保住子任务（不标）。
+6. **`wake()` 收窄 blocked**：`Scheduler::wake` 从记录 + registry 算，`pending` 但被定义挡住的
+   不算 active（B1 的 `wake_of` 一律算 active）。**尚未**把 B1 `Harness::wake` 改成读这个内存视图
+   ——Harness 仍是旧扫库版；接线留给「B1 / A2 合并后收口」或后续票。
+
+**不做什么**（票面边界）：不做 sleep / signal 的驱动（B1 已落睡眠，B2 做 signal；本层只让到点的
+sleeping 可跑），不驱动生成（A3 把 generation 落成任务定义）。`turn.rs` 的生成循环仍归 A3。
+
+**反悔点**：写者变多（C0 registry 订阅、A3 的 `pi.live` 写者、D4 的投影提交）后，「串行 + 每次
+重建」会开始丢语义（mark 与在飞 checkpoint 提交之间的窗口可见）。那时要补
+`Session::commit_with`（`pub(crate)`，决策与写同一把锁），并把 `Scheduler` 的决策函数改成决策区；
+`tests/session.rs` 的公开面判据保持不变（`pub(crate)` 不动公开面）。
