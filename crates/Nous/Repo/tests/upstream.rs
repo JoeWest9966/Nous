@@ -901,7 +901,7 @@ fn diff_reports_rename_with_true_line_counts() {
 #[test]
 fn diff_to_defaults_to_mirror_head() {
     let f = Fixture::new();
-    let (v1, v2) = seed_two_versions(&f);
+    let (_v1, v2) = seed_two_versions(&f);
     let up = f.subscribe();
     up.refresh("skills").unwrap();
 
