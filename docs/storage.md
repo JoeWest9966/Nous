@@ -501,13 +501,13 @@ fixtures/agent.sqlite
 
 | 字段 | 上游是什么 | 本库是什么 | 为什么暂时不追上 |
 |---|---|---|---|
-| `TaskRecord.state` | 泛型判别联合 `TaskState<S, R>`：`pending` / `running` / `waiting` / `sleeping` / `completing` / `terminal`，每种状态带自己的字段（`mem$`、`checkpoint`、`waitingFor`…） | **不透明 JSON**：写进来什么原样存，读出去原样给，不校验、不解释 | 本库没有 task runner（`tasks` 表只存记录）；搬这套判别联合等于把 task 引擎的状态机也搬进来，而引擎不在本库的四个 crate 里 |
-| `TaskRecord.memos` | `Readonly<Record<string, JsonValue>>`，first-writer-wins 的语义由上游 runner 维护 | **不透明 JSON** | 同上：语义的维护者不在本库 |
+| `TaskRecord.state` | 泛型判别联合 `TaskState<S, R>`：`pending` / `running` / `waiting` / `sleeping` / `completing` / `terminal`，每种状态带自己的字段（`mem$`、`checkpoint`、`waitingFor`…） | **存储层不透明 JSON**（写进来什么原样存、原样给）；语义由 `pi_durable::tasks` 解释（#133 / A1） | 存储层的判据仍是「写进去的 JSON 与读出来的一字不差」；把判别联合塞进存储层等于让表和引擎一起演化，而引擎（调度循环）在 A2 #135 |
+| `TaskRecord.memos` | `Readonly<Record<string, JsonValue>>`，first-writer-wins 的语义由上游 runner 维护 | **存储层不透明 JSON**；first-writer-wins 由 `session::tasks::TaskHost::memo` 在同一把存储锁里做读改写（#133 / A1） | 同上：存储层只负责原样存 |
 | 记录上的 `trace?: TelemetryCarrier` | 类型来自 `pi-telemetry` 包（`SubmissionRecord`、`TaskRecord`、`TaskOptions` 都有） | **不透明 JSON**：adapter 塞进来什么就存什么 | 本库 `nous-telemetry` 是 `rpi-telemetry@v0.24.2` 的冻结版，没有同名类型；造一个形状不同的 `TelemetryCarrier` 只会让两份名字打架 |
 
-**判据**：这三处的测试只断言「写进去的 JSON 与读出来的一字不差」，**不**断言字段内部结构。
-哪天要追上（比如 #14 之后开始有 task runner），是**删掉这节**并同时改 `docs/storage.md` §11 与
-`SOURCES.md`，不是悄悄加类型。
+**判据**：这三处在存储层的测试只断言「写进去的 JSON 与读出来的一字不差」，**不**断言字段内部结构。
+任务语义（状态机 / memos / restarts / 版本闸）已由 `pi_durable::tasks` 补上（#133），判据在
+`tests/tasks_*.rs`；哪天要把判别联合落成存储层类型，先改本节与 §11 / `SOURCES.md`。
 
 ### 12.6 「我们比上游严」的地方，以及为它付的维护成本
 

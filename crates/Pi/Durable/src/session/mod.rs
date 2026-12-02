@@ -31,6 +31,8 @@
 
 pub mod commands;
 pub mod entries;
+pub mod harness;
+pub mod tasks;
 pub mod transcript;
 pub mod publish;
 mod session_document;
@@ -48,6 +50,7 @@ use crate::types::EntryRecord;
 use crate::{DocumentPoint, Id, Seq, Storage, StorageError, StorageWrite, StoredDocument};
 
 pub use entries::EntryKind;
+pub use harness::{Harness, HarnessOptions};
 pub use publish::{
     CommitChange, CommitObservation, CommitObserver, CommitPublication, DocumentCommitChange,
     ObserverRegistry,

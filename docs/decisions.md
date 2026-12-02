@@ -3033,3 +3033,110 @@ Harness 的提交序列之外，违反「nothing is shown before its commit is s
 
 **引用**：总票 `#132` · 本票 `#145`（C2）· 依赖 `#144`（C1：工具调用身份 durable 化）·
 `docs/spec-from-pi-durable.md` §3 / §5.2 / §7.2。
+## 2026-12-11 · A1（#133）：任务记录的机器住在 `pi_durable::tasks`，钟在 `TaskHost`
+
+**背景**：上游 §2/§5.1/§5.3/§5.4 的任务记录语义（状态机 / memos / restarts / 生命周期章 /
+版本闸）在 A1 落地；调度循环仍是 A2（#135）。`TaskRecord.state` 在存储层是不透明 JSON
+（§12.5），语义得有个新家。
+
+**决定**：
+
+1. **纯机器放 `pi_durable::tasks`**（`state` / `machine` / `version` / `limit`），全是纯函数：
+   输入一条已提交记录（加「同事务里被替换的那条」），输出下一版。提交点放
+   `session::tasks::TaskHost`（异步、拿 `Session` 的存储锁）。分层理由是可判性：
+   语义判据不需要库，提交判据（打开 / 关闭 / 预留 / memo）才碰 SQLite。
+2. **生命周期章的口袋钟在 `TaskHost`，不放 `Session` 构造器**。`Session` 的同步公开面被
+   `tests/session.rs` 钉成 `open` / `with_observers` 两条（#13/#42 签字）；往里加第三个构造器
+   会破那条判据。`TaskHost::new(session, clock)` 就是「这条会话打开时的那口钟」，A2 的
+   scheduler 把 harness 钟原样传进来，纪律仍是「一个会话一个钟」，且**不读 `SystemTime`**。
+3. **memo 的读改写必须在同一把存储锁里**。先读、放锁、再提交，会让两个并发候选都写，
+   first-writer-wins 退化成 last-writer-wins。`TaskHost::memo` 与 `Session::commit` 共用
+   `storage` 的 async 锁，所以并发候选拿到的是同一个 durable 赢家。
+4. **迁移只走相邻链**（`TaskMigrator::step(from)`）。上游是一个回调自己 `match from`，
+   Rust 里拆成一步一次，跳版直接 `migration_failed`；定义比记录旧一律 `task_too_old`，
+   不静默降级、不把记录版本改小。
+5. **restartLimit 落成 `RestartLimit::At(n) | Unlimited`**（默认 `At(5)`）；`afterTool` 的
+   例外用上游 `salvageable`（`restarts <= limit`）：正好在上限还跑，超过上限不跑。
+
+**不做什么**（票面边界）：预留循环 / ownership / abort 级联 / wake 的写入归 A2；effect
+sandwich 归 A5；sleep / signal 归 B1/B2。`NextState` 里因此没有 `pending` 与 `sleeping`。
+
+**反悔点**：A2 把 `TaskHost` 搬进 scheduler 之后，若发现需要「读改写横跨多个任务」
+（例如 ownership 图上的级联标记），那把锁的粒度要重议 —— 现在假设一次读改写只动一条任务
+记录。若宿主需要「每个会话不同的钟」，把钟从 `TaskHost` 提到 `HarnessOptions` 即可，
+`Session` 公开面仍不必动。
+
+## 2026-12-11 · B1（#138）：睡眠落库、注入钟的 deadline、`onWake` 宿主接缝
+
+**背景**：上游 spec §5.6 用「睡着」结束一个 phase 来等时间：睡眠落库、跨重启存活、Harness
+钟到点即从 checkpoint 恢复。B1 只做「等时间」（signal 属 B2、工具 park 属 B3）。
+
+**决定**：
+
+1. **`sleeping` 进 `NextState`，且只能从 `running` 提交**。`machine::commit_state` 对
+   `NextState::Sleeping` 要求当前状态是 `running`（`pending` / `waiting` / `sleeping` /
+   `completing` 一律 `Shape` 报错）。这把「phase 中间不许睡」落成记录面判据：phase 在
+   `running` 下跑，重开后 phase 从顶部重跑，等待之后的活进下一个 phase，需要的东西进
+   checkpoint。`sleeping` 只带 `until`（B2 才带 `signals`）。
+2. **deadline 存注入钟的值**。`TaskHost::sleep_until(id, until, checkpoint)` 原样落
+   `{status:"sleeping", until, checkpoint}`；`sleep_for(id, ms, checkpoint)` 用
+   `now_ms()+ms` 算 `until`。`TaskHost` 的钟就是打开会话时的 `Clock`（A1 落的口袋钟），
+   全库不读 `SystemTime`。所有打开同一存储的进程必须用同一个钟 —— 这是上游「sleep
+   deadlines are stored on `now`」的同一条纪律。
+3. **`Wake` 与定时器是纯函数 + 一条驱动接缝**。`tasks::sleep` 给 `Wake{active, at}` /
+   `wake_of` / `due_sleeps` / `wakeup_at`（宿主的 `min(now+heartbeat, at)`），全从**已提交
+   记录**算，不碰库、不读墙钟。`session::harness::Harness` 包 `TaskHost` + 钟 + 宿主选项：
+   `wake()` 给唤醒点，`next_alarm()` 给 Harness 该上的定时器，`resume()` 把到点的睡眠列给
+   调度。
+4. **`onWake` 是可驱逐宿主的接缝**：`HarnessOptions::evictable(on_wake)` 一旦给了回调，
+   `next_alarm()` 恒 `None`（Harness **自己不上定时器**），`wake()` 变化时回调宿主；宿主
+   自己保持 alarm、到点调 `resume()`。`polling()`（无 `onWake`）下 `next_alarm()` 给最早
+   睡眠点。判据 `b1_under_onwake_the_harness_arms_no_timer_...` 钉这条。
+5. **sleeping 可与同一批其它写一起提交**：`TaskHost::commit_state_with(id, next, extra)`
+   把任务记录与 `extra` 写放进同一个 `commit_and_publish` 事务（对应 `runtime.commit()`
+   返回 `sleeping` 时「与其它写一批」）。`commit_state` 是它的空 `extra` 退化。
+
+**边界**：不做 signal（`signals` 字段、`wake` 的写入归 B2 #139）、不做工具 park（B3 #140）、
+不做调度循环（A2 #135）。`resume()` 只列出到点的睡眠，真正的预留 / 跑 phase 由 A2 接手；
+B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」。
+
+**反悔点**：A2 落调度器后，`Harness::wake()` 应从内存（invocations / registry / 对账 pass）
+算、而不是每次扫库；`wake_of` 的「`pending` 一律 active」也要收窄成「没被定义挡住才算」。
+届时 `Wake` / `due_sleeps` / `wakeup_at` 三条纯函数照用，只是喂进来的记录来源从扫描换成
+内存视图。若某天要求「睡眠用墙钟而非会话钟」，先推翻的是本条第 2 点（并要重议跨进程一致）。
+
+## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
+
+**背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
+终态原子四件事（写终态 task record + 追加 result entry + 退役任务域文档 + 结算 submission）在
+A5 落地；调度循环仍是 A2（#135）、park 仍是 B3（#140）。
+
+**决定**：
+
+1. **纯层放 `pi_durable::tasks::effect`**：`Replay` / `ToolPhase` / `Recovery` 与 intent
+   checkpoint、结果 entry、终态 outcome、**一次提交的批次**都是纯函数。提交点与存储扫描放
+   `session::tasks::TaskHost`，与 A1 同一条分层（语义可单测、提交才碰 SQLite）。
+2. **intent / outcome 分离用同一份任务写路径**：`commit_intent` 走 `machine::commit_state` 把
+   checkpoint 换成 `{ phase: execute, arguments, replay, idempotencyKey }`；`finish_tool` 复用
+   `machine::with_state` + `stamp_lifecycle` + `commit_and_publish`，不另造第二条任务写路径。
+3. **终态四件事一次事务**：`tool_finish_batch` 把 task / entry / 文档退役 / submission 拼成**一批**
+   写，`finish_tool` 一次 `commit_and_publish` 提交。判据用 `CommitObserver` 断言「只多一份
+   publication，且它同时带四类改动」，用失败注入（非法 status 让 tasks 表 CHECK 在 flush 抛错）
+   断言整批回滚——四者要么都在、要么都不在。
+4. **`completing` hold 的拆分点按 spec §5.5 rule 4**：任务自有普通工作还活着时，hold 提交
+   结果 entry + submission（`completing` 记录带 outcome）；终态记录、任务域文档退役留到
+   `finalize_completing`。`owned_work_live` 沿 owner 边 + 自有会话普通遍历（`background` 是边界）。
+5. **`durationMs` 取工具任务 `startedAt` 到结果提交的跨度**（`effect::tool_result_entry`），含
+   park / 睡眠整段；没有 `startedAt` 记 0。章来自注入的钟，不读 `SystemTime`。
+6. **recovery 的决定在库里**：`recover_tool` 读 checkpoint 的阶段与 replay——`call` → 重来，
+   `execute`+safe → 重跑（幂等键去重），`execute`+unsafe → `interrupted` 且不重跑。`unsafe`
+   的重跑禁止由 `resume_tool_task` 保证（它根本不在该分支调用 exec）。
+
+**不做什么**（票面边界）：调度循环 / ownership 图 / abort 级联归 A2；park 本身归 B3；sleep /
+signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::call_tool_with_id` 等 A2
+调度器与 B3 park 就位**——现在没有 durable 工具任务在跑那两处，提前接线只会造出一套没人驱动的
+相位。C1 的 durable 调用身份（`call_tool_with_id`）届时从工具任务 id + attempt + 调用序号派生。
+
+**反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
+文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
+checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
