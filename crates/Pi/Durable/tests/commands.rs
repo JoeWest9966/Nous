@@ -242,6 +242,8 @@ async fn fork_is_refused_while_the_session_is_busy() {
 
 // ── review 4：归档闭包 + 墓碑同一次提交 ────────────────────────────────────
 
+/// 只读看一眼。**别在这里用 `Storage::open`**：它会再开一条写连接，和还活着的
+/// `Session` 抢 WAL，后面的 `commit` 会回 `disk I/O error`。
 fn count(path: &std::path::Path, table: &str) -> i64 {
     let storage = Storage::open_read_only(path).unwrap();
     let table = match table {
@@ -333,4 +335,154 @@ async fn tombstone_failure_after_generation_write_removes_the_orphan() {
     assert!(result.is_err(), "墓碑前失败必须报错：{result:?}");
     assert!(!archived_tombstone(&path, 7));
     assert!(!path.parent().unwrap().join("archives/gen-20260103.db").exists(), "孤儿 generation 必须删掉");
+}
+
+// ── 2026-12-02：purge 只改墓碑，不许动同一份文档里的别的键 ──────────────────
+//
+// 线上事故：撕一条会话，整份 `qrd3wh.sessions` 被覆盖成 `{archived}`，于是
+// `names` / `pins` / `templates` / `selection` / `origins` 一起没了 ——
+// 桌面端表现为「所有会话都没名字了」。判据钉两件事：
+// ① 撕完，别的键逐键不变；② 文档行（`documents.record`）的 `createdAt` 不被改写。
+//
+// 注意 gen 日期**必须各用各的**：`archives/gen-<日期>.db` 落在 db 的父目录（这里是 /tmp），
+// 同一天的两个测试并发写同一份 gen 文件会互相踩（`write_generation` 的 .db.tmp 也是同一个路径）。
+
+fn session_document_value(path: &std::path::Path, kind: &str) -> Value {
+    let storage = Storage::open_read_only(path).unwrap();
+    let record = storage
+        .find_document(
+            &json!({ "kind": kind, "scope": { "kind": "session" } }),
+            pi_durable::DocumentPoint::Current,
+        )
+        .unwrap()
+        .expect("session 作用域文档应当在");
+    let id = record.get("id").and_then(Value::as_i64).unwrap();
+    storage
+        .materialize(id, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .expect("文档应当可读")
+        .value
+}
+
+fn document_row_record(path: &std::path::Path, id: i64) -> Value {
+    let storage = Storage::open_read_only(path).unwrap();
+    let row = storage
+        .store()
+        .db()
+        .get(
+            "SELECT record FROM documents WHERE id = ?",
+            &[pi_chord::sqlite::SqliteValue::Integer(id)],
+        )
+        .unwrap()
+        .expect("documents 行应当在");
+    match row.get("record").unwrap() {
+        pi_chord::sqlite::SqliteValue::Text(text) => serde_json::from_str(text).unwrap(),
+        other => panic!("record 不是文本：{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn purge_keeps_every_other_key_of_the_session_document() {
+    let (session, path) = seeded("purge-keeps-keys").await;
+    // 再来一条会话 + 名字 / 模板 / 置顶 / 未读 / 选中，全住同一份文档。
+    session
+        .commit(
+            vec![
+                StorageWrite::Conversation(json!({ "id": 2 })),
+                StorageWrite::Entry(json!({
+                    "id": 3, "conversationId": 1, "kind": "pi.user",
+                    "model": [{ "role": "user", "content": "hi" }],
+                })),
+            ],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    pi_durable::session::commands::rename_session(&session, 1, "早会")
+        .await
+        .unwrap();
+    pi_durable::session::commands::rename_session(&session, 2, "别动我")
+        .await
+        .unwrap();
+    pi_durable::session::commands::set_pin(
+        &session,
+        pi_durable::session::commands::PinRequest {
+            conversation: 2,
+            pinned: true,
+            request_id: "pin-2".to_string(),
+        },
+    )
+    .await
+    .unwrap();
+    pi_durable::session::commands::mark_read(&session, 2)
+        .await
+        .unwrap();
+
+    let before = session_document_value(&path, "qrd3wh.sessions");
+    let before_unread = session_document_value(&path, "qrd3wh.unread");
+    assert_eq!(before["names"]["1"], json!("早会"), "改名前提起点");
+    assert_eq!(before["names"]["2"], json!("别动我"));
+    assert_eq!(before["pins"]["ids"], json!(["2"]), "置顶在");
+
+    // 归档 → 撕（wire.md：purge 必须先有墓碑）。
+    pi_durable::session::commands::archive_conversation(&session, 1, 1_760_000_000_000, Some("20260202".into()))
+        .await
+        .unwrap();
+    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"))
+        .await
+        .unwrap();
+
+    let after = session_document_value(&path, "qrd3wh.sessions");
+    assert_eq!(after["names"], before["names"], "名字表一个键都不许丢（线上事故）");
+    assert_eq!(after["pins"], before["pins"], "置顶不许被撕掉");
+    assert_eq!(after["templates"], before["templates"], "模板挂载不许丢");
+    assert_eq!(after["selection"], before["selection"], "选中态不许丢");
+    assert_eq!(after["origins"], before["origins"], "血缘不许丢");
+    assert_eq!(
+        after["archived"]["1"]["purged"],
+        json!(true),
+        "墓碑翻 purged=true"
+    );
+    assert_eq!(
+        after["archived"]["1"]["gen"],
+        json!("20260202"),
+        "墓碑记的是归档那一代"
+    );
+
+    // 未读水位同理：只删被撕那条，别的键不动。
+    let after_unread = session_document_value(&path, "qrd3wh.unread");
+    assert_eq!(after_unread["marks"], before_unread["marks"], "未读水位不许整份被顶掉");
+}
+
+/// 文档行的 `createdAt` 是 `alive_at(At(seq))` 的可见区间起点：purge 不许改写它。
+/// 改写成新 seq 会让这份文档的「过去」读成不存在（历史 diff / rollback 全部失效）。
+#[tokio::test]
+async fn purge_does_not_rewrite_the_document_rows_created_at() {
+    let (session, path) = seeded("purge-keeps-created-at").await;
+    pi_durable::session::commands::rename_session(&session, 1, "早会")
+        .await
+        .unwrap();
+    let doc_id = Storage::open_read_only(&path)
+        .unwrap()
+        .find_document(
+            &json!({ "kind": "qrd3wh.sessions", "scope": { "kind": "session" } }),
+            pi_durable::DocumentPoint::Current,
+        )
+        .unwrap()
+        .unwrap()
+        .get("id")
+        .and_then(Value::as_i64)
+        .unwrap();
+    let created_before = document_row_record(&path, doc_id)["createdAt"].clone();
+
+    pi_durable::session::commands::archive_conversation(&session, 1, 1_760_000_000_000, Some("20260303".into()))
+        .await
+        .unwrap();
+    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"))
+        .await
+        .unwrap();
+
+    let created_after = document_row_record(&path, doc_id)["createdAt"].clone();
+    assert_eq!(created_after, created_before, "documents.record.createdAt 不许被改写");
+    assert!(created_before.is_i64(), "真库上的 createdAt 是数字：{created_before:?}");
 }

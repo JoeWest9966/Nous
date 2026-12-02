@@ -1535,6 +1535,8 @@ pub async fn purge_session(
     let at = now_ms();
     storage.purge_conversation(id, at, &gen)?;
     drop(guard);
+    // `purge_conversation` 自己落了盘（一个事务：删行 + 墓碑），所以这里不能再用
+    // `commit_and_publish` 写一遍 —— 只补广播，让 SSE 客户端看见这次墓碑。
     session.observers.publish(
         &CommitPublication::new(at, vec![]),
         &Context::new(),

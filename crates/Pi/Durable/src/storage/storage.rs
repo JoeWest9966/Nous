@@ -32,7 +32,7 @@ use super::commit::{
 };
 use super::documents::{materialize_cached, DocumentCache, DocumentPoint, StoredDocument};
 use super::cursor::{cut_page, scan_start, Cursor, Page, ScanOrder};
-use super::sqlite::rows::{document_row, encode_indexed_string, encode_json, parse_json, required_i64};
+use super::sqlite::rows::{encode_json, parse_json, required_i64};
 use super::sqlite::schema::SqliteSchema;
 use super::writes::{Refusal, Seq, StorageWrite};
 use super::SqliteStore;
@@ -115,30 +115,29 @@ impl Storage {
     /// #64 + #67：一次事务真删一条会话及其全部从属行，墓碑改写成 `archived[id].purged=true`。
     /// 调用方（`purge_session`）必须先确认 `archived[id]` 存在（先归档）。
     ///
-    /// 墓碑住在 session 作用域的单例文档里（和 names / pins 同一份）。`record_ids`
-    /// 不删：id 一旦铸出就永不复用（见模块顶部规矩），删掉会让 `next_id` 重新分配同一个
-    /// id，撞上别处对旧 id 的引用。
+    /// 墓碑住在 session 作用域的单例文档里（和 names / pins / templates / selection /
+    /// origins 同一份）。`record_ids` 不删：id 一旦铸出就永不复用（见模块顶部规矩），
+    /// 删掉会让 `next_id` 重新分配同一个 id，撞上别处对旧 id 的引用。
+    ///
+    /// ## 墓碑只改自己那个键（2026-12-02 修）
+    ///
+    /// 早先这里是手搓的：从 `documents.record`（**地址元数据**，只有 `{id, kind, scope,
+    /// createdAt}`）里读值，塞个 `archived` 再整份覆盖 `document_revisions`。于是撕一条
+    /// 会话就把同一份文档里的 `names` / `pins` / `templates` / `selection` / `origins`
+    /// 一起抹掉 —— 线上表现为「撕完原件，所有会话都没名字了」。
+    ///
+    /// 现在走和 `archive` / `restore` / `rename` / `pin` 同一条路：
+    /// [`archive::session_document`](super::archive::session_document) 先把**当前值**
+    /// materialize 出来，只改 `archived` 与 `pins`，**整份写回**。
+    /// 同时也不再自己盖 `createdAt`（那会把 `alive_at(At)` 的可见区间改坏）。
     pub fn purge_conversation(&mut self, id: Id, at: i64, gen: &str) -> Result<()> {
         self.ensure_open()?;
         let schema = self.store.schema().clone();
         let (_, next_seq) = self.store.metadata()?;
         let seq = next_seq + 1;
 
-        let session_doc = self.store.db().get(
-            &format!(
-                "SELECT id, record FROM {} WHERE kind = ? AND scope_kind = 'session' LIMIT 1",
-                schema.table("documents")
-            ),
-            &[Cell::Text(encode_indexed_string("qrd3wh.sessions"))],
-        )?;
-        let existing_id = session_doc
-            .as_ref()
-            .and_then(|row| row.get("id").and_then(Cell::as_i64));
-        let mut value = session_doc
-            .as_ref()
-            .and_then(|row| row.get("record").and_then(Cell::as_str))
-            .and_then(|text| parse_json::<Value>(text).ok())
-            .unwrap_or_else(|| json!({}));
+        // 当前值（base + delta 重放），不是 `documents.record` 那份地址元数据。
+        let (existing_id, mut value) = super::archive::session_document(self)?;
         if !value.is_object() {
             value = json!({});
         }
@@ -158,18 +157,14 @@ impl Storage {
             }
         }
 
-        let unread_doc = self.store.db().get(
-            &format!(
-                "SELECT id, record FROM {} WHERE kind = ? AND scope_kind = 'session' LIMIT 1",
-                schema.table("documents")
-            ),
-            &[Cell::Text(encode_indexed_string("qrd3wh.unread"))],
-        )?;
-        let mut unread = unread_doc
-            .as_ref()
-            .and_then(|row| row.get("record").and_then(Cell::as_str))
-            .and_then(|text| parse_json::<Value>(text).ok())
-            .unwrap_or_else(|| json!({}));
+        // 未读水位：同样读**值**，只删这一个键。
+        let (unread_id, mut unread) = match super::archive::session_document_of(self, "qrd3wh.unread")? {
+            (id, Some(value)) => (id, value),
+            _ => (None, json!({})),
+        };
+        if !unread.is_object() {
+            unread = json!({});
+        }
         if let Some(marks) = unread.get_mut("marks").and_then(Value::as_object_mut) {
             marks.remove(&id.to_string());
         }
@@ -180,6 +175,15 @@ impl Storage {
                 let minted = self.mint_id()?;
                 self.base_next_id = self.base_next_id.max(minted + 1);
                 minted
+            }
+        };
+        // 没有未读文档时新铸一个：`marks` 为空，但这个键以后要有地方住。
+        let unread_id = match unread_id {
+            Some(unread_id) => Some(unread_id),
+            None => {
+                let minted = self.mint_id()?;
+                self.base_next_id = self.base_next_id.max(minted + 1);
+                Some(minted)
             }
         };
 
@@ -218,25 +222,10 @@ impl Storage {
                 &[Cell::Integer(id)],
             )?;
 
-            // 墓碑文档（和 names / pins 同一份）：整份 base 覆盖 + 一条 base revision。
-            let record = json!({
-                "id": doc_id,
-                "kind": "qrd3wh.sessions",
-                "scope": { "kind": "session" },
-                "createdAt": seq,
-            });
-            let row = document_row(&record)?;
-            let storage_row: Vec<Cell> = row
-                .into_iter()
-                .enumerate()
-                .map(|(index, cell)| if index == 6 { Cell::Integer(seq) } else { cell })
-                .collect();
-            tx.run(
-                &format!(
-                    "INSERT OR REPLACE INTO {documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                ),
-                &storage_row,
-            )?;
+            // 墓碑文档（和 names / pins 同一份）：**只追加一条 base revision**，
+            // `documents` 那行（地址元数据 + 真实 `createdAt`）原样不动 —— 改它会把
+            // `alive_at(At)` 的可见区间算坏（2026-12-02 那条坑）。
+            super::archive::ensure_document_row(tx, &documents, doc_id, "qrd3wh.sessions", seq)?;
             tx.run(
                 &format!(
                     "INSERT OR REPLACE INTO {revisions} (document_id, seq, kind, version, content) VALUES (?, ?, 'base', 1, ?)"
@@ -244,13 +233,13 @@ impl Storage {
                 &[Cell::Integer(doc_id), Cell::Integer(seq), Cell::Text(encode_json(&value))],
             )?;
 
-            if let Some(unread_id) = unread_doc
-                .as_ref()
-                .and_then(|row| row.get("id").and_then(Cell::as_i64))
-            {
+            if let Some(unread_id) = unread_id {
+                super::archive::ensure_document_row(tx, &documents, unread_id, "qrd3wh.unread", seq)?;
                 tx.run(
-                    &format!("UPDATE {documents} SET record = ? WHERE id = ?"),
-                    &[Cell::Text(encode_json(&unread)), Cell::Integer(unread_id)],
+                    &format!(
+                        "INSERT OR REPLACE INTO {revisions} (document_id, seq, kind, version, content) VALUES (?, ?, 'base', 1, ?)"
+                    ),
+                    &[Cell::Integer(unread_id), Cell::Integer(seq), Cell::Text(encode_json(&unread))],
                 )?;
             }
             write_metadata(tx, &schema, self.next_id.max(self.base_next_id), seq + 1)?;

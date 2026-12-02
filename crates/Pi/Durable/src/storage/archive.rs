@@ -102,6 +102,18 @@ impl From<StorageError> for ArchiveError {
     fn from(error: StorageError) -> Self { Self::Storage(error) }
 }
 
+/// `Storage` 自己的方法要复用 archive 的读值助手（[`session_document`]），而那条路
+/// 回的是 `ArchiveError`。这里只把「存储层错误」透出来：其余分支（404 / 忙 / 有活后代）
+/// 在 [`Storage::purge_conversation`] 里不会出现 —— 它拿到的 id 已经过命令层守卫。
+impl From<ArchiveError> for StorageError {
+    fn from(error: ArchiveError) -> Self {
+        match error {
+            ArchiveError::Storage(error) => error,
+            other => StorageError::Shape(other.to_string()),
+        }
+    }
+}
+
 impl From<pi_chord::sqlite::SqliteError> for ArchiveError {
     fn from(error: pi_chord::sqlite::SqliteError) -> Self { Self::Storage(error.into()) }
 }
@@ -127,15 +139,62 @@ fn open_generation(path: &Path) -> ArchiveResult<SqliteStore> {
 
 /// 会话级文档：`(化身 id, 当前值)`。墓碑住在 `qrd3wh.sessions.archived`。
 pub(crate) fn session_document(storage: &Storage) -> ArchiveResult<(Option<i64>, Value)> {
+    let (id, value) = session_document_of(storage, "qrd3wh.sessions")?;
+    Ok((id, value.unwrap_or_else(|| json!({}))))
+}
+
+/// 任意 session 作用域单例文档：`(化身 id, 当前值)`；没建过就是 `(None, None)`。
+///
+/// `session_document` 只认 `qrd3wh.sessions`；`qrd3wh.unread` 走这里 —— 两者形状一样，
+/// 但**值不同**（`marks` vs `names`/`pins`/`archived`），写的时候不能互相顶掉。
+pub(crate) fn session_document_of(
+    storage: &Storage,
+    kind: &str,
+) -> ArchiveResult<(Option<i64>, Option<Value>)> {
     let Some(record) = storage.find_document(
-        &json!({ "kind": "qrd3wh.sessions", "scope": { "kind": "session" } }),
+        &json!({ "kind": kind, "scope": { "kind": "session" } }),
         DocumentPoint::Current,
-    )? else { return Ok((None, json!({}))) };
+    )? else { return Ok((None, None)) };
     let id = record.get("id").and_then(Value::as_i64)
-        .ok_or_else(|| StorageError::Shape("session document has no id".into()))?;
+        .ok_or_else(|| StorageError::Shape(format!("{kind} document has no id")))?;
     let value = storage.materialize(id, DocumentPoint::Current)?
-        .map(|doc| doc.value).unwrap_or_else(|| json!({}));
+        .map(|doc| doc.value);
     Ok((Some(id), value))
+}
+
+/// 保证 `documents` 里有这一行（地址元数据），**已有就不动** —— 尤其不盖 `created_at`。
+///
+/// 只给「写一条 base revision」的那几条路用：revision 有外键意味的 `document_id`，
+/// 但 `documents.record` 里的 `createdAt` 是 `alive_at(At(seq))` 的可见区间起点，
+/// 拿新 seq 去覆盖它 = 把这份文档的过去读成「不在世」（2026-12-02）。
+pub(crate) fn ensure_document_row(
+    tx: &dyn SqliteExecutor,
+    documents: &str,
+    id: i64,
+    kind: &str,
+    seq: i64,
+) -> ArchiveResult<()> {
+    let existing = tx.get(
+        &format!("SELECT id FROM {documents} WHERE id = ?"),
+        &[Cell::Integer(id)],
+    )?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    let record = json!({
+        "id": id,
+        "kind": kind,
+        "scope": { "kind": "session" },
+        "createdAt": seq,
+    });
+    let row = document_row(&record)?;
+    tx.run(
+        &format!(
+            "INSERT INTO {documents} (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ),
+        &row,
+    )?;
+    Ok(())
 }
 
 pub(crate) fn tombstone(value: &Value, id: i64) -> Option<ArchivedTombstone> {
