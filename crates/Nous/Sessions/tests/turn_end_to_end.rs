@@ -649,7 +649,8 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
         .await
         .unwrap();
 
-    let provider = FauxProvider::new(FauxScript::new().with_text("first answer"));
+    let script = FauxScript::new().with_text("first answer");
+    let provider = FauxProvider::new(script.clone());
     let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
     let runtime = TurnRuntime {
         providers: provider.clone(),
@@ -661,6 +662,10 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
     // 两轮各自受理一条 submission（requestId 不同才各算一轮）。
     let mut rounds = Vec::new();
     for turn in 1..=2u32 {
+        if turn == 2 {
+            // faux 的脚本队列一次一条：第二轮跑之前补上第二条响应。
+            script.append_responses(vec![pi_ai::providers::faux::FauxStep::text("second answer")]);
+        }
         let submitted = pi_durable::session::commands::submit_message(
             &session,
             pi_durable::session::commands::SubmitRequest {
