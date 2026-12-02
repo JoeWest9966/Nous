@@ -79,7 +79,7 @@ impl Sshd {
         )
         .unwrap();
 
-        let child = Command::new("/usr/sbin/sshd")
+        let mut child = Command::new("/usr/sbin/sshd")
             .args(["-D", "-e", "-f"])
             .arg(&config)
             .stdout(Stdio::null())
@@ -90,6 +90,7 @@ impl Sshd {
         // 等端口真的起来（不是 sleep 固定时间）：ssh-keyscan 通了才算 ready。
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut ready = false;
+        let mut sshd_stderr = String::new();
         while Instant::now() < deadline {
             if Command::new("ssh-keyscan")
                 .args(["-T", "2", "-p", &port.to_string(), "127.0.0.1"])
@@ -100,9 +101,23 @@ impl Sshd {
                 ready = true;
                 break;
             }
+            // 顺手收一把 sshd 的 stderr：起不来时 panic 里带着它的原话，
+            // 不用猜是 host key 权限还是 /run/sshd 缺失。
+            if let Some(err) = child.stderr.as_mut() {
+                use std::io::Read as _;
+                let mut buf = [0u8; 4096];
+                if let Ok(n) = err.read(&mut buf) {
+                    if n > 0 {
+                        sshd_stderr.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                }
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
-        assert!(ready, "临时 sshd 没在 {port} 上起来");
+        assert!(
+            ready,
+            "临时 sshd 没在 {port} 上起来，sshd stderr：{sshd_stderr}"
+        );
 
         let machine = Machine {
             name: "test-sshd".to_string(),
