@@ -37,13 +37,13 @@
 | §7.2 Hooks（9 种） | beforeTool / afterTool | **C3 #146** |
 | §7.2 其余七种 | beforeRequest…afterRun | **C4 #147**（beforeCompact 挂 D2） |
 | §7.3 工具管道 | callers / modelTools / deferred / 嵌套 | **B4 #141** |
-| §7.3 park | 工具挂起、cancel、invalid_park | **B3 #140** |
+| §7.3 park | 工具挂起、cancel、invalid_park | 已落（B3 #140：`tasks::tool` 的 `pi.tool` 三相位任务 `call` / `execute` / `parked` + `ToolBackend` 注入；park 的 checkpoint 由宿主落 `parked` checkpoint、唤醒注入 `wake`/`checkpoint`；`cancel` / `invalid_park` / replay 策略；判据 `tasks_tool_park.rs` + SDK `park_frame.rs`）。生产 `ToolBackend` 适配器（接 `nous-extend::call_tool_resumed`）与嵌套槽位归 B4 |
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23）；吃文档与写路径合并在 **C5 #148** |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
 | §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
 | §8.3 Generation | 七相位任务 | 已落骨架（A3 #136：`tasks::generation` 七相位 `TaskSpec` + 生产适配器 `nous_sessions::generation_backend`；判据 `generation_task.rs` / `generation_adapter.rs`）。**`turn.rs` 薄壳待接线**（等 A4/C4/D1，见 decisions 2026-12-13） |
-| §8.4 Tool 任务 | call / execute / parked 相位 | 随 A3 + B3；调用身份 **C1 #144** |
+| §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 + abort handler；调用身份 **C1 #144**） |
 | §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |
 | §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
 | §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | **D2 #151** |

@@ -898,6 +898,27 @@ impl Scheduler {
         self.host.load(id).await.map_err(commit_from_host)
     }
 
+    /// 一次工具终态结果的提交（B3 #140）。run 模式下带 abort mark 的任务拒绝（与 run 的其它
+    /// gated 提交一致：mark 出现后同一次 run 不得再写结果）。
+    pub(crate) async fn runtime_finish_tool(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        plan: crate::session::tasks::ToolFinishPlan,
+    ) -> Result<(), CommitError> {
+        if mode == InvocationMode::Run {
+            let record = self.host.load(id).await.map_err(commit_from_host)?;
+            if record.map(|record| record.abort_requested).unwrap_or(false) {
+                return Err(CommitError::AbortMarked);
+            }
+        }
+        self.host
+            .finish_tool(id, plan)
+            .await
+            .map(|_| ())
+            .map_err(commit_from_host)
+    }
+
     pub(crate) async fn runtime_document(
         &self,
         id: Id,

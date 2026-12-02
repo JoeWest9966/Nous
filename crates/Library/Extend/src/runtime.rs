@@ -109,6 +109,9 @@ pub struct ToolOutcome {
     /// 被拒的晚期输出（EX-19）。
     pub rejected_late_output: bool,
     pub replayed: bool,
+    /// park（B3 #140）：扩展返回了 `{kind:"park", park}` 而不是终帧。`Some` 时本次调用没有结果、
+    /// 没有提交（checkpoint 由宿主的任务层落库），`receipt` / `result_text` 都空。
+    pub park: Option<Value>,
 }
 
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
@@ -933,8 +936,32 @@ impl Runtime {
         conversation: i64,
         durable_call_id: Option<u64>,
     ) -> ExtResult<ToolOutcome> {
+        self.call_tool_resumed(name, tool, args, conversation, durable_call_id, None, None)
+    }
+
+    /// 同 [`call_tool_with_id`](Self::call_tool_with_id)，但带上唤醒原因与上次 park 的 checkpoint
+    /// 进帧（B3 #140）：工具从 `ToolCtx::wake()` / `ToolCtx::checkpoint()` 读到它们，读完后可能
+    /// 返回 result，也可能再次 park。`wake` / `checkpoint` 为 `None` 时帧里是 `null`（全新调用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_tool_resumed(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+        durable_call_id: Option<u64>,
+        wake: Option<Value>,
+        checkpoint: Option<Value>,
+    ) -> ExtResult<ToolOutcome> {
         let mut guard = self.enter_gate(name);
-        let result = self.call_tool_inner(name, tool, args, conversation, durable_call_id);
+        let resume = match (wake, checkpoint) {
+            (None, None) => None,
+            (wake, checkpoint) => Some((
+                wake.unwrap_or(Value::Null),
+                checkpoint.unwrap_or(Value::Null),
+            )),
+        };
+        let result = self.call_tool_inner(name, tool, args, conversation, durable_call_id, resume);
         guard.release();
         result
     }
@@ -946,6 +973,7 @@ impl Runtime {
         args: Value,
         conversation: i64,
         durable_call_id: Option<u64>,
+        resume: Option<(Value, Value)>,
     ) -> ExtResult<ToolOutcome> {
         let arc = self
             .extension(name)
@@ -965,6 +993,10 @@ impl Runtime {
         self.check_state_version(name, committed.as_ref())?;
         let state = committed.map(|state| state.to_json()).unwrap_or(Value::Null);
         let snapshot = self.snapshot_for(conversation, name);
+        let (wake, checkpoint) = match &resume {
+            Some((wake, checkpoint)) => (wake.clone(), checkpoint.clone()),
+            None => (Value::Null, Value::Null),
+        };
         let frame = json!({
             "call": call_id,
             "kind": "tool",
@@ -974,6 +1006,9 @@ impl Runtime {
             "state": state,
             "snapshot": snapshot,
             "memo": {},
+            // B3 #140：唤醒原因 / 上次 park 的 checkpoint 注入给工具。
+            "wake": wake,
+            "checkpoint": checkpoint,
         });
         self.record_frame(&frame);
         process.send(&frame)?;
@@ -986,6 +1021,7 @@ impl Runtime {
             cancelled: false,
             rejected_late_output: false,
             replayed: false,
+            park: None,
         };
         let mut bytes = 0usize;
         let mut final_frame: Option<Value> = None;
@@ -1019,6 +1055,13 @@ impl Runtime {
                         }
                         "final" => {
                             final_frame = Some(frame);
+                            break;
+                        }
+                        // B3 #140：工具 park 了。没有结果、没有提交，把 park 描述交回去。
+                        "park" => {
+                            outcome.park = Some(
+                                frame.get("park").cloned().unwrap_or_else(|| json!({})),
+                            );
                             break;
                         }
                         _ => {}
@@ -1080,6 +1123,12 @@ impl Runtime {
             }
         }
         process.unregister(call_id);
+
+        // park：没有终帧正常路径、没有提交，直接把 park 描述交给调用方（checkpoint 由任务层落库）。
+        if outcome.park.is_some() {
+            self.clear_cancelled(call_id);
+            return Ok(outcome);
+        }
 
         let Some(final_frame) = final_frame else {
             self.note_failure(name, tool, FailureClass::Crash);

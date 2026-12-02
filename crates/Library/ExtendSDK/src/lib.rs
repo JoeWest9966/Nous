@@ -17,7 +17,7 @@ pub mod frame;
 pub mod manifest;
 
 pub use api::{
-    run, run_with_behavior, Behavior, Extension, Section, SectionInput, Tool, ToolCtx,
+    run, run_with_behavior, Behavior, Extension, Parked, Section, SectionInput, Tool, ToolCtx,
 };
 pub use content::{Content, ContentFile, Handles};
 pub use frame::{read_frame, write_frame, FrameError, MAX_FRAME_BYTES, PROTOCOL};
