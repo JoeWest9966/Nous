@@ -173,6 +173,32 @@ pub async fn submit_message(
     })
 }
 
+/// 按**地址**取这个会话当前在世的 `pi.live` 文档 id；没有在世的返回 `None`。
+///
+/// live 是会话级**单例**（上游 `tx.doc(LiveDoc, conversation)` 的语义）：每轮收尾只清
+/// `generation`，**从不退役**，所以从第二轮起必须复用同一份文档 —— 再拿新 id 去
+/// `DocumentCreate` 会被 `AddressAlreadyCurrent` 拒（那是「一个会话只能成功跑一轮」的根因）。
+/// 这条读就是 get-or-create 的「get」半边，起轮方（`turn.rs` 的 `seed_live`）先问这里，
+/// 问不到才用自己手里的候选 id 新建。只读，不写库、不锁写者之外的任何状态。
+pub async fn current_live_document(
+    session: &Session,
+    conversation: Id,
+) -> Result<Option<Id>, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard
+        .as_ref()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))?;
+    let address = serde_json::json!({
+        "kind": LIVE_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let record = storage.find_document(&address, DocumentPoint::Current)?;
+    Ok(record
+        .as_ref()
+        .and_then(|record| record.get("id"))
+        .and_then(serde_json::Value::as_i64))
+}
+
 /// 取消结果。`tasks` 是这次被打上 `abortRequested` 的任务；`terminal_entry` 是终态那条 entry。
 ///
 /// 两次取消返回**同一个结构**（同任务、同 entry id、同 reason），所以响应逐字节相等。

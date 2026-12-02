@@ -43,6 +43,52 @@ fn request(content: Value, request_id: Option<&str>) -> SubmitRequest {
 }
 
 #[tokio::test]
+async fn current_live_document_resolves_the_singleton_by_address() {
+    let (session, path) = seeded("live-by-address").await;
+
+    // 空库：地址里没有在世化身。
+    assert!(
+        pi_durable::session::commands::current_live_document(&session, 1)
+            .await
+            .unwrap()
+            .is_none(),
+        "还没有 pi.live 时必须是 None"
+    );
+
+    // 第一轮建的那份（live_record 是起轮 DocumentCreate 的真形状）。
+    let record = pi_durable::harness::generation::live_record(20, 1);
+    session
+        .commit(
+            vec![StorageWrite::DocumentCreate {
+                id: 20,
+                record: record.clone(),
+                content: pi_durable::DocumentContent::Base {
+                    version: 0,
+                    value: json!({}),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pi_durable::session::commands::current_live_document(&session, 1).await.unwrap(),
+        Some(20),
+        "在世的 pi.live 按地址解析出它的 id"
+    );
+
+    // 别的会话、别的 kind 都不受影响（地址五列里 kind/owner 都参与）。
+    assert_eq!(
+        pi_durable::session::commands::current_live_document(&session, 2).await.unwrap(),
+        None,
+        "另一个会话的 live 地址是空的"
+    );
+
+    drop(session);
+    let _ = path;
+}
+
+#[tokio::test]
 async fn the_same_request_id_yields_one_submission_not_two() {
     let (session, path) = seeded("idempotent").await;
 
