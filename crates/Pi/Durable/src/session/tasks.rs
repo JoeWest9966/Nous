@@ -32,8 +32,9 @@ use crate::storage::writes::StorageWrite;
 use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
+use crate::tasks::ownership::OwnershipIndex;
 use crate::tasks::sleep::{self, Wake};
-use crate::tasks::state::{self, BlockedReason, NextState, TaskError, TaskStatus};
+use crate::tasks::state::{self, BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus};
 use crate::tasks::version::{self, Resolution, TaskDefinition, TaskMigrator};
 use crate::types::{AbortReason, TaskRecord};
 use crate::{Id, ScanOrder, Storage, StorageError};
@@ -434,6 +435,153 @@ impl TaskHost {
     /// `NextState::Terminal` 同一条路；单独列出来是因为 A2 的 fault / orphan 路径要直接写它。
     pub async fn terminate(&self, id: Id, outcome: Value) -> Result<TaskRecord, TaskHostError> {
         self.commit_state(id, NextState::Terminal { outcome }).await
+    }
+
+    /// **一次 invocation 内的 gated 提交**（spec §5.1 `runtime.commit()`，票 #135 / A2）。
+    ///
+    /// 先重读 + gate，再写：
+    /// - 任务终态 → [`CommitError::Terminal`]；
+    /// - `abort_mark_rejects` 且记录带 durable abort mark → [`CommitError::AbortMarked`]
+    ///   （**结构性 gate**：mark 出现后同一次 run 不得再提交，不靠调用方自觉）；
+    /// - `next` 是 `Terminal` 但下面还有活的普通自有工作 → 改写成 `Completing`（spec §5.5 hold），
+    ///   真的 `Terminal` 则同一次事务里退役任务域文档；
+    /// - `extra` 的其它写与任务记录**同一批**提交。
+    pub async fn runtime_commit(
+        &self,
+        id: Id,
+        next: Option<NextState>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+    ) -> Result<TaskRecord, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        let current_status = state::status(&current).map_err(CommitError::Task)?;
+        if current_status.is_terminal() {
+            return Err(CommitError::Terminal);
+        }
+        if abort_mark_rejects && current.abort_requested {
+            return Err(CommitError::AbortMarked);
+        }
+        let mut writes = Vec::new();
+        let mut staged = current.clone();
+        if let Some(next) = next {
+            if current_status != TaskStatus::Running {
+                return Err(CommitError::NotRunning(current_status));
+            }
+            // 最小 wait 校验：`on` 不得命名不存在的任务；`failFast` 只能等自己拥有的任务。
+            if let NextState::Waiting { on, policy, .. } = &next {
+                {
+                    let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                    for member in on {
+                        if storage
+                            .task(*member)
+                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                            .is_none()
+                        {
+                            return Err(CommitError::Task(TaskError::Shape(format!(
+                                "task {id} wait names a missing task: {member}"
+                            ))));
+                        }
+                    }
+                    if matches!(policy, JoinPolicy::FailFast) {
+                        for member in on {
+                            let value = storage
+                                .task(*member)
+                                .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                                .expect("checked above");
+                            let owner = value
+                                .get("owner")
+                                .and_then(Value::as_i64);
+                            if owner != Some(id) {
+                                return Err(CommitError::Task(TaskError::Shape(format!(
+                                    "task {id} can wait failFast only on tasks it owns; {member} is not one"
+                                ))));
+                            }
+                        }
+                    }
+                }
+            }
+            // `completing` hold：`Terminal` 但自有普通工作还活着 → 改 `Completing`。
+            let next = match next {
+                NextState::Terminal { outcome } => {
+                    let held = {
+                        let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                        let index = OwnershipIndex::load(storage)
+                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+                        index.has_owned_live(id)
+                    };
+                    if held {
+                        NextState::Completing { outcome }
+                    } else {
+                        NextState::Terminal { outcome }
+                    }
+                }
+                other => other,
+            };
+            staged = machine::commit_state(&current, &next).map_err(CommitError::Task)?;
+            staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+            writes.push(StorageWrite::Task(
+                to_value(&staged).map_err(CommitError::Task)?,
+            ));
+            if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
+                let docs = {
+                    let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                    task_scoped_documents(storage, id).map_err(host_commit)?
+                };
+                for doc in docs {
+                    writes.push(StorageWrite::DocumentRetire { id: doc });
+                }
+            }
+        }
+        writes.extend(extra);
+        if !writes.is_empty() {
+            commit_and_publish(&self.session, &mut guard, writes)
+                .await
+                .map_err(|error| host_commit(TaskHostError::Command(error)))?;
+        }
+        Ok(staged)
+    }
+
+    /// 写一条**调度器定的** outcome（`faulted` / `orphaned`）或收尾一条 `completing`。
+    ///
+    /// 与 [`runtime_commit`](Self::runtime_commit) 的差别：接受任意非终态状态（`pending` /
+    /// `waiting` / `sleeping` 也能被 orphan），且不跑 gate。下面还有活的普通自有工作就先 hold
+    /// 成 `completing`；真的终态则同一次事务退役任务域文档。
+    pub async fn commit_outcome(&self, id: Id, outcome: Value) -> Result<TaskRecord, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        if matches!(state::status(&current), Ok(TaskStatus::Terminal)) {
+            return Ok(current);
+        }
+        let held = {
+            let storage = storage_mut(&mut guard).map_err(host_commit)?;
+            let index = OwnershipIndex::load(storage)
+                .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+            index.has_owned_live(id)
+        };
+        let state_value = if held {
+            json!({ "status": "completing", "outcome": outcome })
+        } else {
+            json!({ "status": "terminal", "outcome": outcome })
+        };
+        let staged = machine::with_state(&current, state_value).map_err(CommitError::Task)?;
+        let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+        let mut writes = vec![StorageWrite::Task(
+            to_value(&staged).map_err(CommitError::Task)?,
+        )];
+        if !held {
+            let docs = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                task_scoped_documents(storage, id).map_err(host_commit)?
+            };
+            for doc in docs {
+                writes.push(StorageWrite::DocumentRetire { id: doc });
+            }
+        }
+        commit_and_publish(&self.session, &mut guard, writes)
+            .await
+            .map_err(|error| host_commit(TaskHostError::Command(error)))?;
+        Ok(staged)
     }
 
     /// 读一个 memo。**只认自有键**，终态记录上什么都不剩。
@@ -845,6 +993,15 @@ fn closed() -> TaskHostError {
     CommandError::Conflict("session is closed".to_string()).into()
 }
 
+/// 把 `TaskHostError` 收到 invocation 的 [`CommitError`] 里：任务语义错误原样，其余（会话 / 存储）
+/// 视为会话不可再写。
+fn host_commit(error: TaskHostError) -> CommitError {
+    match error {
+        TaskHostError::Task(error) => CommitError::Task(error),
+        TaskHostError::Command(_) => CommitError::Closed,
+    }
+}
+
 fn storage_mut(guard: &mut Option<Storage>) -> Result<&mut Storage, TaskHostError> {
     guard.as_mut().ok_or_else(closed)
 }
@@ -914,7 +1071,7 @@ fn live_records(storage: &Storage) -> Result<Vec<TaskRecord>, TaskHostError> {
     Ok(records)
 }
 /// 这个任务作用域下**在世**的文档 id（spec §5.3 item 3：终态时全部退役）。
-fn task_scoped_documents(storage: &Storage, task_id: Id) -> Result<Vec<Id>, TaskHostError> {
+pub(crate) fn task_scoped_documents(storage: &Storage, task_id: Id) -> Result<Vec<Id>, TaskHostError> {
     let mut ids = Vec::new();
     let mut cursor = None;
     loop {

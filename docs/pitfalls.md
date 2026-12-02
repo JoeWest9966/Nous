@@ -876,3 +876,27 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 
 **解**：四件事拼成**一批** `StorageWrite`，`TaskHost::finish_tool` 一次 `commit_and_publish`
 提交（判据 `a5_terminal_transition_*_in_one_commit` / `..._rolls_back_all_four_when_one_write_throws`）。
+
+## 2026-12-12 · A2 调度器：没有 `Tx` 时「决策区」退化成「读一遍、放锁、再提交」
+
+**症状**：scheduler 每次决策扫一遍库、放锁、再逐条提交；写者只有一个时看不出问题，写者一多就会
+出现「mark 落了、在飞的 run 还没看到又提交了一次」。
+
+**根因**：本库 `Session::commit(batch)` 只有批量写，没有「带读的事务回调」，上游 `#region` 的
+「读到未发布的写就等它发布再重跑」无法表达。
+
+**解**：A2 用「串行驱动 + 每次决策重建 ownership」把窗口压到观察不到；`TaskHost::runtime_commit`
+的 gate（run 模式带 abort mark → 拒绝）是结构性兜底。写者变多时补 `pub(crate) commit_with`，见
+`docs/decisions.md` 2026-12-12 反悔点。
+
+## 2026-12-12 · A2：`completing` hold 的判据必须看「候选记录」，不能只看已提交记录
+
+**症状**：任务提交 `Terminal` 的同一次事务里创建的子任务（例如 generation 在自己拥有的会话里
+建任务）如果只看提交前的库，`has_owned_live` 会说「没有」，于是直接终态、子任务反而成了孤儿。
+
+**根因**：hold 的判据「下面还有没有活着的普通自有工作」要在**这次提交的候选**上判，而不是提交前
+快照上判（spec §5.5 rule 1「judged on the commit's candidate records」）。
+
+**解**：A2 的最小实现里 `TaskHost::runtime_commit` 在处理 `Terminal` 前重读一次、用
+`OwnershipIndex` 判；**同一批里创建的子任务**这条（候选 overlay）还没做，留 TODO——A3 的
+`finish`/`drain` 在同一提交里建 afterRun 任务时要补。

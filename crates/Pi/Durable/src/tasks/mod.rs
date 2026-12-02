@@ -34,8 +34,12 @@
 //! 整条会话的章都从它来（上游 `HarnessOptions.now` 的同一条纪律）。
 
 pub mod effect;
+pub mod defs;
 pub mod limit;
 pub mod machine;
+pub mod ownership;
+pub mod runtime;
+pub mod scheduler;
 pub mod sleep;
 pub mod state;
 pub mod version;
@@ -44,6 +48,15 @@ pub use effect::{
     completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
     tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
     ToolResultEntry,
+};
+pub use defs::{
+    AbortHandler, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry,
+    TaskRegistry, TaskSpec,
+};
+pub use ownership::{has_intent, OwnershipIndex};
+pub use runtime::{InvocationMode, InvocationSignal, TaskRuntime};
+pub use scheduler::{
+    AbortOutcome, Scheduler, SchedulerError, TaskInspection,
 };
 pub use limit::{
     abort_handler_cut_off_message, after_tool_runs, cut_off_count, cut_off_too_often,
@@ -57,7 +70,7 @@ pub use machine::{
 };
 pub use state::{
     checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
-    BlockedReason, JoinPolicy, NextState, TaskError, TaskStatus,
+    BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
 };
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use version::{

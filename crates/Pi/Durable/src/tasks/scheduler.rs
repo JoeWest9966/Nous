@@ -1,0 +1,951 @@
+//! 调度器：预留循环、phase 边界、abort 协议、ownership 遍历、结构化并发（spec §5.1 / §5.3 /
+//! §5.4 / §5.5，票 #135 / A2）。
+//!
+//! ## 这一层做什么
+//!
+//! 上游 `scheduler.ts` 是任务机器的**驱动**。本库 A1 已经落了记录机器（[`TaskHost`]），A5 落了
+//! effect sandwich；这一层把「谁该跑、跑到哪、abort 怎么四级下流、结局什么时候 hold」接起来：
+//!
+//! | 动作 | 入口 | 上游 |
+//! |---|---|---|
+//! | 打开对账 + 首轮级联 | [`Scheduler::open`] | `open` |
+//! | 跑一轮调度（预留 + 跑 invocation） | [`Scheduler::run_once`] / [`Scheduler::drive`] | `#reserve` / `#run` |
+//! | 派生取消标记 / failFast / finalize hold | [`Scheduler::reconcile`] | `#reconcile` / `#marks` / `#finalize` |
+//! | abort（直接 / 会话 / 级联） | [`Scheduler::abort_task`] / [`Scheduler::abort_conversation`] | `abort` / `abortConversation` |
+//! | idle | [`Scheduler::wait_for_idle`] | `waitForIdle` |
+//! | 关闭（不写 outcome） | [`Scheduler::close`] | `join` |
+//!
+//! ## 与上游的两处结构差（有意，写在这里免得下一个人按上游做错）
+//!
+//! 1. **没有 `Tx`、也没有决策区 overlay**。上游的决策区「读到未发布的写就等它发布再重跑」长在
+//!    `commitWith` 上；本库没有 `Tx`，所以每个决策都是「拿一次存储锁、扫一遍、算出该写什么、
+//!    放锁、再逐条提交」。因为**驱动是串行的**（`run_once` 一次跑一轮、同一时刻至多一个写者），
+//!    这个窗口今天观察不到；`docs/pitfalls.md` 记一条，等 C0/写者变多时补 `commit_with`。
+//! 2. **invocation 是「同步跑到停」而不是常驻 tokio task**。上游 handler 在 Session 线外跑、abort
+//!    时 `signal + join`；本库把一次 invocation 在 `run_task` 里跑到它自然停（park / terminal /
+//!    fault / 撞 abort mark），**四步 abort 协议**仍然成立：mark 先落，run 循环每个 phase 前重读、
+//!    一旦见到 mark 就 `signal.end()` 并不再提交；owned 工作排干后才起 abort invocation。结构性
+//!    gate 在 [`TaskHost::runtime_commit`]（run 模式带 mark → 拒绝），不靠调用方自觉。
+//!
+//! ## 边界（票面原话）
+//!
+//! 不做 sleep / signal 的**驱动**（B1 已落睡眠，B2 做 signal；本层只让到点的 sleeping 可跑），
+//! 不驱动生成（A3 把 generation 落成任务定义）。A2 只搬调度器 + ownership + 并发原语。
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use crate::harness::clock::Clock;
+use crate::session::tasks::{ReserveOutcome, TaskHost, TaskHostError};
+use crate::session::Session;
+use crate::tasks::state::{
+    outcome, sleep_deadline, status, BlockedReason, CommitError, NextState, TaskError, TaskStatus,
+};
+use crate::tasks::{sleep, version};
+use crate::types::{AbortReason, TaskRecord};
+use crate::{Id, StorageWrite};
+
+use super::defs::{TaskRegistry, TaskSpec};
+use super::ownership::{has_intent, OwnershipIndex};
+use super::runtime::{InvocationMode, InvocationSignal, TaskRuntime};
+
+/// 调度器的失败。全都是「这次调用没法继续」；存储失败会把会话关掉（`TaskHostError` 里那条）。
+#[derive(Debug)]
+pub enum SchedulerError {
+    Closed,
+    TaskHost(TaskHostError),
+    Commit(CommitError),
+    Task(TaskError),
+    Message(String),
+}
+
+impl std::fmt::Display for SchedulerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => f.write_str("session is closed"),
+            Self::TaskHost(error) => write!(f, "{error}"),
+            Self::Commit(error) => write!(f, "{error}"),
+            Self::Task(error) => write!(f, "{error}"),
+            Self::Message(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SchedulerError {}
+
+impl From<TaskHostError> for SchedulerError {
+    fn from(error: TaskHostError) -> Self {
+        Self::TaskHost(error)
+    }
+}
+impl From<CommitError> for SchedulerError {
+    fn from(error: CommitError) -> Self {
+        Self::Commit(error)
+    }
+}
+impl From<TaskError> for SchedulerError {
+    fn from(error: TaskError) -> Self {
+        Self::Task(error)
+    }
+}
+impl From<crate::StorageError> for SchedulerError {
+    fn from(error: crate::StorageError) -> Self {
+        Self::Message(error.to_string())
+    }
+}
+
+/// abort 的结果（上游 `"marked" | "terminal"`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AbortOutcome {
+    /// 打了 mark，abort handler 还没跑（或没有可跑的 handler）。
+    Marked,
+    /// 已经到了终态。
+    Terminal,
+}
+
+/// `inspect()` 的一条：一个活任务的派生状态（blocked / phase / 在等谁）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskInspection {
+    pub id: Id,
+    pub conversation_id: Id,
+    pub kind: String,
+    pub version: i64,
+    pub status: TaskStatus,
+    pub background: bool,
+    pub abort_requested: bool,
+    pub abort_reason: Option<AbortReason>,
+    pub blocked: Option<BlockedReason>,
+    pub phase: Option<String>,
+    pub waiting_on: Vec<Id>,
+}
+
+struct SchedulerState {
+    closing: bool,
+    /// `abandonOnRestart` 的首次预留 pass 还没跑过（纯 open 不标记，第一次调度才标）。
+    first_pass_pending: bool,
+}
+
+/// 一条会话上的调度器。见模块文档。
+pub struct Scheduler {
+    session: Arc<Session>,
+    host: Arc<TaskHost>,
+    registry: Arc<dyn TaskRegistry>,
+    state: Mutex<SchedulerState>,
+}
+
+impl Scheduler {
+    /// 打开并跑一次对账（`running` → `pending` + `restarts+1`）。**不**在这里标 `abandonOnRestart`
+    /// ——纯检查的 open 不标任何任务（spec §5.4）；第一次 `drive` / 调度 pass 才标。
+    pub async fn open(
+        session: Arc<Session>,
+        clock: Arc<dyn Clock>,
+        registry: Arc<dyn TaskRegistry>,
+        limit: crate::tasks::limit::RestartLimit,
+    ) -> Result<Arc<Self>, SchedulerError> {
+        let host = Arc::new(TaskHost::new(session.clone(), clock.clone()).with_restart_limit(limit));
+        host.open().await?;
+        Ok(Arc::new(Self {
+            session,
+            host,
+            registry,
+            state: Mutex::new(SchedulerState {
+                closing: false,
+                first_pass_pending: true,
+            }),
+        }))
+    }
+
+    /// 方便测试：默认 `restartLimit`。
+    pub async fn open_default(
+        session: Arc<Session>,
+        clock: Arc<dyn Clock>,
+        registry: Arc<dyn TaskRegistry>,
+    ) -> Result<Arc<Self>, SchedulerError> {
+        Self::open(
+            session,
+            clock,
+            registry,
+            crate::tasks::limit::RestartLimit::default(),
+        )
+        .await
+    }
+
+    pub fn host(&self) -> &Arc<TaskHost> {
+        &self.host
+    }
+
+    pub fn registry(&self) -> &Arc<dyn TaskRegistry> {
+        &self.registry
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        self.host.now_ms()
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.state.lock().expect("state poisoned").closing
+    }
+
+    /// 让第一次调度 pass 去标 `abandonOnRestart`（宿主第一次 submission / wait 时调）。
+    pub fn resume(&self) {
+        // 首轮 pass 标志本来就在 open 时置 true；resume 只是给宿主一个明确的入口。
+    }
+
+    /// 跑到没有进展为止（预留 + 跑 + 对账，直到稳定）。
+    pub async fn drive(self: &Arc<Self>) -> Result<(), SchedulerError> {
+        loop {
+            if self.is_closing() {
+                return Ok(());
+            }
+            let progressed = self.run_once().await?;
+            if !progressed {
+                return Ok(());
+            }
+        }
+    }
+
+    /// 跑**一轮**调度：先对账（mark / failFast / finalize），再预留并跑每个可跑任务。
+    /// 返回这一轮是否真的推进了什么（否则调用方可以停）。
+    pub async fn run_once(self: &Arc<Self>) -> Result<bool, SchedulerError> {
+        if self.is_closing() {
+            return Ok(false);
+        }
+        let mut progressed = false;
+        if self.reconcile().await? {
+            progressed = true;
+        }
+        let candidates = self.candidates().await?;
+        for (id, mode) in candidates {
+            if self.is_closing() {
+                break;
+            }
+            if self.run_task(id, mode).await? {
+                progressed = true;
+            }
+        }
+        Ok(progressed)
+    }
+
+    /// `waitForIdle`：跑到普通遍历里没有活的非后台任务。
+    pub async fn wait_for_idle(self: &Arc<Self>, conversation: Option<Id>) -> Result<(), SchedulerError> {
+        loop {
+            if self.is_closing() {
+                return Ok(());
+            }
+            let progressed = self.run_once().await?;
+            if self.idle(conversation).await? {
+                return Ok(());
+            }
+            if !progressed {
+                // 卡住了（定义缺失 / 循环依赖）：不再空转，交给调用方。
+                return Ok(());
+            }
+        }
+    }
+
+    /// 等一条任务到终态。
+    pub async fn wait_for_task(self: &Arc<Self>, id: Id) -> Result<TaskRecord, SchedulerError> {
+        loop {
+            if let Some(record) = self.host.load(id).await? {
+                if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                    return Ok(record);
+                }
+            }
+            if self.is_closing() {
+                return Err(SchedulerError::Closed);
+            }
+            let progressed = self.run_once().await?;
+            if !progressed {
+                if let Some(record) = self.host.load(id).await? {
+                    if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                        return Ok(record);
+                    }
+                }
+                return Err(SchedulerError::Message(format!(
+                    "task {id} did not reach a terminal state"
+                )));
+            }
+        }
+    }
+
+    /// 直接 abort 一条任务：commit mark → 跑到它终态（abort handler 在 owned 工作排干后跑）。
+    ///
+    /// 这是**四步 abort 协议**的本库落点：mark 先落（durable）；run 循环下一次重读见到 mark 就
+    /// `signal.end()` 不再提交；owned 工作 drain 之后才起 abort invocation。因为驱动是串行的，
+    /// 「signal + join」等价于「run 循环因 mark 停下」。
+    pub async fn abort_task(self: &Arc<Self>, id: Id) -> Result<AbortOutcome, SchedulerError> {
+        let Some(record) = self.host.load(id).await? else {
+            return Err(SchedulerError::Message(format!("task {id} does not exist")));
+        };
+        if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+            return Ok(AbortOutcome::Terminal);
+        }
+        // 1. commit abortRequested（请求替换 restart 标记）。
+        if !record.abort_requested || record.abort_reason.is_some() {
+            self.host.set_abort(id, None).await?;
+        }
+        // 2–4. 驱动：run 循环见到 mark 停下、owned 排干、abort invocation 提交终态。
+        loop {
+            if let Some(record) = self.host.load(id).await? {
+                if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                    return Ok(AbortOutcome::Terminal);
+                }
+            }
+            let progressed = self.run_once().await?;
+            if let Some(record) = self.host.load(id).await? {
+                if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                    return Ok(AbortOutcome::Terminal);
+                }
+            }
+            if !progressed {
+                return Ok(AbortOutcome::Marked);
+            }
+        }
+    }
+
+    /// `Conversation.abort()`：标记从这条会话普通遍历到的活非后台任务；`background: true` 时跨过
+    /// 后台边界并等它标到的全部任务终态。
+    pub async fn abort_conversation(
+        self: &Arc<Self>,
+        conversation: Id,
+        background: bool,
+    ) -> Result<(), SchedulerError> {
+        let reached = self.scope_live(conversation, background).await?;
+        for id in &reached {
+            if let Some(record) = self.host.load(*id).await? {
+                if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                    continue;
+                }
+                if !record.abort_requested || record.abort_reason.is_some() {
+                    self.host.set_abort(*id, None).await?;
+                }
+            }
+        }
+        if background {
+            for id in &reached {
+                let _ = self.wait_for_task(*id).await;
+            }
+        }
+        self.wait_for_idle(Some(conversation)).await
+    }
+
+    /// `close()`：停所有 invocation，把还记着 `running` 的任务写回 `pending`，**不写 outcome**
+    /// （spec §5.4）。重开续跑。
+    pub async fn close(&self) -> Result<(), SchedulerError> {
+        {
+            let mut state = self.state.lock().expect("state poisoned");
+            if state.closing {
+                return Ok(());
+            }
+            state.closing = true;
+        }
+        self.host.close().await?;
+        Ok(())
+    }
+
+    // ── inspect / wake ────────────────────────────────────────────────────
+
+    /// 每个活任务的派生状态。不跑任务代码。
+    pub async fn inspect(&self) -> Result<Vec<TaskInspection>, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        let mut out = Vec::new();
+        for record in index.live() {
+            let st = status(record)?;
+            let blocked = self.blocked_reason(record);
+            let phase = record
+                .state
+                .get("checkpoint")
+                .and_then(|checkpoint| checkpoint.get("phase"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let waiting_on = record
+                .state
+                .get("on")
+                .and_then(Value::as_array)
+                .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+                .unwrap_or_default();
+            out.push(TaskInspection {
+                id: record.id,
+                conversation_id: record.conversation_id,
+                kind: record.kind.clone(),
+                version: record.version,
+                status: st,
+                background: record.background,
+                abort_requested: record.abort_requested,
+                abort_reason: record.abort_reason,
+                blocked,
+                phase,
+                waiting_on,
+            });
+        }
+        Ok(out)
+    }
+
+    /// 这条任务若因定义缺失 / 太旧 / 迁移失败而不能跑，返回原因（`running` / `completing` /
+    /// 请求 abort 的任务永不 blocked）。
+    fn blocked_reason(&self, record: &TaskRecord) -> Option<BlockedReason> {
+        match status(record) {
+            Ok(TaskStatus::Running) | Ok(TaskStatus::Completing) | Ok(TaskStatus::Terminal) => {
+                return None
+            }
+            _ => {}
+        }
+        if record.abort_requested && record.abort_reason.is_none() {
+            return None;
+        }
+        let spec = self.registry.resolve(&record.kind)?;
+        let projection = spec.projection();
+        match version::resolve(
+            record,
+            Some(&projection),
+            spec.migrator.as_deref().map(|m| m as &dyn version::TaskMigrator),
+        ) {
+            version::Resolution::Blocked { reason, .. } => Some(reason),
+            version::Resolution::Ready(_) => None,
+        }
+    }
+
+    /// 宿主何时还要进程：有能跑 / 在跑的任务就算 active；`pending` 但被定义挡住的**不算**
+    /// （B1 的 `wake_of` 一律算 active，这一层收窄它）。
+    pub async fn wake(&self) -> Result<sleep::Wake, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        let now = self.now_ms().max(0) as u64;
+        let mut active = false;
+        let mut at: Option<u64> = None;
+        for record in index.live() {
+            match status(record) {
+                Ok(TaskStatus::Running) => active = true,
+                Ok(TaskStatus::Pending) => {
+                    if self.blocked_reason(record).is_none() {
+                        active = true;
+                    }
+                }
+                Ok(TaskStatus::Sleeping) => match sleep_deadline(record) {
+                    Some(until) if until <= now => active = true,
+                    Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
+                    None => {}
+                },
+                Ok(TaskStatus::Waiting) | Ok(TaskStatus::Completing) => {}
+                _ => {}
+            }
+        }
+        Ok(sleep::Wake { active, at })
+    }
+
+    // ── 内部：候选 / 对账 ────────────────────────────────────────────────
+
+    /// 这一轮可以预留的任务（id + run/abort 模式）。
+    async fn candidates(&self) -> Result<Vec<(Id, InvocationMode)>, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        let now = self.now_ms().max(0) as u64;
+        let mut out = Vec::new();
+        for record in index.live() {
+            let st = match status(record) {
+                Ok(status) => status,
+                Err(_) => continue,
+            };
+            if st == TaskStatus::Terminal || st == TaskStatus::Completing {
+                continue;
+            }
+            if record.abort_requested {
+                // abort 自底向上：owned 工作还活着时不跑 abort handler。
+                if index.has_owned_live(record.id) {
+                    continue;
+                }
+                out.push((record.id, InvocationMode::Abort));
+                continue;
+            }
+            match st {
+                TaskStatus::Waiting => {
+                    if !wait_ready(record, &index) {
+                        continue;
+                    }
+                }
+                TaskStatus::Sleeping => {
+                    let due = sleep_deadline(record)
+                        .map(|until| until <= now)
+                        .unwrap_or(false);
+                    if !due {
+                        continue;
+                    }
+                }
+                TaskStatus::Pending | TaskStatus::Running => {}
+                _ => continue,
+            }
+            // 头顶有取消 owner：不跑 run phase，等 reconcile 打 mark。
+            if !record.background && index.cancelling_owner(record.id).is_some() {
+                continue;
+            }
+            out.push((record.id, InvocationMode::Run));
+        }
+        Ok(out)
+    }
+
+    /// 派生并落取消标记（级联 + abandonOnRestart + failFast），再 finalize 到点可收的
+    /// `completing` 任务。一次 pass 里每条只写一次；已经对了的不重复写（避免空转）。
+    async fn reconcile(&self) -> Result<bool, SchedulerError> {
+        let first = {
+            let mut state = self.state.lock().expect("state poisoned");
+            let first = state.first_pass_pending;
+            state.first_pass_pending = false;
+            first
+        };
+
+        let (abandon, cascade, failfast, finalize): (
+            Vec<Id>,
+            Vec<(Id, Option<AbortReason>)>,
+            Vec<(Id, Option<AbortReason>)>,
+            Vec<Id>,
+        ) = {
+            let guard = self.session.storage.lock().await;
+            let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+            let index = OwnershipIndex::load(storage)?;
+
+            let mut abandon = Vec::new();
+            if first {
+                for record in index.live() {
+                    if record.abandon_on_restart == Some(true)
+                        && !record.abort_requested
+                        && !keeps_abandoned(&index, record)
+                    {
+                        abandon.push(record.id);
+                    }
+                }
+            }
+
+            let intents: Vec<Id> = index.live().iter().filter(|r| has_intent(r)).map(|r| r.id).collect();
+            let mut cascade: Vec<(Id, Option<AbortReason>)> = Vec::new();
+            for owner in intents {
+                let Some(owner_record) = index.get(owner) else {
+                    continue;
+                };
+                let reason = if owner_record.abort_reason == Some(AbortReason::Restart)
+                    && !failed_outcome(owner_record)
+                {
+                    Some(AbortReason::Restart)
+                } else {
+                    None
+                };
+                for target in index.mark_cascade(owner) {
+                    if let Some(record) = index.get(target) {
+                        if mark_needed(record, reason) {
+                            cascade.push((target, reason));
+                        }
+                    }
+                }
+            }
+
+            let mut failfast: Vec<(Id, Option<AbortReason>)> = Vec::new();
+            for record in index.live() {
+                if !matches!(status(record), Ok(TaskStatus::Waiting)) {
+                    continue;
+                }
+                if record.state.get("policy").and_then(Value::as_str) != Some("failFast") {
+                    continue;
+                }
+                let on = ids_of(record);
+                let failed = on.iter().any(|member| {
+                    index
+                        .get(*member)
+                        .map(failed_outcome)
+                        .unwrap_or(false)
+                });
+                if !failed {
+                    continue;
+                }
+                for member in &on {
+                    if let Some(record) = index.get(*member) {
+                        if matches!(status(record), Ok(s) if !s.is_terminal())
+                            && mark_needed(record, None)
+                        {
+                            failfast.push((*member, None));
+                        }
+                    }
+                }
+            }
+
+            let mut finalize = Vec::new();
+            for record in index.live() {
+                if matches!(status(record), Ok(TaskStatus::Completing))
+                    && !index.has_owned_live(record.id)
+                {
+                    finalize.push(record.id);
+                }
+            }
+
+            (abandon, cascade, failfast, finalize)
+        };
+
+        let mut wrote = false;
+        for id in abandon {
+            self.host.set_abort(id, Some(AbortReason::Restart)).await?;
+            wrote = true;
+        }
+        for (id, reason) in cascade {
+            self.host.set_abort(id, reason).await?;
+            wrote = true;
+        }
+        for (id, reason) in failfast {
+            self.host.set_abort(id, reason).await?;
+            wrote = true;
+        }
+        for id in finalize {
+            if self.host.finalize_completing(id).await.is_ok() {
+                wrote = true;
+            }
+        }
+        Ok(wrote)
+    }
+
+    async fn idle(&self, conversation: Option<Id>) -> Result<bool, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        Ok(index.is_idle(conversation))
+    }
+
+    async fn scope_live(
+        &self,
+        conversation: Id,
+        background: bool,
+    ) -> Result<Vec<Id>, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        Ok(index.scope_live(conversation, background))
+    }
+
+    // ── 内部：跑一条 invocation ──────────────────────────────────────────
+
+    async fn run_task(
+        self: &Arc<Self>,
+        id: Id,
+        mode: InvocationMode,
+    ) -> Result<bool, SchedulerError> {
+        let Some(record) = self.host.load(id).await? else {
+            return Ok(false);
+        };
+        if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+            return Ok(false);
+        }
+        let spec = match self.registry.resolve(&record.kind) {
+            Some(spec) => spec,
+            None => {
+                // 定义缺失：abort（非 restart 标记）→ orphaned；否则留 blocked。
+                if mode == InvocationMode::Abort && record.abort_reason != Some(AbortReason::Restart)
+                {
+                    self.orphan(id, BlockedReason::MissingTask).await?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        };
+
+        let projection = spec.projection();
+        let reserve = self
+            .host
+            .reserve(
+                id,
+                Some(&projection),
+                spec.migrator.as_deref().map(|m| m as &dyn version::TaskMigrator),
+            )
+            .await?;
+        let record = match reserve {
+            ReserveOutcome::Running(record) => record,
+            ReserveOutcome::Settled(_) => return Ok(true),
+            ReserveOutcome::Blocked {
+                record,
+                reason,
+                message: _,
+            } => {
+                if mode == InvocationMode::Abort && record.abort_reason != Some(AbortReason::Restart)
+                {
+                    self.orphan(id, reason).await?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        };
+
+        let signal = Arc::new(InvocationSignal::new());
+        let runtime = TaskRuntime::new(
+            self.clone(),
+            id,
+            record.conversation_id,
+            mode,
+            signal.clone(),
+        );
+        let result = match mode {
+            InvocationMode::Run => self.run_loop(id, &spec, &runtime, &signal).await,
+            InvocationMode::Abort => self.run_abort(id, &spec, &runtime).await,
+        };
+        signal.end();
+        result?;
+        Ok(true)
+    }
+
+    /// run invocation：phase 边界 step（rules 1–6）与 handler 交替，直到停下。
+    async fn run_loop(
+        &self,
+        id: Id,
+        spec: &Arc<TaskSpec>,
+        runtime: &TaskRuntime,
+        signal: &Arc<InvocationSignal>,
+    ) -> Result<(), SchedulerError> {
+        let mut prev: Option<(Value, Option<String>)> = None;
+        loop {
+            if signal.ended() {
+                return Ok(());
+            }
+            let Some(record) = self.host.load(id).await? else {
+                return Ok(());
+            };
+            let st = status(&record)?;
+            // 规则 1：终态 / completing / waiting / sleeping → 停。
+            if matches!(
+                st,
+                TaskStatus::Terminal | TaskStatus::Completing | TaskStatus::Waiting | TaskStatus::Sleeping
+            ) {
+                return Ok(());
+            }
+            // 规则 2：closing → 停。
+            if self.is_closing() {
+                return Ok(());
+            }
+            // 规则 3：run 模式带 abort mark / 头顶有取消 owner → 停。
+            if record.abort_requested {
+                return Ok(());
+            }
+            if !record.background && self.cancelling_owner_of(id).await? {
+                return Ok(());
+            }
+            if let Some((checkpoint_before, failure)) = &prev {
+                // 规则 4：未捕获错误 → fault。
+                if let Some(message) = failure {
+                    self.fault(id, message.clone()).await?;
+                    return Ok(());
+                }
+                // 规则 6：checkpoint 没变 → fault（no durable progress）。
+                let now_checkpoint = machine_checkpoint(&record);
+                if now_checkpoint == *checkpoint_before {
+                    let phase = checkpoint_before
+                        .get("phase")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?");
+                    self.fault(
+                        id,
+                        format!(
+                            "Task {} phase {} returned without durable progress",
+                            record.kind, phase
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                // 规则 5：progress。刷新 registry（handover 见模块注释，A2 不换定义）。
+                let _ = checkpoint_before;
+            }
+
+            let checkpoint_before = machine_checkpoint(&record);
+            let phase = checkpoint_before
+                .get("phase")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let Some(handler) = spec.phase(&phase) else {
+                self.fault(
+                    id,
+                    format!("Task {} has no phase handler for {phase}", record.kind),
+                )
+                .await?;
+                return Ok(());
+            };
+            let result = handler.handle(&record, runtime).await;
+            prev = Some((checkpoint_before, result.err()));
+        }
+    }
+
+    async fn run_abort(
+        &self,
+        id: Id,
+        spec: &Arc<TaskSpec>,
+        runtime: &TaskRuntime,
+    ) -> Result<(), SchedulerError> {
+        let Some(record) = self.host.load(id).await? else {
+            return Ok(());
+        };
+        if matches!(status(&record), Ok(TaskStatus::Terminal)) {
+            return Ok(());
+        }
+        let result = spec.abort.abort(&record, runtime).await;
+        let record = self.host.load(id).await?;
+        if let Some(record) = &record {
+            if matches!(status(record), Ok(TaskStatus::Terminal) | Ok(TaskStatus::Completing)) {
+                return Ok(());
+            }
+        }
+        match result {
+            Err(message) => self.fault(id, message).await?,
+            Ok(()) => {
+                self.fault(
+                    id,
+                    format!("Abort handler of task {id} returned without a terminal outcome"),
+                )
+                .await?
+            }
+        }
+        Ok(())
+    }
+
+    async fn cancelling_owner_of(&self, id: Id) -> Result<bool, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        Ok(index.cancelling_owner(id).is_some())
+    }
+
+    async fn fault(&self, id: Id, message: String) -> Result<(), SchedulerError> {
+        let outcome = json!({ "status": "faulted", "error": { "message": message } });
+        self.host.commit_outcome(id, outcome).await?;
+        Ok(())
+    }
+
+    async fn orphan(&self, id: Id, reason: BlockedReason) -> Result<(), SchedulerError> {
+        let outcome = json!({ "status": "orphaned", "reason": reason.as_str() });
+        self.host.commit_outcome(id, outcome).await?;
+        Ok(())
+    }
+
+    // ── runtime 支撑（TaskRuntime 调用） ─────────────────────────────────
+
+    pub(crate) async fn runtime_commit(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        next: Option<NextState>,
+        extra: Vec<StorageWrite>,
+    ) -> Result<TaskRecord, CommitError> {
+        self.host
+            .runtime_commit(id, next, extra, mode == InvocationMode::Run)
+            .await
+    }
+
+    pub(crate) async fn runtime_get_task(&self, id: Id) -> Result<Option<TaskRecord>, CommitError> {
+        self.host.load(id).await.map_err(commit_from_host)
+    }
+
+    pub(crate) async fn runtime_outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let record = self.host.load(*id).await.map_err(commit_from_host)?;
+            let Some(record) = record else {
+                return Err(CommitError::Task(TaskError::MissingTask(*id)));
+            };
+            if !matches!(status(&record), Ok(TaskStatus::Terminal)) {
+                return Err(CommitError::Task(TaskError::Shape(format!(
+                    "task {id} is not terminal; outcomes() requires terminal tasks"
+                ))));
+            }
+            out.push(outcome(&record).cloned().unwrap_or(Value::Null));
+        }
+        Ok(out)
+    }
+
+    pub(crate) async fn runtime_memo(
+        &self,
+        id: Id,
+        _mode: InvocationMode,
+        name: &str,
+        candidate: Value,
+    ) -> Result<Value, CommitError> {
+        self.host.memo(id, name, candidate).await.map_err(commit_from_host)
+    }
+}
+
+// ── 纯函数 ───────────────────────────────────────────────────────────────
+
+fn machine_checkpoint(record: &TaskRecord) -> Value {
+    record
+        .state
+        .get("checkpoint")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn commit_from_host(error: TaskHostError) -> CommitError {
+    match error {
+        TaskHostError::Task(error) => CommitError::Task(error),
+        TaskHostError::Command(_) => CommitError::Closed,
+    }
+}
+
+/// 一条 `failFast` / `allSettled` / `any` 的 waiter 现在能不能跑。
+fn wait_ready(record: &TaskRecord, index: &OwnershipIndex) -> bool {
+    let on = ids_of(record);
+    if on.is_empty() {
+        return true;
+    }
+    let policy = record.state.get("policy").and_then(Value::as_str);
+    let terminal = |id: &Id| -> bool {
+        index
+            .get(*id)
+            .map(|member| matches!(status(member), Ok(s) if s.is_terminal()))
+            .unwrap_or(true)
+    };
+    match policy {
+        Some("any") => on.iter().any(terminal),
+        _ => on.iter().all(terminal),
+    }
+}
+
+fn ids_of(record: &TaskRecord) -> Vec<Id> {
+    record
+        .state
+        .get("on")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default()
+}
+
+fn failed_outcome(record: &TaskRecord) -> bool {
+    outcome(record)
+        .and_then(|value| value.get("status"))
+        .and_then(Value::as_str)
+        .map(|kind| matches!(kind, "failed" | "faulted" | "orphaned" | "aborted"))
+        .unwrap_or(false)
+}
+
+/// 这次 reconcile 要不要给 `record` 打 `reason` 的 mark（避免重复写 / 别把请求降级成 restart）。
+fn mark_needed(record: &TaskRecord, reason: Option<AbortReason>) -> bool {
+    match reason {
+        Some(_) => !record.abort_requested,
+        None => !record.abort_requested || record.abort_reason.is_some(),
+    }
+}
+
+/// `abandonOnRestart` 的子任务，其 owner 是不是「没被掐断、会重跑」的 tool 任务（`call` / `parked`
+/// checkpoint）—— 是的话保住它，不标 restart（spec §5.4「owner 的 checkpoint 压过子任务的 flag」）。
+fn keeps_abandoned(index: &OwnershipIndex, record: &TaskRecord) -> bool {
+    let Some(owner) = record.owner else {
+        return false;
+    };
+    let Some(owner_record) = index.get(owner) else {
+        return false;
+    };
+    if owner_record.kind != "pi.tool" {
+        return false;
+    }
+    let phase = owner_record
+        .state
+        .get("checkpoint")
+        .and_then(|checkpoint| checkpoint.get("phase"))
+        .and_then(Value::as_str);
+    matches!(phase, Some("call") | Some("parked"))
+}

@@ -235,6 +235,48 @@ impl BlockedReason {
     }
 }
 
+/// 一次 **invocation 内**的运行时提交为什么被拒（spec §5.1 `runtime.commit()` 的 gate，票 #135 / A2）。
+///
+/// 与 [`TaskError`] 的区别：`TaskError` 是「这条记录没法按语义往下走」；`CommitError` 还包含
+/// 「invocation 已经结束 / 会话在关 / 任务终态 / run 模式带 abort mark」这些**结构性 gate**，
+/// 它们不是数据的错，是这次调用不该再写。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommitError {
+    /// invocation 已经结束（handler 返回之后、或被 abort join 之后）。
+    Ended,
+    /// 会话在关 / 已关，runtime 操作一律拒绝。
+    Closed,
+    /// 任务已经终态。
+    Terminal,
+    /// 任务不再是 `running`（`completing` / `waiting` / `sleeping` 等）。
+    NotRunning(TaskStatus),
+    /// run 模式的任务带了 durable abort mark：这一次提交必须被拒（abort 落地后同一次 run 不得再写）。
+    AbortMarked,
+    /// 记录语义错误（形状 / 版本等）。
+    Task(TaskError),
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ended => f.write_str("invocation has ended"),
+            Self::Closed => f.write_str("session is closed"),
+            Self::Terminal => f.write_str("task is terminal"),
+            Self::NotRunning(status) => write!(f, "task is not running ({})", status.as_str()),
+            Self::AbortMarked => f.write_str("task has a durable abort mark"),
+            Self::Task(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for CommitError {}
+
+impl From<TaskError> for CommitError {
+    fn from(error: TaskError) -> Self {
+        Self::Task(error)
+    }
+}
+
 /// 记录的状态。**形状不对就报错**：读回一条没有 `state.status` 的任务不算「未知状态」，
 /// 那是坏数据。
 pub fn status(record: &TaskRecord) -> Result<TaskStatus, TaskError> {
