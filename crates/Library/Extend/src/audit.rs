@@ -8,7 +8,6 @@
 //!
 //! 诊断**不进提交**（A6）：这里只写状态转换。
 
-use std::collections::BTreeSet;
 use std::path::Path;
 
 use pi_durable::{DocumentContent, EntryQuery, ScanOrder, Storage, StorageWrite};
@@ -67,8 +66,6 @@ pub struct Audit {
     storage: Storage,
     /// 审计 entry 住在哪个会话里（应用层配置；v1 固定用 1）。
     pub conversation: i64,
-    /// 已提交的工具调用（重放只落一次，EX-21）。
-    committed_calls: BTreeSet<u64>,
 }
 
 impl Audit {
@@ -79,10 +76,17 @@ impl Audit {
         let mut audit = Self {
             storage,
             conversation: 1,
-            committed_calls: BTreeSet::new(),
         };
         audit.ensure_conversation()?;
         Ok(audit)
+    }
+
+    /// 分配一个 **durable** 的调用身份（C1 #144）：取自库的持久 id 序列，跨重启不归零。
+    ///
+    /// 一次性调用用得到；调用方有更准的 durable 事实（任务 id + attempt + 调用序号，或
+    /// assistant entry id）时优先用自己的，本方法只是“别拿进程内原子计数器当身份”的下限。
+    pub fn next_call_id(&mut self) -> ExtResult<u64> {
+        Ok(self.storage.mint_id().map_err(storage)? as u64)
     }
 
     fn ensure_conversation(&mut self) -> ExtResult<()> {
@@ -312,31 +316,30 @@ impl Audit {
         text: &str,
         mutations: &[Value],
     ) -> ExtResult<ToolReceipt> {
-        if !self.committed_calls.insert(call_id) {
-            // 同一组重放：不写第二次（EX-21）。回执读既有那条 result。
-            let existing = self
-                .entries_of(conversation)?
-                .into_iter()
-                .filter(|entry| {
-                    entry.get("kind").and_then(Value::as_str) == Some("pi.tool-result")
-                        && entry
-                            .get("data")
-                            .and_then(|data| data.get("call"))
-                            .and_then(Value::as_u64)
-                            == Some(call_id)
-                })
-                .next_back();
-            if let Some(entry) = existing {
-                let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-                return Ok(ToolReceipt {
-                    entry_id: id,
-                    commit_seq: self.commit_seq(id)?,
-                    replayed: true,
-                });
-            }
+        self.ensure_session(conversation)?;
+        // 幂等：**扫库判重**（像 `commit_event` 那样），不靠进程内存集合 —— 重启后仍成立
+        // （C1 #144，spec §5.2 first-writer-wins）。同一 `data.call` 已在库里 → 复用既有回执，
+        // 不写第二次（EX-21 从“内存成立”升为“重启后成立”）。`next()` 取最早那条（result 先写）。
+        let existing = self
+            .entries_of(conversation)?
+            .into_iter()
+            .find(|entry| {
+                entry.get("kind").and_then(Value::as_str) == Some("pi.tool-result")
+                    && entry
+                        .get("data")
+                        .and_then(|data| data.get("call"))
+                        .and_then(Value::as_u64)
+                        == Some(call_id)
+            });
+        if let Some(entry) = existing {
+            let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+            return Ok(ToolReceipt {
+                entry_id: id,
+                commit_seq: self.commit_seq(id)?,
+                replayed: true,
+            });
         }
 
-        self.ensure_session(conversation)?;
         let mut writes = Vec::new();
         let result_id = self.storage.mint_id().map_err(storage)?;
         writes.push(StorageWrite::Entry(json!({
@@ -401,4 +404,101 @@ impl Audit {
 
 fn storage(error: pi_durable::StorageError) -> ExtError {
     ExtError::Spawn(format!("storage: {error}"))
+}
+
+#[cfg(test)]
+mod c1_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-audit-c1-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir.join("nous.db")
+    }
+
+    fn mutation_list() -> Vec<Value> {
+        vec![
+            json!({ "kind": "entry", "entry": { "kind": "pi.tool-result", "data": { "text": "m1" } } }),
+            json!({ "kind": "entry", "entry": { "kind": "pi.tool-result", "data": { "text": "m2" } } }),
+        ]
+    }
+
+    /// #144 判据：重启后重放同一调用 → `entry_id` 不涨、回执复用、不重复写 mutation。
+    /// 用「同一 storage 上开两个 Audit」模拟进程重启（不真的 kill 进程）。
+    #[test]
+    fn c1_tool_replay_survives_restart() {
+        let db = scratch("replay");
+        let mutations = mutation_list();
+        let (first, entries_before) = {
+            let mut audit = Audit::open(&db).expect("open");
+            let first = audit
+                .commit_tool(7, 101, "done", &mutations)
+                .expect("first commit");
+            let count = audit.entries_of(7).expect("entries").len();
+            (first, count)
+        };
+        assert!(!first.replayed, "第一次不是重放");
+
+        // 新进程：计数器 / 内存集合全清零，只剩同一份 storage。
+        let mut audit = Audit::open(&db).expect("reopen");
+        let second = audit
+            .commit_tool(7, 101, "done", &mutations)
+            .expect("second commit");
+        let entries_after = audit.entries_of(7).expect("entries").len();
+
+        assert!(second.replayed, "重启后重放必须复用回执");
+        assert_eq!(second.entry_id, first.entry_id, "entry_id 不许涨");
+        assert_eq!(second.commit_seq, first.commit_seq, "commit_seq 不许变");
+        assert_eq!(
+            entries_before, entries_after,
+            "重启后重放不许重复写 mutation"
+        );
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// #144：first-writer-wins（spec §5.2）跨重启成立 —— 第二次带不同内容也回第一次的回执，
+    /// 存进库的仍是第一次写的内容。
+    #[test]
+    fn c1_first_writer_wins_across_restart() {
+        let db = scratch("fww");
+        let first_id = {
+            let mut audit = Audit::open(&db).expect("open");
+            audit
+                .commit_tool(7, 202, "first", &[])
+                .expect("first")
+                .entry_id
+        };
+        let mut audit = Audit::open(&db).expect("reopen");
+        let second = audit.commit_tool(7, 202, "second", &[]).expect("second");
+        assert!(second.replayed);
+        assert_eq!(second.entry_id, first_id);
+        let stored = audit
+            .entries_of(7)
+            .expect("entries")
+            .into_iter()
+            .find(|entry| {
+                entry.get("kind").and_then(Value::as_str) == Some("pi.tool-result")
+                    && entry
+                        .get("data")
+                        .and_then(|data| data.get("call"))
+                        .and_then(Value::as_u64)
+                        == Some(202)
+            })
+            .expect("result entry");
+        assert_eq!(
+            stored
+                .get("data")
+                .and_then(|data| data.get("text"))
+                .and_then(Value::as_str),
+            Some("first"),
+            "first-writer-wins：先写的赢"
+        );
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
 }

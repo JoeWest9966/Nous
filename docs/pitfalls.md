@@ -846,3 +846,14 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 `provider/modelId` 过滤元素组投影（字段与 `/v1/models/elements` 同源，两条数据面不分叉），
 一条都没绑上时回诚实空表（不许拿离线 faux provider 的 `models()` 顶上）；
 `current_catalog` 里装配优先于元素组投影（`#129`）。
+
+## 2026-12-10 · 内存 `HashSet` 当工具调用幂等键，重启后失效
+
+**症状**：同一组工具结果重放本该只落一次（EX-21），但进程重启后重放又写了一遍——
+`entry_id` 涨、mutation 翻倍；`audit.rs` 的 `committed_calls: BTreeSet<u64>` 在，但重启后是空的。
+
+**根因**：幂等集合只在内存；调用身份又是 `next_call()` 的进程内 `AtomicU64`（重启归零），
+同一逻辑调用拿不到同一身份。
+
+**解**：`commit_tool` 改成扫库判重（同 `commit_event`，按 `pi.tool-result` 的 `data.call`），
+调用身份改由 durable 事实给（`Audit::next_call_id` / `Runtime::call_tool_with_id`）。见 `docs/decisions.md` 2026-12-10。

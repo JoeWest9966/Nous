@@ -2933,6 +2933,41 @@ delta 链不跨轮累积；退役方案还要重对孤儿扫描、`fork:"initial
 世界），这里的单例假设就破了 —— 那时地址要带 key（family），本条连同
 `current_live_document` 一起重写，不要在单例上打补丁。
 
+## 2026-12-10 · #144 C1：工具调用身份 durable 化 + 幂等去内存化
+
+**背景**：`crates/Library/Extend/src/runtime.rs` 的 `call_tool` 用进程内 `AtomicU64`
+（`next_call()`）当调用身份，`audit.rs` 的 `commit_tool` 幂等靠内存里的
+`committed_calls: BTreeSet<u64>`。重启后计数器归零、集合清空 —— 同一逻辑调用拿到全新 id，
+EX-21「同一组重放只落一次」从「内存成立」退回「重启后失效」。上游对应物：调用身份来自
+durable 任务（`taskId` + `callId`），幂等来自 memo 的 first-writer-wins（spec §5.2 / §8.4）。
+
+**决定**：
+
+1. **幂等改成读库**：`commit_tool` 不再用内存集合，改为扫已有 entry 判重（与 `commit_event`
+   同一路子）：按会话找 `kind == "pi.tool-result"` 且 `data.call == call_id` 的那条 result，
+   命中就复用它的回执（`entry_id` / `commit_seq` 不变、`replayed: true`），**不写第二次**。
+   这就是 spec §5.2 的 first-writer-wins：先写的赢，后来的候选只拿到先写的值。
+2. **调用身份 durable 化**：写进 `pi.tool-result.data.call` 的值不再取自 `next_call()`。
+   - 一次性调用（`Runtime::call_tool`）：由 `Audit::next_call_id()` 分配 —— 取自库的**持久
+     id 序列**（`Storage::mint_id`），跨重启不归零，不是进程内计数器。
+   - 需要跨进程重放同一逻辑调用（C2/C3 的工具任务）：用 `Runtime::call_tool_with_id`
+     显式传 `durable_call_id`，由调用方从 durable 事实派生（任务 id + attempt + 调用序号，
+     或直接 assistant entry id）。
+3. **传输 id 与提交身份解耦**：帧路由（`register` / 帧里的 `call` / `cancel`）仍用进程内
+   `next_call()`，它只保证**进程内**唯一（EX-18/19/39 依赖这个语义），**不再**当幂等键。
+
+**`data.call` 形状为什么不变（wire.md 不改）**：`wire.md` 的 `/v1/sessions/:id/entries` 只暴露
+`{id, kind, text, parent}`，`data.call` 是库内字段、不进客户端契约。改成字符串会波及尚未对齐的
+C2/C3 与既有 EX-21 载体（用 `u64` 101），收益为零。这里只换**值的来源**，不换形状。
+
+**为什么 `next_call_id` 用 `mint_id` 而不是「每会话 max(data.call)+1」**：并发调用下 `max+1`
+会撞号把不同调用并成一条（EX-34 的 20 并发直接翻车）；`mint_id` 是单写者下的持久原子序列，
+唯一且跨重启单调。
+
+**反悔点**：当前单写者假设下扫库判重够用；若将来出现跨进程并发写同一会话，扫库判重会退化，
+届时按调用身份建唯一索引 `(conversation, data.call)`，并把 `mint` 换成事务内分配。C2/C3 真正
+把工具任务接上时，`call_tool_with_id` 是唯一入口，**别绕过它用 counter 当身份**。
+
 ---
 
 ## 2026-12-10 · deferred commit 不采纳（#154 正式登记，锚定 #13 决定）
