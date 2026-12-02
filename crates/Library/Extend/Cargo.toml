@@ -17,6 +17,7 @@ nous-routes = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+async-trait = { workspace = true }
 libc = "0.2"
 
 [dev-dependencies]

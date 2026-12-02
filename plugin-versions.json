@@ -1,6 +1,6 @@
 {
  "release": "0.1.50",
- "generatedAt": "2026-12-02T07:07:58Z",
+ "generatedAt": "2026-12-02T17:52:00Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -40,7 +40,7 @@
   {
    "name": "Extend",
    "crate": "library-extend",
-   "version": "0.13.0"
+   "version": "0.14.0"
   },
   {
    "name": "Extend-Probe",
@@ -50,7 +50,7 @@
   {
    "name": "Extend-SDK",
    "crate": "nous-ext-sdk",
-   "version": "0.3.0"
+   "version": "0.4.0"
   },
   {
    "name": "Fixture",
@@ -150,7 +150,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.5.0"
+   "version": "0.5.1"
   },
   {
    "name": "env",

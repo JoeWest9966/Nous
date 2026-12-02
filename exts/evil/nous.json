@@ -1,7 +1,7 @@
 {
   "name": "evil",
   "version": "0.1.0",
-  "protocol": 3,
+  "protocol": 4,
   "file": "exts-evil",
   "entry": "exts-evil",
   "sections": [{ "key": "evil", "tag": "evil" }],

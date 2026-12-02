@@ -16,6 +16,7 @@ mod cases_handle;
 mod cases_life;
 mod cases_manifest;
 mod cases_section;
+mod cases_state;
 mod cases_tool;
 mod sandbox;
 mod server;
@@ -88,6 +89,10 @@ fn main() {
         "eacces" => cases_tool::eacces(),
         "inflight-across-reload" => cases_tool::inflight_across_reload(),
         "callid-across-reload" => cases_tool::callid_across_reload(),
+        // C2 #145：扩展状态 / 注入钟 / 幂等
+        "state-purity" => cases_state::purity_no_process_clock(),
+        "state-resume" => cases_state::state_resume_same_decision(),
+        "state-idempotent" => cases_state::state_idempotent_query(),
         // 生命周期 / 状态 / 重载 / 名牌（EX-23…25、29、31、32、37、38、40…44、56、59、61…65）
         "kill-extension" => cases_life::kill_extension(),
         "restart-extension" => cases_life::restart_extension(),
@@ -147,7 +152,7 @@ pub fn manifest(
     json!({
         "name": name,
         "version": version,
-        "protocol": 3,
+        "protocol": 4,
         "file": file,
         "entry": file,
         "sections": sections

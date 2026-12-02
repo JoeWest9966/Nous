@@ -119,18 +119,60 @@ impl Tool for Write {
     }
 
     fn call(&mut self, _ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
-        // 申请写：两种原语（追加 entry / 写文档），终态不在申请范围（spec 7.3）。
+        // 申请写：追加 entry；非 entry 就写一份扩展状态（`pi.ext` 与 result 同一 commit）。
         let kind = args
             .get("kind")
             .and_then(Value::as_str)
             .unwrap_or("entry")
             .to_string();
-        let mutation = if kind == "entry" {
-            json!({ "kind": "entry", "entry": { "kind": "pi.tool-result", "data": { "text": "wrote" } } })
-        } else {
-            json!({ "kind": "document", "document": { "key": "notes", "value": { "wrote": true } } })
-        };
-        Ok(json!({ "content": "wrote", "mutations": [mutation] }))
+        if kind == "entry" {
+            let mutation = json!({ "kind": "entry", "entry": { "kind": "pi.tool-result", "data": { "text": "wrote" } } });
+            return Ok(json!({ "content": "wrote", "mutations": [mutation] }));
+        }
+        // 写扩展状态：全量 `{version, state}`，宿主与 result 同一 commit 落 `pi.ext`。
+        Ok(json!({
+            "content": "wrote",
+            "state": { "wrote": true, "by": kind },
+            "stateVersion": 1,
+        }))
+    }
+}
+
+/// C2 #145 的载体：一个只读宿主喂的已提交 state / snapshot 的工具。
+///
+/// `args.next`：给了就把全量状态换成它（写路径）；不给就只读（幂等查询）。
+/// 返回的 `content` 是**决定**：只由注入的 `snapshot.now` 与已提交 `state` 算出。
+struct StateEcho;
+
+impl Tool for StateEcho {
+    fn name(&self) -> &'static str {
+        "state_echo"
+    }
+
+    fn schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "next": { "type": "object" },
+                "decisionKey": { "type": "string" }
+            }
+        })
+    }
+
+    fn call(&mut self, ctx: &mut ToolCtx, args: &Value) -> Result<Value, String> {
+        let committed = ctx.state().cloned().unwrap_or(Value::Null);
+        let now = ctx.snapshot().get("now").cloned().unwrap_or(Value::Null);
+        let decision = json!({
+            "key": args.get("decisionKey").cloned().unwrap_or(Value::Null),
+            "now": now,
+            "committed": committed,
+        });
+        let mut result = json!({ "content": decision.to_string() });
+        if let Some(next) = args.get("next") {
+            result["state"] = next.clone();
+            result["stateVersion"] = json!(1);
+        }
+        Ok(result)
     }
 }
 
@@ -140,5 +182,6 @@ fn main() {
     run(Extension::new("tool")
         .section(Preamble)
         .tool(Echo)
-        .tool(Write));
+        .tool(Write)
+        .tool(StateEcho));
 }

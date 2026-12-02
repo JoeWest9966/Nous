@@ -38,6 +38,13 @@ pub fn can_drop_privileges() -> bool {
 /// 帧通道上的一条消息。错误是字符串（`FrameError` 不 Clone，跨线程只传形状）。
 pub type FrameMsg = Result<Value, String>;
 
+/// 握手的结果：扩展自报的名牌 + 状态 schema 版本（C2 #145）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Handshake {
+    pub names: Vec<String>,
+    pub state_version: u32,
+}
+
 /// 进程级观测（判据要读）。
 #[derive(Debug, Default)]
 pub struct ProcFlags {
@@ -259,13 +266,16 @@ impl ProcExt {
     }
 
     /// 握手：host 先发 hello（带协议版本与清单哈希），扩展回 hello；再发内容，扩展回名牌。
+    ///
+    /// 返回值除名牌外还带扩展自报的 **状态 schema 版本**（`stateVersion`，C2 #145）：
+    /// 宿主拿它和已提交 `pi.ext` 文档的 `version` 比，存的比它新就拒绝（`task_too_old` 同构）。
     pub fn handshake(
         &self,
         protocol: u32,
         manifest_hash: &str,
         handles: &Handles,
         timeout: Duration,
-    ) -> ExtResult<Vec<String>> {
+    ) -> ExtResult<Handshake> {
         self.send(&json!({ "kind": "hello", "protocol": protocol, "manifestHash": manifest_hash }))?;
         let reply = self.control(timeout)?;
         if reply.get("kind").and_then(Value::as_str) != Some("hello") {
@@ -282,13 +292,18 @@ impl ProcExt {
                 ext: ext_protocol,
             });
         }
+        // 状态 schema 版本：扩展自报；缺省 1（与 `pi.ext` 文档的 `version` 同域）。
+        let state_version = reply
+            .get("stateVersion")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as u32;
 
         self.send(&json!({ "kind": "content", "handles": handles }))?;
         let reply = self.control(timeout)?;
         if reply.get("kind").and_then(Value::as_str) != Some("nameplates") {
             return Err(ExtError::Handshake(format!("expected nameplates, got {reply}")));
         }
-        Ok(reply
+        let names = reply
             .get("names")
             .and_then(Value::as_array)
             .map(|items| {
@@ -298,7 +313,11 @@ impl ProcExt {
                     .map(str::to_string)
                     .collect()
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        Ok(Handshake {
+            names,
+            state_version,
+        })
     }
 
     fn control(&self, timeout: Duration) -> ExtResult<Value> {
