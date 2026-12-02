@@ -216,6 +216,67 @@ async fn config_only_changes_the_keys_that_were_sent() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// `config` 改模板必须落到**列表投影**（`qrd3wh.sessions.templates[id]`）。
+///
+/// `template` 有两份住处：`pi.agent.template`（会话自己的配置）与
+/// `qrd3wh.sessions.templates[id]`（`render_sessions` / `session_template` 只读这一处）。
+/// 早先 `config` 只写前者，于是回包正确、`GET /v1/sessions` 永远看不到新模板 ——
+/// 「两份真相」。这条从 HTTP 看得见的两端钉住它们必须同步。
+#[tokio::test]
+async fn config_template_reaches_the_session_list_projection() {
+    let path = temp_db("config-template-projection");
+    seed(&path).await;
+    let router = app(&path);
+
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/v1/sessions/1/config",
+        Some(json!({ "template": "deep-dive" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "config 200：{body}");
+    assert_eq!(body["template"], json!("deep-dive"), "回包是生效值");
+
+    let (status, sessions) = call(&router, "GET", "/v1/sessions", None).await;
+    assert_eq!(status, StatusCode::OK, "sessions 200：{sessions}");
+    let item = sessions["items"]
+        .as_array()
+        .expect("items 是数组")
+        .iter()
+        .find(|item| item["id"] == json!(1))
+        .expect("会话 1 在列表里");
+    assert_eq!(
+        item["template"],
+        json!("deep-dive"),
+        "列表投影必须跟着改（只写 pi.agent 的话这里还是 null）：{item}"
+    );
+
+    // 取消模板：`null` 在投影上等价于「没有」，列表不许还挂着旧名字。
+    let (status, body) = call(
+        &router,
+        "POST",
+        "/v1/sessions/1/config",
+        Some(json!({ "template": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "config 200：{body}");
+    let (_, sessions) = call(&router, "GET", "/v1/sessions", None).await;
+    let item = sessions["items"]
+        .as_array()
+        .expect("items 是数组")
+        .iter()
+        .find(|item| item["id"] == json!(1))
+        .expect("会话 1 在列表里");
+    assert_eq!(
+        item["template"],
+        Value::Null,
+        "取消模板后列表不许还挂着旧名字：{item}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 /// #130：回包必须带 `id`，且 `id` 在最前、其余生效值一字不变。
 ///
 /// 客户端（NousDesk 的 `SessionConfig`）按「拿回包覆盖这条会话」消费，`id` 原本是必填 ——

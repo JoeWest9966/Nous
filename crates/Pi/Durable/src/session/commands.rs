@@ -1497,7 +1497,7 @@ pub async fn configure_session(
             .unwrap_or(fallback);
         value["thinkingLevel"] = effective;
     }
-    let writes = match agent_id {
+    let mut writes = match agent_id {
         Some(id) => vec![StorageWrite::DocumentChange {
             id,
             content: DocumentContent::Base {
@@ -1522,6 +1522,27 @@ pub async fn configure_session(
             }]
         }
     };
+    // `template` 有**两份住处**，这里必须同时写：
+    //
+    // - `pi.agent.template`（上面那份 value，会话自己的配置，`session_skills` 之类读它）；
+    // - `qrd3wh.sessions.templates[id]`（**列表投影**：`render_sessions` 与
+    //   [`session_template`] 只读这一处）。
+    //
+    // 早先这里只写前者，于是 `POST /config {"template":…}` 回包正确、`GET /v1/sessions`
+    // 却永远看不到新模板（2026-12-02 恢复线上数据时发现）。建会话（`create_conversation`）
+    // 一条路写后者，改模板得跟着写，否则两份真相各说各话。
+    //
+    // 写 `null` 与「删键」在投影上等价（`legacy_session_state` 只收 `as_str`），所以
+    // 统一按 `create_conversation` 的写法：`templates[id] = template`。
+    if let Some(template) = patch.get("template") {
+        let projections = merge_session_document(storage, NAMES_KIND, "templates", |templates| {
+            if !templates.is_object() {
+                *templates = json!({});
+            }
+            templates[id.to_string()] = template.clone();
+        })?;
+        writes.extend(projections);
+    }
     commit_and_publish(session, &mut guard, writes).await?;
     Ok(ConfigResult { id, value })
 }
