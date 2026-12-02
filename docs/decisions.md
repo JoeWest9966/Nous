@@ -3105,6 +3105,40 @@ B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」�
 届时 `Wake` / `due_sleeps` / `wakeup_at` 三条纯函数照用，只是喂进来的记录来源从扫描换成
 内存视图。若某天要求「睡眠用墙钟而非会话钟」，先推翻的是本条第 2 点（并要重议跨进程一致）。
 
+## 2026-12-10 · B5 #142：ExecutionEnv 接入工具执行（每会话环境 + env-conformance）
+
+**拍了什么**
+
+1. **真后端落成独立 crate `nous-env-local`**（`crates/Nous/EnvLocal`），实现
+   `nous_env::FileSystem` + `nous_env::Shell`：真实 `std::fs` + `tokio::process`，含
+   `open_binary_reader`（字节区间 / `scan_lines` 的 BOM 口径）、`open_dir_reader`（分页）、
+   `exec`（`Line` 走 `sh -c`、`Argv` 直接 exec，逐块标流）、可选 `list_files`（任意深度、
+   跳 git ignore、到界 `truncated`）。`watch` 仍 `not_supported`（可选能力）。
+2. **每次工具执行前用 `CallMaterials` 现造环境**（上游 `HarnessOptions.env` 的接缝，
+   spec §2.2 / §8.4）。`HarnessTurnDriver::with_materials` 装上后，工具循环对每个 tool call
+   先 `build` 一次；`Err` 或 `Ok(None)` → **该调用收敛成错误结果**（模型收到），run 不崩。
+   没装 `materials` 时沿用装配时那张固定工具表（老调用点零改动）。
+3. **`id` 语义靠 `EnvBridge` + 进程内按 id 共享的写队列**：内置工具收的是旧的
+   `LegacyExecutionEnv`/`MutatingEnv`，`EnvBridge` 把 `nous_env::ExecutionEnv` 翻译过去；
+   `edit`/`write` 的写队列按 `env.id()`（本地 = 绝对 cwd）共享，于是 fresh-per-call 也串行化
+   同一文件的修改。
+4. **组装根默认行为不变**：`LocalMaterials` 的 cwd = 装配时的 cwd；「每会话一个目录 /
+   容器」只需改这一处（按 `conversation` 派生 dir），是 28-sandbox 的形态。
+5. **env-conformance 兑现**：上游 20 个 `createCase` 改写进
+   `crates/Nous/EnvLocal/conformance/env_conformance.rs`，在 `nous-env-local` 真后端上跑绿。
+
+**边界 / 偏离**
+
+- 9 个 `watchCase` 不搬：`watch` 是可选能力，本票不做原生文件监听（`not-ported.md` 记一条）。
+- `exec` 的 `window`（只留尾巴、按速率限速）本票未做真实丢弃：`on_output` 逐块全量送出
+  （`skipped` 恒 `None`）。一致性套件对总量的断言通过，但「内存有界地丢中段」留后续。
+- “section 渲染与 `runtime.env()` 同一个函数”只落了**接缝**：本仓的段渲染器尚未存在
+  （吃文档与写路径合并归 C5 #148），故先只统一了工具执行侧的 env 构造。
+
+**反悔点**：若某天 `nous-env-local` 需要和 `os_env.rs` 合流（后者仍服务旧工具路径），
+把两个真后端合成一处、`os_env` 改为 `LocalExecutionEnv` 的实现体；在那之前两套并存是
+「新旧契约各一份」的过渡，不是长期形态。`window` 的真实丢弃一旦被下游需要，回到上游
+`env-conformance` 的 `windowed exec` 语义实现采样与 `skipped` 计数。
 ## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
 
 **背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
@@ -3141,6 +3175,42 @@ signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::c
 文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
 checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
 
+## 2026-12-12 · A2（#135）：调度器 / abort 级联 / 结构化并发落在 `tasks::{ownership,scheduler,runtime,defs}`
+
+**背景**：上游 `scheduler.ts`（3,401 行）是任务机器的驱动。A1 落了记录机器（`TaskHost`），A5 落了
+effect sandwich；缺的是**驱动**：预留循环、phase 边界、abort 四步、ownership 遍历、结构化并发。
+票 #135 把这一层补上；总票 #132 已推翻「不取 checkpoint 机器」。
+
+**决定**：
+
+1. **不新建 crate**：四个文件放 `crates/Pi/Durable/src/tasks/`（A1 已开的目录）。`ownership` 只读
+   一批记录，`scheduler` 只持 `Session` + `TaskHost` + 注入 `Clock` + `TaskRegistry`，`runtime` 是
+   handler 手里带 gate 的运行时，`defs` 是 `TaskSpec` / `TaskRegistry`（C0 #143 来替换实现）。
+2. **驱动是串行的（本票的已知弱化）**：`run_once` 一次跑一轮，同一时刻至多一个写者；invocation
+   在 `run_task` 里「同步跑到停」。**不**用常驻 tokio task + `signal/join`。这样做的代价是
+   「上游决策区读到未发布写就等它重跑」与「abort 时 join 一个真并发的 run」在本库退化成「串行，
+   窗口观察不到」。**四步 abort 协议仍然成立**：mark 先落 → run 循环每个 phase 前重读、见 mark 就
+   `signal.end()` 不再提交 → owned 工作排干后才起 abort invocation；结构性 gate 在
+   `TaskHost::runtime_commit`（run 模式带 mark → `CommitError::AbortMarked`），不靠调用方自觉。
+3. **ownership 每次决策重建**（扫全部任务 + 全部会话），不抄上游的惰性装载 / overlay / sweep /
+   group commit。判据不看性能（笔记 §4.1 明说「最小实现可以每次决策重建」）。
+4. **`completing` hold 复用 A5 的判据**：`TaskHost::runtime_commit` 收到 `Terminal` 而
+   `OwnershipIndex::has_owned_live` 为真时改写成 `Completing`；`reconcile` 每次都重评、排干后
+   `finalize_completing`。scheduler 自写的 `faulted` / `orphaned` 走 `commit_outcome`，同样 hold。
+5. **`abandonOnRestart` 由第一次调度 pass 标 `restart`**（`open` 只对账、不标任何任务）；定义在时
+   abort handler 才跑（restart 标记等定义），定义缺失时保持 blocked / `orphaned`。owner 是 `pi.tool`
+   且 checkpoint 在 `call` / `parked` 时保住子任务（不标）。
+6. **`wake()` 收窄 blocked**：`Scheduler::wake` 从记录 + registry 算，`pending` 但被定义挡住的
+   不算 active（B1 的 `wake_of` 一律算 active）。**尚未**把 B1 `Harness::wake` 改成读这个内存视图
+   ——Harness 仍是旧扫库版；接线留给「B1 / A2 合并后收口」或后续票。
+
+**不做什么**（票面边界）：不做 sleep / signal 的驱动（B1 已落睡眠，B2 做 signal；本层只让到点的
+sleeping 可跑），不驱动生成（A3 把 generation 落成任务定义）。`turn.rs` 的生成循环仍归 A3。
+
+**反悔点**：写者变多（C0 registry 订阅、A3 的 `pi.live` 写者、D4 的投影提交）后，「串行 + 每次
+重建」会开始丢语义（mark 与在飞 checkpoint 提交之间的窗口可见）。那时要补
+`Session::commit_with`（`pub(crate)`，决策与写同一把锁），并把 `Scheduler` 的决策函数改成决策区；
+`tests/session.rs` 的公开面判据保持不变（`pub(crate)` 不动公开面）。
 ## 2026-12-13 · B2（#139）：Signals 落在 `tasks::signals` + `TaskHost::signal` + `/v1/tasks/:id/signal`
 
 **背景**：上游 §5.7 Signals（等外部世界的唯一通道）+ §5.6 Wakes 的 signal/expired 两支 + §2.2

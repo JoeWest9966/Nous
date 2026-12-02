@@ -186,6 +186,19 @@ if [ "$WHAT" = all ] || [ "$WHAT" = unit ]; then
 	fi
 fi
 
+# 1e. env-conformance：ExecutionEnv 真后端（B5 #142）。SKIP 不是 PASS —— 载体不在就红。
+if [ "$WHAT" = all ] || [ "$WHAT" = unit ]; then
+	step "1e. env-conformance 在真后端跑绿（B5 #142）"
+	if cargo test -p nous-env-local --test conformance --quiet 2>/dev/null; then
+		ok "nous-env-local 一致性套件（真后端）通过"
+	else
+		bad "env-conformance 没跑通 —— ExecutionEnv 的真后端判据缺了"
+	fi
+	N=$(grep -cE '^[[:space:]]*#\[(tokio::)?test' crates/Nous/EnvLocal/conformance/env_conformance.rs 2>/dev/null || true)
+	N=${N:-0}
+	if [ "$N" -ge 20 ]; then ok "env_conformance.rs：$N ≥ 20"; else bad "env_conformance.rs 只有 $N 条，下限 20"; fi
+fi
+
 # 1d. providers 门后那半：默认构建不带网络，测试不能跟着一起不跑
 if [ "$WHAT" = all ] || [ "$WHAT" = test ]; then
 	step "1d. pi-ai 在 --features providers 下重跑（不发真网络，全 mock）"

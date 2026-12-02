@@ -487,7 +487,7 @@ async fn b2_a_waiting_task_with_any_policy_wakes_when_one_of_its_tasks_ends() {
         "wake 逐字：reason=tasks, ended=[a]"
     );
 
-    // b 还没结束，any 在只有 b 时醒不了（负向哨兵：不早醒）。
+    // b 还没结束，any 在只有 b 时醒不了（负向哨兵：不写 tasks wake）。
     let parent2 = host
         .create(NewTask::new(2, "pi.parent", json!({ "phase": "join" })))
         .await
@@ -503,11 +503,15 @@ async fn b2_a_waiting_task_with_any_policy_wakes_when_one_of_its_tasks_ends() {
     )
     .await
     .unwrap();
-    assert!(
+    let early = running(
         host.reserve(parent2.id, Some(&definition("pi.parent")), None)
             .await
-            .is_err(),
-        "b 还没结束，any 不该醒"
+            .expect("预留本身不该失败（abort 等路径也要能预留下）"),
+    );
+    assert_eq!(
+        tasks::wake(&early),
+        None,
+        "b 还没结束：any 不该写 tasks wake（不早醒）"
     );
 
     drop(host);
