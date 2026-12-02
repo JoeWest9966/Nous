@@ -78,6 +78,7 @@ fn main() {
         "tool-cancel-late-output" => cases_tool::tool_cancel_late_output(),
         "result-and-mutations" => cases_tool::result_and_mutations(),
         "mutation-replay" => cases_tool::mutation_replay(),
+        "call-replay-restart" => cases_tool::call_replay_restart(),
         "reject-mutation" => cases_tool::reject_mutation(),
         "output-1mb" => cases_tool::output_1mb(),
         "rss-256mb" => cases_tool::rss_256mb(),

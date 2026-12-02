@@ -824,6 +824,10 @@ impl Runtime {
     }
 
     /// 调一次扩展工具（流式 + 取消 + 输出硬顶 + 并发闸）。
+    ///
+    /// 调用身份（写进 `pi.tool-result` 的 `data.call`）由运行时的**持久 id 序列**分配
+    /// （`Audit::next_call_id`），不是进程内原子计数器 —— 这是“一次性调用”的下限；要跨进程
+    /// 重放同一逻辑调用，用 [`Runtime::call_tool_with_id`] 显式给 durable 身份。
     pub fn call_tool(
         &self,
         name: &str,
@@ -831,8 +835,25 @@ impl Runtime {
         args: Value,
         conversation: i64,
     ) -> ExtResult<ToolOutcome> {
+        self.call_tool_with_id(name, tool, args, conversation, None)
+    }
+
+    /// 用**调用方给的 durable 调用身份**调一次扩展工具（C1 #144）。
+    ///
+    /// `durable_call_id = Some(id)`：`id` 由调用方从 durable 事实派生（任务 id + attempt +
+    /// 调用序号，或直接 entry id）。同一 `id` 重放 → `commit_tool` 扫库命中既有 result，
+    /// 复用回执、`entry_id` 不涨、`replayed: true`、不重复写 mutation（spec §5.2 first-writer-wins）。
+    /// `None`：见 [`Runtime::call_tool`]。
+    pub fn call_tool_with_id(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+        durable_call_id: Option<u64>,
+    ) -> ExtResult<ToolOutcome> {
         let mut guard = self.enter_gate(name);
-        let result = self.call_tool_inner(name, tool, args, conversation);
+        let result = self.call_tool_inner(name, tool, args, conversation, durable_call_id);
         guard.release();
         result
     }
@@ -843,6 +864,7 @@ impl Runtime {
         tool: &str,
         args: Value,
         conversation: i64,
+        durable_call_id: Option<u64>,
     ) -> ExtResult<ToolOutcome> {
         let arc = self
             .extension(name)
@@ -850,6 +872,7 @@ impl Runtime {
         let process = self.ensure_process(name)?;
         let _ = &arc;
 
+        // 传输用 id：进程内帧路由（`register` / `cancel` / 帧里的 `call`），不是 durable 身份。
         let call_id = self.next_call();
         let rx = process.register(call_id);
         let cwd = self
@@ -1006,7 +1029,19 @@ impl Runtime {
         if !outcome.cancelled {
             if let Some(audit) = &self.audit {
                 let mut audit = audit.lock().expect("audit");
-                match audit.commit_tool(conversation, call_id, &text, &mutations) {
+                // durable 调用身份：调用方给（C2/C3 从任务派生），否则用库的持久 id 序列
+                // 分配（C1 #144：禁止拿进程内原子计数器当调用身份）。
+                let commit_id = match durable_call_id {
+                    Some(id) => id,
+                    None => match audit.next_call_id() {
+                        Ok(id) => id,
+                        Err(error) => {
+                            self.note_failure(name, tool, FailureClass::Error);
+                            return Err(error);
+                        }
+                    },
+                };
+                match audit.commit_tool(conversation, commit_id, &text, &mutations) {
                     Ok(receipt) => {
                         outcome.replayed = receipt.replayed;
                         outcome.receipt = Some(receipt);
@@ -1826,5 +1861,65 @@ mod items_tests {
         assert_eq!(mine["core"], false);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod c1_durable_tests {
+    use super::*;
+
+    fn scratch_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-ext-c1-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("exts")).expect("mkdir exts");
+        std::fs::create_dir_all(dir.join("artifacts")).expect("mkdir artifacts");
+        dir.join("nous.db")
+    }
+
+    fn config_with_db(db: &std::path::Path) -> RuntimeConfig {
+        let root = db.parent().expect("root");
+        let mut config = RuntimeConfig::new(root.join("exts"), root.join("artifacts"));
+        config.db = Some(db.to_path_buf());
+        config
+    }
+
+    /// #144 判据（runtime 层）：同一 storage 上先后建两个 Runtime（模拟接管），
+    /// 用同一 durable call id 重放同一提交 → 第二次只拿到第一次的回执，不重复写 mutation。
+    #[test]
+    fn c1_commit_replay_across_runtime_restart() {
+        let db = scratch_db("commit");
+        let mutations = vec![serde_json::json!({
+            "kind": "entry",
+            "entry": { "kind": "pi.tool-result", "data": { "text": "m" } }
+        })];
+
+        let (first, before) = {
+            let runtime = Runtime::new(config_with_db(&db));
+            let mut audit = runtime.audit().expect("audit");
+            let receipt = audit
+                .commit_tool(7, 900, "done", &mutations)
+                .expect("first commit");
+            let count = audit.entries_of(7).expect("entries").len();
+            assert!(!receipt.replayed);
+            (receipt, count)
+        };
+
+        // 模拟进程接管：新 Runtime 的进程内状态（计数器 / 内存集合）全清零，只剩 storage。
+        let runtime = Runtime::new(config_with_db(&db));
+        let mut audit = runtime.audit().expect("audit");
+        let second = audit
+            .commit_tool(7, 900, "done", &mutations)
+            .expect("second commit");
+        let after = audit.entries_of(7).expect("entries").len();
+
+        assert!(second.replayed, "接管后重放必须复用回执");
+        assert_eq!(second.entry_id, first.entry_id, "entry_id 不许涨");
+        assert_eq!(second.commit_seq, first.commit_seq, "commit_seq 不许变");
+        assert_eq!(before, after, "不重复写 mutation");
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
     }
 }

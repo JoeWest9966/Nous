@@ -190,6 +190,54 @@ pub fn mutation_replay() -> i32 {
     }
 }
 
+/// #144：同一 storage 上跑两遍（模拟进程重启 / 接管），用同一 durable 调用身份重放 →
+/// `entry_id` 不涨、回执复用、`replayed: true`、不重复写 mutation。
+pub fn call_replay_restart() -> i32 {
+    let sandbox = Sandbox::new("call-replay-restart");
+    tool_ext(&sandbox);
+
+    // 第一次「进程」：真起扩展、真跑工具 `write`（自带一条 mutation）。
+    let (first_entry, committed_before) = {
+        let runtime = sandbox.runtime();
+        let _ = runtime.start_all();
+        let outcome = runtime
+            .call_tool_with_id("tool", "write", json!({ "kind": "entry" }), 7, Some(5001))
+            .expect("first call");
+        let receipt = outcome.receipt.expect("receipt");
+        let count = runtime.count_kind(7, "pi.tool-result");
+        // runtime 在这里析构：扩展进程被杀、库关掉，模拟进程结束。
+        (receipt.entry_id, count)
+    };
+
+    // 第二次「进程」：同一 storage，新 Runtime（进程内状态全清零），重放同一 durable id。
+    let runtime = sandbox.runtime();
+    let _ = runtime.start_all();
+    let outcome = runtime
+        .call_tool_with_id("tool", "write", json!({ "kind": "entry" }), 7, Some(5001))
+        .expect("second call");
+    let second_receipt = outcome.receipt.expect("receipt");
+    let committed_after = runtime.count_kind(7, "pi.tool-result");
+
+    kv(&[
+        ("entry_before", first_entry.to_string()),
+        ("entry_after", second_receipt.entry_id.to_string()),
+        (
+            "replayed",
+            if second_receipt.replayed { "1" } else { "0" }.to_string(),
+        ),
+        ("committed_before", committed_before.to_string()),
+        ("committed_after", committed_after.to_string()),
+    ]);
+    if second_receipt.replayed
+        && second_receipt.entry_id == first_entry
+        && committed_before == committed_after
+    {
+        0
+    } else {
+        1
+    }
+}
+
 /// 被拒的 mutation = 一条 error result 回给模型（EX-22）。
 pub fn reject_mutation() -> i32 {
     let sandbox = Sandbox::new("reject-mutation");
