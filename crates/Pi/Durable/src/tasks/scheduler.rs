@@ -124,6 +124,9 @@ struct SchedulerState {
     closing: bool,
     /// `abandonOnRestart` 的首次预留 pass 还没跑过（纯 open 不标记，第一次调度才标）。
     first_pass_pending: bool,
+    /// 有一次「gate 该被唤醒重审」的信号（open 首轮 / 注册表发布 / 快照替换）。
+    /// 下一次 `candidates()` 会把它消费掉，把睡着的 parked gate 放成可跑。
+    gate_wake_pending: bool,
 }
 
 /// 一条待打的取消标记：目标任务 + 可选的 `restart` 原因。
@@ -163,6 +166,7 @@ impl Scheduler {
             state: Mutex::new(SchedulerState {
                 closing: false,
                 first_pass_pending: true,
+                gate_wake_pending: true,
             }),
         }))
     }
@@ -210,6 +214,7 @@ impl Scheduler {
             state: Mutex::new(SchedulerState {
                 closing: false,
                 first_pass_pending: false,
+                gate_wake_pending: true,
             }),
         }))
     }
@@ -239,6 +244,12 @@ impl Scheduler {
     /// 让第一次调度 pass 去标 `abandonOnRestart`（宿主第一次 submission / wait 时调）。
     pub fn resume(&self) {
         // 首轮 pass 标志本来就在 open 时置 true；resume 只是给宿主一个明确的入口。
+    }
+
+    /// **注册表发布 / 快照替换**后调一次：唤醒所有睡在 gate 上的 parked 调用重审
+    /// （spec §7.2「The gates installed now decide」）。下一次调度 pass 会把它们放成可跑。
+    pub fn publish_gates(&self) {
+        self.state.lock().expect("state poisoned").gate_wake_pending = true;
     }
 
     /// 跑到没有进展为止（预留 + 跑 + 对账，直到稳定）。
@@ -460,6 +471,11 @@ impl Scheduler {
     /// 宿主何时还要进程：有能跑 / 在跑的任务就算 active；`pending` 但被定义挡住的**不算**
     /// （B1 的 `wake_of` 一律算 active，这一层收窄它）。
     pub async fn wake(&self) -> Result<sleep::Wake, SchedulerError> {
+        let gate_wake = self
+            .state
+            .lock()
+            .expect("state poisoned")
+            .gate_wake_pending;
         let guard = self.session.storage.lock().await;
         let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
         let index = OwnershipIndex::load(storage)?;
@@ -480,6 +496,11 @@ impl Scheduler {
                         active = true;
                         continue;
                     }
+                    // 注册表发布 / open 首轮：parked gate 要被唤醒重审。
+                    if gate_wake && is_gated_call(record) {
+                        active = true;
+                        continue;
+                    }
                     match sleep_deadline(record) {
                         Some(until) if until <= now => active = true,
                         Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
@@ -497,6 +518,12 @@ impl Scheduler {
 
     /// 这一轮可以预留的任务（id + run/abort 模式）。
     async fn candidates(&self) -> Result<Vec<(Id, InvocationMode)>, SchedulerError> {
+        let gate_wake = {
+            let mut state = self.state.lock().expect("state poisoned");
+            let pending = state.gate_wake_pending;
+            state.gate_wake_pending = false;
+            pending
+        };
         let guard = self.session.storage.lock().await;
         let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
         let index = OwnershipIndex::load(storage)?;
@@ -529,7 +556,9 @@ impl Scheduler {
                         .map(|until| until <= now)
                         .unwrap_or(false);
                     // 到点，或某个 listed key 上已有未消费的值（signal-ready）都能跑。
-                    if !due && signals::ready_signal(record).is_none() {
+                    // 另：open 首轮 / 注册表发布后，parked 的 gate 调用即使未到点也唤醒重审。
+                    let gate_wake_now = gate_wake && is_gated_call(record);
+                    if !due && signals::ready_signal(record).is_none() && !gate_wake_now {
                         continue;
                     }
                 }
@@ -965,6 +994,28 @@ impl Scheduler {
     ) -> Result<Value, CommitError> {
         self.host.memo(id, name, candidate).await.map_err(commit_from_host)
     }
+
+    /// `pi.tool` 的终态提交（`afterTool` 链之后）：复用 A5 的原子四件事。
+    pub(crate) async fn runtime_finish_tool(
+        &self,
+        id: Id,
+        plan: crate::session::tasks::ToolFinishPlan,
+    ) -> Result<crate::session::tasks::ToolFinish, CommitError> {
+        self.host.finish_tool(id, plan).await.map_err(commit_from_host)
+    }
+
+    /// `readSignal()`：`beforeTool` 醒来后用它的 key 读值 / 过期 / 还没有（spec §5.7）。
+    pub(crate) async fn runtime_read_signal(
+        &self,
+        id: Id,
+        token: &crate::tasks::signals::SignalToken,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, CommitError> {
+        self.host
+            .read_signal(id, token, key)
+            .await
+            .map_err(commit_from_host)
+    }
 }
 
 // ── 纯函数 ───────────────────────────────────────────────────────────────
@@ -1046,4 +1097,21 @@ fn keeps_abandoned(index: &OwnershipIndex, record: &TaskRecord) -> bool {
         .and_then(|checkpoint| checkpoint.get("phase"))
         .and_then(Value::as_str);
     matches!(phase, Some("call") | Some("parked"))
+}
+
+/// 一条睡着的记录是不是「工具任务停在 gate 上」（spec §7.2 `gatedCall`）：kind `pi.tool`、
+/// `sleeping`、checkpoint 是 `{phase:"call"}`。这类调用会在注册表发布 / open 首轮被唤醒重审。
+fn is_gated_call(record: &TaskRecord) -> bool {
+    if record.kind != "pi.tool" {
+        return false;
+    }
+    if !matches!(status(record), Ok(TaskStatus::Sleeping)) {
+        return false;
+    }
+    record
+        .state
+        .get("checkpoint")
+        .and_then(|checkpoint| checkpoint.get("phase"))
+        .and_then(Value::as_str)
+        == Some("call")
 }

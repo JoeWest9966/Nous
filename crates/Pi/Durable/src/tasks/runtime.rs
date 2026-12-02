@@ -293,6 +293,28 @@ impl TaskRuntime {
             .await
     }
 
+    /// 读一个 signal key 的已提交状态（`beforeTool` 醒来后用）：`None` / `Value` / `Expired`。
+    pub async fn read_signal(
+        &self,
+        token: &crate::tasks::signals::SignalToken,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_read_signal(self.task_id, token, key)
+            .await
+    }
+
+    /// 提交一次工具终态（`pi.tool` 跑完 `afterTool` 链后）：结果 entry + 终态 record / hold
+    /// 原子四件事（spec §5.3）。
+    pub async fn finish_tool(
+        &self,
+        plan: crate::session::tasks::ToolFinishPlan,
+    ) -> Result<crate::session::tasks::ToolFinish, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_finish_tool(self.task_id, plan).await
+    }
+
     // 读一份 memo（没有就是 None）。
     pub async fn read_memo(&self, name: &str) -> Result<Option<Value>, CommitError> {
         self.gate()?;

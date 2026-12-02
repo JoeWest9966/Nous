@@ -38,6 +38,7 @@
 pub mod effect;
 pub mod defs;
 pub mod generation;
+pub mod hooks;
 pub mod limit;
 pub mod machine;
 pub mod signals;
@@ -46,10 +47,11 @@ pub mod runtime;
 pub mod scheduler;
 pub mod sleep;
 pub mod state;
+pub mod tool;
 pub mod version;
 
 pub use effect::{
-    completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
+    aborted_outcome, completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
     tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
     ToolResultEntry,
 };
@@ -75,6 +77,14 @@ pub use machine::{
 pub use state::{
     checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
     BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
+};
+pub use hooks::{
+    approval_unavailable, hook_snapshot, run_after_chain, run_before_chain, BeforeOutcome,
+    Decision, GateSleep, HookApi, HookClass, HookError, NoToolHooks, ParentCall, StaticToolHooks,
+    ToolCall, ToolHook, ToolHookRegistry, APPROVAL_UNAVAILABLE,
+};
+pub use tool::{
+    tool_registry, tool_spec, EmptyBackend, ResolvedTool, ToolBackend, ToolTaskInput,
 };
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
