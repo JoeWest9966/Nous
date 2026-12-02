@@ -1,14 +1,14 @@
 //! 一次提交 → `message_update.changes[]`（8 类 `nous_wire::MessageChange`）。
 //!
 //! 上游 `pi-durable` **没有**这一步：它的 `message_update` 是 harness 直接读 provider 事件发的。
-//! 本库把它做成「publication 的投影」，理由是 `docs/harness.md` §2 那张表 —— 客户端要的是
+//! 本库把它做成「publication 的投影」，理由是 `docs/streaming.md` §2 那张表 —— 客户端要的是
 //! 「消息变了什么」，而库里已经有「这次提交改了哪些 op」这个事实，再让 #22 拿最终树反推一次
 //! 增量，等于把同一件事算两遍，且两遍会有两个答案。
 //!
 //! ## 只有一格产出
 //!
 //! 唯一产出 `MessageChange` 的输入是：`Document::Change` + `record.kind == "pi.live"` +
-//! op 触及 `generation.message`。其余七格一律 0 帧（`docs/harness.md` §2.1）——**不是**"没实现"，
+//! op 触及 `generation.message`。其余七格一律 0 帧（`docs/streaming.md` §2.1）——**不是**"没实现"，
 //! 是"没有消息语义"。所以 #22 不能假设"每条 commit 都有一帧"。
 //!
 //! ## 两条铁律
@@ -26,7 +26,7 @@
 //!
 //! 表达不了的形状（删块、置换、截断、整条消息范围内的任意 `Set`）一律发一条
 //! `Message { message }`（取**批后**的完整消息）并**丢掉这一批剩下的 op**：客户端以 `Message`
-//! 为准，而 `Message` 里已经是最终值，再追加后面那些增量反而会重复。这是 `docs/harness.md`
+//! 为准，而 `Message` 里已经是最终值，再追加后面那些增量反而会重复。这是 `docs/streaming.md`
 //! §2.2 里"整条替换：以 `message` 为准"那句的具体做法。
 
 use pi_chord::delta::codec::Decoder;

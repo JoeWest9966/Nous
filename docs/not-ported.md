@@ -32,9 +32,16 @@
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `detaches retained writes and every returned record`（32 案里的一条，不是整个文件 —— 其余 20 条已在 `conformance/storage_conformance.rs`）：JS 的对象别名问题，同一个对象既能被调用方改、又能被后来的提交改。Rust 里记录以 `Value` 交出、行以 `Vec<SqliteRow>` 克隆，不存在共享引用，照抄只能写成恒真断言（决定：#21） | 2026-11-17 |
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `detaches prototype-like JSON keys without changing object prototypes`：同上的别名问题的另一半 —— `serde_json::Value` 是树，没有原型链，`__proto__` 只是一个普通键（决定：#21） | 2026-11-17 |
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `reserves ID 1 for the immutable root conversation`：**本库不种根会话**。上游迁移写死一条 id = 1 的根会话，本库迁移只建表、不写记录 —— 这是故意差别，不是漏了。证据：`fixtures/agent.sqlite` 里 `select count(*) from conversations where id=1` = **0**，`min(id)` = 2（决定：#21） | 2026-11-17 |
-| `packages/durable/src/testing/env-conformance.ts` | pi@v1.5.2 | 633 行 / 20 个 `createCase(` —— **是规范，但没有可测的真后端**：本库 `nous-env` 只有 trait（`FileSystem` / `Shell` / `ExecutionEnv`），一个实现都没有，而 conformance 测的正是真后端。造个假后端让它绿，什么也证明不了，那就是「绿得浅」。等本地 `FileSystem` + `Shell` 实现落地再抄（决定：#15） | 2026-11-17 |
+| `packages/durable/src/testing/env-conformance.ts` | pi@v1.5.2 | 633 行 / 20 个 `createCase(` —— **是规范，但没有可测的真后端**：本库 `nous-env` 只有 trait（`FileSystem` / `Shell` / `ExecutionEnv`），一个实现都没有，而 conformance 测的正是真后端。造个假后端让它绿，什么也证明不了，那就是「绿得浅」。等本地 `FileSystem` + `Shell` 实现落地再抄（决定：#15）。**2026-12-10：兑现条件已排进 B5 #142**（ExecutionEnv 接入工具执行后，套件在真后端上跑；在那之前本行保持「不提货」） | 2026-11-17 |
 | `packages/durable/src/testing/storage-benchmark.ts` | pi@v1.5.2 | 500 行 benchmark，`createCase(` 调用点 **0** —— 不是规范，与 `FLOOR.tsv` 的用例数下限无关。本库的性能基线是 `docs/bench-commit.md` 里那几条，按本库的写路径重写（1,000 次即时提交、每 100 次打一次 base、链长 200/400/800 的单次提交中位数）；照抄上游 benchmark 量的是上游实现（决定：#15） | 2026-11-17 |
 | `packages/durable/src/testing/{assertions,runner,types,index,commit-writes}.ts` | pi@v1.5.2 | 五个**工具**文件（共 169 行）：断言门面 / 用例注册器 / 用例类型 / 出口 / 提交写入辅助，`createCase(` 调用点 0。本库只有一张规范文件，夹具与断言就内联在 `conformance/storage_conformance.rs` 顶部（`backend` / `conversation` / `count` / `revision_count` / `delta` …），照抄注册器等于给不存在的东西造一层间接（决定：#15） | 2026-11-17 |
+
+| `packages/durable/src/harness/view.ts` | pi@v1.5.2 | ConversationView 状态视图（窗口 50/100）。本库客户端走 SSE 事件流 + 合帧，`wire.md` 按事件钉住；上游 1.5.0 自己删了 watchEvents 改视图，我们保留下游事件形态（决定：#132 对齐范围，spec-from-pi-durable.md §3） | 2026-12-10 |
+| `packages/durable/src/harness/transcript.ts` | pi@v1.5.2 | 客户端 transcript 的窗口化视图（`31-transcript` 示例）。同上：本库传输层是「snapshot + 补丁流」，不做上游那套 view（决定：#132） | 2026-12-10 |
+| `packages/durable/src/codemode/**` | pi@v1.5.2 | QuickJS 沙箱 + codemode 段：模型写脚本调工具。本库没有这个用法，出现该需求再评（决定：#132） | 2026-12-10 |
+| `packages/durable/src/tool-search/**` | pi@v1.5.2 | `tool_search` 工具本体（搜索并装载 deferred 工具）。注意：**`deferred` 声明语义在 B4 #141 要做**，不做的只是这个搜索工具（决定：#132） | 2026-12-10 |
+| `packages/durable/src/images/**` | pi@v1.5.2 | 图片适配（fit / resize / EXIF）。本库尚不支持图片输入，支持时再评（决定：#132） | 2026-12-10 |
+| `packages/durable/src/env/node.ts` | pi@v1.5.2 | Node 执行环境实现。本库环境是 Rust 的 `nous-env`，B5 #142 只接 trait 与一致性纪律，不搬 Node 实现（决定：#132） | 2026-12-10 |
 
 ## 扩展的段进真会话（2026-11-23 发现，当天接上）
 

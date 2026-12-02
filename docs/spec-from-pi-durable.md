@@ -1,37 +1,88 @@
 # 从 pi-durable 采纳什么、不采纳什么
 
-上游 `packages/durable/docs/spec.md`（7,296 行）+ 1.4.0→1.5.2 的 changelog，是**设计输入**，不是实现蓝图。这份表是"我们采纳哪几条、为什么、什么时候反悔"。
+上游 `packages/durable/docs/spec.md`（7,351 行）是 **agent 部分的唯一语义真相**。
 
-采样基准：`pi@v1.5.2`。上游自称 **Experimental，API 不预告就改**。
+> **2026-12-10 改向：agent 部分 = 上游的完整 Rust 重写。**
+> 总票 **#132**，20 张子票（#133–#155）覆盖 spec 的全部章节；本文件不再是「挑着采纳」的清单，
+> 而是**对齐状态表 + 偏离登记**。以前「第一版够用」那类理由全部作废（park / signals / 钩子链 /
+> 任务机器都在票上）。
 
-## 采纳
+## 0. 范围与唯一结构性偏离
 
-| 决定 | 上游怎么说 | 我们怎么落 | 反悔点 |
-|---|---|---|---|
-| **先落库、后可见** | 任何东西在展示前先提交进存储 | `nous-durable` 的写入顺序；SSE 能看到的必须库里先有（`docs/storage.md` 硬约束 2） | 如果某类中间态落库代价 >1000ms/次，改成延后落库并写清丢失窗口 |
-| **崩溃恢复** | 重开存储接上；死在半路的模型请求算一次失败尝试并重试 | 启动时扫未完成提交；重试有上限 | 上限调到 0（不重试）要写进这里 |
-| **进度延后落库** | `progress.persistWithinMs` 默认 1,000ms，崩溃丢约 1 秒流式内容，换来写盘次数降一个量级 | 我们取同一个量级；具体值写进 `docs/storage.md` | 有用户抱怨"崩了丢一坨"就降到 100–200ms |
-| **abort 要能撤销排队** | `onAbort: "withdraw"`（默认，未答的输入结算为 `aborted`）/ `"keep"`（留着下一轮答） | 我们的 abort 先做 `withdraw` | 出现"我按了停但下一条自己跑了"就考虑 `keep` |
-| **会话树 = `parent {id, at}`** | fork 在 entry 上分叉 | 已在 `wire.md` 钉住 | — |
-| **按会话的 compaction 设置** | `configure({ compaction })` 存在 `pi.agent`，子会话与 fork 继承 | 我们存在会话记录里，字段进 `wire.md` 再实现 | 只剩全局一份能省事就改 |
-| **记录版本 + 任务过旧判定** | `pi.tool` v4 / `pi.generation` v3；新版写的库旧版不打开，旧版看到会 `task_too_old` | 采纳**思路**：记录带版本、任务带最低版本；**版本号自己定** | 我们的版本号和上游对齐时（真要互通）才抄数字 |
-| **存储一致性测试套件** | `src/testing/**`（3,444 行）：`storage-conformance` / `env-conformance` / `commit-writes` / 基准 | 改写进 `crates/nous-durable/conformance/`，是 `verify.sh` 的一部分 | 不停 |
-| **只依赖序列化字段名** | 上游在 `record` 里存 pi-ai 的 `Message` JSON | `nous-ai` 的 `camelCase` 对齐 `wire.md` | — |
+- **对齐范围**：`pi-durable` / `nous-sessions` / `nous-extend` / `nous-ext-sdk` —— 即 agent 本体。
+- **外围不对齐**：模型插件、触发器、元素库、NousDesk 等是 agent 之外的宿主自由度。上游
+  spec §7.1 明说 registry「process-local, not persisted」、§4 允许宿主自接 breaker，我们的
+  隔离 / 预算 / 熔断 / 审计属于这一层，保留。
+- **唯一结构性偏离：扩展进程外置**（一扩展一进程 + 帧协议）。由此产生两条特殊纪律：
+  1. **状态搬进提交，进程留在外面**：扩展状态落 `pi.ext` 文档、与结果同一 commit，hook 只读
+     宿主投影的 snapshot、只返回新状态（C2 #145）。
+  2. **wraps 需要选边**（C6 #149）：同进程装饰对象这件事进程外做不到，声明式 / 帧往返 /
+     不采纳三选一，动工前拍板。
 
-## 不采纳（并写下反悔点）
+## 1. 对齐状态表（spec 章节 → 票 / 现状）
+
+| 上游章节 | 内容 | 状态 |
+|---|---|---|
+| §2 Core records / entries / submissions | 会话、entry、fork、submission | 已落 |
+| §3 Documents | 文档域、rewind、fork-asOf | 已落（`pi.ext` 是新增 kind，见 C2 #145） |
+| §4 / §4.1 事务 / deferred commit | 提交线、延后落库 | 提交线已落；**deferred 不做**（永久，见 §3） |
+| §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | **A1 #133** |
+| §5.2–5.3 Effect sandwich / Terminal | intent→副作用→outcome；终态原子四件事 | **A5 #134** |
+| §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership | **A2 #135** |
+| §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | **B1 #138** |
+| §5.7 Signals | 等外部世界、`harness.signal()` | **B2 #139**（含 `/v1` 投递端点） |
+| §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | **D1 #150** |
+| §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | **C0 #143** |
+| §7.1 wraps | 工具 / 段装饰 | **C6 #149（先选边）** |
+| §7.2 Hooks（9 种） | beforeTool / afterTool | **C3 #146** |
+| §7.2 其余七种 | beforeRequest…afterRun | **C4 #147**（beforeCompact 挂 D2） |
+| §7.3 工具管道 | callers / modelTools / deferred / 嵌套 | **B4 #141** |
+| §7.3 park | 工具挂起、cancel、invalid_park | **B3 #140** |
+| §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23）；吃文档与写路径合并在 **C5 #148** |
+| §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
+| §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
+| §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
+| §8.3 Generation | 七相位任务 | **A3 #136**（`resume.rs` 行为保留、并入 prepare） |
+| §8.4 Tool 任务 | call / execute / parked 相位 | 随 A3 + B3；调用身份 **C1 #144** |
+| §8.5 工具轮 / maxTurns | 回合上限与结算 | 随 A3 |
+| §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
+| §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | **D2 #151** |
+| §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
+| §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |
+| Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | **A4 #137** |
+| ExecutionEnv（§2.2 / §8.4） | 每会话执行环境 | **B5 #142** |
+| group-commit（`docs/group-commit.md`） | 提交合批 | **D6 #155**（最后，benchmark 先行） |
+
+## 2. 总验收判据
+
+**任意时刻 `kill -9` 整个引擎进程 → 重启 → 所有非终态 Task 从最后 checkpoint 续跑，
+submission 结算语义不变，replay-safe 工具不重复执行副作用（memo 幂等键）。**
+
+这条过了，才算拿到 pi-durable 的时间轴。hooks 只是它露在外面的接口。
+
+## 3. 不采纳（合法分歧，逐条带反悔点）
 
 | 不采纳 | 上游的东西 | 理由 | 反悔点 |
 |---|---|---|---|
-| **状态视图取代事件流** | 1.5.0 删了 `watchEvents`，改 `Conversation.watch()` + `ConversationView`（窗口 50/100） | 我们的客户端（桌面 / 手机）都是事件驱动 + SSE 合帧，`wire.md` 整张表已经按事件钉住。改成状态视图等于三端重写 | 除非要做"纯渲染客户端"（无本地状态），才值得再评 |
-| **watch 那套语义** | `WatchHandle` / `WatchEnd` / 变更折叠 / 超一万条根替换 | 事件流 + `chord::watch` 已经够 | 长会话（>10k 条）渲染出问题时再回来看 |
-| **可挂起的工具（park）** | `execute()` 可返回 `{ sleep }` / `{ wait }`，配合 signals、gates、hook 任务 | 第一版单层任务够用；这套是上游最重的一块（1.5.0 的 75 条变更主干） | Nous 真要做"等外部事件"的工具（webhook / 人工审批）时，照这一节的语义补 |
-| **signals** | `defineSignal` / `harness.signal()` / `readSignal` | 同上，没有 park 就不需要 | 同上 |
-| **`codemode`（QuickJS 沙箱）** | `packages/codemode` + `durable/src/codemode` | qrd3wh 一行都没 import | 要做"模型写脚本调工具"时才评 |
-| **`images` / `tool-search`** | `durable/src/{images,tool-search}` | 同上，未使用 | 支持图片输入时才评 |
-| **`plans` / 多 provider SDK** | `packages/ai` 的 6 家 SDK | `nous-ai` 只留 4 方言 | 出现新方言时按 `AGENTS.md` 4.2 加 |
+| **状态视图取代事件流** | 1.5.0 删 `watchEvents`，改 `Conversation.watch()` + `ConversationView` | 客户端（桌面 / 手机）是事件驱动 + SSE 合帧，`wire.md` 整张表按事件钉住；改视图 = 三端重写 | 做「纯渲染客户端」（无本地状态）时再评 |
+| **watch 那套语义** | `WatchHandle` / 变更折叠 / 超一万条根替换 | 事件流 + `chord::watch` 已够 | 长会话（>10k 条）渲染出问题时回来看 |
+| **`codemode`（QuickJS 沙箱）** | `packages/codemode` + `durable/src/codemode` | 旧面板一行都没 import | 要做「模型写脚本调工具」时才评 |
+| **`images` / `tool-search`** | `durable/src/{images,tool-search}` | 未使用（`deferred` 工具的声明语义在 B4，不含 tool_search 本体） | 支持图片输入 / 超大工具集时才评 |
+| **`plans` / 多 provider SDK** | `packages/ai` 的 6 家 SDK | `pi-ai` 只留 4 方言 | 出现新方言时按 `AGENTS.md` 加 |
+| **memory / jsonl / cloudflare 后端** | `storage/{memory,jsonl,indexeddb,sqlite/cloudflare}` | 单 SQLite 后端（#12） | 出现第二宿主形态时再评 |
+| **deferred commit** | §4.1，`persistWithinMs = 1000` | **永久不做**（2026-11-17 拍板）：每次 partial 真提交，100ms 时间闸 + 单飞；代价是事务数 ~10/秒，语义不变 | 写盘成为实测瓶颈时回到上游 §4.1；数据见 `docs/bench-commit.md` |
+| **上游 per-document `migrate` 链** | `LiveDoc.version` / `migrate` | 本库文档记录没有 per-document 版本号，也从没写过 v1/v2，迁移无对象 | 真需要时按 `docs/storage.md` 的迁移链走，不单开一套 |
 
-## 读上游的正确姿势
+## 4. 读上游的正确姿势
 
-1. 先读 `CHANGELOG.md` 里 **`### Breaking Changes`** 段 —— 那是上游自己承认的语义变更，最值钱。
-2. 再读 **`### Fixed`** 段 —— 每一条都问"我们有没有同一个毛病"，结论写进 `docs/pitfalls-from-pi.md`。
-3. `spec.md` 当**问题清单**读：它回答的是"这件事有哪几个坑"，不是"代码该长什么样"。
+1. 先读 `CHANGELOG.md` 的 **`### Breaking Changes`**——上游自己承认的语义变更，最值钱。
+2. 再读 **`### Fixed`**——每条都问「我们有没有同一个毛病」，结论写进 `docs/pitfalls-from-pi.md`。
+3. `spec.md` 当**规范**读（现在是全面对齐，不再是问题清单）；实现侧的提货记录进 `SOURCES.md`，
+   决定不做的东西进 `docs/not-ported.md`（判据由 `verify.sh` 第 4 段机器执行）。
+
+## 5. 相关文档
+
+- `docs/streaming.md` —— #14 提货的留档与提交节奏五件事（现行规则在 §2）
+- `docs/projection.md` —— SSE 投影表（`#14` / `#22` 共用）
+- `docs/dependency-graph.md` —— 依赖契约图人读版（机器版 `dependency-graph.toml`）
+- `docs/not-ported.md` —— 决定不提货的上游文件台账

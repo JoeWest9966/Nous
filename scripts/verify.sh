@@ -613,7 +613,7 @@ PY
 	fi
 
 	# 4e 依赖边：只许契约图里那几条（机器版是 docs/dependency-graph.toml，
-	# 人读版在 docs/harness.md §7；#89 把读表改成单一真相，断言口径未变）。
+	# 人读版在 docs/dependency-graph.md；#89 把读表改成单一真相，断言口径未变）。
 	ALLOWED=$(python3 - <<'PYEOF'
 import json, subprocess, sys
 try:

@@ -1,4 +1,4 @@
-//! 中断落在库里的那一步（票 `#14`，`docs/harness.md` §1 ④）。
+//! 中断落在库里的那一步（票 `#14`，`docs/streaming.md` §1 ④）。
 //!
 //! 上游 `generation.ts:668-674` 的 `convertPartial`：把 `pi.live.generation.message` 复制成一条
 //! `stopReason: "aborted"` 的 assistant entry，然后由调用方替换或删掉 `generation`。本库**自写**，
@@ -13,7 +13,7 @@
 //! 2. **entry 的 id 由调用方给**。上游 `tx.appendEntry` 自己 mint；本库
 //!    `StorageWrite::Entry` 要求记录里带 `id`。
 //!
-//! ## 与 `classify` 的竞争（`docs/harness.md` §1 ③ 附 (3) 的反面）
+//! ## 与 `classify` 的竞争（`docs/streaming.md` §1 ③ 附 (3) 的反面）
 //!
 //! abort 到达时若有一次提交在飞，`Session` 的存储锁会让它先跑完，`convert_partial` 再读到**它之后**
 //! 的 `generation`。若那时的 `generation` 已被终态提交清掉，这里返回 `Ok(None)` ——

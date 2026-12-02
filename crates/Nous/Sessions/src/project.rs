@@ -1,6 +1,6 @@
 //! `CommitPublication` → `nous_wire::RemoteEvent`。SSE 的**唯一**入口。
 //!
-//! 语义（`docs/harness.md` §2，`#14` 与 `#22` 共用）：
+//! 语义（`docs/streaming.md` §2，`#14` 与 `#22` 共用）：
 //!
 //! - **不能假设每条提交都有 `message_update`。** 只有 `Document::Change` + `kind == "pi.live"`
 //!   + op 触及 `generation.message` 才产出 `MessageChange`；其余格 0 帧。

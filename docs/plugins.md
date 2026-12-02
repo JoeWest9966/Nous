@@ -68,7 +68,7 @@
 
     所以「换出品方」不是改一行文档：目录挪到 `crates/<新 vendor>/`（#99 起这批只换目录与全名，
     包名保留避免全仓 cargo rename）、
-    `docs/dependency-graph.toml` 与 `docs/harness.md` §7 的边名一起改（这些是票面要写清的）。
+    `docs/dependency-graph.toml` 与 `docs/streaming.md` §7 的边名一起改（这些是票面要写清的）。
     现状七家：`Nous`（多数）、`Data`（`data-manager` / `archive`）、`Element`（`Models`）、
     `Trigger`（`Trigger_Core` / `Dispatcher`）、`Pi`（`ai` / `chord` / `durable`）、
     `Template`（`Presets` / `Presets-Admin` / `Combos`）、`Settings`（`About_Modules`）。

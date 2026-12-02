@@ -1,4 +1,4 @@
-//! 投影的判据：`docs/harness.md` §2 那张表，一格一格钉住。
+//! 投影的判据：`docs/streaming.md` §2 那张表，一格一格钉住。
 //!
 //! 十条，按票面分四组：**5 条真数据驱动**（块与文本来自 `fixtures/agent.sqlite` 里真 assistant
 //! 消息）+ **3 条构造**（两条来自用户点名的语义：应用时下标、参数增量只来自 `StreamingJsonParser`）
@@ -727,7 +727,7 @@ fn tool_slot(call_id: &str, name: &str, status: &str, output: Option<&str>) -> V
 #[test]
 fn a_tool_slot_appearing_is_a_start_and_its_output_is_an_update() {
     // 新槽：`Set(["tools", 0], slot)` —— 工具启动。这一帧必须来自**这一次提交**，
-    // 不是「等工具结束再补」，否则客户端 60 秒看不见卡片（`docs/harness.md` §1 ③ 附 (5)）。
+    // 不是「等工具结束再补」，否则客户端 60 秒看不见卡片（`docs/streaming.md` §1 ③ 附 (5)）。
     let value = live_with_tool(tool_slot("call-1", "bash", "running", None));
     let started = tool_changes(&live_change(value.clone(), &[Op::Set(tool_path(0), value["tools"][0].clone())]))
         .expect("投影不该失败");
