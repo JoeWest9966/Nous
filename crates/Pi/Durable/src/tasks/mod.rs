@@ -30,11 +30,17 @@
 //! [`crate::session::tasks::TaskHost`] 在打开时拿一个 [`crate::harness::clock::Clock`]，
 //! 整条会话的章都从它来（上游 `HarnessOptions.now` 的同一条纪律）。
 
+pub mod effect;
 pub mod limit;
 pub mod machine;
 pub mod state;
 pub mod version;
 
+pub use effect::{
+    completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
+    tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
+    ToolResultEntry,
+};
 pub use limit::{
     abort_handler_cut_off_message, after_tool_runs, cut_off_count, cut_off_too_often,
     faulted_outcome, generation_cut_off_message, restart_limit_outcome,

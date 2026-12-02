@@ -3026,3 +3026,39 @@ sandwich 归 A5；sleep / signal 归 B1/B2。`NextState` 里因此没有 `pendin
 （例如 ownership 图上的级联标记），那把锁的粒度要重议 —— 现在假设一次读改写只动一条任务
 记录。若宿主需要「每个会话不同的钟」，把钟从 `TaskHost` 提到 `HarnessOptions` 即可，
 `Session` 公开面仍不必动。
+
+## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
+
+**背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
+终态原子四件事（写终态 task record + 追加 result entry + 退役任务域文档 + 结算 submission）在
+A5 落地；调度循环仍是 A2（#135）、park 仍是 B3（#140）。
+
+**决定**：
+
+1. **纯层放 `pi_durable::tasks::effect`**：`Replay` / `ToolPhase` / `Recovery` 与 intent
+   checkpoint、结果 entry、终态 outcome、**一次提交的批次**都是纯函数。提交点与存储扫描放
+   `session::tasks::TaskHost`，与 A1 同一条分层（语义可单测、提交才碰 SQLite）。
+2. **intent / outcome 分离用同一份任务写路径**：`commit_intent` 走 `machine::commit_state` 把
+   checkpoint 换成 `{ phase: execute, arguments, replay, idempotencyKey }`；`finish_tool` 复用
+   `machine::with_state` + `stamp_lifecycle` + `commit_and_publish`，不另造第二条任务写路径。
+3. **终态四件事一次事务**：`tool_finish_batch` 把 task / entry / 文档退役 / submission 拼成**一批**
+   写，`finish_tool` 一次 `commit_and_publish` 提交。判据用 `CommitObserver` 断言「只多一份
+   publication，且它同时带四类改动」，用失败注入（非法 status 让 tasks 表 CHECK 在 flush 抛错）
+   断言整批回滚——四者要么都在、要么都不在。
+4. **`completing` hold 的拆分点按 spec §5.5 rule 4**：任务自有普通工作还活着时，hold 提交
+   结果 entry + submission（`completing` 记录带 outcome）；终态记录、任务域文档退役留到
+   `finalize_completing`。`owned_work_live` 沿 owner 边 + 自有会话普通遍历（`background` 是边界）。
+5. **`durationMs` 取工具任务 `startedAt` 到结果提交的跨度**（`effect::tool_result_entry`），含
+   park / 睡眠整段；没有 `startedAt` 记 0。章来自注入的钟，不读 `SystemTime`。
+6. **recovery 的决定在库里**：`recover_tool` 读 checkpoint 的阶段与 replay——`call` → 重来，
+   `execute`+safe → 重跑（幂等键去重），`execute`+unsafe → `interrupted` 且不重跑。`unsafe`
+   的重跑禁止由 `resume_tool_task` 保证（它根本不在该分支调用 exec）。
+
+**不做什么**（票面边界）：调度循环 / ownership 图 / abort 级联归 A2；park 本身归 B3；sleep /
+signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::call_tool_with_id` 等 A2
+调度器与 B3 park 就位**——现在没有 durable 工具任务在跑那两处，提前接线只会造出一套没人驱动的
+相位。C1 的 durable 调用身份（`call_tool_with_id`）届时从工具任务 id + attempt + 调用序号派生。
+
+**反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
+文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
+checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
