@@ -49,7 +49,7 @@
 | §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | **D2 #151** |
 | §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
 | §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |
-| Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | **A4 #137** |
+| Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | 已落（A4 #137：`reset()` 命令 + `pi.inbox` 最小队列；`pi.generation` 在工具轮边界落地 reset、`control.handoff` 继续 run、`control.terminate` 结束；`context` 按 head 标记切新上下文。判据 `generation_reset.rs`。**生产 `turn.rs` 接线仍待薄壳**，见 decisions 2026-12-13 A4） |
 | ExecutionEnv（§2.2 / §8.4） | 每会话执行环境 | **B5 #142** |
 | group-commit（`docs/group-commit.md`） | 提交合批 | **D6 #155**（最后，benchmark 先行） |
 

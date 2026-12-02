@@ -793,7 +793,13 @@ impl TaskHost {
             entry.insert("conversationId".to_string(), json!(current.conversation_id));
             entry.insert("kind".to_string(), json!(draft.kind));
             for (key, value) in draft.fields {
-                entry.insert(key, value);
+                // `head: "self"` 是上游 EntryDraft 的字面量：指向这条草稿落地后的 id。
+                // id 在锁内 mint，所以在这里翻译，而不是在调用点猜。
+                if key == "head" && value == serde_json::json!("self") {
+                    entry.insert("head".to_string(), json!(entry_id));
+                } else {
+                    entry.insert(key, value);
+                }
             }
             writes.push(StorageWrite::Entry(Value::Object(entry)));
             entry_ids.push(entry_id);

@@ -173,6 +173,187 @@ pub async fn submit_message(
     })
 }
 
+/// `reset()` 的入参。
+#[derive(Debug, Clone)]
+pub struct ResetRequest {
+    pub conversation: Id,
+    /// 交接文本：`None` = 从零开始；`Some` = 带一段用户消息起新上下文。
+    pub handoff: Option<String>,
+    pub request_id: Option<String>,
+}
+
+/// `reset()` 的结果。空闲时直接落地（`done`），忙时排队（`queued`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOutcome {
+    pub submission_id: Id,
+    /// 空闲落地时是新建的 `pi.reset` entry；排队时为 `None`。
+    pub entry_id: Option<Id>,
+    pub status: String,
+}
+
+/// `reset(handoff)`：开一个新上下文（spec §6 / README「Reset and Handoff」）。
+///
+/// - 空闲且没有排队项：直接追加一条 `head="self"` 的 `pi.reset` entry，submission 结算 `done`。
+/// - 忙（`pi.live.run` 在）或已有排队项：写一条 `write/queued` submission 并把它排进 `pi.inbox`；
+///   真正落地由 `pi.generation` 在工具轮的边界上做（当前 run 以 `reset` 结算）。
+///
+/// reset 是**一条 write**，不是一次生成：它本身不触发 run。
+pub async fn reset(
+    session: &Session,
+    request: ResetRequest,
+    actor: &Actor,
+) -> Result<ResetOutcome, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let (entry_id, submission_id) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+        (storage.mint_id()?, storage.mint_id()?)
+    };
+
+    // 文档 / run 的读取都在锁内、在第一次表写之前。
+    let busy = {
+        let storage = storage_mut(&mut guard)?;
+        let live_address = json!({
+            "kind": LIVE_KIND,
+            "scope": { "kind": "conversation", "conversationId": request.conversation },
+        });
+        let live_id = storage
+            .find_document(&live_address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(Value::as_i64));
+        match live_id {
+            Some(id) => storage
+                .materialize(id, DocumentPoint::Current)?
+                .is_some_and(|doc| doc.value.get("run").is_some_and(|run| !run.is_null())),
+            None => false,
+        }
+    };
+
+    // 空闲且没有排队项：直接落地。
+    let inbox_address = json!({
+        "kind": crate::harness::inbox::INBOX_KIND,
+        "scope": { "kind": "conversation", "conversationId": request.conversation },
+    });
+    let inbox_snapshot = {
+        let storage = storage_mut(&mut guard)?;
+        let inbox_id = storage
+            .find_document(&inbox_address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(Value::as_i64));
+        match inbox_id {
+            Some(id) => storage.materialize(id, DocumentPoint::Current)?,
+            None => None,
+        }
+    };
+    let queued_items = inbox_snapshot
+        .as_ref()
+        .map(|doc| crate::harness::inbox::items_of(&doc.value))
+        .unwrap_or_default();
+
+    if !busy && queued_items.is_empty() {
+        let mut entry = json!({
+            "id": entry_id,
+            "conversationId": request.conversation,
+            "kind": "pi.reset",
+            "head": entry_id,
+            "actor": actor,
+        });
+        if let Some(handoff) = request.handoff.as_deref() {
+            entry["model"] = json!([{
+                "role": "user",
+                "content": handoff,
+                "timestamp": now_ms(),
+            }]);
+        }
+        let mut submission = json!({
+            "id": submission_id,
+            "conversationId": request.conversation,
+            "type": "write",
+            "status": "done",
+            "entry": entry_id,
+            "actor": actor,
+        });
+        if let Some(request_id) = request.request_id {
+            submission["requestId"] = Value::String(request_id);
+        }
+        commit_and_publish(
+            session,
+            &mut guard,
+            vec![StorageWrite::Entry(entry), StorageWrite::Submission(submission)],
+        )
+        .await?;
+        return Ok(ResetOutcome {
+            submission_id,
+            entry_id: Some(entry_id),
+            status: "done".to_string(),
+        });
+    }
+
+    // 忙 / 有排队项：排进 inbox，等 generation 在边界上落地。
+    let mut entry_draft = json!({
+        "kind": "pi.reset",
+        "head": "self",
+    });
+    if let Some(handoff) = request.handoff.as_deref() {
+        entry_draft["model"] = json!([{
+            "role": "user",
+            "content": handoff,
+            "timestamp": now_ms(),
+        }]);
+    }
+    let mut items = queued_items;
+    items.push(crate::harness::inbox::InboxItem::Write {
+        id: submission_id,
+        entry: entry_draft,
+    });
+    let items_value = serde_json::to_value(&items)
+        .map_err(|error| CommandError::BadRequest(format!("inbox items: {error}")))?;
+    let mut writes = Vec::new();
+    match &inbox_snapshot {
+        Some(doc) => {
+            let id = doc
+                .record
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| CommandError::BadRequest("pi.inbox record has no id".to_string()))?;
+            writes.push(
+                crate::harness::generation::live_fields_change(id, doc, &[("items", Some(items_value))])
+                    .map_err(|error| CommandError::BadRequest(error.to_string()))?,
+            );
+        }
+        None => {
+            writes.push(StorageWrite::DocumentCreate {
+                id: entry_id,
+                record: crate::harness::inbox::inbox_record(entry_id, request.conversation),
+                content: DocumentContent::Base {
+                    version: 0,
+                    value: json!({ "items": items_value }),
+                },
+            });
+        }
+    }
+    let mut submission = json!({
+        "id": submission_id,
+        "conversationId": request.conversation,
+        "type": "write",
+        "status": "queued",
+        "actor": actor,
+    });
+    if let Some(request_id) = request.request_id {
+        submission["requestId"] = Value::String(request_id);
+    }
+    writes.push(StorageWrite::Submission(submission));
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(ResetOutcome {
+        submission_id,
+        entry_id: None,
+        status: "queued".to_string(),
+    })
+}
+
 /// 按**地址**取这个会话当前在世的 `pi.live` 文档 id；没有在世的返回 `None`。
 ///
 /// live 是会话级**单例**（上游 `tx.doc(LiveDoc, conversation)` 的语义）：每轮收尾只清

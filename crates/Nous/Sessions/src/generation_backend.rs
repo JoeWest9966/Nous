@@ -143,6 +143,7 @@ impl GenerationBackend for ProviderBackend {
             .await
         {
             Ok(result) => {
+                let terminate = result.terminate;
                 let text = result
                     .into_content()
                     .into_iter()
@@ -151,7 +152,18 @@ impl GenerationBackend for ProviderBackend {
                         _ => None,
                     })
                     .collect::<String>();
-                ToolExecution::text(text)
+                let mut execution = ToolExecution::text(text);
+                // `AgentToolResult.terminate` 映射到 `control.terminate`（spec §8.5）。handoff 由
+                // 扩展工具在 C4 的 `control` 通道里给；当前 `AgentToolResult` 没有那个字段。
+                if terminate {
+                    execution = execution.with_control(
+                        pi_durable::tasks::generation::ToolControl {
+                            terminate: Some(true),
+                            ..Default::default()
+                        },
+                    );
+                }
+                execution
             }
             Err(error) => ToolExecution::error(error.to_string()),
         }
