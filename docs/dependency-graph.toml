@@ -1,6 +1,6 @@
 # 依赖契约图表（`verify.sh` §4e 的机器可读真相）
 #
-# 人读的说明在 `docs/harness.md` §7；这里是同一张表的机器版。
+# 人读的说明在 `docs/dependency-graph.md`；这里是同一张表的机器版。
 # `verify.sh` 从本文件读 allow 集合：对每个 `nous-*` 依赖，若其名字不在
 # 对应包的 `allow` 列表里就报「依赖边不在契约图表里」。判定阈值与断言未变。
 

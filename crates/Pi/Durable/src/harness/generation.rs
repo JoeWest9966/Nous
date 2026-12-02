@@ -1,5 +1,5 @@
 //! 一次生成的流式落库：`packages/durable/src/harness/generation.ts` 的 `streamResponse` 与
-//! `classify`（票 `#14`，`docs/harness.md` §1 ③）。
+//! `classify`（票 `#14`，`docs/streaming.md` §1 ③）。
 //!
 //! ## 三处转译（不是照抄，改的地方都写在这里）
 //!
@@ -16,7 +16,7 @@
 //!    `&mut Value`（它就地清空被跟踪调用的参数），所以仍然序列化一份 —— 代价与上游的
 //!    `copyJson` 同级。
 //!
-//! ## 提交节奏的四面（判据见 `docs/harness.md` §5）
+//! ## 提交节奏的四面（判据见 `docs/streaming.md` §5）
 //!
 //! 1. **节拍**：两次提交至少隔 `interval_ms`（上游默认 100 ms）；
 //! 2. **单飞**：任何时刻至多一次提交在飞。本库是**结构性**保证 —— 提交就在流循环里
@@ -336,7 +336,7 @@ async fn flush(
     Ok(())
 }
 
-/// 重试策略。上游 `settings.retry`；本库只抄**判定与退避参数**，不抄「恢复」（`docs/harness.md`
+/// 重试策略。上游 `settings.retry`；本库只抄**判定与退避参数**，不抄「恢复」（`docs/streaming.md`
 /// §3.2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetryPolicy {

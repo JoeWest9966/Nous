@@ -4,7 +4,7 @@
 //! 一致性套件）、`types`（记录与草稿的形状）、`session`（#13）。
 //! `harness`（#14）已落齐：`json` / `partial` / `live`（类型、九个 draft 变更函数、
 //! `checkpoint_when`）/ `generation` / `abort` / `project`（8 类 `MessageChange` 的投影，`#22`
-//! 与它共用 `docs/harness.md` §2 那张表）。
+//! 与它共用 `docs/streaming.md` §2 那张表）。
 //!
 //! ## 契约面（AGENTS.md §二）
 //!

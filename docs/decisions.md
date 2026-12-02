@@ -10,6 +10,37 @@
 
 ---
 
+## 2026-12-10 · Agent 部分全面对齐上游 pi-durable（总票 #132，20 张票）
+
+**决定**：Nous 的 **agent 部分**（`pi-durable` / `nous-sessions` / `nous-extend` / `nous-ext-sdk`）
+= 上游 `packages/durable` 的完整 Rust 重写，不再是「挑着采纳」。任务机器、effect sandwich、
+调度器、睡眠 / signal / park、九种 hook、inbox、compaction、reset/handoff、ExecutionEnv、
+`pi.usage` 入文档域、`pi.live` 提交纪律、group commit 全部开票（#133–#155），
+对齐状态表见 `docs/spec-from-pi-durable.md`。
+
+**为什么**：之前几轮只提了存储与 generation 的三段，把 park / signals / hooks / 调度器划进
+「第一版够用」。后果是扩展只能是 capability provider（`sections` / `tools` / `nameplates`），
+没有 `hooks` / `wraps` 就没有「改行为」的自由；而没有任务机器，`beforeTool` 的 gate 连
+「醒来从 phase 顶部重跑」都无处安放。这次把地基先补齐，hook 是地基上的住户。
+
+**保留的结构性偏离**：扩展进程外置（一扩展一进程 + 帧协议 + 隔离 + 预算 + 熔断 + 审计）。
+配套纪律是「状态搬进提交，进程留在外面」：扩展状态落 `pi.ext` 文档、与结果同一 commit，
+hook 只读宿主投影的 snapshot、只返回新状态（C2 #145）。上游 spec §7.1「registry 不持久化」
+与 §4「宿主可自接 breaker」给这层留了位置。唯一真冲突是 `wraps`（同进程装饰对象），
+三选一在 C6 #149 拍板。
+
+**文档随之整理**：`docs/harness.md`（429 行，#14 的提货单 + 投影表 + 依赖图混装）拆成
+`docs/streaming.md`（留档 + 提交节奏）、`docs/projection.md`（SSE 投影表）、
+`docs/dependency-graph.md`（依赖图人读版）三份，原文件删除；`docs/to-build.md` 里已废弃的
+「8 章双语 md」草案删（118 → 48 行）；`docs/spec-from-pi-durable.md` 从采纳清单改写为对齐状态表。
+
+**反悔点**：若上游发布 2.0 且 spec 结构大改，重估「逐章对齐」是否仍是正确的跟踪方式；
+若进程外置被证明无法承载 gate 的延迟预算（C3 #146 的实测），回到「hook 内嵌宿主进程」的
+混合形态，但 `pi.ext` 的状态纪律不变。
+
+---
+
+
 ## 2026-11-26 · 自省三件套：**原料归宿主，视图归插件**
 
 **决定**：`/v1/_routes`、`/v1/capabilities`、`/v1/openapi.json` 搬进 `Device` 插件，但
@@ -1035,7 +1066,7 @@ spawn 集合 2→5，补 #78 的 env-ssh mux/remote 与 #75 的 repo git（都�
 不能靠放宽断言消红。`use rusqlite` 本身不改变 Cargo 依赖图——§1.1 看 normal 依赖、
 §1.5 看源码，两条从不同源取数，哨兵要分别注入。
 **反悔点**：若 #73 dispatcher / #84 ext-admin 之后又引入新的 `nous-*` 直接依赖，
-只在 `docs/dependency-graph.toml` 与 `docs/harness.md` §7 两处同步补边并重跑全量判据；
+只在 `docs/dependency-graph.toml` 与 `docs/streaming.md` §7 两处同步补边并重跑全量判据；
 不许把新边塞进「排除项」或关掉 §4e。
 
 ## 2026-11-24 · review #10：幂等回执与变更同提交，失败整体回滚
@@ -1961,7 +1992,7 @@ minor），加目录的这次算 patch。考古推出 0.2.1、`--check` 要求�
 ① 删 `crates/Template/Presets/Cargo.toml` 对 `nous-presets-admin` 的依赖（handler 搬进本 crate）；
 ② 删 `crates/Template/Presets/plugin.toml` 的 `[requires]` 那行；
 ③ 删 `docs/dependency-graph.toml` 的 `nous-presets = ["nous-presets-admin"]` 边，并同步
-`docs/harness.md` §7 的人读版（两处逐行相等，只改一处 = 空跑的绿）；
+`docs/streaming.md` §7 的人读版（两处逐行相等，只改一处 = 空跑的绿）；
 ④ **端点归属（13/19）不动** —— 拆的是实现，不是账：那 13 条仍归 `Presets`、19 条仍归
 `Presets-Admin`，URL 一格不改。
 判据是 `check-plugins.sh` 与 `verify.sh` §4e **两条同时绿**（任一红 = 顺序做错了），

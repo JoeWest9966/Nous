@@ -1,5 +1,5 @@
 //! `streaming_json` 的三条判据（上游没有这个模块的测试，所以判据是本库自建的 —— 见
-//! `docs/harness.md` §6 第 2 条）：
+//! `docs/streaming.md` §6 第 2 条）：
 //!
 //! 1. **完整合法输入**上 `snapshot()` 等于 `serde_json` 的解析结果；
 //! 2. 把 `append()` 返回的 `JsonChange` 依次应用到空值，**结果等于**同一时刻的 `snapshot()`
@@ -232,7 +232,7 @@ fn any_prefix_is_tolerated_and_the_snapshot_only_grows() {
 /// 一个值字符串第一次出现时是一条带全文的 `Set`；继续追加时才是 `Append`。
 ///
 /// 「第一段不能变成 append」这条在上游那边对应 `Set` 的语义：`toolcall_delta` 是追加文本，
-/// 用 `Set` 表达设值会让客户端拼出坏 JSON 且不报错（见 `docs/harness.md` §2.2 的铁律）。
+/// 用 `Set` 表达设值会让客户端拼出坏 JSON 且不报错（见 `docs/streaming.md` §2.2 的铁律）。
 #[test]
 fn a_value_string_starts_with_set_and_continues_with_append() {
     let mut parser = StreamingJsonParser::new();

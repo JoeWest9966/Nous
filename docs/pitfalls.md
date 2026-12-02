@@ -346,7 +346,7 @@ worktree 新建的 `skill/<id>` 分支没有 upstream，push 直接失败。
 路径（建会话 → 血缘 → 回执），判定不参与；哨兵分别弄坏两处，各有对应判据变红。
 ## 2026-11-21 · 契约图表内嵌在判据脚本里，文档补图追不上
 
-**症状**：#89 按票面在 `docs/harness.md` 补了 7 条 `nous-server` 依赖边，
+**症状**：#89 按票面在 `docs/streaming.md` 补了 7 条 `nous-server` 依赖边，
 `verify.sh` §4e 仍红，且脚本里那份 allow 表与文档是两份真相。
 **根因**：判据读的是内嵌 dict，不是它声称要读的契约文档；改文档对判据没有任何影响。
 **解**：机器版图表移进 `docs/dependency-graph.toml` 由脚本直接读，文档 §7 是同一张表；

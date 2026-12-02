@@ -85,7 +85,7 @@ export const DEFAULT_PROGRESS_POLICY: ProgressPolicy = {
 |---|---|---|
 | 流式 partial（`generation.message`） | 闸 `partialIntervalMs = 100` | **已落**（`harness/generation.rs`）：每帧一次真提交 = 一条 revision |
 | 工具输出（`tools[].output` / `droppedBytes` / `diagnostics`） | 闸 `outputIntervalMs = 100`，另按「每写 1 字节歇 1/100 KiB 秒」配速（`chord/src/output.ts:306` `PROGRESS_BYTES_PER_SECOND = 100 * 1024`，`:395` 用它算下一次） | **未落**（属工具执行票）。落的时候照抄这两个数，别自创 |
-| 书签类变更（`run` / `compactions` / `compactionFailure` / `runFailure` / `retry` / abort） | **无自家节拍**：都走 `PROGRESS_COMMIT`（deferred），攒到下一次读或写 `pi.live` 的提交顺手带走，最迟 `persistWithinMs = 1000` | **无窗口，但必须自己提交**：deferred 被砍（`docs/decisions.md`）之后没有「攒着」这回事 —— **每次状态转换自带一次提交**（工具启动一次、结束一次、abort 一次），一次提交一条 revision。不许攒到工具结束，也不许「跟着下一个事件走」：一个跑 60 秒的 `bash` 期间没有下一个事件，攒就等于客户端 60 秒看不见它（`docs/harness.md` §1 ③ 附 (5)） |
+| 书签类变更（`run` / `compactions` / `compactionFailure` / `runFailure` / `retry` / abort） | **无自家节拍**：都走 `PROGRESS_COMMIT`（deferred），攒到下一次读或写 `pi.live` 的提交顺手带走，最迟 `persistWithinMs = 1000` | **无窗口，但必须自己提交**：deferred 被砍（`docs/decisions.md`）之后没有「攒着」这回事 —— **每次状态转换自带一次提交**（工具启动一次、结束一次、abort 一次），一次提交一条 revision。不许攒到工具结束，也不许「跟着下一个事件走」：一个跑 60 秒的 `bash` 期间没有下一个事件，攒就等于客户端 60 秒看不见它（`docs/streaming.md` §1 ③ 附 (5)） |
 
 `live.rs` 的九个函数（`end_run` / `add_compaction_status` / `compaction_status` /
 `remove_compaction_status` / `fail_compaction_status` / `tool_slot` / `finish_slot` /
@@ -112,7 +112,7 @@ export const DEFAULT_PROGRESS_POLICY: ProgressPolicy = {
    数）。仍不够才重开 deferred，那要同时改 `#13` 的「明确拒绝」决定。
 3. 若以后真需要「一个窗口内合并所有 `pi.live` 变更」→ 那是 **deferred**，不是给 `pi.live` 加节拍。
    **不许在 `live.rs` 里加定时器**：`live.rs` 一旦自己起定时器，就有第二个写者与 partial 的闸打架，
-   而 `pi.live` 的单写者前提（`docs/harness.md` §1 ③ 附 (1)）会当场破掉。
+   而 `pi.live` 的单写者前提（`docs/streaming.md` §1 ③ 附 (1)）会当场破掉。
 
 ## 7. 失败 / 半写 / 多进程
 

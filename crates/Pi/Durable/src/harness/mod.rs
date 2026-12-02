@@ -1,4 +1,4 @@
-//! `harness`：流式回答怎么落进文档（`#14`）。形状与投影规则见 `docs/harness.md`。
+//! `harness`：流式回答怎么落进文档（`#14`）。形状与投影规则见 `docs/streaming.md`。
 //!
 //! 上游对应 `packages/durable/src/harness/`，但**只借语义和坑，不借结构**（`AGENTS.md` §一）：
 //! `watch` 那套事件流不要（事件走 `nous-wire`），`Session` 那层的回调也不进来。

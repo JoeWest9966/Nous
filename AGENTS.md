@@ -8,6 +8,12 @@
 先看三份，按这个顺序，别跳：`wire.md`（对外契约，权威）→ `docs/plugins.md`（模块与四层的
 唯一真相）→ `docs/pitfalls.md`（踩过的坑，三行一条）。
 
+**Agent 部分 = 上游 `packages/durable` 的完整 Rust 重写**（2026-12-10 拍板，总票 **#132**，
+20 张子票 #133–#155）。动手改 agent 之前先看 `docs/spec-from-pi-durable.md` 的**对齐状态表**：
+哪一章已落、哪一章在哪张票、哪些是合法「不采纳」。唯一结构性偏离是**扩展进程外置**
+（状态搬进提交、进程留在外面，见 C2 #145）。外围插件（模型 / 触发器 / 元素库 / 桌面）
+不在对齐范围。
+
 **加端点 / 搬端点之前**还要看 `docs/magento2-migration.md`：端点归插件（模块自带 handler），
 `server` 只做监听与分发；那份文档同时是搬家进度表。
 
@@ -17,7 +23,10 @@
 crates/<Vendor>/<Module>/   ← 插件边界就是 crate 边界；目录只表达所有权（PascalCase，规则 12）
 exts/                       ← 运行时外挂（按帧协议走 stdio，以 `exts/*` 编进 workspace）
 wire.md                     ← 对外契约（宪法）：只在这里改契约
-docs/                       ← 设计与判据（plugins / deploy / storage / triggers / permissions / decisions / pitfalls）
+docs/                       ← 设计与判据。常用七份：
+                                spec-from-pi-durable.md（agent 对齐状态表）· streaming.md（流式与提交节奏）
+                                projection.md（SSE 投影表）· dependency-graph.md（依赖图人读版）
+                                storage.md（存储契约）· plugins.md（模块清单）· decisions.md / pitfalls.md（追加式台账）
 scripts/                    ← 判据与部署，唯一的"做完了"来源
 deploy/nous-app.service     ← j1900 上的那个单元
 ```

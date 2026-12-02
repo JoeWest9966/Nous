@@ -54,7 +54,7 @@ impl JsonChange {
         self.path().is_empty()
     }
 
-    /// 是不是「追加文本」。**只有它**能编码成 `toolcall_delta`（见 `docs/harness.md` §2.2）。
+    /// 是不是「追加文本」。**只有它**能编码成 `toolcall_delta`（见 `docs/streaming.md` §2.2）。
     pub fn is_append(&self) -> bool {
         matches!(self, Self::Append { .. })
     }
