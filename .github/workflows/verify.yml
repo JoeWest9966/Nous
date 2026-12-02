@@ -28,13 +28,16 @@ jobs:
         run: echo "NOUS_SPEC=$GITHUB_WORKSPACE/spec" >> "$GITHUB_ENV"
 
       # EnvSsh 的真 sshd 判据：runner 上没有 sshd，也没有 /run/sshd
-      # （sshd 的 privilege-separation 目录，缺了它起不来）。装上 + 建目录，
+      # （sshd 的 privilege-separation 目录，缺了它起不来），也没有 host key
+      # （夹具复用 /etc/ssh/ssh_host_ed25519_key，runner 上不存在——
+      # stderr 会报 Unable to load host key）。装 + 建 + 生成，三条齐了
       # 两条真 ssh 判据（ssh_works_with_mux_disabled / round_trip）才不是必红。
       - name: 装 sshd（EnvSsh 真 ssh 判据）
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq openssh-server
           sudo mkdir -p /run/sshd
+          sudo ssh-keygen -A
 
       - uses: dtolnay/rust-toolchain@stable
 
