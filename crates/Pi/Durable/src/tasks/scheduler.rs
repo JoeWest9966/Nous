@@ -126,6 +126,17 @@ struct SchedulerState {
     first_pass_pending: bool,
 }
 
+/// 一条待打的取消标记：目标任务 + 可选的 `restart` 原因。
+type Mark = (Id, Option<AbortReason>);
+
+/// 一次 reconcile pass 算出来的、要落库的动作。
+struct ReconcilePlan {
+    abandon: Vec<Id>,
+    cascade: Vec<Mark>,
+    failfast: Vec<Mark>,
+    finalize: Vec<Id>,
+}
+
 /// 一条会话上的调度器。见模块文档。
 pub struct Scheduler {
     session: Arc<Session>,
@@ -498,12 +509,7 @@ impl Scheduler {
             first
         };
 
-        let (abandon, cascade, failfast, finalize): (
-            Vec<Id>,
-            Vec<(Id, Option<AbortReason>)>,
-            Vec<(Id, Option<AbortReason>)>,
-            Vec<Id>,
-        ) = {
+        let plan: ReconcilePlan = {
             let guard = self.session.storage.lock().await;
             let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
             let index = OwnershipIndex::load(storage)?;
@@ -521,7 +527,7 @@ impl Scheduler {
             }
 
             let intents: Vec<Id> = index.live().iter().filter(|r| has_intent(r)).map(|r| r.id).collect();
-            let mut cascade: Vec<(Id, Option<AbortReason>)> = Vec::new();
+            let mut cascade: Vec<Mark> = Vec::new();
             for owner in intents {
                 let Some(owner_record) = index.get(owner) else {
                     continue;
@@ -542,7 +548,7 @@ impl Scheduler {
                 }
             }
 
-            let mut failfast: Vec<(Id, Option<AbortReason>)> = Vec::new();
+            let mut failfast: Vec<Mark> = Vec::new();
             for record in index.live() {
                 if !matches!(status(record), Ok(TaskStatus::Waiting)) {
                     continue;
@@ -580,23 +586,28 @@ impl Scheduler {
                 }
             }
 
-            (abandon, cascade, failfast, finalize)
+            ReconcilePlan {
+                abandon,
+                cascade,
+                failfast,
+                finalize,
+            }
         };
 
         let mut wrote = false;
-        for id in abandon {
+        for id in plan.abandon {
             self.host.set_abort(id, Some(AbortReason::Restart)).await?;
             wrote = true;
         }
-        for (id, reason) in cascade {
+        for (id, reason) in plan.cascade {
             self.host.set_abort(id, reason).await?;
             wrote = true;
         }
-        for (id, reason) in failfast {
+        for (id, reason) in plan.failfast {
             self.host.set_abort(id, reason).await?;
             wrote = true;
         }
-        for id in finalize {
+        for id in plan.finalize {
             if self.host.finalize_completing(id).await.is_ok() {
                 wrote = true;
             }

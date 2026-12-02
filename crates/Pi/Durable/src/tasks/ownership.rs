@@ -169,10 +169,10 @@ impl OwnershipIndex {
                     }
                     node = self.parent_node(record);
                 }
-                Node::Conv(conversation) => match self.conv_owner.get(&conversation) {
-                    Some(owner) => node = Node::Task(*owner),
-                    None => return None,
-                },
+                Node::Conv(conversation) => {
+                    let owner = self.conv_owner.get(&conversation)?;
+                    node = Node::Task(*owner);
+                }
             }
         }
     }
