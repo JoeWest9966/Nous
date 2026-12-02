@@ -488,7 +488,8 @@ async fn interrupted(
             "attempt": attempt,
             "until": until,
         }),
-        until,
+        until: Some(until),
+        signals: Vec::new(),
     };
     let gen = json!({ "attempt": attempt, "retry": { "at": until, "error": text } });
     let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
@@ -581,7 +582,8 @@ async fn classify(
                 "handle": handle,
                 "pollAt": next_poll,
             }),
-            until: next_poll,
+            until: Some(next_poll),
+            signals: Vec::new(),
         };
         let gen = json!({ "attempt": attempt, "deferred": { "pollAt": next_poll } });
         let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
@@ -638,7 +640,8 @@ async fn classify(
                 "attempt": attempt,
                 "until": until,
             }),
-            until,
+            until: Some(until),
+            signals: Vec::new(),
         };
         let gen = json!({ "attempt": attempt, "retry": { "at": until, "error": text } });
         let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
