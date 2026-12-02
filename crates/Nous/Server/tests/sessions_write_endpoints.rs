@@ -216,6 +216,55 @@ async fn config_only_changes_the_keys_that_were_sent() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// #130：回包必须带 `id`，且 `id` 在最前、其余生效值一字不变。
+///
+/// 客户端（NousDesk 的 `SessionConfig`）按「拿回包覆盖这条会话」消费，`id` 原本是必填 ——
+/// 只回 `value` 会让整份解析 `missing field \`id\``。
+#[tokio::test]
+async fn config_reply_carries_the_session_id_first_and_the_effective_value_verbatim() {
+    let path = temp_db("config-id");
+    seed(&path).await;
+    let router = app(&path);
+
+    let patch = json!({ "readOnly": true });
+    let (status, body) = call(&router, "POST", "/v1/sessions/1/config", Some(patch.clone())).await;
+    assert_eq!(status, StatusCode::OK, "config 200：{body}");
+    assert_eq!(body["id"], json!(1), "回包的 id == 路径里的 N：{body}");
+    assert_eq!(body["readOnly"], json!(true), "生效值照旧：{body}");
+
+    // `id` 放最前：与 purge / selection 同一写法，也省得客户端「先扫一遍才找到会话锚」。
+    let first_key = body
+        .as_object()
+        .expect("config 回包是对象")
+        .keys()
+        .next()
+        .cloned()
+        .expect("config 回包不是空对象");
+    assert_eq!(first_key, "id", "id 必须在最前：{body}");
+
+    // 其余生效值一字不变：除 `id` 外，回包与「只回 value 时的值」逐键相等。
+    // 期望值来自 seed 里的 pi.agent 文档 + 这次 patch（没传的键不动）。
+    let mut expected = body.clone();
+    expected.as_object_mut().unwrap().remove("id");
+    assert_eq!(expected["readOnly"], json!(true), "没传的键不动");
+    assert_eq!(expected["thinkingLevel"], json!("high"), "没传的键不动");
+    assert_eq!(expected["skills"], json!(["a", "b", "c"]), "没传的键不动");
+    assert_eq!(
+        expected["model"],
+        json!({ "provider": "p", "modelId": "many" }),
+        "没传的键不动"
+    );
+    assert_eq!(expected["thinkingLevels"], json!(["off", "medium", "high", "max"]));
+    // 除 `id` 外没有多出来的键：回包仍是「生效值」，不是包一层。
+    assert_eq!(
+        expected.as_object().unwrap().len(),
+        5,
+        "除 id 外只有 agent 文档那五个键（skills / model / thinkingLevel / thinkingLevels / readOnly）：{expected}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
 #[tokio::test]
 async fn changing_to_a_model_with_fewer_levels_clamps_thinking_level() {
     let path = temp_db("config-clamp");

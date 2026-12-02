@@ -246,7 +246,11 @@ struct SelectionBody {
     id: Option<i64>,
 }
 
-/// `POST /v1/sessions/{id}/config`：逐键覆盖，回生效值。
+/// `POST /v1/sessions/{id}/config`：逐键覆盖，回 `{ id, ...生效值 }`。
+///
+/// `id` 必须回：`ConfigResult` 一直带着它（会话语义锚），客户端按「回包覆盖这条会话」消费时
+/// 也得知道自己覆盖的是哪条。`id` 放最前，与 `purge` / `selection` 同一写法（#130）。
+/// 生效值逐键原样铺在顶层 —— 加这一格不改「回包是生效值」这条语义。
 async fn config<H: Host>(
     State(host): State<H>,
     Path(id): Path<String>,
@@ -279,7 +283,18 @@ async fn config<H: Host>(
         }
     }
     let result = host.commands().configure(id, patch).await?;
-    Ok(Json(result.value))
+    let body = match result.value {
+        // 生效值是对象：`id` 插到最前（`preserve_order` 下顺序即回包顺序），其余键一字不动。
+        Value::Object(map) => {
+            let mut ordered = serde_json::Map::with_capacity(map.len() + 1);
+            ordered.insert("id".to_string(), Value::from(result.id));
+            ordered.extend(map);
+            Value::Object(ordered)
+        }
+        // 生效值不是对象（正常路径不会）—— 不把它压成空：整份塞在 `value` 里，别吞。
+        other => json!({ "id": result.id, "value": other }),
+    };
+    Ok(Json(body))
 }
 
 /// `POST /v1/sessions/{id}/purge`：真删 + 墓碑；第二次 409。
