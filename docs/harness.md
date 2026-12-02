@@ -318,7 +318,7 @@ op 就发一帧" → 0 帧负向红。
 - 钩子链（`beforeRequest` / `beforeProviderRequest` / `afterResponse` / `afterRun` / `onYield`）
 - `submissions.ts`(317) / `tool.ts`(1,146) / `compaction.ts`(1,003) / `prompt.ts`(158) / `inbox.ts` / `registry.ts`
 - `settleSchedulerOutcome`（要调度器）
-- deferred 持久化**本身** —— 除非 §6 第 1 条选 (a)
+- deferred 持久化**本身** —— §6 第 1 条已定 (b)（永久不做），不补 `plans` / `holds`
 - `streaming-json.ts` 里四个导出之外的任何东西（其余 400+ 行：`parseStreamingJson` 的容错细节、注释、`repairJson` 相关）
 - SSE 帧、16ms 合帧、HTTP 端点（`#22`）
 - `watch` / `observe*` 订阅（`#19`）
@@ -357,7 +357,10 @@ op 就发一帧" → 0 帧负向红。
    (b) harness 只做 immediate，`partialIntervalMs` 退化成「每帧一次提交」。
        好处：`#14` 小一半；代价：长回答的存储事务数从 ~1/秒 变成 ~10/秒（上游注释给的量级是 5.7x 事务、
        2.9x 磁盘写），语义不变、只是贵。
-   **我倾向 (b) 先落地，(a) 单开一张票**，因为 (a) 会把 `#14` 胀成两张票，而且 `#22` 等不起。
+   **已定 (b)：只做 immediate，deferred 永久不做**（2026-11-17 拍板，理由与三条反悔点见
+   `docs/decisions.md`「2026-11-17 · deferred 持久化：不做（永久）」；数字见 `docs/bench-commit.md`）。
+   早先那句「我倾向 (b) 先落地」是拍板前的措辞，别再当悬案读 —— 每次 partial 都是一次真提交，
+   节拍只由 100 ms 时间闸与单飞决定（§1 ③ 附 (1)）。
 2. ~~**`streaming-json.ts`（559 行）提不提？**~~ **已定 (a)：提**（用户 2026-11-17）。
    `AGENTS.md` §一 随之从「只有 `google-generative-ai.ts`」改成「+ `utils/streaming-json.ts`」（`223cf61`）。
    落点 `pi-ai/src/utils/streaming_json.rs`，**只取四个导出** `JsonPath` / `JsonChange` /
