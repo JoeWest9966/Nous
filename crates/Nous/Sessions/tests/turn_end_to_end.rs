@@ -684,10 +684,10 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
             .run(TurnRequest {
                 conversation: 1,
                 submission: submitted.submission_id,
-                // 远离 mint 序列：submit 每轮铸两个 id（从库里 max+1 起），
-                // 手写 entry_id 贴近它就会撞 IdAlreadyBelongs（生产里同理用
-                // entry_id+2 预留）。这里取 300+turn，只测 live 的复用。
-                entry_id: 300 + turn as i64,
+                // 生产同款的 id 算术：submit 同批铸 user entry + submission 两个
+                // id，mint 从库里 max+1 起 —— 终态 entry 用 entry_id+2 才与 mint
+                // 交错不撞（贴 mint 发过的 id 会 IdAlreadyBelongs 假红）。
+                entry_id: submitted.entry_id + 2,
                 live: candidate_live,
                 model: provider.default_model().clone(),
                 context: Context::new(Vec::new()),
