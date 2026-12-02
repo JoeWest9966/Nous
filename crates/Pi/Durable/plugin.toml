@@ -1,6 +1,6 @@
 name = "durable"
 vendor = "Pi"
-version = "0.5.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；0.5.0 = #133 A1 加任务记录机器（`tasks` 模块 + `session::tasks::TaskHost`：状态机 / memos / restarts / 版本闸 / 生命周期章）= 新公开面，minor；0.4.4 = clippy 收口（mint_id 的 i64::MAX 判定 >= 改 ==、schema.index 改名 index_name、closure_from 一次性初始化等 27 条旧账清零，调用面全在仓内）；#113 加接管计划（ScanOutcome / TakeoverPlan + 三个护栏常量）= 新公开面，minor；0.4.1 #113 评审收口：LiveGeneration.startedAt（加法键）、StreamRequest.prefill、PartialChanges.take/commit 的块偏移（实现修正）；0.4.2 复核：partial.rs 里两个局部变量改名，S8 词表基线只减不增；0.4.3 = #122 接管旋钮收进 `TakeoverLimits`（`scan_orphans` 少两个参数、多一个结构体，实现改动，patch）
+version = "0.5.1"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；0.5.1 = #145 C2：fork 按文档 fork 策略复制（asOf/current/initial）= 新行为，patch；0.5.0 = #133 A1 任务记录机器（tasks 模块 + TaskHost）= 新公开面，minor；0.4.4 = clippy 收口；#113 接管计划 = minor
 layer = "kernel"          # 必须 == docs/plugins.md 的 layer 列
 crate = "pi-durable"
 

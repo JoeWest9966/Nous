@@ -11,7 +11,10 @@ use std::io::{self, Read, Write};
 use serde_json::Value;
 
 /// 协议版本。与宿主不符即拒载并报双方版本。
-pub const PROTOCOL: u32 = 3;
+///
+/// v4（C2 #145）：帧里多了已提交 `state` / 注入钟的 `snapshot` / `memo` 通道。
+/// **已装扩展要重编**（旧二进制自报 v3，宿主 v4 握手即拒）。升级路径见 `docs/decisions.md`。
+pub const PROTOCOL: u32 = 4;
 
 /// 单帧上限（字节）。与 SSE 未发送上限同数（spec 4.5）。
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;

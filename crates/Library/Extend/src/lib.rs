@@ -18,6 +18,7 @@
 
 pub mod admin;
 pub mod audit;
+pub mod clock;
 pub mod config;
 pub mod error;
 pub mod handle;
@@ -32,6 +33,8 @@ pub mod spawn;
 pub mod state;
 
 pub use admin::{AdminStore, CreateOptions, DuplicateOptions, HeadRestore, REPO_DELETED_FILE};
+pub use audit::{ExtensionState, EXT_DOC_KIND};
+pub use clock::SystemClock;
 pub use config::{HandleValue, Isolation, Limits, RuntimeConfig};
 pub use error::{ExtError, ExtResult, FailureClass};
 pub use install::Installer;

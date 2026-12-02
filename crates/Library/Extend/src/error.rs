@@ -76,6 +76,9 @@ pub enum ExtError {
     Cancelled(u64),
     /// 扩展没有这个能力。
     UnknownTool(String),
+    /// 已提交的扩展状态 schema 版本比当前扩展支持的还新（C2 #145）。与任务的
+    /// `task_too_old` 同构：不静默降级，不拿新状态喂旧代码。
+    TaskTooOld { stored: i64, supported: i64 },
     /// 装载失败但旧的继续服务（EX-41）。
     ReloadFailed(String),
     /// 清单是 TS 时代（`qrd3wh`）JS 插件的形状（`index.js` + `defineExtension`）。
@@ -128,6 +131,9 @@ impl fmt::Display for ExtError {
             }
             ExtError::Cancelled(call) => write!(f, "reason=user_cancel call={call}"),
             ExtError::UnknownTool(name) => write!(f, "reason=unknown tool {name}"),
+            ExtError::TaskTooOld { stored, supported } => {
+                write!(f, "reason=task_too_old stored={stored} supported={supported}")
+            }
             ExtError::ReloadFailed(message) => write!(f, "reason=重载失败 {message}"),
         }
     }

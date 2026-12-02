@@ -1,7 +1,7 @@
 {
   "name": "combo",
   "version": "0.1.0",
-  "protocol": 3,
+  "protocol": 4,
   "file": "exts-combo",
   "entry": "exts-combo",
   "sections": [{ "key": "roster", "tag": "roster" }],

@@ -147,7 +147,7 @@ pub fn mutation_replay() -> i32 {
     let first = {
         let mut audit = runtime.audit().expect("audit");
         audit
-            .commit_tool(7, 101, "done", mutations.as_array().unwrap())
+            .commit_tool(7, 101, "tool", "done", mutations.as_array().unwrap(), None)
             .expect("first")
     };
     let before = runtime
@@ -157,7 +157,7 @@ pub fn mutation_replay() -> i32 {
     let second = {
         let mut audit = runtime.audit().expect("audit");
         audit
-            .commit_tool(7, 101, "done", mutations.as_array().unwrap())
+            .commit_tool(7, 101, "tool", "done", mutations.as_array().unwrap(), None)
             .expect("second")
     };
     let after = runtime
