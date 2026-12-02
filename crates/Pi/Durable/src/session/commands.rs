@@ -1289,7 +1289,7 @@ async fn commit_and_publish_with_new_guard(
     commit_and_publish(session, &mut guard, batch).await
 }
 
-async fn commit_and_publish(
+pub(crate) async fn commit_and_publish(
     session: &Session,
     guard: &mut Option<Storage>,
     batch: Vec<StorageWrite>,

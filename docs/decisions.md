@@ -2932,3 +2932,37 @@ delta 链不跨轮累积；退役方案还要重对孤儿扫描、`fork:"initial
 **反悔点**：若哪天要给 live 加「多代并存」（例如会话级并行轮次、每轮一份 live 的
 世界），这里的单例假设就破了 —— 那时地址要带 key（family），本条连同
 `current_live_document` 一起重写，不要在单例上打补丁。
+
+
+## 2026-12-11 · A1（#133）：任务记录的机器住在 `pi_durable::tasks`，钟在 `TaskHost`
+
+**背景**：上游 §2/§5.1/§5.3/§5.4 的任务记录语义（状态机 / memos / restarts / 生命周期章 /
+版本闸）在 A1 落地；调度循环仍是 A2（#135）。`TaskRecord.state` 在存储层是不透明 JSON
+（§12.5），语义得有个新家。
+
+**决定**：
+
+1. **纯机器放 `pi_durable::tasks`**（`state` / `machine` / `version` / `limit`），全是纯函数：
+   输入一条已提交记录（加「同事务里被替换的那条」），输出下一版。提交点放
+   `session::tasks::TaskHost`（异步、拿 `Session` 的存储锁）。分层理由是可判性：
+   语义判据不需要库，提交判据（打开 / 关闭 / 预留 / memo）才碰 SQLite。
+2. **生命周期章的口袋钟在 `TaskHost`，不放 `Session` 构造器**。`Session` 的同步公开面被
+   `tests/session.rs` 钉成 `open` / `with_observers` 两条（#13/#42 签字）；往里加第三个构造器
+   会破那条判据。`TaskHost::new(session, clock)` 就是「这条会话打开时的那口钟」，A2 的
+   scheduler 把 harness 钟原样传进来，纪律仍是「一个会话一个钟」，且**不读 `SystemTime`**。
+3. **memo 的读改写必须在同一把存储锁里**。先读、放锁、再提交，会让两个并发候选都写，
+   first-writer-wins 退化成 last-writer-wins。`TaskHost::memo` 与 `Session::commit` 共用
+   `storage` 的 async 锁，所以并发候选拿到的是同一个 durable 赢家。
+4. **迁移只走相邻链**（`TaskMigrator::step(from)`）。上游是一个回调自己 `match from`，
+   Rust 里拆成一步一次，跳版直接 `migration_failed`；定义比记录旧一律 `task_too_old`，
+   不静默降级、不把记录版本改小。
+5. **restartLimit 落成 `RestartLimit::At(n) | Unlimited`**（默认 `At(5)`）；`afterTool` 的
+   例外用上游 `salvageable`（`restarts <= limit`）：正好在上限还跑，超过上限不跑。
+
+**不做什么**（票面边界）：预留循环 / ownership / abort 级联 / wake 的写入归 A2；effect
+sandwich 归 A5；sleep / signal 归 B1/B2。`NextState` 里因此没有 `pending` 与 `sleeping`。
+
+**反悔点**：A2 把 `TaskHost` 搬进 scheduler 之后，若发现需要「读改写横跨多个任务」
+（例如 ownership 图上的级联标记），那把锁的粒度要重议 —— 现在假设一次读改写只动一条任务
+记录。若宿主需要「每个会话不同的钟」，把钟从 `TaskHost` 提到 `HarnessOptions` 即可，
+`Session` 公开面仍不必动。

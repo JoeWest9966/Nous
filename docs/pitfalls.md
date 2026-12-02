@@ -846,3 +846,11 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 `provider/modelId` 过滤元素组投影（字段与 `/v1/models/elements` 同源，两条数据面不分叉），
 一条都没绑上时回诚实空表（不许拿离线 faux provider 的 `models()` 顶上）；
 `current_catalog` 里装配优先于元素组投影（`#129`）。
+
+## 2026-12-11 · memo 的 first-writer-wins：先读、放锁、再提交，就成了 last-writer-wins
+
+**症状**：两个并发候选写同一个 memo 名，各自都写成功；重开后读到的是后写的那个。
+
+**根因**：「读已提交（没有赢家）→ 释放存储锁 → 再提候选」之间有窗口，两个候选都看到「没有」。
+
+**解**：读改写必须在同一把 `Session` 存储锁里（`TaskHost::memo`）。判据 `a1_two_concurrent_memo_candidates_share_the_first_durable_winner_across_reopen`。

@@ -17,6 +17,7 @@ pub mod harness;
 pub mod ops;
 pub mod session;
 pub mod storage;
+pub mod tasks;
 pub mod types;
 
 pub use error::{Result, StorageError};
