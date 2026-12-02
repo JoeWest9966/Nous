@@ -56,9 +56,17 @@ impl Sshd {
         )
         .unwrap();
 
-        // 宿主 key：sshd 自己要一个 host key，复用系统里那只。
-        let host_key = Path::new("/etc/ssh/ssh_host_ed25519_key");
-        assert!(host_key.is_file(), "缺少 host key：{}", host_key.display());
+        // 宿主 key：sshd 自己要一个 host key。**自己生成一把**，不借系统那只 ——
+        // `/etc/ssh/ssh_host_*` 的属主/权限因机器而异（CI runner 上 sshd 读不了它，
+        // 报 `no hostkeys available -- exiting`），而夹具本来就有临时目录，
+        // 在里面造一把既不依赖 root、也不依赖系统有没有跑过 `ssh-keygen -A`。
+        let host_key = root.path().join("ssh_host_ed25519_key");
+        let status = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&host_key)
+            .status()
+            .unwrap();
+        assert!(status.success(), "ssh-keygen 生成 host key 失败");
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
