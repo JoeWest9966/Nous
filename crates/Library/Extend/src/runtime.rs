@@ -13,6 +13,9 @@ use nous_ext_sdk::content::Handles;
 use nous_ext_sdk::frame::PROTOCOL;
 use nous_ext_sdk::manifest::Manifest;
 use pi_durable::harness::clock::Clock;
+use pi_durable::harness::registry::{
+    builtin_tasks, ExtensionSpec, PromptSection, Registry, ToolDecl,
+};
 use serde_json::{json, Value};
 
 use crate::audit::{Audit, AuditEvent, ExtensionState, Provenance, ToolReceipt};
@@ -62,6 +65,25 @@ impl Extension {
     pub fn name(&self) -> &str {
         &self.loaded.manifest.name
     }
+}
+
+/// 把一个已装载的扩展投影成注册表条目（C0 #143）。
+///
+/// 进程外模型下，工具名来自握手的名牌（`nameplates`），段来自清单的 section key；
+/// hook / wrapper / 任务定义目前为空（C3 #146 / C6 #149 与 A3/A2 供应）。这是**纯函数**：
+/// 只读 `loaded` / `nameplates`，不碰进程。
+pub(crate) fn project_extension(
+    loaded: &LoadedManifest,
+    nameplates: &[String],
+) -> ExtensionSpec {
+    let mut spec = ExtensionSpec::new(loaded.manifest.name.clone());
+    for name in nameplates {
+        spec = spec.with_tool(ToolDecl::new(name.clone()));
+    }
+    for section in &loaded.manifest.sections {
+        spec = spec.with_section(PromptSection::new(section.key.clone()));
+    }
+    spec
 }
 
 /// 一轮 section 装配的产物。
@@ -155,6 +177,9 @@ pub struct Runtime {
     audit_conversation: i64,
     /// 注入的 Harness 钟（C2 #145：`Snapshot.now` 必须来自它，不是 `SystemTime`）。
     clock: Arc<dyn Clock>,
+    /// 进程内扩展注册表（C0 #143）：Runtime 只做**发布**，进程监管仍在上面那几个字段。
+    /// 观测仍从 `items()` 走 Runtime 自己的事实，不从注册表另造第二张表。
+    registry: Arc<Registry>,
 }
 
 impl Runtime {
@@ -192,6 +217,7 @@ impl Runtime {
             boot_id: now_ms(),
             audit_conversation,
             clock: Arc::new(SystemClock),
+            registry: Arc::new(Registry::new(builtin_tasks())),
         })
     }
 
@@ -230,6 +256,7 @@ impl Runtime {
             boot_id: now_ms(),
             audit_conversation,
             clock: Arc::new(SystemClock),
+            registry: Arc::new(Registry::new(builtin_tasks())),
         })
     }
 
@@ -257,6 +284,11 @@ impl Runtime {
 
     pub fn extension(&self, name: &str) -> Option<Arc<Mutex<Extension>>> {
         self.exts.lock().expect("exts").get(name).cloned()
+    }
+
+    /// 进程内扩展注册表（C0 #143）。调度器 / hook 分发（A2 / C3）从这里取快照、订阅唤醒。
+    pub fn registry(&self) -> Arc<Registry> {
+        self.registry.clone()
     }
 
     pub fn state_of(&self, name: &str) -> Option<ExtState> {
@@ -384,6 +416,9 @@ impl Runtime {
             ));
         }
 
+        // C0 #143：把装载好的扩展投影成注册表条目（工具=名牌，段=清单段）。发布失败只记诊断，
+        // 不影响进程监管（监管与注册表分家: 一个坏清单不许把已起来的进程拖死）。
+        let registry_spec = project_extension(&loaded, &names);
         let mut extension = Extension {
             version: loaded.manifest.version.clone(),
             uid: process.uid,
@@ -423,6 +458,17 @@ impl Runtime {
             .expect("exts")
             .insert(name.clone(), Arc::new(Mutex::new(extension)));
         self.order.lock().expect("order").push(name.clone());
+
+        // C0 #143：装入注册表（同步发布、通知订阅者）。同名重装由 `reload` 走这里原位替换。
+        if let Err(error) = self.registry.install(registry_spec) {
+            self.diagnostics.lock().expect("diag").record(
+                &name,
+                "registry",
+                "reject",
+                &error.to_string(),
+                now_ms(),
+            );
+        }
 
         // 审计：装（含清单哈希、授予的句柄、来源三项）。
         if let Some(audit) = &self.audit {
@@ -1366,6 +1412,9 @@ impl Runtime {
         };
         self.order.lock().expect("order").retain(|item| item != name);
         self.nameplates.lock().expect("nameplates").remove_extension(name);
+        // C0 #143：注册表同步移除（同名再装 = 追加到末尾）。卸载后会话里存的名字不动，
+        // 只是按名解析时「不再得到」，不报错（见 registry 的 resolve_selection 判据）。
+        self.registry.uninstall(name);
         let (hash, handles) = {
             let mut ext = arc.lock().expect("ext");
             if let Some(process) = ext.process.take() {
@@ -1489,6 +1538,8 @@ impl Runtime {
                 .expect("nameplates")
                 .install(name, std::slice::from_ref(nameplate), false);
         }
+        // C0 #143：重载成功 → 在同一次发布里原位替换注册表条目（同名扩展不挪位置）。
+        let registry_spec = project_extension(&loaded, &names);
         ext.loaded = loaded;
         ext.artifact = artifact;
         ext.content = delivery.handles;
@@ -1502,6 +1553,18 @@ impl Runtime {
         drop(ext);
 
         self.diagnostics.lock().expect("diag").clear();
+
+        // C0 #143：同步发布新定义，通知订阅者（叫醒调度器重审被卡的任务）。放在
+        // `clear()` 之后，失败时的 `registry/reject` 诊断才不会被这次重载清掉。
+        if let Err(error) = self.registry.install(registry_spec) {
+            self.diagnostics.lock().expect("diag").record(
+                name,
+                "registry",
+                "reject",
+                &error.to_string(),
+                now_ms(),
+            );
+        }
         {
             let mut reloads = self.reloads.lock().expect("reloads");
             *reloads.entry(name.to_string()).or_insert(0) += 1;
@@ -2097,5 +2160,73 @@ mod c2_state_tests {
         let text = error.to_string();
         assert!(text.contains("task_too_old"), "错误要同构 task_too_old：{text}");
         assert!(text.contains("stored=2") && text.contains("supported=1"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod c0_registry_tests {
+    use super::*;
+    use nous_ext_sdk::manifest::{Manifest, SectionDecl};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nous-ext-c0-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn loaded(name: &str, sections: &[&str]) -> LoadedManifest {
+        let manifest = Manifest {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            protocol: 4,
+            file: name.to_string(),
+            entry: name.to_string(),
+            sections: sections
+                .iter()
+                .map(|key| SectionDecl { key: (*key).to_string(), tag: (*key).to_string() })
+                .collect(),
+            handles: Vec::new(),
+            summary: None,
+            category: None,
+        };
+        LoadedManifest {
+            manifest,
+            raw: json!({}),
+            dir: PathBuf::from(format!("/tmp/{name}")),
+            hash: "h".to_string(),
+        }
+    }
+
+    /// C0 #143：Runtime 持有注册表，且启动时就有 §8 三条内置任务（永远在场）。
+    #[test]
+    fn c0_runtime_holds_registry_with_builtin_tasks() {
+        let root = scratch("holds");
+        let runtime = Runtime::new(RuntimeConfig::new(root.clone(), root.join("artifacts")));
+        let snapshot = runtime.registry().snapshot();
+        for name in pi_durable::harness::registry::BUILTIN_TASK_NAMES {
+            assert!(snapshot.task(name).is_some(), "内置任务 {name} 必须在 Runtime 的注册表里");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// C0 #143：进程扩展 → 注册表条目的投影是纯函数：工具=名牌、段=清单 section key。
+    #[test]
+    fn c0_project_extension_maps_nameplates_and_sections() {
+        let spec = project_extension(
+            &loaded("demo", &["preamble", "skills"]),
+            &["echo".to_string(), "tool:foo".to_string()],
+        );
+        assert_eq!(spec.name(), "demo");
+        assert_eq!(
+            spec.tools().iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            vec!["echo", "tool:foo"],
+            "工具来自握手名牌"
+        );
+        assert_eq!(
+            spec.sections().iter().map(|s| s.key.clone()).collect::<Vec<_>>(),
+            vec!["preamble", "skills"],
+            "段来自清单 section key"
+        );
     }
 }

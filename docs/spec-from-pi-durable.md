@@ -32,7 +32,7 @@
 | §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`） |
 | §5.7 Signals | 等外部世界、`harness.signal()` | **B2 #139**（含 `/v1` 投递端点） |
 | §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | **D1 #150** |
-| §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | **C0 #143** |
+| §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | 已落（C0 #143：`pi_durable::harness::registry`） |
 | §7.1 wraps | 工具 / 段装饰 | **C6 #149（先选边）** |
 | §7.2 Hooks（9 种） | beforeTool / afterTool | **C3 #146** |
 | §7.2 其余七种 | beforeRequest…afterRun | **C4 #147**（beforeCompact 挂 D2） |
