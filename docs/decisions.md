@@ -3140,3 +3140,46 @@ signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::c
 **反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
 文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
 checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
+
+## 2026-12-13 · B2（#139）：Signals 落在 `tasks::signals` + `TaskHost::signal` + `/v1/tasks/:id/signal`
+
+**背景**：上游 §5.7 Signals（等外部世界的唯一通道）+ §5.6 Wakes 的 signal/expired 两支 + §2.2
+`SubmissionNotify` 都指向同一个原语：值先落库、睡在该 key 上的人被唤醒、key 只等一次。B2 立原语
+与 `/v1` 接缝；工具 park（B3 #140）与 hook gate（C3 #146）不碰。
+
+**决定**：
+
+1. **值住任务 record 的 memos**：`pi.signal.<signal 名>/<key>` = `{version, value}`，唤醒消费后加
+   `consumed: true`，过期则 `{expired: true}`。signal 名不含 `/`，所以名字不撞；`pi.` 前缀归
+   Harness。值与 memos 同寿命（跨 checkpoint / 对账 / 交接 / 迁移都在，终态/`completing` 才丢）。
+   这直接复用了 A1 的 `TaskRecord.memos`，不新增表、不新增列。
+2. **纯判定在 `tasks::signals`**：`define_signal` / `SignalToken` / `SignalKey` / `deliver` /
+   `wake_sleeping` / `ready_signal`。schema 用仓里已有的 `jsonschema`（与 pi-ai / nous-tools 同一份，
+   不新引校验器）。投递结果域逐字对齐：`delivered` / `duplicate` / `invalid` / `closed` / `not_found`。
+   `deliver` 的顺序完全照 spec：终态/abort → invalid → duplicate/expired → deadline 到 → delivered。
+3. **`NextState::Sleeping` 带 `signals` + 可选 `until`**：`signals` 为空且 `until` 为 `None` 的睡眠由
+   `commit_state` 拒；睡在**已消费 / 已过期**的 key 也拒（一个 key 只等一次；同种 signal 第二次等
+   用新 key `ci-1` / `ci-2`）。这条拒绝放在 `machine::commit_state`，与「phase 中间不许睡」同一个口。
+4. **唤醒由预留写 `wake`**：`TaskHost::reserve` 对 `sleeping` 调 `signals::wake_sleeping`（signal /
+   expired / time），对 `waiting` 按 `on` 的终态算 `{reason:"tasks",ended}`；`machine::reserve_parked`
+   把 `wake` 与 consumed/expired 标记**一次提交**落库。这是 spec §5.6「reservation commit writes wake」。
+5. **`tx.signal()` 与 `harness.signal()` 分开**：`TaskHost::signal` 在自己的 commit 落一条任务写
+   （Harness 调它 + `refresh()`）；`TaskHost::signal_writes` 只构造那条写、交回给调用点放在该 commit
+   的**第一个表写之前**（对应上游 `tx.signal()` 与 `ReadAfterWrite`）。本票没有「同事务投递」的调用点，
+   这一条留给 D1 的 submission settle 复用。
+6. **`/v1` 接缝**：`POST /v1/tasks/:id/signal`（归 `Sessions` 模块），Bearer token 鉴权与其它 `/v1/*`
+   一样走 `auth.rs`；`pi-durable` 的 `Harness.signal()` 只认 task id、**不检查谁在发**（鉴权是宿主的事）。
+   回包 `{ "result": <五值之一> }`；HTTP 码是这张表的镜像（delivered/duplicate=200、invalid=400、
+   closed=409、not_found=404），请求体本身不合法才走 `{error}`。
+   **本票没有进程内 signal 注册表**（扩展在进程外，signal 由宿主转投），所以 `schema` 由已鉴权的宿主
+   随请求给出；注册表落地后改为按 `signal` 名查表、不再从请求取 schema。
+7. **`readSignal` 只做同版本**：值版本 != token 版本时抛（这一票没有 `migrate` 回调，spec 的跨版本
+   迁移留给后续），合 schema 才返回。值在唤醒后仍可读到任务结束。
+
+**边界**：不做工具 park（B3）、不做 hook gate（C3）、不做 submission settle 的同事务投递（D1）。
+migrate 回调与 signal 注册表不在本票。
+
+**反悔点**：signal 注册表落地时，第 6 点的「schema 从请求取」要改成「按名字查表」，`/v1` 请求体
+去掉 `schema`（或忽略它）。若某天要限制「一个任务最多存多少 signal」，加在 `deliver` 的 memos 写入前。
+A2 调度器接管后，`resume()` / `wake()` 应把「signal-ready 的睡眠」与「到点的睡眠」一视同仁地列给
+预留，别再靠调用点手算。

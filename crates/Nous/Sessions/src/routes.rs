@@ -83,6 +83,10 @@ pub trait Host {
     /// 当前时钟（epoch 毫秒，#123 review K5）：附件 `createdAt` 与 `/v1/device` 的 `startedAt`
     /// 同一口径 —— 由宿主注入，插件（app 层）不自己读墙钟，测试可控。
     fn now_ms(&self) -> u64;
+
+    /// 任务提交点（signal 投递走它，`#139 B2`）。`None` = 只读 / 未装配存储。
+    /// 宿主每次现造一个（`TaskHost::new` 只是包一层 `Arc<Session>` + 钟，很轻）。
+    fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>>;
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -111,6 +115,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn now_ms(&self) -> u64 {
         (**self).now_ms()
     }
+    fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>> {
+        (**self).task_host()
+    }
 }
 
 async fn sessions<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
@@ -125,6 +132,71 @@ async fn create_session<H: Host>(
 ) -> Result<(StatusCode, Json<Value>)> {
     let created = host.commands().create(body).await?;
     Ok((StatusCode::CREATED, Json(serde_json::to_value(created).unwrap())))
+}
+
+/// `POST /v1/tasks/:id/signal`（`#139 B2`）：投递一个 signal 给一条活任务。
+///
+/// 回包 `{ "result": <五值之一> }`，HTTP 状态码是结果的镜像（`wire.md` 那张表）。
+/// 请求体本身不合法（缺字段 / 名字带 `/` / 版本非正）才回 400 `{error}`。
+#[derive(Debug, Deserialize)]
+struct SignalBody {
+    signal: String,
+    #[serde(default = "default_signal_version")]
+    version: i64,
+    key: String,
+    value: Value,
+    /// 可选 JSON Schema。本票没有进程内 signal 注册表，schema 由已鉴权的宿主随请求给出
+    /// （`wire.md` 写明）；给了就按它校验 `value`。
+    #[serde(default)]
+    schema: Option<Value>,
+}
+
+fn default_signal_version() -> i64 {
+    1
+}
+
+async fn post_signal<H: Host>(
+    State(host): State<H>,
+    Path(id): Path<String>,
+    Json(body): Json<SignalBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match deliver_signal(host, &id, body).await {
+        Ok(result) => {
+            use pi_durable::tasks::signals::SignalResult;
+            let status = match result {
+                SignalResult::Delivered | SignalResult::Duplicate => StatusCode::OK,
+                SignalResult::Invalid => StatusCode::BAD_REQUEST,
+                SignalResult::Closed => StatusCode::CONFLICT,
+                SignalResult::NotFound => StatusCode::NOT_FOUND,
+            };
+            (status, Json(json!({ "result": result.as_str() }))).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn deliver_signal<H: Host>(
+    host: H,
+    raw_id: &str,
+    body: SignalBody,
+) -> Result<pi_durable::tasks::signals::SignalResult> {
+    let task_id = raw_id.parse::<i64>().map_err(|_| {
+        SessionError::BadRequest(format!("task id is not a number: {raw_id:?}"))
+    })?;
+    let token = pi_durable::tasks::signals::define_signal(
+        body.signal,
+        body.version,
+        body.schema.unwrap_or_else(|| json!({})),
+    )
+    .map_err(|error| SessionError::BadRequest(error.to_string()))?;
+    let task_host = host.task_host().ok_or_else(|| {
+        SessionError::ServiceUnavailable("signals need a durable session".to_string())
+    })?;
+    task_host
+        .signal(task_id, &token, &body.key, body.value)
+        .await
+        .map_err(|error| SessionError::Internal(format!("signal: {error}")))
 }
 
 /// `GET /v1/unread`：平铺 map（`{"id": {unread, readAt}}`），覆盖所有会话。
@@ -799,6 +871,8 @@ where
         nous_routes::Route::new("POST", "/v1/sessions/{id}/rename", MODULE, || post(rename::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/pin", MODULE, || post(pin::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/config", MODULE, || post(config::<H>)),
+        // #139 B2：signal 投递。任务 id 全局唯一，所以不带会话段。
+        nous_routes::Route::new("POST", "/v1/tasks/{id}/signal", MODULE, || post(post_signal::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/purge", MODULE, || post(purge::<H>)),
         nous_routes::Route::new("GET", "/v1/unread", MODULE, || get(unread::<H>)),
         nous_routes::Route::new("GET", "/v1/origins", MODULE, || get(origins::<H>)),

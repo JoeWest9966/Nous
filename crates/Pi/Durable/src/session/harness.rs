@@ -23,12 +23,14 @@
 //!
 //! ## 边界
 //!
-//! 不做 signal（B2）、不做工具 park（B3）。`resume()` 只把「到点的睡眠」列出来交给调度，
+//! signal 由 [`Harness::signal`]（B2 #139）在自己的 commit 里投递；不做工具 park（B3）。
+//! `resume()` 把「到点的睡眠」与「signal-ready 的睡眠」列出来交给调度，
 //! 真正的预留 / 跑 phase 是 A2 的事：本库没有调度循环，判据用 [`TaskHost::reserve`] 续跑。
 
 use std::sync::{Arc, Mutex};
 
 use crate::session::tasks::{TaskHost, TaskHostError};
+use crate::tasks::signals::{SignalResult, SignalToken};
 use crate::tasks::sleep::{due_sleeps, wake_of, Wake};
 use crate::Id;
 
@@ -164,6 +166,23 @@ impl Harness {
     pub async fn due_sleeps(&self) -> Result<Vec<Id>, TaskHostError> {
         let live = self.host.live().await?;
         Ok(due_sleeps(&live, self.host.now_ms().max(0) as u64))
+    }
+
+    /// **`Harness.signal()`**：在它自己的 commit 里把一个值投给一条活任务（spec §5.7），
+    /// 解析出 [`SignalResult`] 的五个值之一。**不检查谁在发** —— 宿主负责鉴权。
+    ///
+    /// 投递可能让一条只等 signal 的睡眠变得可跑，所以随后刷新 `wake()`（挂了 `onWake`
+    /// 就通知宿主）；这也是 spec「`signal()` … can make an idle Session active」那条。
+    pub async fn signal(
+        &self,
+        task_id: Id,
+        token: &SignalToken,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<SignalResult, TaskHostError> {
+        let result = self.host.signal(task_id, token, key, value).await?;
+        self.refresh().await?;
+        Ok(result)
     }
 
     /// 宿主 alarm 到点 / 收到唤醒：把到点的睡眠列出来（调度据此让它们可跑），并刷新 `wake()`

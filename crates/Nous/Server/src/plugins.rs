@@ -325,6 +325,17 @@ impl nous_sessions::routes::Host for AppState {
             &crate::clock::SystemClock,
         )
     }
+
+    /// #139 B2：`/v1/tasks/:id/signal` 用的任务提交点。现造一个（包一层同一个 `Arc<Session>`
+    /// 与生产钟），让 signal 投递与其它写入共用同一把存储锁。
+    fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>> {
+        AppState::durable_session(self).map(|session| {
+            Arc::new(pi_durable::session::tasks::TaskHost::new(
+                session,
+                crate::clock::system_clock(),
+            ))
+        })
+    }
 }
 
 /// `repo` 插件要的四件事：仓库句柄、变体绑定表、上游镜像根、变体引用反查。

@@ -24,6 +24,9 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# B2 #139：signal schema 用仓里已有的 JSON-Schema 校验器（与 pi-ai / nous-tools 同一份），
+# 不新引一个校验器。default-features=false：只要纯校验，不带网络 / 其它后端。
+jsonschema = { workspace = true }
 
 # 判据要读虚拟时钟（`start_paused`）：`harness_stream_commits_partials_at_most_every_interval`
 # 的四条都只能靠时间线判，而「用 sleep 猜」在负载下必假红。`test-util` 只进测试。

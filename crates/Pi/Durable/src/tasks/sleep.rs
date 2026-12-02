@@ -22,6 +22,7 @@
 use crate::types::TaskRecord;
 use crate::Id;
 
+use super::signals;
 use super::state::{sleep_deadline, status, TaskStatus};
 
 /// 宿主何时需要再拉起进程（上游 `Wake`）。
@@ -48,13 +49,20 @@ pub fn wake_of(records: &[TaskRecord], now_ms: u64) -> Wake {
     for record in records {
         match status(record) {
             Ok(TaskStatus::Running) | Ok(TaskStatus::Pending) => active = true,
-            Ok(TaskStatus::Sleeping) => match sleep_deadline(record) {
-                // 到点 = 能跑（active）；未到点 = 只是宿主的一个唤醒点（at）。
-                Some(until) if until <= now_ms => active = true,
-                Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
-                // 只等 signal 的睡眠（B2）：既不 active，也不贡献 at。
-                None => {}
-            },
+            Ok(TaskStatus::Sleeping) => {
+                // 列出的某个 key 上有未被消费的值 = 现在就能醒（active），不看 until。
+                if signals::ready_signal(record).is_some() {
+                    active = true;
+                    continue;
+                }
+                match sleep_deadline(record) {
+                    // 到点 = 能跑（active）；未到点 = 只是宿主的一个唤醒点（at）。
+                    Some(until) if until <= now_ms => active = true,
+                    Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
+                    // 只等 signal 且还没有值：既不 active，也不贡献 at。
+                    None => {}
+                }
+            }
             // 等别的任务 / hold 结局：都不算工作。
             Ok(TaskStatus::Waiting) | Ok(TaskStatus::Completing) => {}
             // 形状坏了的记录不该左右宿主；对账在别处报错。
@@ -64,13 +72,14 @@ pub fn wake_of(records: &[TaskRecord], now_ms: u64) -> Wake {
     Wake { active, at }
 }
 
-/// 已经到点（`until <= now`）的睡眠任务 id，升序。
+/// 已经到点（`until <= now`）、或列出的 signal key 上已有未被消费的值、的睡眠任务 id，升序。
 pub fn due_sleeps(records: &[TaskRecord], now_ms: u64) -> Vec<Id> {
     let mut ids: Vec<Id> = records
         .iter()
         .filter(|record| matches!(status(record), Ok(TaskStatus::Sleeping)))
         .filter(|record| {
-            sleep_deadline(record).is_some_and(|until| until <= now_ms)
+            signals::ready_signal(record).is_some()
+                || sleep_deadline(record).is_some_and(|until| until <= now_ms)
         })
         .map(|record| record.id)
         .collect();

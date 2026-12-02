@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use crate::types::{AbortReason, TaskRecord};
 use crate::Id;
 
+use super::signals;
 use super::state::{
     checkpoint, state_without_wake, status, NextState, TaskError, TaskStatus,
 };
@@ -111,6 +112,30 @@ pub fn reserve_state(record: &TaskRecord) -> Result<TaskRecord, TaskError> {
     }
 }
 
+/// 预留一条 **parked**（`sleeping` / `waiting`）记录：换 `running` + 写 `wake`，并把唤醒同一次提交
+/// 要落的 memos（信号的 `consumed` / `expired` 标记）一起带上（spec §5.6 Wakes）。
+///
+/// `wake` 由调用点算好（睡眠走 [`signals::wake_sleeping`]，等任务在 [`crate::session::tasks::TaskHost`]
+/// 里按 `on` 的终态算）；这个函数只负责把形状写对。已有 `wake` 的记录（`pending` 保留的）走
+/// [`reserve_state`]，不走这里。
+pub fn reserve_parked(
+    record: &TaskRecord,
+    wake: Value,
+    memos: Option<Value>,
+) -> Result<TaskRecord, TaskError> {
+    let checkpoint = checkpoint(record)
+        .cloned()
+        .ok_or_else(|| TaskError::Shape(format!("task {} has no checkpoint to resume", record.id)))?;
+    let mut staged = with_state(
+        record,
+        json!({ "status": "running", "checkpoint": checkpoint, "wake": wake }),
+    )?;
+    if let Some(memos) = memos {
+        staged.memos = Some(memos);
+    }
+    Ok(staged)
+}
+
 /// 任务提交自己的下一状态。上游 `#commitState` 的判定顺序：
 ///
 /// 1. **同一 checkpoint 再提交一次 = 不是进度**：保留当前记录（连 `wake` 一起），`restarts`
@@ -132,11 +157,42 @@ pub fn commit_state(record: &TaskRecord, next: &NextState) -> Result<TaskRecord,
     // 一个 phase 只能以 `sleeping` 收尾：phase 在 `running` 下跑，所以只有 `running` 能睡。
     // 「phase 中间不许睡」在这里落成一条记录面判据：还没进 running（pending）或已挂起（waiting /
     // sleeping / completing）的记录不能提交睡眠。等待之后的活进下一个 phase（spec §5.6）。
-    if matches!(next, NextState::Sleeping { .. }) && current != TaskStatus::Running {
-        return Err(TaskError::Shape(format!(
-            "task {} can only sleep from running (a phase ends asleep); it is {current:?}",
-            record.id
-        )));
+    if let NextState::Sleeping {
+        until, signals, ..
+    } = next
+    {
+        if current != TaskStatus::Running {
+            return Err(TaskError::Shape(format!(
+                "task {} can only sleep from running (a phase ends asleep); it is {current:?}",
+                record.id
+            )));
+        }
+        // 一个睡眠要等 `until`、非空 `signals`，或两者（spec §5.6）。
+        if until.is_none() && signals.is_empty() {
+            return Err(TaskError::Shape(format!(
+                "task {} sleep needs until, a non-empty signals list, or both",
+                record.id
+            )));
+        }
+        // 一个 key 只等一次：已消费 / 已过期的 key 上再睡要拒（spec §5.7「One wait per key」），
+        // 否则一个 phase 醒后又睡同一个 key 会立刻再醒、无限循环。
+        for signal_key in signals {
+            let name = signals::memo_name(&signal_key.signal, &signal_key.key);
+            if let Some(entry) = super::state::memo(record, &name) {
+                if entry.get("consumed").and_then(Value::as_bool) == Some(true) {
+                    return Err(TaskError::Shape(format!(
+                        "task {} cannot sleep on signal key {}/{}: it was already consumed",
+                        record.id, signal_key.signal, signal_key.key
+                    )));
+                }
+                if entry.get("expired").and_then(Value::as_bool) == Some(true) {
+                    return Err(TaskError::Shape(format!(
+                        "task {} cannot sleep on signal key {}/{}: it is expired",
+                        record.id, signal_key.signal, signal_key.key
+                    )));
+                }
+            }
+        }
     }
     let next_value = next.to_value();
     let same = state_without_wake(&record.state) == next_value;

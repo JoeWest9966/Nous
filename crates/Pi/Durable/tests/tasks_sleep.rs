@@ -262,7 +262,8 @@ async fn b1_a_sleeping_commit_lands_in_the_same_batch_as_other_writes() {
             task.id,
             NextState::Sleeping {
                 checkpoint: json!({ "phase": "deliver" }),
-                until: 9_999,
+                until: Some(9_999),
+                signals: Vec::new(),
             },
             vec![doc],
         )
