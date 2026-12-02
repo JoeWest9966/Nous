@@ -42,9 +42,9 @@
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
 | §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
-| §8.3 Generation | 七相位任务 | **A3 #136**（`resume.rs` 行为保留、并入 prepare） |
+| §8.3 Generation | 七相位任务 | 已落骨架（A3 #136：`tasks::generation` 七相位 `TaskSpec` + 生产适配器 `nous_sessions::generation_backend`；判据 `generation_task.rs` / `generation_adapter.rs`）。**`turn.rs` 薄壳待接线**（等 A4/C4/D1，见 decisions 2026-12-13） |
 | §8.4 Tool 任务 | call / execute / parked 相位 | 随 A3 + B3；调用身份 **C1 #144** |
-| §8.5 工具轮 / maxTurns | 回合上限与结算 | 随 A3 |
+| §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |
 | §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
 | §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | **D2 #151** |
 | §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
