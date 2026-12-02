@@ -495,6 +495,42 @@ pub fn assistant_entry(
     }))
 }
 
+/// 把 `pi.live` 的若干顶层字段改成给定值（`None` = 整键删掉），一次提交写一份 delta。
+///
+/// A3 的 `pi.generation` 用它落 `run` / `generation` / `runFailure` / `tools` 等字段：
+/// `generation_change` 只改一格，而 generation 的一次状态转换常常要同时改 `run` 与 `generation`。
+/// 字段值必须是 strict JSON（`serde_json::to_value` 的产物）。
+pub fn live_fields_change(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    fields: &[(&str, Option<Value>)],
+) -> Result<StorageWrite, HarnessError> {
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    for (key, value) in fields {
+        let path = [Seg::key(*key)];
+        match value {
+            Some(value) => draft
+                .set(&path, value.clone())
+                .map_err(|error| HarnessError::Ops(error.to_string()))?,
+            None => draft
+                .remove(&path)
+                .map_err(|error| HarnessError::Ops(error.to_string()))?,
+        }
+    }
+    let trusted = draft
+        .prepare(current)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    let ops = trusted.into_ops();
+    Ok(StorageWrite::DocumentChange {
+        id: live,
+        content: DocumentContent::Delta {
+            version: snapshot.version,
+            ops: Value::Array(Encoder::new().encode(&ops)),
+        },
+    })
+}
+
 /// 把 `pi.live.generation` 改成给定值（`None` = 整键删掉，不是设成 `null`）。
 pub fn generation_change(
     live: Id,

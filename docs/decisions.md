@@ -3211,3 +3211,40 @@ sleeping 可跑），不驱动生成（A3 把 generation 落成任务定义）�
 重建」会开始丢语义（mark 与在飞 checkpoint 提交之间的窗口可见）。那时要补
 `Session::commit_with`（`pub(crate)`，决策与写同一把锁），并把 `Scheduler` 的决策函数改成决策区；
 `tests/session.rs` 的公开面判据保持不变（`pub(crate)` 不动公开面）。
+
+## 2026-12-13 · A3：`pi.generation` 落在 pi-durable（backend 注入），生产接线暂留 turn.rs
+
+**背景**：票 #136 要把 `turn.rs` 的手写循环降级成 `pi.generation` 七相位任务。约束是
+`pi-durable` 的生产代码**不依赖 provider 半**（AGENTS.md：kernel 只拿 `nous-ai-types` 的纯半）。
+
+**决定**：
+
+1. **任务定义放 `crates/Pi/Durable/src/tasks/generation.rs`**，模型/工具经 `GenerationBackend`
+   trait 注入（JSON 面）。真 provider 适配器 `ProviderBackend` 在
+   `crates/Nous/Sessions/src/generation_backend.rs`，用 `generation::stream_response` 复用既有
+   partial 节流落 `pi.live`。判据用假 backend 数请求次数；另有一条真 `FauxProvider` 走适配器的
+   判据（`crates/Nous/Sessions/tests/generation_adapter.rs`）。
+2. **7 个相位 + abort**：`prepare` / `request` / `retry` / `poll` / `tools` / `finish` / `drain`。
+   `afterTools` / `yield` 是 spec v3 的第 8/9 变体，属 C4 #147，本票**不落 handler**（checkpoint
+   形状留给 C4），与笔记风险 2 一致。
+3. **相位跑在 A2 调度器的单任务子上**：`Scheduler::open_scoped` + `run_task_now` 只驱动「这一条」
+   generation 任务（不扫全库），复用 `run_loop` 的相位边界 / gate / 「同 checkpoint 无进度 → fault」。
+   这样 A3 是 A2 的第一个生产消费者，又不把一个常驻调度器塞进 AppState（那是 C2 / 后续票的形态）。
+4. **entry id 在提交锁内 mint**：新增 `EntryDraft` + `TaskRuntime::commit_with` / `TaskHost::
+   runtime_commit_with`，把 assistant / tool-result entry 与那次状态转换写成**同一事务**（撞 id
+   的结构性问题一处解决）。
+5. **工具轮就地执行**（工具任务相位属 A4 #137）：`tools` 相位按调用顺序跑 backend.execute_tool、
+   落 `pi.tool-result` entry，再回 `request`；`run.turns` 在开轮那次提交 +1，到 `maxTurns` 那轮
+   工具照跑、run 以 `unanswered` + `turn_limit` 结束。
+
+**不做什么（票面边界）**：不实现压缩本身（D2 #151，只在 `prepare` 留 overflow 检查与等待点）、
+不实现 hook（C3/C4）、不做 inbox steer（D1）。
+
+**已知偏离 / 待接**：`HarnessTurnDriver::run`（turn.rs）**仍是手写循环**作为生产路径——本票交付的是
+`pi.generation` 任务定义 + 真 provider 适配器 + 判据，但**尚未把 `run` 切成薄壳**。原因：手写循环还
+同时拥有 SSE 事件投影（`message_end` / `partial`）、actor 盖章、以及 `commands::abort` 这条独立的
+中止路径，这些与 A4（工具任务）/ C4（hook）/ D1（inbox）耦合；在没有那些相位时强行替换会让既有
+`turn_end_to_end` / `turn_resume_orphans` / `turn_real_provider` 判据退化。**反悔点**：A4 + C4 + D1
+落齐后，把 `run` 改成「建 `GenerationInput` → `generation::run_generation` → 把 outcome 映射回
+`TurnOutcome` 并补发事件」，`resume.rs` 的半截基线逻辑随之并入 `prepare`（判据已在
+`generation_task.rs::a3_half_text_*` 先钉住）。

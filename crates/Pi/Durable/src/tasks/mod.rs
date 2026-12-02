@@ -35,6 +35,7 @@
 
 pub mod effect;
 pub mod defs;
+pub mod generation;
 pub mod limit;
 pub mod machine;
 pub mod ownership;
@@ -54,7 +55,7 @@ pub use defs::{
     TaskRegistry, TaskSpec,
 };
 pub use ownership::{has_intent, OwnershipIndex};
-pub use runtime::{InvocationMode, InvocationSignal, TaskRuntime};
+pub use runtime::{Committed, EntryDraft, InvocationMode, InvocationSignal, TaskRuntime};
 pub use scheduler::{
     AbortOutcome, Scheduler, SchedulerError, TaskInspection,
 };

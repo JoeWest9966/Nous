@@ -14,13 +14,44 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
+use crate::tasks::limit::RestartLimit;
 use crate::tasks::state::{CommitError, JoinPolicy, NextState};
 use crate::types::TaskRecord;
 use crate::Id;
 
 use super::scheduler::Scheduler;
+
+/// 一次提交里要新建的一条 entry（id 由提交点在锁内 mint，与那条写同一事务）。
+///
+/// A3（`pi.generation`）要在同一次状态转换里追加 assistant / tool-result entry：id 必须在
+/// 「读到当前记录 → mint → 落库」这同一把存储锁里发，否则两个写者会撞 id。所以 handler 只交
+/// 一份「草稿」，mint 与拼装都在 [`crate::session::tasks::TaskHost`] 里做。
+#[derive(Clone, Debug)]
+pub struct EntryDraft {
+    /// entry kind（`pi.assistant` / `pi.tool-result` …）。
+    pub kind: String,
+    /// 除 `id` / `conversationId` / `kind` 之外的字段（`model` / `submissionId` / `reason` …）。
+    pub fields: Map<String, Value>,
+}
+
+impl EntryDraft {
+    pub fn new(kind: impl Into<String>, fields: Value) -> Self {
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        Self {
+            kind: kind.into(),
+            fields,
+        }
+    }
+}
+
+/// 一次 `commit_with` 的结果。`entry_ids` 与 `entries` 一一对应。
+#[derive(Clone, Debug)]
+pub struct Committed {
+    pub record: TaskRecord,
+    pub entry_ids: Vec<Id>,
+}
 
 /// 一次内存里的执行是 run 还是 abort（spec §5.4：mode 易失，reopen 后从 durable mark 推导）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +164,33 @@ impl TaskRuntime {
         Ok(record)
     }
 
+    /// 同 [`commit`](Self::commit)，但**在同一次提交里**追加若干 entry（id 锁内 mint），
+    /// 并带回这些 entry 的 id。A3 的 `pi.generation` 用它把 assistant / tool-result entry 与
+    /// 那次状态转换写成一批。
+    pub async fn commit_with(
+        &self,
+        next: Option<NextState>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<Committed, CommitError> {
+        self.gate()?;
+        if self.mode == InvocationMode::Abort {
+            if let Some(next) = &next {
+                if matches!(
+                    next,
+                    NextState::Waiting { .. } | NextState::Sleeping { .. }
+                ) {
+                    return Err(CommitError::Task(crate::tasks::state::TaskError::Shape(
+                        "an abort handler cannot wait or sleep".to_string(),
+                    )));
+                }
+            }
+        }
+        self.scheduler
+            .runtime_commit_with(self.task_id, self.mode, next, entries, extra)
+            .await
+    }
+
     /// 只提交下一状态。
     pub async fn commit_state(&self, next: NextState) -> Result<TaskRecord, CommitError> {
         self.commit(Some(next), Vec::new()).await
@@ -167,6 +225,33 @@ impl TaskRuntime {
     pub async fn sleep_until(&self, until: u64, checkpoint: Value) -> Result<TaskRecord, CommitError> {
         self.commit_state(NextState::Sleeping { checkpoint, until })
             .await
+    }
+
+    /// 这条会话的 `restartLimit`（内置任务自己判「到上限没」，见 [`crate::tasks::limit`]）。
+    pub fn restart_limit(&self) -> RestartLimit {
+        self.scheduler.restart_limit()
+    }
+
+    /// 读一份已提交文档的值（`pi.live` 等）。缺文档返回 `None`。
+    pub async fn snapshot(&self, id: Id) -> Result<Option<Value>, CommitError> {
+        self.gate()?;
+        Ok(self
+            .scheduler
+            .runtime_document(id)
+            .await?
+            .map(|document| document.value))
+    }
+
+    /// 读一份已提交文档（带版本，给构造 `DocumentChange` 用）。
+    pub async fn document(&self, id: Id) -> Result<Option<crate::StoredDocument>, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_document(id).await
+    }
+
+    /// 这条会话已提交的 entry（升序，最多 `limit` 条，`model` 字段是 JSON 数组）。
+    pub async fn entries(&self, conversation_id: Id, limit: usize) -> Result<Vec<Value>, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_entries(conversation_id, limit).await
     }
 
     /// 读一条已提交任务记录。
