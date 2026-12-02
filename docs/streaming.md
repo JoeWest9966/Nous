@@ -61,9 +61,9 @@
 
 ## 3. 三条要拍的（已全部拍完，留档）
 
-1. **deferred：已定 (b) 只做 immediate，永久不做。** 代价是长回答的存储事务数从 ~1/秒变
-   ~10/秒（上游注释给的量级 5.7x 事务、2.9x 磁盘写），语义不变只是贵。数字见
-   `docs/bench-commit.md`。早期「我倾向 (b)」是拍板前措辞，别再当悬案读。
+1. **deferred：已拍：不做 deferred，见 `docs/decisions.md` 该条（只做 immediate，永久不做）。**
+   代价是长回答的存储事务数从 ~1/秒变 ~10/秒（上游注释给的量级 5.7x 事务、2.9x 磁盘写），
+   语义不变只是贵。数字见 `docs/bench-commit.md`。早期「我倾向 (b)」是拍板前措辞，别再当悬案读。
 2. **`streaming-json.ts`：已定提货**，落点 `pi-ai/src/utils/streaming_json.rs`，只取四个导出
    `JsonPath` / `JsonChange` / `StreamingJsonParser` / `ToolCallArgumentsStream`。
    两条当时写错的更正：①「上游零命中」不对——真话是**有实现、无测试**（6 个 provider +

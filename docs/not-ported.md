@@ -42,6 +42,7 @@
 | `packages/durable/src/tool-search/**` | pi@v1.5.2 | `tool_search` 工具本体（搜索并装载 deferred 工具）。注意：**`deferred` 声明语义在 B4 #141 要做**，不做的只是这个搜索工具（决定：#132） | 2026-12-10 |
 | `packages/durable/src/images/**` | pi@v1.5.2 | 图片适配（fit / resize / EXIF）。本库尚不支持图片输入，支持时再评（决定：#132） | 2026-12-10 |
 | `packages/durable/src/env/node.ts` | pi@v1.5.2 | Node 执行环境实现。本库环境是 Rust 的 `nous-env`，B5 #142 只接 trait 与一致性纪律，不搬 Node 实现（决定：#132） | 2026-12-10 |
+| `packages/durable/src/session/transaction.ts` | pi@v1.5.2 | §4.1 deferred commit 的 `plans` / `holds` 延后落库机制（`CommitPersistence.deferred`、`persistWithinMs` 默认 1,000 ms）：本库只做 immediate，`Session::commit` 对 deferred 报 `DeferredUnsupported`（有测试证明什么都没写），每次 partial 都真提交，节拍由 100 ms 闸 + 单飞决定。deferred **永久不做**（决定：#13；本票 #154；总票 #132）；数据见 `docs/bench-commit.md` | 2026-12-10 |
 
 ## 扩展的段进真会话（2026-11-23 发现，当天接上）
 
