@@ -29,6 +29,7 @@ use crate::storage::scans::TaskQuery;
 use crate::storage::writes::StorageWrite;
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
+use crate::tasks::sleep::{self, Wake};
 use crate::tasks::state::{self, BlockedReason, NextState, TaskError, TaskStatus};
 use crate::tasks::version::{self, Resolution, TaskDefinition, TaskMigrator};
 use crate::types::{AbortReason, TaskRecord};
@@ -155,6 +156,12 @@ impl TaskHost {
         self.clock.now_ms() as i64
     }
 
+    /// 这条会话打开时的那口钟。`Harness`（唤醒驱动）用它算 `wake()` 与定时器，保证「一个会话
+    /// 一个钟」不会分叉成两口。
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
     /// 建一条 `pending` 任务。id 由 `Storage::mint_id` 铸（与下一批写在同一个事务里推进）。
     ///
     /// `conversation_id = 0` 是调度器心跳那类「没有会话行」的记录（`nous.dispatcher.tick`），
@@ -263,12 +270,68 @@ impl TaskHost {
 
     /// 任务提交自己的下一状态（上游 `runtime.commit(() => next)`）。返回已提交的记录。
     pub async fn commit_state(&self, id: Id, next: NextState) -> Result<TaskRecord, TaskHostError> {
+        self.commit_state_with(id, next, Vec::new()).await
+    }
+
+    /// 同 [`commit_state`](Self::commit_state)，但把 `extra` 里的其它写与这条任务记录**放进
+    /// 同一个事务**一起提交（上游 `runtime.commit()` 返回 `sleeping` 时「与同一批其它写一起
+    /// 提交」的那条）。任何一条写被拒，整批都不落库（`commit_and_publish` 的语义）。
+    pub async fn commit_state_with(
+        &self,
+        id: Id,
+        next: NextState,
+        extra: Vec<StorageWrite>,
+    ) -> Result<TaskRecord, TaskHostError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id)?;
         let staged = machine::commit_state(&current, &next)?;
         let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
-        self.write_record(&mut guard, &staged).await?;
+        let mut writes = vec![StorageWrite::Task(to_value(&staged)?)];
+        writes.extend(extra);
+        commit_and_publish(&self.session, &mut guard, writes).await?;
         Ok(staged)
+    }
+
+    /// **睡到 `until`（epoch ms，注入钟的值）再从 `checkpoint` 续跑**（spec §5.6，B1）。
+    ///
+    /// 一次 commit 落 `{ status: "sleeping", until, checkpoint }`。一个 phase 只能以它收尾
+    /// —— [`machine::commit_state`] 只接受从 `running` 提交睡眠；`pending` / `waiting` 等记录
+    /// 来睡会报 `Shape`。deadline 用调用方给的值（`until`）原样落库，所以调用点要用
+    /// [`now_ms`](Self::now_ms) / [`sleep_for`](Self::sleep_for) 算，别自己读 `SystemTime`。
+    pub async fn sleep_until(
+        &self,
+        id: Id,
+        until: u64,
+        checkpoint: Value,
+    ) -> Result<TaskRecord, TaskHostError> {
+        self.commit_state(id, NextState::Sleeping { checkpoint, until })
+            .await
+    }
+
+    /// [`sleep_until`](Self::sleep_until) 的便利形：从现在起睡 `ms` 毫秒。deadline 由注入钟
+    /// 算出（`now + ms`），不是墙钟。
+    pub async fn sleep_for(
+        &self,
+        id: Id,
+        ms: u64,
+        checkpoint: Value,
+    ) -> Result<TaskRecord, TaskHostError> {
+        let until = (self.now_ms().max(0) as u64).saturating_add(ms);
+        self.sleep_until(id, until, checkpoint).await
+    }
+
+    /// 这条会话现在的宿主唤醒点（上游 `Harness.wake()` 的记录面版本，B1 子集）。
+    ///
+    /// 从已提交的活任务算 `active` / `at`；完整的（内存 / 注册表 / 对账）版本在 A2 的调度器。
+    pub async fn wake(&self) -> Result<Wake, TaskHostError> {
+        let live = self.live().await?;
+        Ok(sleep::wake_of(&live, self.now_ms().max(0) as u64))
+    }
+
+    /// 已经到点（`until <= now`）的睡眠任务 id，升序。与 `Harness::due_sleeps` 同一条。
+    pub async fn due_sleeps(&self) -> Result<Vec<Id>, TaskHostError> {
+        let live = self.live().await?;
+        Ok(sleep::due_sleeps(&live, self.now_ms().max(0) as u64))
     }
 
     /// 写一条终态（结局由调度器 / 任务自己定）。与 [`commit_state`](Self::commit_state) 的
