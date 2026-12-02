@@ -11,12 +11,15 @@
 //! | abort 标记 | [`machine::set_abort_mark`] | 计数重新开始；请求替换 `restart` 标记 |
 //! | 到重启上限 | [`limit`] | 扩展 kind faulted；`afterTool` 不再跑；run 按 `runFailure` 结算 |
 //! | 定义版本变化 | [`version::resolve`] | 定义旧 → `task_too_old`；定义新 → 只走相邻迁移链 |
+//! | 睡觉等时间 | [`sleep`] / [`machine::commit_state`] | 以 `{status: sleeping, until, checkpoint}` 结束一个 phase（B1 #138） |
 //!
 //! ## 边界（票面原话）
 //!
-//! **不做调度器（A2 #135）、不做 effect sandwich（A5 #134）、不做 sleep / signal（B1/B2）。**
-//! 所以这里没有预留循环、没有 ownership 图、没有 wake 的写入、没有 abort 级联。`pending` 也不
-//! 从 [`state::NextState`] 走 —— 只有对账与交接会写它。
+//! **不做调度器（A2 #135）、不做 signal（B2 #139）。**
+//! 所以这里没有预留循环、没有 ownership 图（`effect` 里只读 owner 边判 hold）、没有 wake 的写入、
+//! 没有 abort 级联、没有 signal。`pending` 也不从 [`state::NextState`] 走 —— 只有对账与交接
+//! 会写它。`sleeping`（B1）只带 `until`（等时间），带 `signals` 的那种属 B2。effect sandwich
+//! （A5 #134）在 [`effect`] 与 `session::tasks::TaskHost` 的 `commit_intent` / `finish_tool` 里。
 //!
 //! ## 存储层的不透明约定没变
 //!
@@ -33,6 +36,7 @@
 pub mod effect;
 pub mod limit;
 pub mod machine;
+pub mod sleep;
 pub mod state;
 pub mod version;
 
@@ -52,9 +56,10 @@ pub use machine::{
     set_abort_mark, stamp_lifecycle, waiting_on, with_state,
 };
 pub use state::{
-    checkpoint, memo, memos, outcome, state_without_wake, status, wake,
+    checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
     BlockedReason, JoinPolicy, NextState, TaskError, TaskStatus,
 };
+pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use version::{
     check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,
     TaskMigrator,

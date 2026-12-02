@@ -129,6 +129,15 @@ pub fn commit_state(record: &TaskRecord, next: &NextState) -> Result<TaskRecord,
             record.id
         )));
     }
+    // 一个 phase 只能以 `sleeping` 收尾：phase 在 `running` 下跑，所以只有 `running` 能睡。
+    // 「phase 中间不许睡」在这里落成一条记录面判据：还没进 running（pending）或已挂起（waiting /
+    // sleeping / completing）的记录不能提交睡眠。等待之后的活进下一个 phase（spec §5.6）。
+    if matches!(next, NextState::Sleeping { .. }) && current != TaskStatus::Running {
+        return Err(TaskError::Shape(format!(
+            "task {} can only sleep from running (a phase ends asleep); it is {current:?}",
+            record.id
+        )));
+    }
     let next_value = next.to_value();
     let same = state_without_wake(&record.state) == next_value;
     if same {

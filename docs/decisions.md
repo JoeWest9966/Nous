@@ -3027,6 +3027,45 @@ sandwich 归 A5；sleep / signal 归 B1/B2。`NextState` 里因此没有 `pendin
 记录。若宿主需要「每个会话不同的钟」，把钟从 `TaskHost` 提到 `HarnessOptions` 即可，
 `Session` 公开面仍不必动。
 
+## 2026-12-11 · B1（#138）：睡眠落库、注入钟的 deadline、`onWake` 宿主接缝
+
+**背景**：上游 spec §5.6 用「睡着」结束一个 phase 来等时间：睡眠落库、跨重启存活、Harness
+钟到点即从 checkpoint 恢复。B1 只做「等时间」（signal 属 B2、工具 park 属 B3）。
+
+**决定**：
+
+1. **`sleeping` 进 `NextState`，且只能从 `running` 提交**。`machine::commit_state` 对
+   `NextState::Sleeping` 要求当前状态是 `running`（`pending` / `waiting` / `sleeping` /
+   `completing` 一律 `Shape` 报错）。这把「phase 中间不许睡」落成记录面判据：phase 在
+   `running` 下跑，重开后 phase 从顶部重跑，等待之后的活进下一个 phase，需要的东西进
+   checkpoint。`sleeping` 只带 `until`（B2 才带 `signals`）。
+2. **deadline 存注入钟的值**。`TaskHost::sleep_until(id, until, checkpoint)` 原样落
+   `{status:"sleeping", until, checkpoint}`；`sleep_for(id, ms, checkpoint)` 用
+   `now_ms()+ms` 算 `until`。`TaskHost` 的钟就是打开会话时的 `Clock`（A1 落的口袋钟），
+   全库不读 `SystemTime`。所有打开同一存储的进程必须用同一个钟 —— 这是上游「sleep
+   deadlines are stored on `now`」的同一条纪律。
+3. **`Wake` 与定时器是纯函数 + 一条驱动接缝**。`tasks::sleep` 给 `Wake{active, at}` /
+   `wake_of` / `due_sleeps` / `wakeup_at`（宿主的 `min(now+heartbeat, at)`），全从**已提交
+   记录**算，不碰库、不读墙钟。`session::harness::Harness` 包 `TaskHost` + 钟 + 宿主选项：
+   `wake()` 给唤醒点，`next_alarm()` 给 Harness 该上的定时器，`resume()` 把到点的睡眠列给
+   调度。
+4. **`onWake` 是可驱逐宿主的接缝**：`HarnessOptions::evictable(on_wake)` 一旦给了回调，
+   `next_alarm()` 恒 `None`（Harness **自己不上定时器**），`wake()` 变化时回调宿主；宿主
+   自己保持 alarm、到点调 `resume()`。`polling()`（无 `onWake`）下 `next_alarm()` 给最早
+   睡眠点。判据 `b1_under_onwake_the_harness_arms_no_timer_...` 钉这条。
+5. **sleeping 可与同一批其它写一起提交**：`TaskHost::commit_state_with(id, next, extra)`
+   把任务记录与 `extra` 写放进同一个 `commit_and_publish` 事务（对应 `runtime.commit()`
+   返回 `sleeping` 时「与其它写一批」）。`commit_state` 是它的空 `extra` 退化。
+
+**边界**：不做 signal（`signals` 字段、`wake` 的写入归 B2 #139）、不做工具 park（B3 #140）、
+不做调度循环（A2 #135）。`resume()` 只列出到点的睡眠，真正的预留 / 跑 phase 由 A2 接手；
+B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」。
+
+**反悔点**：A2 落调度器后，`Harness::wake()` 应从内存（invocations / registry / 对账 pass）
+算、而不是每次扫库；`wake_of` 的「`pending` 一律 active」也要收窄成「没被定义挡住才算」。
+届时 `Wake` / `due_sleeps` / `wakeup_at` 三条纯函数照用，只是喂进来的记录来源从扫描换成
+内存视图。若某天要求「睡眠用墙钟而非会话钟」，先推翻的是本条第 2 点（并要重议跨进程一致）。
+
 ## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
 
 **背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的

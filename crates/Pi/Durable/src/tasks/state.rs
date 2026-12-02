@@ -15,9 +15,9 @@
 //! terminal   {status, outcome}
 //! ```
 //!
-//! 这一票只造 `running` / `waiting` / `completing` / `terminal` 四种**下一状态**：
-//! `pending` 只有打开时的对账与交接会写（[`super::machine`]），`sleeping` 属 B1（#138），
-//! 两者都没有任务自己提交的入口。
+//! 这一票只造 `running` / `waiting` / `completing` / `terminal` 四种**下一状态**，
+//! 外加 B1（#138）补的 `sleeping`：任务以「睡着」结束一个 phase 来等时间，睡眠**落库**。
+//! `pending` 只有打开时的对账与交接会写（[`super::machine`]），没有任务自己提交的入口。
 
 use serde_json::{json, Map, Value};
 
@@ -102,11 +102,16 @@ impl JoinPolicy {
 /// 任务自己可以提交的下一状态。上游 `NextTaskState`。
 ///
 /// **没有 `pending`，也没有 `wake`**：前者只有对账与交接写；后者由唤醒那次预留写（B1）。
-/// `sleeping` 属 B1，这一票不给它造入口。
+/// `signals` 属 B2，这一票的 `sleeping` 只带 `until`（等时间）。
 #[derive(Clone, Debug, PartialEq)]
 pub enum NextState {
     /// 换了一个 checkpoint（或把同一个 checkpoint 再写一次当 intent）。
     Running { checkpoint: Value },
+    /// 睡到 Harness 钟到 `until`（epoch ms，**存的是注入钟的值**）再从 `checkpoint` 续跑。
+    ///
+    /// 一个 phase 只能以它收尾：没有「phase 中间睡」，重开后 phase 从顶部重跑，等待之后的
+    /// 活进下一个 phase，需要的东西进 checkpoint（spec §5.6）。
+    Sleeping { checkpoint: Value, until: u64 },
     /// 挂起等别的任务（`on` / `policy` 的校验是 A2 的事，这里只负责形状）。
     Waiting {
         checkpoint: Value,
@@ -123,6 +128,7 @@ impl NextState {
     pub fn status(&self) -> TaskStatus {
         match self {
             Self::Running { .. } => TaskStatus::Running,
+            Self::Sleeping { .. } => TaskStatus::Sleeping,
             Self::Waiting { .. } => TaskStatus::Waiting,
             Self::Completing { .. } => TaskStatus::Completing,
             Self::Terminal { .. } => TaskStatus::Terminal,
@@ -135,6 +141,11 @@ impl NextState {
             Self::Running { checkpoint } => {
                 json!({ "status": "running", "checkpoint": checkpoint })
             }
+            Self::Sleeping { checkpoint, until } => json!({
+                "status": "sleeping",
+                "checkpoint": checkpoint,
+                "until": until,
+            }),
             Self::Waiting {
                 checkpoint,
                 on,
@@ -253,6 +264,12 @@ pub fn outcome(record: &TaskRecord) -> Option<&Value> {
 /// 一次写入里带的 `wake`（唤醒它的那次预留写的，任务自己不写）。
 pub fn wake(record: &TaskRecord) -> Option<&Value> {
     record.state.get("wake")
+}
+
+/// 一条 `sleeping` 记录的 `until`（epoch ms，注入钟的值）。没有 `until` 的睡眠只等 signal
+/// （B2），这里给 `None`；读 `until` 的代码必须处理它缺席。
+pub fn sleep_deadline(record: &TaskRecord) -> Option<u64> {
+    record.state.get("until").and_then(Value::as_u64)
 }
 
 /// 记录上的 memos（只读视图）。
