@@ -3175,6 +3175,35 @@ signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::c
 文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
 checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
 
+## 2026-12-03 #143 C0：进程内扩展注册表落在 `pi-durable`，与进程监管分家
+
+**背景**：上游 spec §7.1 的 registry 是「应用持有的进程内值」——命名的一束工具 / 段 / hook /
+wrapper / 任务，进程本地、可比 Harness 长寿、不持久化。我们原来的 `library-extend::Runtime`
+是半个 registry，但把清单、进程、状态机、`shown` 缓存焊在同一个 `HashMap<name, Arc<Mutex<Extension>>>`，
+六条 Rules 一条都没有显式成立。
+
+**决定**：
+
+1. **纯 registry 落 `pi_durable::harness::registry`（kernel）**，不是 `library-extend`。理由：
+   §7.1 是 pi-durable 的语义；任务定义与调度器（A2）也在 kernel；registry 是纯数据（Mutex +
+   Arc，无进程 / 网络 / 时钟），符合 kernel「零 IO」；`library-extend`（app 层）依赖 pi-durable，
+   `Runtime` 能以 `Arc<Registry>` 持有它，反向不行。这样 A2 的 `TaskRegistry` 能**直接**接上：
+   快照 `task(name) -> Arc<dyn AnyTask>`，真实任务定义只要实现 `TaskName` 即可下转回具体类型。
+2. **`Runtime` 只做发布，不改进程监管**：`start_one` / `reload` / `uninstall` 把进程扩展**投影**成
+   `ExtensionSpec`（工具=握手名牌、段=清单 section key）后 `install` / `uninstall` 注册表。发布失败
+   **只记诊断、不失败装载**——一个坏清单不许把已起来的进程拖死（监管与注册表分家）。
+3. **观测仍从 Runtime 投影**（#81 不变）：`GET /v1/extensions` 走 `Runtime::items()` 扫源码根 + 读
+   进程事实，**不从注册表另造第二张表**；注册表是调度器 / hook 分发（A2 / C3）读的那一份。
+4. **`BUILTIN_TASK_NAMES` + `NamedTask` 占位**：C0 先把 §8 三条内置任务（`pi.generation` /
+   `pi.tool` / `pi.compaction`）以名字占位钉进 `Registry::new`，让「内置永远在场、不可卸载 / 替换」
+   在 Runtime 里也真成立；真实任务定义由 A2/A3 实现 `TaskName` 后替换实现，注册表语义不变。
+
+**边界**：不做 wraps 本体（C6 #149，C0 只先立 `ToolWrap`/`SectionWrap` 的纯函数类型约束）；
+不改进程监管语义（隔离 / 预算 / 熔断全部保留）；hook 分发本体归 C3 #146。
+
+**反悔点**：若 A2 发现需要的不只是任务的「名字」而是按 kind 之外的东西（例如按 phase 预取），
+在 `AnyTask` 上加默认方法，别把调度器类型塞进 registry。若将来注册表需要跨 Harness 持久化
+（与上游「不持久化」相反），那是重新评估整个 §7.1 的时刻，不是给 registry 加一张表。
 ## 2026-12-12 · A2（#135）：调度器 / abort 级联 / 结构化并发落在 `tasks::{ownership,scheduler,runtime,defs}`
 
 **背景**：上游 `scheduler.ts`（3,401 行）是任务机器的驱动。A1 落了记录机器（`TaskHost`），A5 落了
