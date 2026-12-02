@@ -27,6 +27,15 @@ jobs:
       - name: 把 spec 树指给 judge.sh
         run: echo "NOUS_SPEC=$GITHUB_WORKSPACE/spec" >> "$GITHUB_ENV"
 
+      # EnvSsh 的真 sshd 判据：runner 上没有 sshd，也没有 /run/sshd
+      # （sshd 的 privilege-separation 目录，缺了它起不来）。装上 + 建目录，
+      # 两条真 ssh 判据（ssh_works_with_mux_disabled / round_trip）才不是必红。
+      - name: 装 sshd（EnvSsh 真 ssh 判据）
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server
+          sudo mkdir -p /run/sshd
+
       - uses: dtolnay/rust-toolchain@stable
 
       - name: cargo test --workspace
