@@ -15,10 +15,11 @@
 //!
 //! ## 边界（票面原话）
 //!
-//! **不做调度器（A2 #135）、不做 effect sandwich（A5 #134）、不做 signal（B2 #139）。**
-//! 所以这里没有预留循环、没有 ownership 图、没有 wake 的写入、没有 abort 级联、没有 signal。
-//! `pending` 也不从 [`state::NextState`] 走 —— 只有对账与交接会写它。`sleeping`（B1）只带
-//! `until`（等时间），带 `signals` 的那种属 B2。
+//! **不做调度器（A2 #135）、不做 signal（B2 #139）。**
+//! 所以这里没有预留循环、没有 ownership 图（`effect` 里只读 owner 边判 hold）、没有 wake 的写入、
+//! 没有 abort 级联、没有 signal。`pending` 也不从 [`state::NextState`] 走 —— 只有对账与交接
+//! 会写它。`sleeping`（B1）只带 `until`（等时间），带 `signals` 的那种属 B2。effect sandwich
+//! （A5 #134）在 [`effect`] 与 `session::tasks::TaskHost` 的 `commit_intent` / `finish_tool` 里。
 //!
 //! ## 存储层的不透明约定没变
 //!
@@ -32,12 +33,18 @@
 //! [`crate::session::tasks::TaskHost`] 在打开时拿一个 [`crate::harness::clock::Clock`]，
 //! 整条会话的章都从它来（上游 `HarnessOptions.now` 的同一条纪律）。
 
+pub mod effect;
 pub mod limit;
 pub mod machine;
 pub mod sleep;
 pub mod state;
 pub mod version;
 
+pub use effect::{
+    completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
+    tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
+    ToolResultEntry,
+};
 pub use limit::{
     abort_handler_cut_off_message, after_tool_runs, cut_off_count, cut_off_too_often,
     faulted_outcome, generation_cut_off_message, restart_limit_outcome,

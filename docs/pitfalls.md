@@ -865,3 +865,14 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 **根因**：「读已提交（没有赢家）→ 释放存储锁 → 再提候选」之间有窗口，两个候选都看到「没有」。
 
 **解**：读改写必须在同一把 `Session` 存储锁里（`TaskHost::memo`）。判据 `a1_two_concurrent_memo_candidates_share_the_first_durable_winner_across_reopen`。
+
+## 2026-12-12 · 终态「四件事」分四次写，崩溃后留下半套
+
+**症状**：kill -9 落在终态转移中间，重开后见到「task 已 terminal 但结果 entry 不在」或
+「文档已退役、submission 还 queued」这种半套状态。
+
+**根因**：写终态 record、结果 entry、任务域文档退役、submission 结算各自 `commit` 一次；
+进程在任一次之后死掉，前面已落、后面没落。
+
+**解**：四件事拼成**一批** `StorageWrite`，`TaskHost::finish_tool` 一次 `commit_and_publish`
+提交（判据 `a5_terminal_transition_*_in_one_commit` / `..._rolls_back_all_four_when_one_write_throws`）。

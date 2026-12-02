@@ -1,6 +1,7 @@
 name = "Extend-SDK"
 vendor = "Library"
-version = "0.3.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.4.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                    # 0.3.0 → 0.4.0：C2 #145 PROTOCOL 3→4，SectionInput/ToolCtx 加 state/snapshot/memo（契约变更 = minor）
 layer = "platform"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-ext-sdk"
 

@@ -352,7 +352,7 @@
     },
     {
       "name": "Extend",
-      "version": "0.13.0",
+      "version": "0.14.0",
       "kind": "编译期",
       "layer": "app",
       "required": false,

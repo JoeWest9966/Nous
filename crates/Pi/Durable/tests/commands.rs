@@ -532,3 +532,102 @@ async fn purge_does_not_rewrite_the_document_rows_created_at() {
     assert_eq!(created_after, created_before, "documents.record.createdAt 不许被改写");
     assert!(created_before.is_i64(), "真库上的 createdAt 是数字：{created_before:?}");
 }
+
+/// #145 C2：fork 按 `fork: asOf` 把父的 `pi.ext` 状态复制到子会话 —— 子从分叉点的状态起走，
+/// 父后续对同一文档的改动不泄漏到子。
+#[tokio::test]
+async fn fork_copies_pi_ext_state_as_of_the_fork_point() {
+    let (session, path) = seeded("fork-pi-ext").await;
+
+    // 分叉点 entry id=5 与父状态 `{n:1}` 在**同一个提交**：这样文档状态在 E 的提交末尾。
+    session
+        .commit(
+            vec![
+                StorageWrite::Entry(json!({
+                    "id": 5,
+                    "conversationId": 1,
+                    "kind": "pi.user",
+                    "model": [{ "role": "user", "content": "hi", "timestamp": 1 }],
+                })),
+                StorageWrite::DocumentCreate {
+                    id: 10,
+                    record: json!({
+                        "id": 10,
+                        "kind": "pi.ext",
+                        "key": "todo",
+                        "scope": { "kind": "conversation", "conversationId": 1 },
+                        "history": "rewindable",
+                        "fork": "asOf",
+                    }),
+                    content: pi_durable::DocumentContent::Base {
+                        version: 1,
+                        value: json!({ "version": 1, "state": { "n": 1 } }),
+                    },
+                },
+            ],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let child = fork(
+        &session,
+        ForkRequest {
+            conversation: 1,
+            at: Some(5),
+            name: None,
+        },
+    )
+    .await
+    .expect("fork");
+    assert_eq!(child.at, 5);
+
+    // 分叉之后父再改状态：子不该看见。
+    session
+        .commit(
+            vec![StorageWrite::DocumentChange {
+                id: 10,
+                content: pi_durable::DocumentContent::Base {
+                    version: 1,
+                    value: json!({ "version": 1, "state": { "n": 2 } }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    session.close().await.unwrap();
+    let storage = Storage::open_read_only(&path).unwrap();
+
+    // 父现在是 n=2。
+    let parent_value = storage.materialize(10, pi_durable::DocumentPoint::Current).unwrap().unwrap().value;
+    assert_eq!(parent_value["state"]["n"], json!(2), "父后续改动生效");
+
+    // 子会话里有一份独立的 pi.ext 文档（新 id），值是分叉点的 n=1。
+    let page = storage
+        .scan_documents(
+            &pi_durable::DocumentQuery {
+                scope: json!({ "kind": "conversation", "conversationId": child.id }),
+                kind: Some("pi.ext".to_string()),
+                at: pi_durable::DocumentPoint::Current,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.items.len(), 1, "子会话应有一份 pi.ext 副本");
+    let child_record = &page.items[0];
+    assert_eq!(child_record["key"], json!("todo"));
+    assert_eq!(child_record["fork"], json!("asOf"));
+    assert_eq!(child_record["history"], json!("rewindable"));
+    let child_id = child_record["id"].as_i64().unwrap();
+    assert_ne!(child_id, 10, "子文档是新化身，id 不复用");
+    let child_value = storage
+        .materialize(child_id, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(child_value["state"]["n"], json!(1), "子从分叉点状态起走，父后续改动不泄漏");
+}

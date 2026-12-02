@@ -25,8 +25,11 @@ use serde_json::{json, Map, Value};
 use crate::harness::clock::Clock;
 use crate::session::commands::{commit_and_publish, CommandError};
 use crate::session::{Session, SessionError};
-use crate::storage::scans::TaskQuery;
+use crate::storage::commit::ConversationQuery;
+use crate::storage::documents::DocumentPoint;
+use crate::storage::scans::{DocumentQuery, TaskQuery};
 use crate::storage::writes::StorageWrite;
+use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
 use crate::tasks::sleep::{self, Wake};
@@ -95,6 +98,12 @@ impl From<TaskError> for TaskHostError {
     }
 }
 
+impl From<effect::EffectError> for TaskHostError {
+    fn from(error: effect::EffectError) -> Self {
+        Self::Task(TaskError::Shape(error.0))
+    }
+}
+
 impl From<CommandError> for TaskHostError {
     fn from(error: CommandError) -> Self {
         Self::Command(error)
@@ -123,6 +132,93 @@ impl std::fmt::Display for TaskHostError {
 }
 
 impl std::error::Error for TaskHostError {}
+
+/// 工具结果怎样收场。
+///
+/// 注意：`isError` 的结果仍可 `Completed`（spec §8.4「An `isError` result still completes」）；
+/// `Interrupted` 只属于 replay-unsafe 的恢复。`Failed` 是 `execute()` 抛错。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolOutcome {
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// 一次工具终态提交的输入。`submission` 是「由它 settle 的 submission」收口后的记录。
+#[derive(Clone, Debug)]
+pub struct ToolFinishPlan {
+    pub result: ToolResultEntry,
+    pub outcome: ToolOutcome,
+    pub submission: Option<Value>,
+}
+
+impl ToolFinishPlan {
+    /// 正常完成（`isError` 与否都能用，看 `result.is_error`）。
+    pub fn completed(result: ToolResultEntry) -> Self {
+        Self {
+            result,
+            outcome: ToolOutcome::Completed,
+            submission: None,
+        }
+    }
+
+    pub fn with_outcome(mut self, outcome: ToolOutcome) -> Self {
+        self.outcome = outcome;
+        self
+    }
+
+    /// 把「由它 settle 的 submission」带进同一批写。
+    pub fn settling(mut self, submission: Value) -> Self {
+        self.submission = Some(submission);
+        self
+    }
+}
+
+/// 一次工具终态提交的结果：要么先落 `completing` hold，要么直接终态。
+#[derive(Clone, Debug, PartialEq)]
+pub enum ToolFinish {
+    /// 任务自有工作还活着：结果 entry / submission 已经落下，但终态 record、文档退役、等待者
+    /// 要等最后一次 `finalize_completing`（spec §5.5 rule 4）。
+    Completing(TaskRecord),
+    /// 四件事一次提交全部落定。
+    Terminal(TaskRecord),
+}
+
+impl ToolFinish {
+    pub fn record(&self) -> &TaskRecord {
+        match self {
+            Self::Completing(record) | Self::Terminal(record) => record,
+        }
+    }
+
+    pub fn is_completing(&self) -> bool {
+        matches!(self, Self::Completing(_))
+    }
+}
+
+/// 工具执行闭包的身份（`pi.tool-result` entry 的 `toolCallId` / `toolName`）。
+#[derive(Clone, Debug)]
+pub struct ToolExecSpec {
+    pub tool_call_id: String,
+    pub tool_name: String,
+}
+
+/// 工具执行闭包给回的结果。`content` 是 content part 数组。
+#[derive(Clone, Debug)]
+pub struct ToolExecOutput {
+    pub content: Value,
+    pub diagnostics: Option<Value>,
+}
+
+impl ToolExecOutput {
+    /// 一段纯文本结果。
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            content: json!([{ "type": "text", "text": text.into() }]),
+            diagnostics: None,
+        }
+    }
+}
 
 /// 一条会话上的任务提交点。见模块文档。
 pub struct TaskHost {
@@ -466,6 +562,274 @@ impl TaskHost {
         self.write_record(&mut guard, record).await
     }
 
+    // ── Effect sandwich（A5 #134） ────────────────────────────────────────────────
+    //
+    // 工具任务 = 一次产生外部副作用的 phase。下面这些方法复用上面同一条写路径
+    // （`create` / `commit_state` / `commit_and_publish`），只把「intent → 副作用 →
+    // outcome」的相位纪律与终态原子四件事补上。所有时间戳都从同一口钟来。
+
+    /// 建一条 `pi.tool` 任务，checkpoint = `{ phase: "call" }`（spec §8.4）。
+    pub async fn create_tool(
+        &self,
+        conversation_id: Id,
+        input: Value,
+    ) -> Result<TaskRecord, TaskHostError> {
+        let mut new = NewTask::new(conversation_id, "pi.tool", json!({ "phase": "call" }));
+        new.input = input;
+        self.create(new).await
+    }
+
+    /// 提交 intent：把 checkpoint 换成 `execute`（参数 + replay 策略 + 幂等键）.
+    /// 这一提交之后副作用才允许发生；重开时 [`recover_tool`](Self::recover_tool) 从这里接着走。
+    pub async fn commit_intent(
+        &self,
+        id: Id,
+        arguments: Value,
+        replay: Replay,
+        idempotency_key: impl Into<String>,
+    ) -> Result<TaskRecord, TaskHostError> {
+        let checkpoint = effect::execute_checkpoint(arguments, replay, idempotency_key);
+        self.commit_state(id, NextState::Running { checkpoint }).await
+    }
+
+    /// 重开时看一条工具任务该干什么（纯 [`effect::recover`] 罩在已提交记录上）。
+    pub async fn recover_tool(&self, id: Id) -> Result<Recovery, TaskHostError> {
+        let record = self.load(id).await?.ok_or(TaskError::MissingTask(id))?;
+        Ok(effect::recover(&record)?)
+    }
+
+    /// 一次工具终态提交：task record + 结果 entry + 任务域文档退役 + submission 结算
+    /// **同一批、一次事务**（spec §5.3 的原子四件事）。
+    ///
+    /// 任务自有普通工作还活着时先落 `completing` hold：结果 entry 与 submission 在 hold 落，
+    /// 终态 record / 文档退役留到 [`finalize_completing`](Self::finalize_completing)
+    /// （spec §5.5 rule 4）。
+    pub async fn finish_tool(
+        &self,
+        id: Id,
+        plan: ToolFinishPlan,
+    ) -> Result<ToolFinish, TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let (record, held, writes) = self.build_finish_locked(&mut guard, id, plan)?;
+        commit_and_publish(&self.session, &mut guard, writes).await?;
+        Ok(if held {
+            ToolFinish::Completing(record)
+        } else {
+            ToolFinish::Terminal(record)
+        })
+    }
+
+    /// 同 [`finish_tool`](Self::finish_tool)，但**只构造不提交**。给判据（失败注入）与需要
+    /// 把这一批和别的东西拼在一起时用；生产只走 `finish_tool`。
+    ///
+    /// 返回 `(待写记录, 是否 hold, 这一批写)`。
+    pub async fn tool_finish_writes(
+        &self,
+        id: Id,
+        plan: ToolFinishPlan,
+    ) -> Result<(TaskRecord, bool, Vec<StorageWrite>), TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        self.build_finish_locked(&mut guard, id, plan)
+    }
+
+    /// `completing` hold 的收尾：自有工作已排干后，写终态 record + 退役任务域文档，
+    /// 同一次提交（结果 entry 与 submission 已在 hold 时落定）。
+    pub async fn finalize_completing(&self, id: Id) -> Result<TaskRecord, TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let record = load_locked(&mut guard, id)?;
+        if state::status(&record)? != TaskStatus::Completing {
+            return Err(TaskError::Shape(format!(
+                "task {id} is not completing and cannot be finalized"
+            ))
+            .into());
+        }
+        let live = {
+            let storage = storage_mut(&mut guard)?;
+            owned_work_live(storage, id)?
+        };
+        if live {
+            return Err(TaskError::Shape(format!(
+                "task {id} still has live ordinary owned work"
+            ))
+            .into());
+        }
+        let now = self.now_ms();
+        let outcome = record.state.get("outcome").cloned().unwrap_or(Value::Null);
+        let terminal = machine::with_state(
+            &record,
+            json!({ "status": "terminal", "outcome": outcome }),
+        )?;
+        let terminal = machine::stamp_lifecycle(&terminal, Some(&record), now);
+        let retire = {
+            let storage = storage_mut(&mut guard)?;
+            task_scoped_documents(storage, id)?
+        };
+        let mut writes = vec![StorageWrite::Task(to_value(&terminal)?)];
+        for doc in retire {
+            writes.push(StorageWrite::DocumentRetire { id: doc });
+        }
+        commit_and_publish(&self.session, &mut guard, writes).await?;
+        Ok(terminal)
+    }
+
+    /// 跑一次完整的 effect sandwich：提交 intent → 执行闭包 → 提交 outcome。
+    ///
+    /// `exec(idempotency_key, arguments)` 返回结果（或 `Err` = 工具报错）。重开后的续跑走
+    /// [`resume_tool_task`](Self::resume_tool_task)。
+    pub async fn run_tool_task<F, Fut>(
+        &self,
+        id: Id,
+        arguments: Value,
+        replay: Replay,
+        idempotency_key: impl Into<String>,
+        spec: ToolExecSpec,
+        exec: F,
+    ) -> Result<ToolFinish, TaskHostError>
+    where
+        F: FnOnce(String, Value) -> Fut,
+        Fut: std::future::Future<Output = Result<ToolExecOutput, String>>,
+    {
+        let key: String = idempotency_key.into();
+        self.commit_intent(id, arguments.clone(), replay, key.clone())
+            .await?;
+        let outcome = exec(key, arguments).await;
+        self.finish_execution(id, spec, outcome).await
+    }
+
+    /// 重开后续跑一条工具任务：
+    ///
+    /// - `Rerun`（replay-safe）：重跑闭包，外部副作用靠幂等键去重；
+    /// - `Interrupted`（replay-unsafe）：**不跑闭包**，提交一条 `interrupted` 错误结果、任务 `failed`；
+    /// - `NotStarted` / `Settled`：没有可续的动作，报错（`NotStarted` 走 `run_tool_task`）。
+    pub async fn resume_tool_task<F, Fut>(
+        &self,
+        id: Id,
+        spec: ToolExecSpec,
+        exec: F,
+    ) -> Result<ToolFinish, TaskHostError>
+    where
+        F: FnOnce(String, Value) -> Fut,
+        Fut: std::future::Future<Output = Result<ToolExecOutput, String>>,
+    {
+        match self.recover_tool(id).await? {
+            Recovery::Rerun {
+                arguments,
+                idempotency_key,
+            } => {
+                let outcome = exec(idempotency_key, arguments).await;
+                self.finish_execution(id, spec, outcome).await
+            }
+            Recovery::Interrupted {
+                idempotency_key, ..
+            } => {
+                let result = ToolResultEntry::error(
+                    &spec.tool_call_id,
+                    &spec.tool_name,
+                    format!(
+                        "Tool {} was interrupted while executing; it was not run again (replay=unsafe, key {idempotency_key})",
+                        spec.tool_name
+                    ),
+                );
+                self.finish_tool(
+                    id,
+                    ToolFinishPlan {
+                        result,
+                        outcome: ToolOutcome::Interrupted,
+                        submission: None,
+                    },
+                )
+                .await
+            }
+            Recovery::NotStarted => Err(TaskError::Shape(format!(
+                "task {id} has not committed intent; use run_tool_task"
+            ))
+            .into()),
+            Recovery::Settled => Err(TaskError::Shape(format!(
+                "task {id} is already terminal"
+            ))
+            .into()),
+        }
+    }
+
+    async fn finish_execution(
+        &self,
+        id: Id,
+        spec: ToolExecSpec,
+        outcome: Result<ToolExecOutput, String>,
+    ) -> Result<ToolFinish, TaskHostError> {
+        let plan = match outcome {
+            Ok(output) => ToolFinishPlan {
+                result: ToolResultEntry {
+                    tool_call_id: spec.tool_call_id,
+                    tool_name: spec.tool_name,
+                    content: output.content,
+                    details: None,
+                    is_error: false,
+                    diagnostics: output.diagnostics,
+                },
+                outcome: ToolOutcome::Completed,
+                submission: None,
+            },
+            Err(message) => ToolFinishPlan {
+                result: ToolResultEntry::error(spec.tool_call_id, spec.tool_name, message),
+                outcome: ToolOutcome::Failed,
+                submission: None,
+            },
+        };
+        self.finish_tool(id, plan).await
+    }
+
+    fn build_finish_locked(
+        &self,
+        guard: &mut Option<Storage>,
+        id: Id,
+        plan: ToolFinishPlan,
+    ) -> Result<(TaskRecord, bool, Vec<StorageWrite>), TaskHostError> {
+        let record = load_locked(guard, id)?;
+        let current = state::status(&record)?;
+        if current.is_terminal() {
+            return Err(TaskError::Shape(format!("task {id} is already terminal")).into());
+        }
+        let now = self.now_ms();
+        let entry_id = storage_mut(guard)?.mint_id()?;
+        let entry = effect::tool_result_entry(&record, entry_id, &plan.result, now);
+        let outcome = match plan.outcome {
+            ToolOutcome::Completed => effect::completed_outcome(entry_id),
+            ToolOutcome::Failed => {
+                effect::failed_outcome(entry_id, format!("Tool {} failed", plan.result.tool_name))
+            }
+            ToolOutcome::Interrupted => {
+                effect::interrupted_outcome(entry_id, &plan.result.tool_name)
+            }
+        };
+        // `completing` hold：任务自有普通工作还活着 → 先 hold（spec §5.5 rule 4）。
+        let held = {
+            let storage = storage_mut(guard)?;
+            owned_work_live(storage, id)?
+        };
+        let (next_record, retire) = if held {
+            let record = machine::with_state(
+                &record,
+                json!({ "status": "completing", "outcome": outcome }),
+            )?;
+            (record, Vec::new())
+        } else {
+            let retire = {
+                let storage = storage_mut(guard)?;
+                task_scoped_documents(storage, id)?
+            };
+            let record = machine::with_state(
+                &record,
+                json!({ "status": "terminal", "outcome": outcome }),
+            )?;
+            (record, retire)
+        };
+        let next_record = machine::stamp_lifecycle(&next_record, Some(&record), now);
+        let writes =
+            effect::tool_finish_batch(&next_record, &entry, &retire, plan.submission.as_ref())?;
+        Ok((next_record, held, writes))
+    }
+
     async fn write_record(
         &self,
         guard: &mut Option<Storage>,
@@ -548,4 +912,126 @@ fn live_records(storage: &Storage) -> Result<Vec<TaskRecord>, TaskHostError> {
     }
     records.sort_by_key(|record| record.id);
     Ok(records)
+}
+/// 这个任务作用域下**在世**的文档 id（spec §5.3 item 3：终态时全部退役）。
+fn task_scoped_documents(storage: &Storage, task_id: Id) -> Result<Vec<Id>, TaskHostError> {
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    loop {
+        let query = DocumentQuery {
+            scope: json!({ "kind": "task", "taskId": task_id }),
+            kind: None,
+            at: DocumentPoint::Current,
+        };
+        let page = match storage.scan_documents(&query, 256, cursor.as_ref())? {
+            Ok(page) => page,
+            Err(refusal) => {
+                return Err(CommandError::BadRequest(format!("scan task documents: {refusal}")).into())
+            }
+        };
+        for value in &page.items {
+            if let Some(id) = value.get("id").and_then(Value::as_i64) {
+                ids.push(id);
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(ids)
+}
+
+/// 全部任务（含终态），按 id 升序。`owned_work_live` 要穿过终态的子任务去看孙辈。
+fn all_tasks(storage: &Storage) -> Result<Vec<TaskRecord>, TaskHostError> {
+    let mut records = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = match storage.scan_tasks(&TaskQuery::default(), 256, cursor.as_ref())? {
+            Ok(page) => page,
+            Err(refusal) => {
+                return Err(CommandError::BadRequest(format!("scan all tasks: {refusal}")).into())
+            }
+        };
+        for value in &page.items {
+            let id = value
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| TaskError::Shape(format!("task row has no id: {value}")))?;
+            records.push(record_of(value.clone(), id)?);
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(records)
+}
+
+/// 这个任务拥有的会话 id。
+fn conversations_owned_by(storage: &Storage, task_id: Id) -> Result<Vec<Id>, TaskHostError> {
+    let mut ids = Vec::new();
+    let mut cursor = None;
+    loop {
+        let query = ConversationQuery {
+            owner_task_id: Some(task_id),
+            ..Default::default()
+        };
+        let page = match storage.scan_conversations(&query, 256, cursor.as_ref())? {
+            Ok(page) => page,
+            Err(refusal) => {
+                return Err(CommandError::BadRequest(format!("scan owned conversations: {refusal}")).into())
+            }
+        };
+        for value in &page.items {
+            if let Some(id) = value.get("id").and_then(Value::as_i64) {
+                ids.push(id);
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    Ok(ids)
+}
+
+/// 这个任务的**普通自有工作**里还有活着的吗（spec §5.5：`completing` hold 的判据）。
+///
+/// 普通自有工作 = 普通遍历能到达的、T 下面的一切：T 拥有的子任务、T 拥有的会话里的
+/// 会话级任务，以及逐一传递下去；`background` 任务及其子树是边界（跳过）。这里只关心
+/// 「还有没有活着的」，所以穿过终态子任务继续看孙辈。
+fn owned_work_live(storage: &Storage, root: Id) -> Result<bool, TaskHostError> {
+    use std::collections::HashSet;
+
+    let tasks = all_tasks(storage)?;
+    let mut visited: HashSet<Id> = HashSet::new();
+    let mut queue: Vec<Id> = vec![root];
+    while let Some(node) = queue.pop() {
+        if !visited.insert(node) {
+            continue;
+        }
+        for task in &tasks {
+            if task.owner == Some(node) && !task.background {
+                if state::status(task).map(|s| !s.is_terminal()).unwrap_or(false) {
+                    return Ok(true);
+                }
+                queue.push(task.id);
+            }
+        }
+        for conversation_id in conversations_owned_by(storage, node)? {
+            for task in &tasks {
+                if task.conversation_id == conversation_id
+                    && task.owner.is_none()
+                    && !task.background
+                {
+                    if state::status(task).map(|s| !s.is_terminal()).unwrap_or(false) {
+                        return Ok(true);
+                    }
+                    queue.push(task.id);
+                }
+            }
+        }
+    }
+    Ok(false)
 }

@@ -2994,6 +2994,45 @@ C2/C3 与既有 EX-21 载体（用 `u64` 101），收益为零。这里只换**�
 **引用**：决定票 `#13`（`DeferredUnsupported` 的行为与测试）· 本票 `#154`（D5/6，文档闭环）
 · 总票 `#132`（agent 对齐 pi-durable）。数据指向 `docs/bench-commit.md`。
 
+---
+
+## 2026-12-05 · 扩展状态搬进提交 + 帧协议 v3 → v4（#145 C2）
+
+**决定**：`pi.ext` 文档成为扩展私有状态的唯一落点（每会话每扩展一份，`key` = 扩展名，
+`history: "rewindable"`、`fork: "asOf"`、值是全量 `{version, state}`）；新状态与本次
+`pi.tool-result` 在**同一个 commit**（禁止先写 entry 后补 state）。帧协议 `PROTOCOL` 从 3 升到 4：
+host→ext 的 `section` / `tool` 帧多带 `state` / `snapshot`（`now` 来自注入的 Harness 钟）/
+`memo` 三条通道，握手回复多带 `stateVersion`。
+
+**为什么不是沿用旧的 `pi.extension.<key>` latest/current**：那是 side channel —— 扩展状态落在
+Harness 的提交序列之外，违反「nothing is shown before its commit is stored」。`pi.ext` 与
+`pi.agent` 同级（都是 conversation 作用域文档），但用 `rewindable` / `asOf` 让 fork 拿到分叉
+点的状态；`latest` / `current` 做不到 as-of 读，也留不住历史。
+
+**为什么全量值不是 delta**：delta 需要宿主能执行一个 apply 函数，那是第二层解释器；全量值是
+`f(已提交状态, 事件) -> (决定, 新状态)` 的直接产物，宿主只负责原子写。状态没变就不重写文档
+（连 revision 都不涨），所以「同输入连调两次」是幂等查询。
+
+**升级路径（已装扩展要重编）**：协议版本是帧握手两侧比对的硬闸。旧扩展二进制（SDK 编进 v3）
+在 v4 宿主上握手即拒，报 `reason=protocol_host=4 protocol_ext=3`，不静默降级。现场升级 =
+用 v4 SDK 重编扩展产物、`POST /v1/extensions/reload`（或重启）。`nous.json` 的 `protocol` 是
+清单元数据、不当帧协议用；真闸在握手帧。
+
+**schema 版本闸**：已提交 `pi.ext.version` 比扩展自报 `stateVersion` 新 → 拒绝（
+`reason=task_too_old stored=… supported=…`，与任务定义比记录旧时的 `task_too_old` 同构）。
+不拿新状态喂旧代码，也不静默丢字段。
+
+**fork 复制**：`session::commands::fork` 现在按每份 conversation 文档的 `fork` 策略复制
+（`asOf` = 分叉点 entry 所属提交处的值、`current` = 父当前值、`initial` = 不复制）。读不到源的
+跳过，不硬塞进复制批次（否则整批被 `DocumentCopy` 的源校验拒掉）。
+
+**反悔点**：① 若扩展状态普遍很大、全量重写成本成问题，再评估在 `pi.ext` 上叠 delta（需要宿主
+内建 apply 或让扩展声明一个纯 apply 函数）；② 若出现跨进程并发写同一会话，`commit_tool` 的
+扫库判重会退化，届时按 `(conversation, 扩展名)` 建唯一索引并在事务内判重；③ proto 加字段的
+纪律不变：先改 `wire.md` 再改类型。
+
+**引用**：总票 `#132` · 本票 `#145`（C2）· 依赖 `#144`（C1：工具调用身份 durable 化）·
+`docs/spec-from-pi-durable.md` §3 / §5.2 / §7.2。
 ## 2026-12-11 · A1（#133）：任务记录的机器住在 `pi_durable::tasks`，钟在 `TaskHost`
 
 **背景**：上游 §2/§5.1/§5.3/§5.4 的任务记录语义（状态机 / memos / restarts / 生命周期章 /
@@ -3100,3 +3139,38 @@ B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」�
 把两个真后端合成一处、`os_env` 改为 `LocalExecutionEnv` 的实现体；在那之前两套并存是
 「新旧契约各一份」的过渡，不是长期形态。`window` 的真实丢弃一旦被下游需要，回到上游
 `env-conformance` 的 `windowed exec` 语义实现采样与 `skipped` 计数。
+## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
+
+**背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
+终态原子四件事（写终态 task record + 追加 result entry + 退役任务域文档 + 结算 submission）在
+A5 落地；调度循环仍是 A2（#135）、park 仍是 B3（#140）。
+
+**决定**：
+
+1. **纯层放 `pi_durable::tasks::effect`**：`Replay` / `ToolPhase` / `Recovery` 与 intent
+   checkpoint、结果 entry、终态 outcome、**一次提交的批次**都是纯函数。提交点与存储扫描放
+   `session::tasks::TaskHost`，与 A1 同一条分层（语义可单测、提交才碰 SQLite）。
+2. **intent / outcome 分离用同一份任务写路径**：`commit_intent` 走 `machine::commit_state` 把
+   checkpoint 换成 `{ phase: execute, arguments, replay, idempotencyKey }`；`finish_tool` 复用
+   `machine::with_state` + `stamp_lifecycle` + `commit_and_publish`，不另造第二条任务写路径。
+3. **终态四件事一次事务**：`tool_finish_batch` 把 task / entry / 文档退役 / submission 拼成**一批**
+   写，`finish_tool` 一次 `commit_and_publish` 提交。判据用 `CommitObserver` 断言「只多一份
+   publication，且它同时带四类改动」，用失败注入（非法 status 让 tasks 表 CHECK 在 flush 抛错）
+   断言整批回滚——四者要么都在、要么都不在。
+4. **`completing` hold 的拆分点按 spec §5.5 rule 4**：任务自有普通工作还活着时，hold 提交
+   结果 entry + submission（`completing` 记录带 outcome）；终态记录、任务域文档退役留到
+   `finalize_completing`。`owned_work_live` 沿 owner 边 + 自有会话普通遍历（`background` 是边界）。
+5. **`durationMs` 取工具任务 `startedAt` 到结果提交的跨度**（`effect::tool_result_entry`），含
+   park / 睡眠整段；没有 `startedAt` 记 0。章来自注入的钟，不读 `SystemTime`。
+6. **recovery 的决定在库里**：`recover_tool` 读 checkpoint 的阶段与 replay——`call` → 重来，
+   `execute`+safe → 重跑（幂等键去重），`execute`+unsafe → `interrupted` 且不重跑。`unsafe`
+   的重跑禁止由 `resume_tool_task` 保证（它根本不在该分支调用 exec）。
+
+**不做什么**（票面边界）：调度循环 / ownership 图 / abort 级联归 A2；park 本身归 B3；sleep /
+signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::call_tool_with_id` 等 A2
+调度器与 B3 park 就位**——现在没有 durable 工具任务在跑那两处，提前接线只会造出一套没人驱动的
+相位。C1 的 durable 调用身份（`call_tool_with_id`）届时从工具任务 id + attempt + 调用序号派生。
+
+**反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
+文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
+checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
