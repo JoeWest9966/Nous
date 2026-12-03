@@ -2052,3 +2052,56 @@ async fn wiring_runtime_admit_rejection_writes_neither_the_input_nor_the_extra()
         "忙 + whenBusy=reject 要让任务看到 Busy 并收敛成 faulted：{child:?}"
     );
 }
+
+/// 上游 example 46 的「改向」形状：`afterRun` 任务用 `whenBusy: steer` 放一条输入，drain 边界
+/// 把它当后继 run 的输入（与 follow-up 走同一个 `admit`，区别只是 `pi.inbox` 里的 `mode`，
+/// 那是 D1 的三态语义，见 `inbox_submissions.rs`）。
+#[tokio::test]
+async fn wiring_after_run_task_can_steer_the_successor_run() {
+    let path = temp_db("hook-steer");
+    let session = Arc::new(Session::open(&path).unwrap());
+    seed_base(&session).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![
+        Step::Text("first answer".into()),
+        Step::Text("steered answer".into()),
+    ]);
+    let hook = TestHook::new("steerer", vec![HookName::AfterRun])
+        .after_run(vec![Some(vec![hook_task("app.admit-steer", Value::Null)])]);
+    let hooks =
+        StaticGenerationHooks::new(vec![hook]).with_tasks(vec![admit_task_with(
+            "app.admit-steer",
+            "turn left",
+            Some(WhenBusy::Steer),
+            None,
+        )]);
+    let outcome = generation::run_generation_with(
+        session.clone(),
+        clock,
+        backend.clone() as Arc<dyn GenerationBackend>,
+        hooks,
+        input_at(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    assert_eq!(
+        backend.stream_count(),
+        2,
+        "steer 放下的输入要在 drain 边界起后继 run"
+    );
+    let all = entries(&path);
+    assert!(
+        all.iter().any(|entry| {
+            entry["kind"] == json!("pi.user") && entry["model"][0]["content"] == json!("turn left")
+        }),
+        "steer 的输入要真的落成 user entry：{all:?}"
+    );
+    assert!(
+        all.iter().any(|entry| {
+            entry["kind"] == json!("pi.assistant")
+                && entry["model"][0]["content"][0]["text"] == json!("steered answer")
+        }),
+        "后继 run 要用改向后的输入答上：{all:?}"
+    );
+}
