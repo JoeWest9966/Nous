@@ -214,6 +214,7 @@ async fn s159a_32_concurrent_first_turns_all_complete() {
             providers: provider.clone(),
             tools: Arc::new(nous_sessions::turn::ToolSet::new()),
             clock: Arc::new(TickingClock),
+          generation_hooks: None,
         };
         let driver = HarnessTurnDriver::new(session.clone(), runtime);
         let model = provider.default_model().clone();

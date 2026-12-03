@@ -489,6 +489,7 @@ async fn a_crash_mid_continuation_keeps_the_half_written_text() {
             providers: provider.clone(),
             tools: Arc::new(nous_sessions::turn::ToolSet::new()),
             clock: nous_server::clock::system_clock(),
+            generation_hooks: None,
         },
     );
     let running = tokio::spawn(async move {

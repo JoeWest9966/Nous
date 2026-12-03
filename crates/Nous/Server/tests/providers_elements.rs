@@ -411,6 +411,7 @@ async fn a_real_turn_answers_through_the_elements_provider() {
         &values,
         session,
         elements.path(),
+        None,
     )
     .expect("装配该成功");
     assert_eq!(assembled.provider_kind, "real");
@@ -457,6 +458,7 @@ async fn a_turn_fails_loudly_when_the_provider_has_no_key() {
         &BTreeMap::<String, String>::new(),
         session,
         elements.path(),
+        None,
     )
     .expect("装配不该因为没密钥而失败");
 
@@ -549,6 +551,7 @@ async fn models_of_real_assembly(
         &values,
         session,
         elements,
+        None,
     )
     .expect("装配该成功");
     assert_eq!(assembled.provider_kind, "real");

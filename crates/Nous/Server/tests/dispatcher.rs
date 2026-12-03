@@ -95,6 +95,7 @@ fn fixture(tag: &str) -> Fixture {
                         providers: provider.clone(),
                         tools: tools.clone(),
                         clock: nous_server::clock::system_clock(),
+                        generation_hooks: None,
                     },
                 )
                 .with_actor(actor.clone()),
