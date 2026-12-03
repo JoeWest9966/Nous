@@ -35,6 +35,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::actor::Actor;
 use crate::harness::clock::Clock;
 use crate::harness::compaction;
 use crate::harness::generation::{self, RetryPolicy};
@@ -89,6 +90,10 @@ pub struct GenerationInput {
     /// assistant prefill 交给 backend，终态与续写正文拼成一条。首轮是 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<Value>,
+    /// 写这一轮 entry 的 actor（#158 接线：生产路径把组装根的 actor 带进来）。
+    /// 旧任务 / 旧记录没有这个键，缺省就是 `None`（不盖章，而不是伪造一个）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<Actor>,
 }
 
 fn one() -> u64 {
@@ -198,6 +203,29 @@ pub trait GenerationBackend: Send + Sync {
 
     /// 跑一次工具调用。
     async fn execute_tool(&self, name: &str, arguments: Value) -> ToolExecution;
+
+    /// 一轮工具开始时（#158：生产路径把 `pi.live.tools` 的入场写在这里）。
+    ///
+    /// 默认什么也不做：假 backend / 没有 live 的判据不需要工具槽。真 provider 适配器用它在
+    /// **第一次执行前**把整轮槽一次提交成 `pending`（D4 #153 的提交纪律）。
+    async fn begin_tool_round(&self, _calls: &[Value]) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 跑一次工具调用，带上调用 id（工具槽 / 进度发布器要用）。默认转 [`execute_tool`](Self::execute_tool)。
+    async fn execute_tool_with(
+        &self,
+        _call_id: &str,
+        name: &str,
+        arguments: Value,
+    ) -> ToolExecution {
+        self.execute_tool(name, arguments).await
+    }
+
+    /// 一轮工具结束时（#158：真适配器在这里删 `pi.live.tools`）。
+    async fn end_tool_round(&self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// 这个 agent / 会话的 `maxTurns`（`None` = 不设上限）。
     fn max_turns(&self) -> Option<u64> {
@@ -567,6 +595,7 @@ async fn apply_final_boundary(
             model: model.clone(),
             attempt: 1,
             prefill: None,
+            actor: input.actor.clone(),
         };
         let record = TaskRecord {
             id: successor,
@@ -970,7 +999,7 @@ impl AnswerEntry {
             .and_then(|checkpoint| checkpoint.get("stretch"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if stretch == 0 {
+        if stretch == 0 && input.entry_id != 0 {
             Self::Fixed(input.entry_id)
         } else {
             Self::Mint
@@ -1239,6 +1268,16 @@ fn is_overflow(message: &Value) -> bool {
         || text.contains("prompt is too long")
 }
 
+/// 给一条 entry 草稿盖上 actor（`GenerationInput.actor` 有值时才写）。
+fn with_actor(mut value: Value, input: &GenerationInput) -> Value {
+    if let Some(actor) = &input.actor {
+        if let Ok(actor) = serde_json::to_value(actor) {
+            value["actor"] = actor;
+        }
+    }
+    value
+}
+
 fn tool_calls(message: &Value) -> Vec<Value> {
     message
         .get("content")
@@ -1373,9 +1412,29 @@ async fn phase_prepare(
         }
     }
     // 上下文必须以 user / toolResult 结尾（system 不算）：空会话 / continue 之后 → nothing_to_answer。
-    let messages = context_messages(rt, input.conversation).await?;
+    //
+    // 例外：最后一条 entry 已经带终态 reason（用户取消 / 扩展熔断在轮次起来之前就落了终态）。
+    // 这时不判「没得答」——旧手写循环也会照样向 provider 发一次请求，让取消 token 真的传到
+    // provider（#113 的 abort 判据要看到 `signal.cancelled()`）。
+    let entries = rt
+        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+    let messages = active_messages(&entries);
+    // 只放过「取消类」终态（user_cancel / timeout / extension_crash）：`done` 说明上一轮已经
+    // 正常答完，这条 generation 没有 user 可答，仍按 nothing_to_answer 收场。
+    let last_entry_cancelled = entries
+        .iter()
+        .rev()
+        .find(|entry| entry.get("model").is_some())
+        .and_then(|entry| entry.get("reason"))
+        .and_then(Value::as_str)
+        .is_some_and(|reason| {
+            matches!(reason, "user_cancel" | "timeout" | "extension_crash")
+        });
     match last_non_system_role(&messages) {
         Some("user") | Some("toolResult") => {}
+        _ if last_entry_cancelled => {}
         _ => {
             let message = "The conversation has nothing to answer".to_string();
             end_unanswered(
@@ -1469,7 +1528,56 @@ async fn phase_prepare(
     if let Some(compacted) = carried_compacted {
         checkpoint["compacted"] = json!(compacted);
     }
-    rt.advance(checkpoint).await.map_err(|error| error.to_string())?;
+    // #113 / #158：起轮的 `generation` 也在这里落（下一批提交）。两件事：
+    //
+    // 1. `startedAt` = 这一轮开始生成的时刻，接管路径的屏障等它；
+    // 2. 续写基线 = 半截正文归一成**一条文本块**，partial 的 diff 从它起算（`a` 追加，
+    //    而不是整块替换）。没有半截时保留库里已有的 message，别把上一辈子的数据删掉。
+    let existing = rt
+        .snapshot(input.live)
+        .await
+        .map_err(|error| error.to_string())?;
+    let existing_message = existing
+        .as_ref()
+        .and_then(|value| value.get("generation"))
+        .and_then(|generation| generation.get("message"))
+        .cloned();
+    let baseline = match &prefix {
+        Some(prefix) => {
+            let mut message = existing_message
+                .filter(Value::is_object)
+                .unwrap_or_else(|| {
+                    json!({
+                        "role": "assistant",
+                        "content": [],
+                        "stopReason": "pending",
+                    })
+                });
+            message["content"] =
+                json!([{ "type": "text", "text": prefix }]);
+            Some(message)
+        }
+        None => existing_message.filter(|message| !message.is_null()),
+    };
+    let generation = crate::harness::live::LiveGeneration {
+        attempt,
+        started_at: Some(rt.now_ms().max(0) as u64),
+        message: baseline,
+        retry: None,
+        deferred: None,
+    };
+    let extra = live_write(
+        rt,
+        input.live,
+        &[(
+            "generation",
+            Some(serde_json::to_value(generation).map_err(|error| error.to_string())?),
+        )],
+    )
+    .await?;
+    rt.commit(Some(NextState::Running { checkpoint }), extra)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -1672,11 +1780,18 @@ async fn classify(
     poll_at: Option<u64>,
     compacted: Option<Id>,
 ) -> Result<(), String> {
+    // provider 侧的消息可能用 `tooluse`（pi-ai 的 `StopReason` 序列化是 lowercase），
+    // 这里认 spec 的 `toolUse`；两种拼法归一，别让一次工具轮被当成模型错误。
     let stop = message
         .get("stopReason")
         .and_then(Value::as_str)
         .unwrap_or("error")
         .to_string();
+    let stop = if stop.eq_ignore_ascii_case("tooluse") {
+        "toolUse".to_string()
+    } else {
+        stop
+    };
     let now = rt.now_ms().max(0) as u64;
     let hooks = hooks_of(&registry, input.conversation);
 
@@ -2049,7 +2164,7 @@ async fn continue_after_answer(
                 "stretch": stretch,
             }),
         }),
-        vec![user_entry(&continuation, now)],
+        vec![user_entry(&continuation, now, input.actor.as_ref())],
         writes,
     )
     .await
@@ -2059,14 +2174,17 @@ async fn continue_after_answer(
 
 /// 一条答案 entry 的记录面（`pi.assistant`，`reason: "done"`）。`id` 由调用方填。
 fn answer_entry(input: &GenerationInput, message: &Value) -> Value {
-    json!({
-        "id": 0,
-        "conversationId": input.conversation,
-        "kind": "pi.assistant",
-        "model": [message],
-        "submissionId": input.submission,
-        "reason": "done",
-    })
+    with_actor(
+        json!({
+            "id": 0,
+            "conversationId": input.conversation,
+            "kind": "pi.assistant",
+            "model": [message],
+            "submissionId": input.submission,
+            "reason": "done",
+        }),
+        input,
+    )
 }
 
 /// 这次答案 entry 用哪个 id：第一段沿用 `input.entry_id`，续跑段由提交点铸。
@@ -2098,11 +2216,14 @@ async fn plan_defers_continuation(rt: &TaskRuntime, input: &GenerationInput) -> 
 }
 
 /// 一条 `pi.user` 续跑 entry（不是用户提交：没有 submission）。
-fn user_entry(content: &Value, now: i64) -> EntryDraft {
-    EntryDraft::new(
-        "pi.user",
-        json!({ "model": [{ "role": "user", "content": content, "timestamp": now }] }),
-    )
+fn user_entry(content: &Value, now: i64, actor: Option<&Actor>) -> EntryDraft {
+    let mut fields = json!({ "model": [{ "role": "user", "content": content, "timestamp": now }] });
+    if let Some(actor) = actor {
+        if let Ok(actor) = serde_json::to_value(actor) {
+            fields["actor"] = actor;
+        }
+    }
+    EntryDraft::new("pi.user", fields)
 }
 
 async fn start_tool_round(
@@ -2119,10 +2240,13 @@ async fn start_tool_round(
     let turns = run_turns(&current) + 1;
     let draft = EntryDraft::new(
         "pi.assistant",
-        json!({
-            "model": [message],
-            "submissionId": input.submission,
-        }),
+        with_actor(
+            json!({
+                "model": [message],
+                "submissionId": input.submission,
+            }),
+            input,
+        ),
     );
     // 一次提交：追加 assistant + run.turns（+ run.first）+ 删 generation + checkpoint 转 tools。
     rt.commit_then(
@@ -2176,6 +2300,7 @@ async fn phase_tools(
     rt: &TaskRuntime,
 ) -> Result<(), String> {
     let _ = &registry;
+    let input = input_of(task)?;
     let cp = checkpoint(task).cloned().unwrap_or(Value::Null);
     let attempt = cp.get("attempt").and_then(Value::as_u64).unwrap_or(1);
     let model = cp.get("model").cloned().unwrap_or(Value::Null);
@@ -2190,26 +2315,37 @@ async fn phase_tools(
         .cloned()
         .unwrap_or_default();
     let now = rt.now_ms();
+    // D4 #153：入场一次提交（整轮槽 `pending`）→ 每调用 running / 进度 / done → 轮结束删槽。
+    // 这些提交在真适配器里做（`ProviderBackend`），假 backend 默认是空操作。
+    backend
+        .begin_tool_round(&calls)
+        .await
+        .map_err(|error| format!("tool round begin: {error}"))?;
     let mut drafts = Vec::new();
     let mut controls: Vec<Option<ToolControl>> = Vec::new();
     for call in &calls {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
         let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
         let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
-        let result = backend.execute_tool(name, arguments).await;
+        let result = backend
+            .execute_tool_with(call_id, name, arguments)
+            .await;
         controls.push(result.control.clone());
         drafts.push(EntryDraft::new(
             "pi.tool-result",
-            json!({
-                "model": [{
-                    "role": "toolResult",
-                    "toolCallId": call_id,
-                    "toolName": name,
-                    "content": [{ "type": "text", "text": result.content }],
-                    "isError": result.is_error,
-                    "timestamp": now,
-                }],
-            }),
+            with_actor(
+                json!({
+                    "model": [{
+                        "role": "toolResult",
+                        "toolCallId": call_id,
+                        "toolName": name,
+                        "content": [{ "type": "text", "text": result.content }],
+                        "isError": result.is_error,
+                        "timestamp": now,
+                    }],
+                }),
+                &input,
+            ),
         ));
     }
     // 本轮的控制（spec §8.5）：每个结果都 terminate=true 才终止；handoff 取调用顺序里最后一个。
@@ -2229,9 +2365,18 @@ async fn phase_tools(
             "model".to_string(),
             json!([{ "role": "user", "content": text, "timestamp": now }]),
         );
+        if let Some(actor) = &input.actor {
+            if let Ok(actor) = serde_json::to_value(actor) {
+                fields.insert("actor".to_string(), actor);
+            }
+        }
         drafts.push(EntryDraft::new("pi.reset", Value::Object(fields)));
     }
     let result_count = calls.len();
+    backend
+        .end_tool_round()
+        .await
+        .map_err(|error| format!("tool round end: {error}"))?;
     // 一次提交：结果 entry（按调用序）+ reset（如果有）+ checkpoint 转 `afterTools`。
     rt.commit_then(
         drafts,
@@ -2988,7 +3133,7 @@ async fn phase_yield(
                     "stretch": stretch + 1,
                 }),
             };
-            rt.commit_with(Some(next), vec![user_entry(&continuation, now)], writes)
+            rt.commit_with(Some(next), vec![user_entry(&continuation, now, input.actor.as_ref())], writes)
                 .await
                 .map_err(|error| error.to_string())?;
             return Ok(());

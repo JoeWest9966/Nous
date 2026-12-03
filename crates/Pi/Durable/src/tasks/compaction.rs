@@ -697,14 +697,16 @@ async fn place(
 
     let mut entry_value = fields;
     entry_value["kind"] = json!("pi.compaction");
+    // 准入与「删状态 / 清失败 / 记账」同一批提交（#158 的任务侧投影）：空闲即落、忙则排队、
+    // 切点早于活动范围起点结算 `unanswered/stale`，都在这一批里决定。
     let admitted = rt
         .admit(
-            input.conversation,
             &SubmissionDraft::Write {
                 entry: entry_value,
                 request_id: Some(format!("compaction:{}", task.id)),
                 notify: None,
             },
+            extra,
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -712,15 +714,9 @@ async fn place(
         Some(entry_id) => json!({ "entryId": entry_id }),
         None => json!({ "submissionId": admitted.id }),
     };
-    rt.commit_with(
-        Some(NextState::Terminal {
-            outcome: json!({ "status": "completed", "result": result }),
-        }),
-        Vec::new(),
-        extra,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    rt.finish(json!({ "status": "completed", "result": result }))
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 

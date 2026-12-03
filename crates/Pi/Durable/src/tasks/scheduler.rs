@@ -926,6 +926,19 @@ impl Scheduler {
 
     // ── runtime 支撑（TaskRuntime 调用） ─────────────────────────────────
 
+    /// 任务运行时的准入投影（#158）：与任务自己的提交同一把锁 / 同一批写。
+    pub(crate) async fn runtime_admit(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        draft: &crate::types::SubmissionDraft,
+        extra: Vec<StorageWrite>,
+    ) -> Result<(crate::harness::submissions::AdmissionOutcome, TaskRecord), crate::harness::submissions::RuntimeAdmissionError> {
+        self.host
+            .runtime_admit(id, draft, extra, mode == InvocationMode::Run)
+            .await
+    }
+
     pub(crate) async fn runtime_commit(
         &self,
         id: Id,
@@ -1105,19 +1118,6 @@ impl Scheduler {
                 extra_of,
             )
             .await
-    }
-
-    /// 准入一条 submission（会话级 `harness::submissions::admit` 的任务侧投影）。
-    pub(crate) async fn runtime_admit(
-        &self,
-        conversation: Id,
-        draft: &crate::types::SubmissionDraft,
-    ) -> Result<crate::harness::submissions::AdmissionOutcome, CommitError> {
-        crate::harness::submissions::admit(&self.session, conversation, draft)
-            .await
-            .map_err(|error| {
-                CommitError::Task(crate::tasks::state::TaskError::Shape(error.to_string()))
-            })
     }
 
     /// 建一条子任务（压缩归生成所有时用）。

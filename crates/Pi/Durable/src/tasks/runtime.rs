@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use crate::tasks::limit::RestartLimit;
 use crate::tasks::state::{CommitError, JoinPolicy, NextState};
 use crate::session::tasks::ToolFinishPlan;
-use crate::types::TaskRecord;
+use crate::types::{SubmissionDraft, TaskRecord};
 use crate::Id;
 
 use super::scheduler::Scheduler;
@@ -165,6 +165,28 @@ impl TaskRuntime {
         Ok(record)
     }
 
+    /// **准入一条 submission**，与 `extra` 同一批提交（#158；上游 `admit(tx, draft)` 的投影）。
+    ///
+    /// C4 的 `afterRun` / `afterTools` 任务用它放 write / steer / follow-up：`pi.live.run` 还
+    /// 在时（包括 `run.inputs = []` 的收尾段）按 `whenBusy` 排队，任务自己的写与准入同一次
+    /// 提交；被拒（`Busy` / `Idle`）时一条也不落。任务记录本身不变。
+    pub async fn admit(
+        &self,
+        draft: &SubmissionDraft,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<
+        crate::harness::submissions::AdmissionOutcome,
+        crate::harness::submissions::RuntimeAdmissionError,
+    > {
+        self.gate()
+            .map_err(crate::harness::submissions::RuntimeAdmissionError::Commit)?;
+        let (outcome, _record) = self
+            .scheduler
+            .runtime_admit(self.task_id, self.mode, draft, extra)
+            .await?;
+        Ok(outcome)
+    }
+
     /// 同 [`commit`](Self::commit)，但**在同一次提交里**追加若干 entry（id 锁内 mint），
     /// 并带回这些 entry 的 id。A3 的 `pi.generation` 用它把 assistant / tool-result entry 与
     /// 那次状态转换写成一批。
@@ -199,17 +221,6 @@ impl TaskRuntime {
     ) -> Result<TaskRecord, CommitError> {
         self.gate()?;
         self.scheduler.runtime_create_task(new).await
-    }
-
-    /// 在会话层做一次准入（`harness::submissions::admit`）：write 空闲即落 / 忙则排队 / 目标
-    /// 过旧即 `stale`。压缩的会话自有摘要走它（spec §8.7：没别的写者能 append 到忙会话）。
-    pub async fn admit(
-        &self,
-        conversation: Id,
-        draft: &crate::types::SubmissionDraft,
-    ) -> Result<crate::harness::submissions::AdmissionOutcome, CommitError> {
-        self.gate()?;
-        self.scheduler.runtime_admit(conversation, draft).await
     }
 
     /// 提交一批不绑当前任务状态的写（压缩状态落 `pi.live`）。
