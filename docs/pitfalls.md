@@ -928,3 +928,12 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 **根因**：`run_loop` 规则 3 见到 `abortRequested` 直接返回、不落任何状态；`drive_to_end` 每轮又用
 `InvocationMode::Run` 调 `run_task_now`，任务停在 `running`，循环没有进展。
 **解**：`drive_to_end` 按 `record.abort_requested` 选 `InvocationMode::Abort`，让 abort handler 落终态。
+## 2026-12-15 · `?system=1` 一直回空串
+
+**症状**：`GET /v1/sessions/:id/entries?system=1` 的 `system` 与每条 `delta` 都是 `""`，模型却确实
+看到了提示词。
+
+**根因**：端点只读 `model[].content`，引擎把段写在 `model[].sections` 里；两条 `pi.system` 写路径
+（`routes.rs` 的 `model[].sections` 与 `audit.rs` 的 `data.text`）形状不同，读者挑错了那一份。
+
+**解**：写与读都收敛到 `pi_durable::session::system`（`replay_sections` / `entry_text`）。

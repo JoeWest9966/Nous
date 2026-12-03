@@ -3479,3 +3479,51 @@ write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time
 **反悔点**：真需要「宿主读自己的写之后还能准入」时，给 `Session` 加事务对象（`#13` 的决定反过来）；
 afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun 任务，并让 `run.inputs=[]`
 的 busy 阶段走同一处结算；多写者争 `mint_id` 成为瓶颈时把 `TaskRuntime::mint_id` 并进提交点。
+
+## 2026-12-15 · C5（#148）：`pi.system` 收敛到一个写入口；会话内事实与全局生命周期分家
+
+**决定**：
+
+1. **记录形状与增量只有一处**：`pi_durable::session::system`（`replay_sections` / `plan_patches`
+   / `record` / `writes`）。端点层 `Nous/Server/src/routes.rs::inject_system_sections` 走
+   `Session::commit`；探针那条 `library_extend::audit::ensure_system` 改成调用同一个 planner，
+   只保留自己的 `Storage::commit` 传输。改之前是两条形状不同、互不可见的写路径
+   （`model[0].sections` 与 `data.{text, generation}`），于是「已提交的段文本」有两份真相，
+   扩展手里还有第三份（`Extension.shown`）。
+2. **段按 section key 进 `sections`**（wire 改了：合并的 `sections.extensions` → 每段一键，
+   值是按清单 `tag` 包好的 `<tag>\n…\n</tag>`）。理由：失败回退、零增量比较、顺序重排都得按段算；
+   一个合并键做不到。上游 `replaySections` 本来就是按名字合并、同名就地替换、`null` 删除。
+   模板/技能的 `prompts` 段永远排最后（上游把 agent instructions 放最后是同一条规矩）；
+   扩展也用 `prompts` 这个 key 时，内核那段就地覆盖它（内核是权威）。
+3. **内存 `Extension.shown` 删除**：失败轮「保留 shown、零增量」= 宿主从**已提交**的 `pi.system`
+   重放（`SectionRequest.shown`；探针不给就从自己的审计库读）。扩展与宿主都不持上一轮文本，
+   所以 `kill -9` 重开之后的段文本与崩溃前一致（判据
+   `crates/Nous/Server/tests/c5_sections_restart.rs`）。
+4. **分家**（本票只写清，不动存储位置）：
+   - **会话内**——hook 决策、`pi.ext` state、`pi.tool-result`、段文本 → 会话 commit 线，
+     随 rewind / fork；
+   - **全局生命周期**——装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计、崩溃计数、进程内注册表 →
+     自己的存储 / 进程内，**不属于会话回放域**。`pi.ext` rewind 不重放它们。
+   理由：上游 registry「process-local, not persisted」；把装/卸历史搬进会话文档，等于让
+   fork/rewind 重新定义「这个扩展装过没有」——那是两件不同的事实。
+5. **渲染侧兑现 C0 的 key 规矩**：key 不合 `^[a-z][a-z0-9_-]*$` 或用了保留字 `instructions`
+   的段**不渲染**（并落 `invalid-key` 诊断，不静默吞）；`tag` 非空 = 包 `<tag>\n…\n</tag>`，
+   空 = 不加标签；**空文本段不出现**（Rust 的 `Section::render` 返回 `String`，整不出上游的
+   `undefined`，「空串」就是它的等价物）。清单里的 `tag` 是标签名（字符串）；应答里的 `tag`
+   仍然不算数（EX-16）。标签名不合规时按「不加标签」处理，不把清单字符串原样拼进提示词。
+6. **`PromptInput` 的 `agent` / `env`**：段帧顶层带 `agent: {tools}`（本次请求解析出的工具表，
+   来自组装根的 `tool_names`）与 `env: {cwd}`（准备期环境投影）。`ExecutionEnv` 是 trait 对象、
+   过不了进程边界，所以今天只投影 cwd；段渲染真正需要的是「准备期环境是什么」。
+7. **帧形状**：`shown` / `agent` / `env` 走帧**顶层**（与 C2 的 `state` / `snapshot` / `memo` 同层），
+   `input` 仍是 EX-08 的三样（`conversationId` / `cwd` / `extensions`）—— 少改一条判据。
+   **判据改动**：EX-12 把 `shown` 移出禁入列表（进程外模型下它就是 `PromptInput.shown`），
+   `read` / `model` 仍禁；EX-08 的键集不变。
+
+**反悔点**：
+
+- 段数涨到几十个、或 `pi.system` 每轮都在重排（`writes` 返回两条）→ 该把段表换成 conversation
+  作用域的一份文档 + revision，而不是继续 append entry；动 `system::plan_patches` 一处。
+- `ExecutionEnv` 真需要过进程边界（段要读远端 / 容器描述）→ 给 `env` 加可序列化投影字段，
+  别把 trait 塞进帧。
+- `tests/system_sections.rs` 的扫描口径是「生产段（`#[cfg(test)]` 之前）+ 去掉 `tests/` 与 dev 层
+  `ExtendProbe`」。新增 dev 层 crate 时要一起加进排除名单；它红的时候先看是不是又有人造记录。

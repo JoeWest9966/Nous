@@ -263,37 +263,50 @@ impl Audit {
         Ok((id, seq))
     }
 
-    /// 写一段系统提示词，**只在内容变了的时候**才提交（同轮两次 = 零增量，EX-14）。
+    /// 写系统提示词的段（C5 #148：**同一入口**）。
     ///
-    /// 返回 `(entry_id, committed)`。
-    pub fn ensure_system(&mut self, conversation: i64, generation: i64, text: &str) -> ExtResult<(i64, bool)> {
+    /// 以前这里直接写 `data: {text, generation}`，与端点层的 `model[0].sections` 是两种形状。
+    /// 现在增量与记录形状全部交给 [`pi_durable::session::system`]（与 `routes.rs` 同一个
+    /// planner），这条只剩“拿自己的 storage 提交”这一层传输。内容与顺序都没变 → 零增量。
+    ///
+    /// 返回 `(entry_id, committed)`：零增量时 `entry_id` 是最后一条已提交 `pi.system` 的 id。
+    pub fn ensure_system(
+        &mut self,
+        conversation: i64,
+        generation: i64,
+        sections: &[(String, String)],
+    ) -> ExtResult<(i64, bool)> {
+        let _ = generation;
         self.ensure_session(conversation)?;
         let entries = self.entries_of(conversation)?;
-        if let Some(last) = entries
+        let shown = pi_durable::session::system::replay_sections(&entries);
+        let last_id = entries
             .iter()
             .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("pi.system"))
-            .next_back()
-        {
-            let same = last
-                .get("data")
-                .and_then(|data| data.get("text"))
-                .and_then(Value::as_str)
-                == Some(text);
-            if same {
-                return Ok((last.get("id").and_then(Value::as_i64).unwrap_or(0), false));
-            }
+            .filter_map(|entry| entry.get("id").and_then(Value::as_i64))
+            .max()
+            .unwrap_or(0);
+        let patches = pi_durable::session::system::plan_patches(&shown, sections);
+        if patches.is_empty() {
+            return Ok((last_id, false));
         }
-        let id = self.storage.mint_id().map_err(storage)?;
-        let record = json!({
-            "id": id,
-            "conversationId": conversation,
-            "kind": "pi.system",
-            "data": { "text": text, "generation": generation },
-        });
+        let first_id = self.storage.mint_id().map_err(storage)?;
+        let writes: Vec<StorageWrite> = patches
+            .iter()
+            .enumerate()
+            .map(|(index, patch)| {
+                StorageWrite::Entry(pi_durable::session::system::record(
+                    conversation,
+                    first_id + index as i64,
+                    patch,
+                    "extensions",
+                ))
+            })
+            .collect();
         self.storage
-            .commit(&[vec![StorageWrite::Entry(record)]], |_, _| {})
+            .commit(&[writes], |_, _| {})
             .map_err(storage)?;
-        Ok((id, true))
+        Ok((first_id, true))
     }
 
     /// 段熔断：写**一次**删除增量（仅该段），幂等。
