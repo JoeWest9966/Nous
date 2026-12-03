@@ -161,7 +161,8 @@ async fn p159_before_provider_request_reaches_the_real_provider_adapter() {
             ],
             CommitOptions::default(),
         )
-        .await;
+        .await
+        .expect("建会话 + submission");
 
     // 假 provider：脚本答一句 "ok"，同时记下每次请求收到的消息数组。
     let inner = pi_ai::providers::faux::FauxProvider::new({
