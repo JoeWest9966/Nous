@@ -602,6 +602,7 @@ fn input_at(entry_id: i64) -> GenerationInput {
         conversation: 2,
         live: 100,
         submission: 200,
+        inputs: vec![200],
         entry_id,
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
@@ -1354,8 +1355,13 @@ async fn c4_example_32_tests_run_after_the_answer_and_settle_afterwards() {
     assert_eq!(seen.len(), 1, "edit 轮之后跑了一次测试任务：{seen:?}");
     assert_eq!(
         seen[0]["submission"]["status"],
-        json!("placed"),
-        "回答先落库、输入后结算：任务跑的时候 submission 还没 done"
+        json!("done"),
+        "回答先落库、输入先结算：任务跑的时候输入已经按答案结算"
+    );
+    assert!(
+        seen[0]["submission"]["answer"].as_i64().is_some(),
+        "结算指向答案 entry：{}",
+        seen[0]["submission"]
     );
     // hook 用 entry id 区间读到了这一轮：edit 的 toolResult 在区间里。
     let ranges = hook.ranges();

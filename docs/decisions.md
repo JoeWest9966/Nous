@@ -3434,6 +3434,99 @@ write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time
 返回 `ToolPark`）归 B3 #140，本票的 gate park 用的是 `{phase:"call"}` 睡眠，不是 `parked`。
 **未接**：扩展进程的 `beforeTool` / `afterTool` 帧（需 handshake 先声明扩展提供哪些 hook；C0 的
 `HookRegistration` 目前只记任务名）。判据用 `StaticToolHooks` 注入进程内假实现。
+## 2026-12-16 · D1（#150）：Inbox 三态、`admit`、final 后继 run 与 `SubmissionSettled`
+
+**背景**：spec §6 全章 + §2.2 的 `SubmissionDraft` + README「Busy Conversations」+ 示例 `19-inbox`
+/ `34-submit-in-commit` / `43-subagent-waits`。A4 只落了 `pi.inbox` 的 write / reset 一半。
+
+**决定**：
+
+1. **准入是一批写，不是 `Tx`**：`harness::submissions::admit` / `admit_with(session, draft, extra)`
+   在存储锁内读快照（requestId 去重、`pi.live` busy、`pi.inbox`、活动范围 head），算好下一版后
+   与宿主的 `extra` **一次提交**。被拒（`Busy` / `Idle`）时宿主的写一条不落。上游要求「准入先于
+   提交的第一条表写」；本库把读快照与写放在同一个 `admit_with` 里，天然满足。
+2. **边界是纯函数 + 一次提交**：`harness::inbox::plan_boundary` 只算 appends / users / stale /
+   remaining。`apply_boundary`（准入内）与 `generation::finish_answer` / `apply_post_tools_boundary`
+   （run 内）各自 mint entry id、拼 placement / stale / notify 写，**一次 commit 落全批**。
+3. **final 边界在同一提交里起后继 generation**：答案 entry 先 mint，边界选中的 user entry 后 mint
+   （保证「答案在前、下一轮输入在后」），同时写后继 `TaskRecord`(pending) 与 `pi.live.run`。
+   `run_generation` 驱动完一条任务后读 `pi.live.run.taskId`，是未终态的新任务就继续驱动 ——
+   这就是「followUp 排到 run 之后」在本库的落点。`entry_id == 0` 表示调用方没预铸答案 entry，
+   在该提交里 mint（`TaskRuntime::mint_id`）。
+4. **`SubmissionSettled` 与结算同批**：结算一条带 `notify` 的 submission 时，用
+   `signals::deliver` 把**结算后的记录**投给 `notify.taskId` 的 `notify.key`，任务记录写与
+   submission 终态写在同一批；generation 的 `settle_run_inputs` 与准入 / 边界的 write 放置都走它。
+5. **abort**：`commands::cancel` 在 `reason == user_cancel` 且这条会话有活任务时，同一提交撤回排队
+   user 输入（`onAbort: "keep"` 留着、排队 write 留着）；超时 / 扩展死 / 孤儿只让失败那轮结算自己的
+   输入，inbox 原样留。`Submission.abort()`（`submissions::abort_submission`）连 keep 也撤。
+6. **`wait()` 是宿主侧轮询**：`submissions::wait` 读终态（done / unanswered+reason），丢掉 future
+   只取消等待；结算发生在别的提交里，不需要额外等待通道。
+7. **`drive_to_end` 跟 abort mark**：带 `abortRequested` 的任务用 `InvocationMode::Abort` 驱动；
+   否则 `run_loop` 规则 3 直接停，drive 会空转。
+8. **`TaskMigrator: Send + Sync`**：D1 的并发判据（忙时准入）要把 `run_generation` 放进
+   `tokio::spawn`，而 `run_task` 的 future 会持有 `Option<&dyn TaskMigrator>`；给 trait 加这两个
+   自动 trait 边界（实现者本来就都是纯值）。
+
+**边界 / 已知偏离**：
+
+- 不做 afterRun 任务与 `run.afterRun` 的 `[]` 阶段（C4 #147）；successor 是**普通后继 run**。
+- `runFailure.first`（continue 从失败 run 的 first 续起）未落；`start()` 不写 `pi.live.run.first`，
+  只有 final 后继 run 的 run 值带 `first`。
+- 生产 `turn.rs` 薄壳仍未接线（A3/A4 记过的同一条）；本票判据都走 `pi.generation` + `submissions`。
+- `rust` 侧没有 `Tx`，`admit_with` 的 `extra` 写只保证「同提交 / 被拒全不落」，不保证准入读不到
+  调用方在 `extra` 里的写（上游的 `ReadAfterWrite` 反例）；调用方应把读放在 `extra` 之前。
+
+**反悔点**：真需要「宿主读自己的写之后还能准入」时，给 `Session` 加事务对象（`#13` 的决定反过来）；
+afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun 任务，并让 `run.inputs=[]`
+的 busy 阶段走同一处结算；多写者争 `mint_id` 成为瓶颈时把 `TaskRuntime::mint_id` 并进提交点。
+
+## 2026-12-15 · C5（#148）：`pi.system` 收敛到一个写入口；会话内事实与全局生命周期分家
+
+**决定**：
+
+1. **记录形状与增量只有一处**：`pi_durable::session::system`（`replay_sections` / `plan_patches`
+   / `record` / `writes`）。端点层 `Nous/Server/src/routes.rs::inject_system_sections` 走
+   `Session::commit`；探针那条 `library_extend::audit::ensure_system` 改成调用同一个 planner，
+   只保留自己的 `Storage::commit` 传输。改之前是两条形状不同、互不可见的写路径
+   （`model[0].sections` 与 `data.{text, generation}`），于是「已提交的段文本」有两份真相，
+   扩展手里还有第三份（`Extension.shown`）。
+2. **段按 section key 进 `sections`**（wire 改了：合并的 `sections.extensions` → 每段一键，
+   值是按清单 `tag` 包好的 `<tag>\n…\n</tag>`）。理由：失败回退、零增量比较、顺序重排都得按段算；
+   一个合并键做不到。上游 `replaySections` 本来就是按名字合并、同名就地替换、`null` 删除。
+   模板/技能的 `prompts` 段永远排最后（上游把 agent instructions 放最后是同一条规矩）；
+   扩展也用 `prompts` 这个 key 时，内核那段就地覆盖它（内核是权威）。
+3. **内存 `Extension.shown` 删除**：失败轮「保留 shown、零增量」= 宿主从**已提交**的 `pi.system`
+   重放（`SectionRequest.shown`；探针不给就从自己的审计库读）。扩展与宿主都不持上一轮文本，
+   所以 `kill -9` 重开之后的段文本与崩溃前一致（判据
+   `crates/Nous/Server/tests/c5_sections_restart.rs`）。
+4. **分家**（本票只写清，不动存储位置）：
+   - **会话内**——hook 决策、`pi.ext` state、`pi.tool-result`、段文本 → 会话 commit 线，
+     随 rewind / fork；
+   - **全局生命周期**——装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计、崩溃计数、进程内注册表 →
+     自己的存储 / 进程内，**不属于会话回放域**。`pi.ext` rewind 不重放它们。
+   理由：上游 registry「process-local, not persisted」；把装/卸历史搬进会话文档，等于让
+   fork/rewind 重新定义「这个扩展装过没有」——那是两件不同的事实。
+5. **渲染侧兑现 C0 的 key 规矩**：key 不合 `^[a-z][a-z0-9_-]*$` 或用了保留字 `instructions`
+   的段**不渲染**（并落 `invalid-key` 诊断，不静默吞）；`tag` 非空 = 包 `<tag>\n…\n</tag>`，
+   空 = 不加标签；**空文本段不出现**（Rust 的 `Section::render` 返回 `String`，整不出上游的
+   `undefined`，「空串」就是它的等价物）。清单里的 `tag` 是标签名（字符串）；应答里的 `tag`
+   仍然不算数（EX-16）。标签名不合规时按「不加标签」处理，不把清单字符串原样拼进提示词。
+6. **`PromptInput` 的 `agent` / `env`**：段帧顶层带 `agent: {tools}`（本次请求解析出的工具表，
+   来自组装根的 `tool_names`）与 `env: {cwd}`（准备期环境投影）。`ExecutionEnv` 是 trait 对象、
+   过不了进程边界，所以今天只投影 cwd；段渲染真正需要的是「准备期环境是什么」。
+7. **帧形状**：`shown` / `agent` / `env` 走帧**顶层**（与 C2 的 `state` / `snapshot` / `memo` 同层），
+   `input` 仍是 EX-08 的三样（`conversationId` / `cwd` / `extensions`）—— 少改一条判据。
+   **判据改动**：EX-12 把 `shown` 移出禁入列表（进程外模型下它就是 `PromptInput.shown`），
+   `read` / `model` 仍禁；EX-08 的键集不变。
+
+**反悔点**：
+
+- 段数涨到几十个、或 `pi.system` 每轮都在重排（`writes` 返回两条）→ 该把段表换成 conversation
+  作用域的一份文档 + revision，而不是继续 append entry；动 `system::plan_patches` 一处。
+- `ExecutionEnv` 真需要过进程边界（段要读远端 / 容器描述）→ 给 `env` 加可序列化投影字段，
+  别把 trait 塞进帧。
+- `tests/system_sections.rs` 的扫描口径是「生产段（`#[cfg(test)]` 之前）+ 去掉 `tests/` 与 dev 层
+  `ExtendProbe`」。新增 dev 层 crate 时要一起加进排除名单；它红的时候先看是不是又有人造记录。
 ## 2026-12-15 · C4（#147）：其余七种 hook 落在 `tasks::generation_hooks` + `pi.generation` 的 `afterTools` / `yield`
 
 **背景**：上游 §7.2 还剩七种 generation hook（`beforeRequest` / `beforeProviderRequest` /
@@ -3464,10 +3557,11 @@ write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time
    `pi.user` entry、`run.turns` 归 0（每段一整份 `maxTurns` 预算）、回到 `prepare`；输入
    （submission）保持打开，直到最后一段答完。**反悔点**：需要「旧 generation 完成、`pi.live.run`
    交给新任务」这种归属（比如宿主按任务 id 展示进度 / 旧任务要独立 abort）时，改成真 successor。
-6. **`onYield` 续跑段的答案 entry 由提交点铸 id**（`runtime_commit_then`）：第一段沿用调用方
-   铸的 `input.entry_id`（A3 判据钉住），续跑段的新答案 id 与续跑 `pi.user` entry 的 id 必须在
-   **同一次提交**里递增铸出 —— 上下文的顺序按 entry id，续跑 entry 必须在答案之后，否则下一次
-   `prepare` 看到最后一条是 assistant（`nothing_to_answer`）。见 `docs/pitfalls.md` 2026-12-15。
+6. **`onYield` 续跑段的答案 entry 由提交点铸 id**：第一段沿用调用方铸的 `input.entry_id`
+   （A3 判据钉住），续跑段用 `TaskRuntime::mint_id()`（D1 #150 引入）**先铸答案、再铸续跑
+   `pi.user` entry**，两者在同一次提交里落库 —— 上下文的顺序按 entry id，续跑 entry 必须在
+   答案之后，否则下一次 `prepare` 看到最后一条是 assistant（`nothing_to_answer`）。见
+   `docs/pitfalls.md` 2026-12-15。
 7. **`hookTask` 与 fallback 面一起**：`GenerationHookRegistry` 同时给「这条会话问哪些 hook」与
    「已安装的扩展任务定义」。校验 = 已安装 + 非内置（`pi.*`）+ `initial()` 成功且返回的
    checkpoint 相位存在；坏请求经 `onReport` 记到 hook 所属扩展后跳过，run 照常结束。`TaskSpec`
@@ -3479,6 +3573,14 @@ write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time
 9. **`drain` / `yield` / `finish` 到重启上限时按已答收尾**：删 `run`、不记 `runFailure`、
    `completed` + 答案（inputs `done`），与 spec §8.3 一致；`afterTools` 到限仍按 `tools` 那一
    支结算 `restart_limit`。
+
+**与 D1 #150（Inbox）的合并**：final 边界不再自己写终态，而是走 D1 的 `apply_final_boundary`
+（答案 entry + 结算 `run.inputs` + 放排队项 + 有选中 user 时同提交起后继 generation）；postTools
+边界（write / steer / followUp 选择）放在 `end_round` 里、**afterTools 任务之后**（spec §8.3：
+afterTools「ends the round as the tools phase ends it」）；terminate 轮选中 `afterRun` 时先进
+`finish`（`run.inputs = []`、输入先结算），否则直接放边界（`RunSummary.last` 仍写进 outcome）。
+`onYield` 的续跑判据用 D1 的 `inbox::plan_boundary(Final)`：边界会选中任何项（user / write /
+reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor 分支换成 C4」这两条由本条接管。
 
 **边界 / 未接**：
 

@@ -927,6 +927,19 @@ impl Scheduler {
         self.host.load(id).await.map_err(commit_from_host)
     }
 
+    /// 铸一个新 id（D1 #150）：边界在**一次提交**里同时写 entry / submission / 后继任务，
+    /// 需要先拿到 id 再拼那批写。`Storage::mint_id` 只推进内存里的分配器，随下一批提交落库；
+    /// 期间别的写者铸的 id 只会更大，不会撞。
+    pub(crate) async fn runtime_mint_id(&self) -> Result<Id, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let storage = guard.as_mut().ok_or_else(|| {
+            CommitError::Task(TaskError::Shape("session is closed".to_string()))
+        })?;
+        storage
+            .mint_id()
+            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))
+    }
+
     /// 一次工具终态结果的提交（B3 #140 + C3 #146）。run 模式下带 abort mark 的任务拒绝（与 run
     /// 的其它 gated 提交一致：mark 出现后同一次 run 不得再写结果）。返回 `ToolFinish`。
     pub(crate) async fn runtime_finish_tool(

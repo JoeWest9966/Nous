@@ -1,11 +1,14 @@
-//! 扩展的段进系统提示词（`render_turn` 接进真轮次）的判据。
+//! 扩展的段进系统提示词（`render_turn_for` 接进真轮次）的判据。
 //!
 //! 接缝：真 Router（HTTP 建会话 / 起轮 / 读 entries）+ 真 `library_extend::Runtime`（样例扩展
 //! `exts-handle` 的真进程）+ 临时私库根。判据打的是字节级事实：扩展渲染出来的那一段
-//! 逐字出现在本轮 `pi.system` 的 `sections.extensions` 里。
+//! 逐字出现在本轮生效的系统提示词里（`?system=1` 的 `system`，也就是 `pi.system` 重放结果）。
 //!
 //! 为什么要这条判据：2026-11-23 发现 `runtime.render_turn` 只有 `ext-probe` 在调，轮次
 //! 驱动器没调 —— 扩展装得上、跑得稳，模型却一个字都看不到。这条测的就是那根线。
+//!
+//! C5 #148 起段文本按 **section key** 进 `sections`（不再是合并的 `sections.extensions`），
+//! 所以这里读**回放后的生效提示词**：它同时验了段进没进、重放对不对。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -181,7 +184,7 @@ async fn fixture(tag: &str, with_extension: bool) -> (axum::Router, i64) {
     (app, created["id"].as_i64().unwrap())
 }
 
-/// 起一轮，等到 assistant 落库，再读回放段里的 `sections.extensions`。
+/// 起一轮，等到 assistant 落库，再读**回放后的生效提示词**（`?system=1` 的 `system`）。
 async fn turn_extensions(app: &axum::Router, id: i64, request_id: &str) -> String {
     let (status, submitted) = call(
         app,
@@ -198,20 +201,32 @@ async fn turn_extensions(app: &axum::Router, id: i64, request_id: &str) -> Strin
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["kind"] == json!("pi.assistant")))
         {
-            // 最后一条带 extensions 段的 system 就是本轮生效的那份（覆盖式合并）。
-            return body["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|item| item["kind"] == json!("pi.system"))
-                .and_then(|item| item["model"][0]["sections"]["extensions"].as_str())
-                .unwrap_or_default()
-                .to_string();
+            return body["system"].as_str().unwrap_or_default().to_string();
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     panic!("轮次没落库");
+}
+
+/// 这个会话里 `pi.system` 的条数（零增量判据读数）。
+async fn pi_system_count(app: &axum::Router, id: i64) -> usize {
+    let (status, body) = call(
+        app,
+        "GET",
+        &format!("/v1/sessions/{id}/entries?system=1&limit=1000"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["kind"] == json!("pi.system"))
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 /// 判据 1：装上的扩展渲染出来的段，逐字进本轮系统提示词。
@@ -242,4 +257,24 @@ async fn every_turn_asks_the_extensions_again() {
     let second = turn_extensions(&app, id, "r3b").await;
     assert!(first.contains(SENTINEL), "第一轮要含扩展段：{first:?}");
     assert_eq!(first, second, "判据 3：同一扩展两轮逐字相同（段是纯函数）");
+}
+
+/// C5 #148 判据：同一轮重复渲染同内容 → **零增量**（不新增 `pi.system`）。
+///
+/// 零增量现在完全靠「已提交段表 vs 期望段表」：宿主不拿进程内缓存比。若哪天有人把增量
+/// 判断改成「每轮都写」，这条会红在第二条 `pi.system` 上。
+#[tokio::test]
+async fn c5_repeating_a_turn_appends_no_system_entry() {
+    let (app, id) = fixture("zero-delta", true).await;
+    let first = turn_extensions(&app, id, "r5a").await;
+    let after_first = pi_system_count(&app, id).await;
+    let second = turn_extensions(&app, id, "r5b").await;
+    let after_second = pi_system_count(&app, id).await;
+    assert_eq!(first, second, "同输入 → 同字节（段是纯函数）");
+    assert_eq!(after_first, 1, "第一轮只落一条 pi.system：{first:?}");
+    assert_eq!(
+        after_second, after_first,
+        "同内容第二轮必须零增量，实测多写了 {} 条",
+        after_second - after_first
+    );
 }
