@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use pi_durable::harness::clock::{Clock, ManualClock};
+use pi_durable::harness::clock::ManualClock;
 use pi_durable::harness::submissions;
 use pi_durable::session::tasks::NewTask;
 use pi_durable::session::{CommitOptions, Session};
@@ -42,7 +42,7 @@ fn temp_db(tag: &str) -> PathBuf {
 }
 
 async fn conversation(session: &Session, id: i64) {
-    let outcome = session
+    let _ = session
         .commit(
             vec![StorageWrite::Conversation(json!({ "id": id }))],
             CommitOptions::default(),
@@ -174,7 +174,6 @@ async fn queued_ids(path: &Path, conversation: i64) -> Vec<i64> {
 /// 给一条 busy 会话排一条 input（走 D1 的准入：忙 → 进 inbox，submission queued）。
 async fn queue_input(
     session: &Session,
-    path: &Path,
     conversation: i64,
     content: &str,
     request_id: Option<String>,
@@ -215,11 +214,10 @@ async fn fixspec_conversation_abort_withdraws_queued_inputs_but_keeps_on_abort_k
         .expect("建 generation 任务");
     busy_scene(&session, CONVERSATION, task.id).await;
 
-    let plain = queue_input(&session, &path, CONVERSATION, "普通排队", Some("fs-1".into()), None)
+    let plain = queue_input(&session, CONVERSATION, "普通排队", Some("fs-1".into()), None)
         .await;
     let kept = queue_input(
         &session,
-        &path,
         CONVERSATION,
         "留着的那条",
         Some("fs-2".into()),
@@ -286,9 +284,9 @@ async fn fixspec_background_abort_withdraws_every_reached_conversation() {
         .expect("会话 3 的活任务");
     busy_scene(&session, conv3, inner.id).await;
 
-    let in_2 = queue_input(&session, &path, CONVERSATION, "会话 2 的", Some("fs-3".into()), None)
+    let in_2 = queue_input(&session, CONVERSATION, "会话 2 的", Some("fs-3".into()), None)
         .await;
-    let in_3 = queue_input(&session, &path, conv3, "会话 3 的", Some("fs-4".into()), None).await;
+    let in_3 = queue_input(&session, conv3, "会话 3 的", Some("fs-4".into()), None).await;
     let _ = (in_2, in_3);
 
     scheduler
@@ -381,8 +379,8 @@ async fn fixspec_cascade_withdraws_reached_conversations_but_not_the_owners_own(
         .expect("会话 3 的占位 run");
     busy_scene(&session, conv3, inner.id).await;
     // 排队输入：会话 3（级联到达）一条；会话 2（owner 自己的）一条。
-    let _in_3 = queue_input(&session, &path, conv3, "排队", Some("fs-5".into()), None).await;
-    let _in_2 = queue_input(&session, &path, CONVERSATION, "排队", Some("fs-6".into()), None).await;
+    let _in_3 = queue_input(&session, conv3, "排队", Some("fs-5".into()), None).await;
+    let _in_2 = queue_input(&session, CONVERSATION, "排队", Some("fs-6".into()), None).await;
 
     // 驱动一轮：reconcile 派生级联 mark（会话 3 的任务被标）→ 级联会话撤排队输入。
     scheduler.run_once().await.expect("跑一轮");
