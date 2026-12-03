@@ -16,8 +16,9 @@
 - **唯一结构性偏离：扩展进程外置**（一扩展一进程 + 帧协议）。由此产生两条特殊纪律：
   1. **状态搬进提交，进程留在外面**：扩展状态落 `pi.ext` 文档、与结果同一 commit，hook 只读
      宿主投影的 snapshot、只返回新状态（C2 #145）。
-  2. **wraps 需要选边**（C6 #149）：同进程装饰对象这件事进程外做不到，声明式 / 帧往返 /
-     不采纳三选一，动工前拍板。
+  2. **wraps 走声明式**（C6 #149 已拍板方案 1）：同进程装饰对象这件事进程外做不到，
+     `nous.json` 的 `wraps` 声明 aspect 枚举（timing / argvPrefix / deny / prefix / suffix），
+     解析在 registry、应用在宿主（见 decisions 2026-12-15）。
 
 ## 1. 对齐状态表（spec 章节 → 票 / 现状）
 
@@ -33,7 +34,7 @@
 | §5.7 Signals | 等外部世界、`harness.signal()` | 已落（B2 #139：`pi_durable::tasks::signals` + `TaskHost::signal` / `signal_writes` / `read_signal`，`NextState::Sleeping` 带 `signals`、预留写 `wake`，`/v1/tasks/:id/signal`；`migrate` 回调与 signal 注册表未做） |
 | §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | 已落（D1 #150：`harness::submissions` 准入 / wait / withdraw + `harness::inbox` 三态边界 + `pi.generation` postTools/final 边界与后继 run。判据 `inbox_submissions.rs`。**生产 `turn.rs` 薄壳待接线**，见 decisions 2026-12-13 / 2026-12-16） |
 | §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | 已落（C0 #143：`pi_durable::harness::registry`）；`PromptInput` 的 `agent` / `env` / `shown` 进 section 帧在 C5 #148 |
-| §7.1 wraps | 工具 / 段装饰 | **C6 #149（先选边）** |
+| §7.1 wraps | 工具 / 段装饰 | 已落（C6 #149 方案 1 声明式 wrap：清单 `wraps` 声明 + registry `resolve_tool` / `resolve_section` + 宿主解释 aspect；进程外扩展不执行 wrap 代码） |
 | §7.2 Hooks（9 种） | beforeTool / afterTool | 已落（C3 #146：`tasks::hooks` 链 + `tasks::tool` 的 `pi.tool`；gate park / fail-closed，见 decisions 2026-12-14） |
 | §7.2 其余七种 | beforeRequest…afterRun | **C4 #147**（beforeCompact 挂 D2） |
 | §7.3 工具管道 | callers / modelTools / deferred / 嵌套 | **B4 #141** |
@@ -41,7 +42,7 @@
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23；C5 #148：段按 section key 进 `sections`、`shown` 由已提交 `pi.system` 重放、`tag` 包裹与 key 校验在渲染侧、`pi.system` 收敛到一个写入口；`instructions` 最后 / 段顺序重排 / `SystemMessage` 之外的 context 裁剪未做） |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
-| §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
+| §8.2 `pi.live` | 类型面 + 提交纪律（每状态转换一次提交；工具槽全生命周期 + 节流发布） | 已落（D4 #153） |
 | §8.3 Generation | 七相位任务 | 已落骨架（A3 #136：`tasks::generation` 七相位 `TaskSpec` + 生产适配器 `nous_sessions::generation_backend`；判据 `generation_task.rs` / `generation_adapter.rs`）。**`turn.rs` 薄壳待接线**（等 A4/C4/D1，见 decisions 2026-12-13） |
 | §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 `call` / `execute` / `parked` + abort handler；`call` / `execute` 在 C3 #146 上带 `beforeTool` / `afterTool` 链与 gate park；调用身份 **C1 #144**） |
 | §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |

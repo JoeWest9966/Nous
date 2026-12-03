@@ -914,6 +914,27 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 **解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
 `session is closed` 误导。
 
+## 工具槽的第一次进度提交必须是 `Set`，不是 `Append`（D4 #153）
+
+- 症状：槽刚进 `running`（`output` 键还不存在）就发 `Append(["tools",i,"output"])`，
+  draft 直接 `unresolvable path`。
+- 根因：chord 的 `append_text` 要求路径当前**真的是字符串**；上游那句「`output` 作为一个
+  字符串字段赋值，Chord 再 diff 成追加」就是这个意思 —— 第一次没有旧值可追加。
+- 解：`append_tool_output` 里先查槽有没有 `output`，没有就走 `set_tool_output`（整段），
+  之后的增量才是 `a`。发布器侧同理：全量与已提交前缀配不上时整段覆盖。
+## #149 C6：注册表的工具束永远是空的 —— 握手不广播工具名
+
+**症状**：`call_tool_selected` 解析工具恒得 `UnknownTool`，注册表 `tools()` 为空；C0 注释
+写的是「工具名来自握手的名牌」。
+
+**根因**：SDK 握手的 `nameplates` 帧只报**内容派生**的名字（`skill:<名>`，清单写不出来、
+扫句柄才知道）；扩展注册的工具（`Extension::tool(...)`）从不向宿主自报名字。`project_extension`
+拿 `handshake.names` 当工具束，于是进程外模型下注册表工具束必然为空。
+
+**解**：工具归属由调用方给（`call_tool_selected(extension, tool, …)`）；注册表的
+`resolve_tool` / `tool_wraps` 留作 agent 侧解析（工具束从 durable 真值填）的规则层，
+`wraps` 声明（清单里的）才是注册表现在真正持有的。
+
 ## 2026-12-16 · D1：预铸 entry id 小于边界新 mint 的 id → 后继 run「nothing_to_answer」
 
 **症状**：final 边界选中 followUp/steer 起后继 run，新 run 的 `prepare` 判 `nothing_to_answer`。
