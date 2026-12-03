@@ -3686,7 +3686,10 @@ reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor �
 - **`beforeCompact` 只留接缝**（`GenerationHook::before_compact` + `HookAsk::before_compact`）。
   D2 #151 落地后，压缩相位在「范围选定、摘要之前」调一次 `ask.before_compact(&hooks, &compaction)`，
   `Decline` 就跳过、`Summary(text)` 就用它当摘要即可（判据 `c4_before_compact_first_decision_wins`）。
-- **`admit(tx, draft)` 没落**（票据第 6 条）：`afterRun` 任务能自己 `commit_with` 追加 entry
-  （判据里就是这么做的），但「在 run 结束时把 write / follow-up 放进队列」要 inbox 三态与
-  boundary，属 D1 #150。`afterTools` 任务的「用终态 commit 里的 steer 改向」同理。
+- **`admit(tx, draft)` 从任务里够不到**（票据第 6 条）：D1 #150 落了
+  `harness::submissions::admit` / `admit_with`（**Session 级**），但 `TaskRuntime` 手里没有
+  `Session`，所以 `afterRun` / `afterTools` 任务能自己 `commit_with` 追加 entry（判据里就是这么做
+  的），却不能在终态 commit 里准入 write / follow-up / steer。接头接法：给 `TaskHost` /
+  `TaskRuntime` 加一个 `admit(draft, extra)` 投影（内部拿 `Session` 的锁），任务侧即可把
+  「失败起 fix run」「用 steer 改向」写成上游那样。
 - `pi.live.run.yield` 是 §8.2 的加法字段（`RunYield { answer, tasks }`），没有 SSE 投影变化。
