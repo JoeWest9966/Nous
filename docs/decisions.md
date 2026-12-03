@@ -4097,6 +4097,34 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 自己的时间戳优先，缺了才用提交时间」—— 现在是提交内取最小 entry 时间戳，规则集中在
 `doc_usage::scan_entries`。
 
+## 2026-12-20 · review-standards（修复票）：三条硬违规收口 + 技术债登记
+
+本轮修独立评审在 20 票实现里查出的三条硬违规与三条坏味道。决定与反悔点：
+
+1. **真相层的时间全走注入参数**：`session::commands` 的 `submit_message` / `reset` /
+   `mark_read` / `purge_session` 与 `harness::submissions` 的 `admit` / `admit_with` 收
+   `now`（epoch 毫秒）参数，kernel 内 `SystemTime` 清零（判据
+   `record_times_follow_the_injected_now_not_the_wall_clock`：钟拨到不同毫秒，库里时间戳跟着变）。
+   挂钟留在 app 层（`nous-sessions` 的 `wall_now_ms`、Server 的 `SystemClock`）。
+   反悔点：若哪条命令被证明必须「不受调用方控制的现在」（目前没有），给它注入 `Clock` 而不是
+   读挂钟 —— `TaskHost::clock()` 已是现成接缝。
+2. **`whenBusy` 封闭清单单一来源**：`nous-device::agent::when_busy`（`ACCEPTED` / `ALIASES` /
+   `UNSUPPORTED` 三个常量）拼能力声明；Server 端点层那份手写 match **随 D1 #150 接线删除**
+   （另一条修复线负责），删掉后加值只改一处。ExtendSDK 的 `aspects_for_*` 是内核枚举的镜像
+   （SDK 不许依赖内核），一致由 `library-extend` 的跨 crate 判据钉住。
+3. **`generation.rs` 的相位拆分登记为技术债（本轮不做）**：3735 行装 20+ 相位 handler
+   （Divergent Change）。拆分方案：按相位拆成 `tasks/generation/` 子模块 ——
+   `prepare.rs`（系统提示词 / 段装配）、`request.rs`（模型请求与流）、`tools.rs`（工具轮）、
+   `hooks.rs`（hook 宿主现场）、`boundary.rs`（final / postTools 边界，已提 `settle_boundary`）、
+   `yield.rs`、`park.rs`（wait/sleep）、`usage.rs`（花费记账）；`generation.rs` 只剩相位调度表。
+   **触发条件**（满足其一再做，避免在语义未稳时大搬家）：(a) 再有 ≥3 张票要动不同相位 handler，
+   冲突开始出现在同一片区域；(b) clippy 的 `too_many_lines` / `type_complexity` 在本文件
+   转红；(c) 有人要为单个相位写超过 200 行的判据、而子 crate 的测试装载成本已付清。
+   同级技术债同批登记：`tool.rs` 2150、`session/tasks.rs` 2155、`scheduler.rs` 1603
+   （触发条件同 (a)：跨相位改动频率）。
+
+**边界**：不动 `routes.rs`（另一条修复线正在改它的 whenBusy 语义）；`pi-ai` 三个 provider 的
+`now_ms` 属 platform 层挂钟，不在「kernel 零时钟」范围（顺手收口是另一张票的活，本轮不动）。
 ## 2026-12-19 · #159：`submit_message` 的 id 改成**准入时整块取号**（算术保留 → 真保留）
 
 **决定**：走票面 (a)。`submit_message` 一次从 `Storage::reserve_ids` 取一整块 6 个连续 id
@@ -4142,3 +4170,5 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 - 空号率被当成运维指标（`record_ids` 密度 / id 逼近 `i64` 上限的告警）；
 - 存储按 id 段计费或按 id 段分配（远端 store 的常见形状）；
 - `wire.md` 不再承诺 `entry_id + 4`（那时端点层自己 `mint_id` + `commit` 才是唯一形状）。
+
+## 2026-12-20 · review-standards（修复票）：三条硬违规收口 + 技术债登记

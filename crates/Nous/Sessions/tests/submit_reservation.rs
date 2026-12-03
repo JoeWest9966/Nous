@@ -95,7 +95,7 @@ async fn accept_all(session: &Arc<Session>, tag: &str) -> Vec<(i64, i64, i64)> {
                     request_id: Some(format!("{tag}-req-{conversation}")),
                 },
                 &Actor::system("nous-app"),
-            )
+                1_700_000_000_000)
             .await
             .unwrap_or_else(|error| panic!("会话 {conversation} 受理失败：{error}"));
             (conversation, submitted.entry_id, submitted.submission_id)
@@ -313,7 +313,7 @@ async fn s159a_a_failed_accept_burns_no_ids_and_a_successful_one_reserves_the_bl
                 request_id: Some(format!("nobody-{attempt}")),
             },
             &Actor::system("nous-app"),
-        )
+            1_700_000_000_000)
         .await
         .expect_err("会话 999 不存在");
         assert!(
@@ -331,7 +331,7 @@ async fn s159a_a_failed_accept_burns_no_ids_and_a_successful_one_reserves_the_bl
             request_id: Some("reserve-1".into()),
         },
         &Actor::system("nous-app"),
-    )
+        1_700_000_000_000)
     .await
     .expect("受理");
     assert_eq!(submitted.entry_id, before, "受理从水位开始取号");
@@ -362,7 +362,7 @@ async fn s159a_submit_returns_the_block_by_name_and_idempotency_does_not_reuse_i
             request_id: Some("names-1".into()),
         },
         &Actor::system("nous-app"),
-    )
+        1_700_000_000_000)
     .await
     .expect("受理");
     assert_eq!(submitted.assistant_entry_id, submitted.entry_id + SubmitIds::ASSISTANT_OFFSET);
@@ -384,7 +384,7 @@ async fn s159a_submit_returns_the_block_by_name_and_idempotency_does_not_reuse_i
             request_id: Some("names-1".into()),
         },
         &Actor::system("nous-app"),
-    )
+        1_700_000_000_000)
     .await
     .expect("幂等受理");
     assert_eq!(again.submission_id, submitted.submission_id, "同一条 submission");

@@ -28,6 +28,15 @@ use serde_json::{json, Value};
 use crate::error::{self, Result, SessionError};
 use crate::records::{CreateSessionRequest, CreatedSession};
 
+/// 挂钟毫秒（app 层允许 IO；kernel 不许，见 `pi_durable::harness::clock`）。
+/// durable 的命令只收 `now` 不读钟，所以时间从这一处进。
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 /// 受理结果（`POST /messages` 的 202 体）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitResult {
@@ -244,6 +253,7 @@ impl CommandSource for DurableCommands {
                 request_id,
             },
             &self.actor,
+            wall_now_ms(),
         )
         .await
         .map_err(command_error)?;
@@ -332,7 +342,7 @@ impl CommandSource for DurableCommands {
     }
 
     async fn read(&self, session: i64) -> Result<ReadResult> {
-        let outcome = mark_read(&self.session, session)
+        let outcome = mark_read(&self.session, session, wall_now_ms())
             .await
             .map_err(command_error)?;
         Ok(ReadResult {
@@ -382,7 +392,7 @@ impl CommandSource for DurableCommands {
     }
 
     async fn purge(&self, session: i64) -> Result<PurgeResult> {
-        purge_session(&self.session, session, self.actor.clone())
+        purge_session(&self.session, session, self.actor.clone(), wall_now_ms())
             .await
             .map_err(command_error)
     }

@@ -119,27 +119,33 @@ impl From<crate::session::commands::CommandError> for AdmissionError {
     }
 }
 
-/// 准入一条草稿并在它自己的一次提交里落库。等于 `admit_with(draft, vec![])`。
+/// 准入一条草稿并在它自己的一次提交里落库。等于 `admit_with(draft, vec![], now)`。
+///
+/// `now` 是**注入的钟**（调用方的 `Clock::now_ms`）：真相层不读挂钟，entry 的时间戳
+/// 从这里进来。
 pub async fn admit(
     session: &Session,
     conversation: Id,
     draft: &SubmissionDraft,
+    now: u64,
 ) -> Result<AdmissionOutcome, AdmissionError> {
-    admit_with(session, conversation, draft, Vec::new()).await
+    admit_with(session, conversation, draft, Vec::new(), now).await
 }
 
 /// 在**宿主自己的提交**里准入一条草稿：`extra` 是宿主自己的一批写，和准入的写同一次事务提交
 /// （任何一条被拒，整批不落）。这是本库对上游 `Conversation.admit(tx, draft)` 的转译。
 ///
 /// 「准入必须先于提交的第一条表写」在本库由 `admit_with` 内部一次性完成读快照 + 写，天然满足。
+///
+/// `now` 同 [`admit`]：注入的钟毫秒，entry 时间戳的唯一来源。
 pub async fn admit_with(
     session: &Session,
     conversation: Id,
     draft: &SubmissionDraft,
     extra: Vec<crate::StorageWrite>,
+    now: u64,
 ) -> Result<AdmissionOutcome, AdmissionError> {
     let mut guard = session.storage.lock().await;
-    let now = now_ms();
     let (outcome, mut writes) = {
         let storage = guard
             .as_mut()
@@ -151,13 +157,6 @@ pub async fn admit_with(
         commit_and_publish(session, &mut guard, writes).await?;
     }
     Ok(outcome)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 /// 任务运行时里的准入错误：准入拒绝（Busy / Idle …）与那次同批提交失败是两件事。
@@ -903,9 +902,14 @@ fn apply_settlement(record: &mut Value, settlement: &SubmissionSettlement) {
 ///
 /// 与 [`crate::session::commands::settle_submission`] / `fail_submission` 的分工：那两个只改
 /// submission；这个额外读 `notify`、把结算后的记录投给目标任务的 key。幂等（已终态直接返回）。
-pub async fn settle(session: &Session, submission: Id, settlement: SubmissionSettlement) -> Result<(), AdmissionError> {
+/// `now` 同 [`admit`]：注入的钟（`SubmissionSettled` 的 version / 时间戳用）。
+pub async fn settle(
+    session: &Session,
+    submission: Id,
+    settlement: SubmissionSettlement,
+    now: u64,
+) -> Result<(), AdmissionError> {
     let mut guard = session.storage.lock().await;
-    let now = now_ms();
     let writes = {
         let storage = guard
             .as_mut()
@@ -1006,14 +1010,15 @@ pub async fn wait(session: &Session, submission: Id) -> Result<Value, AdmissionE
 /// 撤回会话里**排队的用户输入**：`keep_kept` 为真时保留 `onAbort: "keep"` 的项（会话 abort），
 /// 为假时连它们也撤（显式 `Submission.abort()` / `afterFailedRun: "withdraw"`）。写 submission
 /// 排在队列里的 write 一律保留，等之后的边界。返回被撤回的 submission id（升序）。
+/// `now` 同 [`admit`]。
 pub async fn withdraw_queued_inputs(
     session: &Session,
     conversation: Id,
     reason: &str,
     keep_kept: bool,
+    now: u64,
 ) -> Result<Vec<Id>, AdmissionError> {
     let mut guard = session.storage.lock().await;
-    let now = now_ms();
     let (withdrawn, writes) = {
         let storage = guard
             .as_mut()
@@ -1079,12 +1084,13 @@ pub(crate) fn withdraw_locked(
 }
 
 /// 显式撤回**一条**排队 submission（`Submission.abort()`）：无论 `onAbort` 是什么都撤；已放置
+/// `now` 同 [`admit`]。
 pub async fn abort_submission(
     session: &Session,
     id: Id,
+    now: u64,
 ) -> Result<&'static str, AdmissionError> {
     let mut guard = session.storage.lock().await;
-    let now = now_ms();
     let (result, writes) = {
         let storage = guard
             .as_mut()

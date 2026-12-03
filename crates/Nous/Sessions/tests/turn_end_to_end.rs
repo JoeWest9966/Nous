@@ -109,6 +109,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
             request_id: Some("req-1".into()),
         },
         &Actor::system("nous-app"),
+        1_700_000_000_000,
     )
     .await
     .unwrap();
@@ -197,6 +198,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
             request_id: Some("tool-req".into()),
         },
         &Actor::system("nous-app"),
+        1_700_000_000_000,
     )
     .await
     .unwrap();
@@ -383,6 +385,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
             request_id: Some("actor-req".into()),
         },
         &actor,
+        1_700_000_000_000,
     )
     .await
     .unwrap();
@@ -507,6 +510,7 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
             request_id: Some("partial-req".into()),
         },
         &Actor::system("nous-app"),
+        1_700_000_000_000,
     )
     .await
     .unwrap();
@@ -673,6 +677,7 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
                 request_id: Some(format!("req-{turn}")),
             },
             &Actor::system("nous-app"),
+            1_700_000_000_000,
         )
         .await
         .unwrap();

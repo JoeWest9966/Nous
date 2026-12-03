@@ -86,24 +86,19 @@ pub(crate) fn project_extension(
         spec = spec.with_section(PromptSection::new(section.key.clone()));
     }
     for wrap in &loaded.manifest.wraps {
-        // 清单装载时已校验：目标恰好一个、aspect 在枚举里、text 按 aspect 要求。
+        // 清单装载时已校验：目标恰好一个、aspect 在枚举里、text 按 aspect 要求。名字 ↔ 枚举
+        // 的映射走 registry 的 `from_decl`（单一来源），不在这里再 match 一遍字符串；未知名 =
+        // 装载校验漏了，硬失败，不猜默认。
         let decl = if let Some(tool) = &wrap.tool {
-            let aspect = match wrap.aspect.as_str() {
-                "timing" => ToolAspect::Timing,
-                "argvPrefix" => ToolAspect::ArgvPrefix(wrap.text.clone().unwrap_or_default()),
-                "deny" => ToolAspect::Deny(wrap.text.clone().unwrap_or_else(|| "declined by wrap".to_string())),
-                _ => unreachable!("清单装载时已校验 aspect 枚举"),
-            };
+            let aspect = ToolAspect::from_decl(wrap.aspect.as_str(), wrap.text.as_deref())
+                .expect("清单装载时已校验 aspect 枚举");
             WrapDecl::Tool {
                 tool: tool.clone(),
                 aspect,
             }
         } else {
-            let aspect = match wrap.aspect.as_str() {
-                "prefix" => SectionAspect::Prefix(wrap.text.clone().unwrap_or_default()),
-                "suffix" => SectionAspect::Suffix(wrap.text.clone().unwrap_or_default()),
-                _ => unreachable!("清单装载时已校验 aspect 枚举"),
-            };
+            let aspect = SectionAspect::from_decl(wrap.aspect.as_str(), wrap.text.as_deref())
+                .expect("清单装载时已校验 aspect 枚举");
             WrapDecl::Section {
                 section: wrap.section.clone().expect("清单校验过二选一"),
                 aspect,
@@ -2613,5 +2608,45 @@ mod c0_registry_tests {
             vec!["preamble", "skills"],
             "段来自清单 section key"
         );
+    }
+}
+
+/// aspect 声明名的单一来源判据（review-standards 坏味道 5）。
+///
+/// 作者面（ExtendSDK 的 `aspects_for_*`）与内核枚举（registry 的 `declared_names`）是
+/// 同一份清单的两面；进程外 SDK 不许依赖内核，所以镜像留在 SDK 侧 —— 这条判据钉住两边
+/// 一致：内核加一个 aspect，这里必须红。
+#[cfg(test)]
+mod aspect_source_tests {
+    use nous_ext_sdk::manifest::ManifestWrap;
+    use pi_durable::harness::registry::{SectionAspect, ToolAspect};
+
+    #[test]
+    fn aspect_names_match_the_kernel_enums() {
+        assert_eq!(
+            ManifestWrap::aspects_for_tool(),
+            ToolAspect::declared_names(),
+            "工具 aspect 清单与内核枚举一致"
+        );
+        assert_eq!(
+            ManifestWrap::aspects_for_section(),
+            SectionAspect::declared_names(),
+            "段 aspect 清单与内核枚举一致"
+        );
+    }
+
+    /// 名字 ↔ 枚举往返：`from_decl(declared_names)` 全中，`as_str` 指回去；未知名拒。
+    #[test]
+    fn declared_names_round_trip() {
+        for name in ToolAspect::declared_names() {
+            let aspect = ToolAspect::from_decl(name, None).expect("已知名可解析");
+            assert_eq!(aspect.as_str(), *name);
+        }
+        for name in SectionAspect::declared_names() {
+            let aspect = SectionAspect::from_decl(name, None).expect("已知名可解析");
+            assert_eq!(aspect.as_str(), *name);
+        }
+        assert!(ToolAspect::from_decl("bogus", None).is_none());
+        assert!(SectionAspect::from_decl("bogus", None).is_none());
     }
 }

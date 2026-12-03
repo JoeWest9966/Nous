@@ -136,6 +136,7 @@ async fn env_error_becomes_an_error_result_and_the_run_finishes() {
             request_id: Some("req-env-error".into()),
         },
         &Actor::system("nous-app"),
+        1_700_000_000_000,
     )
     .await
     .unwrap();

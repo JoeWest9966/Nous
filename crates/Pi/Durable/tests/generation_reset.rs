@@ -298,6 +298,8 @@ async fn a4_reset_places_when_idle_and_queues_when_busy() {
     seed_base(&path).await;
     let session = Arc::new(Session::open(&path).unwrap());
     let actor = Actor::system("test");
+    // reset 的时间戳走注入的钟（不读挂钟）。
+    let clock = ManualClock::new(1_000);
 
     // 空闲：直接落地，写一条 pi.reset（head = 自己），submission done。
     let idle = commands::reset(
@@ -308,6 +310,7 @@ async fn a4_reset_places_when_idle_and_queues_when_busy() {
             request_id: None,
         },
         &actor,
+        clock.now_ms() as i64,
     )
     .await
     .unwrap();
@@ -335,6 +338,7 @@ async fn a4_reset_places_when_idle_and_queues_when_busy() {
             request_id: None,
         },
         &actor,
+        clock.now_ms() as i64,
     )
     .await
     .unwrap();
