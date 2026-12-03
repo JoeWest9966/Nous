@@ -31,7 +31,6 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use serde_json::Value;
 
 /// 一轮的输入。
 #[derive(Debug, Clone)]
