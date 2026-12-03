@@ -49,6 +49,7 @@ use crate::tasks::generation_hooks::{
     after_tools_terminate, HookAsk, HookTask, GenerationHook, GenerationHookRegistry, YieldAnswer,
 };
 use crate::tasks::hooks::{hook_snapshot, HookApi, HookError};
+use crate::tasks::signals;
 use crate::tasks::limit;
 use crate::tasks::runtime::{EntryDraft, TaskRuntime};
 use crate::tasks::scheduler::Scheduler;
@@ -3407,6 +3408,10 @@ pub struct GenerationOutcome {
     pub outcome: Value,
     /// 答上的那条 entry（`completed` 时）。
     pub entry_id: Option<Id>,
+    /// 任务**睡在非就绪态**（没到点、也没有 signal 值）：这一轮不推进它，也不阻塞整轮 ——
+    /// 交给宿主唤醒（§5.6 的 `wake` / `due_sleeps`，B1/B2）。`true` 时 submission 保持
+    /// `placed`，不结算（run 还在，只是在睡）。
+    pub parked: bool,
 }
 
 /// 把一条 `pi.generation` 任务从当前 checkpoint 驱动到终态（**只驱动这一条**，不扫别的任务）。
@@ -3418,16 +3423,12 @@ pub async fn drive_to_end(
     task_id: Id,
     clock: Arc<dyn Clock>,
 ) -> Result<GenerationOutcome, String> {
-    let record = drive_task(scheduler, task_id, &clock).await?;
-    let outcome = record.state.get("outcome").cloned().unwrap_or(Value::Null);
-    let entry_id = outcome
-        .get("result")
-        .and_then(|result| result.get("entryId"))
-        .and_then(Value::as_i64);
-    Ok(GenerationOutcome { outcome, entry_id })
+    let (_record, outcome) = drive_task(scheduler, task_id, &clock).await?;
+    Ok(outcome)
 }
 
-/// 把一条任务（以及它 `waiting` 的子任务）驱动到终态。
+/// 把一条任务（以及它 `waiting` 的子任务）驱动到终态；睡在非就绪态时返回
+/// `parked`（见 [`GenerationOutcome::parked`]）。
 ///
 /// 除了 generation，还要驱动 `hookTask` 的子任务（`afterTools` / `yield` / `afterRun` 那一层）：
 /// `waiting` 的 gate 只表示「等它们终态」，不会自己推动它们。子任务自己也可能 `waiting`（它的
@@ -3437,7 +3438,17 @@ async fn drive_task(
     scheduler: &Arc<Scheduler>,
     root: Id,
     clock: &Arc<dyn Clock>,
-) -> Result<TaskRecord, String> {
+) -> Result<(TaskRecord, GenerationOutcome), String> {
+    let outcome_of = |record: &TaskRecord| GenerationOutcome {
+        outcome: record.state.get("outcome").cloned().unwrap_or(Value::Null),
+        entry_id: record
+            .state
+            .get("outcome")
+            .and_then(|outcome| outcome.get("result"))
+            .and_then(|result| result.get("entryId"))
+            .and_then(Value::as_i64),
+        parked: false,
+    };
     let mut stack: Vec<Id> = vec![root];
     loop {
         let task_id = *stack
@@ -3457,28 +3468,36 @@ async fn drive_task(
             crate::tasks::runtime::InvocationMode::Run
         };
         match st {
-            TaskStatus::Terminal => {
+            TaskStatus::Terminal | TaskStatus::Completing => {
                 if task_id == root {
-                    return Ok(record);
-                }
-                stack.pop();
-            }
-            TaskStatus::Completing => {
-                if task_id == root {
-                    return Ok(record);
+                    let outcome = outcome_of(&record);
+                    return Ok((record, outcome));
                 }
                 stack.pop();
             }
             TaskStatus::Sleeping => {
-                if let Some(until) = sleep_deadline(&record) {
-                    if until > clock.now_ms() {
-                        clock.wait_until(until).await;
-                    }
+                // 睡着的任务**不进「现在可跑」集合**（评审 fixspec ②）：只由 signal 投递
+                // （B2 `ready_signal`）或 deadline 到期唤醒。没到点也没值 → 这一轮**不推进**
+                // 它：不空转（旧代码立刻 `run_task_now` → 相位再睡，热自旋），也不拿
+                // `clock.wait_until` 阻塞整轮（那绕过 §5.6 的 onWake / 轮询契约）。
+                let due = sleep_deadline(&record)
+                    .map(|until| until <= clock.now_ms())
+                    .unwrap_or(false);
+                if due || signals::ready_signal(&record).is_some() {
+                    scheduler
+                        .run_task_now(task_id, mode)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                } else {
+                    return Ok((
+                        record,
+                        GenerationOutcome {
+                            outcome: Value::Null,
+                            entry_id: None,
+                            parked: true,
+                        },
+                    ));
                 }
-                scheduler
-                    .run_task_now(task_id, mode)
-                    .await
-                    .map_err(|error| error.to_string())?;
             }
             TaskStatus::Waiting => {
                 let on = crate::tasks::machine::waiting_on(&record).unwrap_or_default();
@@ -3619,6 +3638,11 @@ pub async fn run_generation_with(
     // 同一次「run 的延续」，这里接着把它驱动到终态（spec §6 final boundary）。
     loop {
         let outcome = drive_to_end(&scheduler, task_id, clock.clone()).await?;
+        if outcome.parked {
+            // 睡在非就绪态（没到点、无 signal 值）：这一轮不推进它，也不结算submission ——
+            // run 还在（由宿主循环在 §5.6 的唤醒点续跑，评审 fixspec ②⑤）。
+            return Ok(outcome);
+        }
         if let Some(next) = current_run_task(&session, input.live).await {
             if next != task_id {
                 if let Some(record) = scheduler.host().load(next).await.map_err(|e| e.to_string())? {

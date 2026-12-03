@@ -65,6 +65,16 @@ pub struct RenameResult {
 /// `POST /v1/sessions/:id/pin` 的回执。
 pub type PinResult = PinOutcome;
 
+/// `submit_input` 的结果：一条 input 的准入（fixspec ① —— server 不再手判忙闲）。
+#[derive(Debug, Clone)]
+pub struct SubmitAdmission {
+    pub submission_id: i64,
+    pub entry_id: Option<i64>,
+    pub status: String,
+    /// live 文档候选 id（只有落地起轮时才有意义；排队时是 0）。
+    pub live_id: i64,
+}
+
 #[async_trait]
 pub trait CommandSource: Send + Sync {
     /// 真写后端的同一条 `Session`（只读投影用）；只读装配没有，`None`。
@@ -79,6 +89,29 @@ pub trait CommandSource: Send + Sync {
         content: Value,
         request_id: Option<String>,
     ) -> Result<SubmitResult>;
+
+    /// `POST /v1/sessions/:id/messages` 的**准入**（D1 #150 的 inbox/submission 语义）。
+    ///
+    /// fixspec ①：忙不忙、排队还是落地，全部由 `submissions::admit` 按 `pi.live` 决定 ——
+    /// server 不再手判 `whenBusy`。忙（`pi.live.run` 在）→ submission `queued` + 进
+    /// `pi.inbox`，不起轮；空闲 → 落地（entry + submission `placed`），调用方起轮。
+    /// `entry_id` 为 `None` = 只是排队（还没进转录）。
+    async fn submit_input(
+        &self,
+        session: i64,
+        content: Value,
+        request_id: Option<String>,
+    ) -> Result<SubmitAdmission> {
+        let _ = (session, content, request_id);
+        Ok(SubmitAdmission {
+            submission_id: 0,
+            entry_id: None,
+            status: "queued".to_string(),
+            live_id: 0,
+        })
+    }
+
+    /// 一条 input 准入的结果（`submit_input`）。
 
     async fn abort(&self, session: i64) -> Result<()>;
 
@@ -252,6 +285,61 @@ impl CommandSource for DurableCommands {
             // submit 同批铸了 entry_id、submission_id 两个 id；下一个可用 id 从 entry_id+2 起。
             assistant_entry_id: outcome.entry_id + 2,
             live_id: outcome.entry_id + 3,
+        })
+    }
+
+    async fn submit_input(
+        &self,
+        session: i64,
+        content: Value,
+        request_id: Option<String>,
+    ) -> Result<SubmitAdmission> {
+        // fixspec ①：准入走 D1 的 `submissions::admit` —— 忙（`pi.live.run` 在）排进
+        // `pi.inbox`（submission queued、不起轮），空闲落地（entry + placed、起轮）。
+        // server 不再手判忙闲；`whenBusy` 的取值封闭性在路由层（wire 契约）。
+        let draft = pi_durable::types::SubmissionDraft::Input {
+            content,
+            when_busy: Some(pi_durable::types::WhenBusy::FollowUp),
+            when_idle: None,
+            on_abort: None,
+            entry: None,
+            request_id,
+            notify: None,
+        };
+        let outcome = pi_durable::harness::submissions::admit(
+            &self.session,
+            session,
+            &draft,
+        )
+        .await
+        .map_err(|error| crate::error::SessionError::Conflict(error.to_string()))?;
+        // 落地时起轮要用一个 live 文档候选 id（文档本身由 `pi.generation` 建，
+        // 这里只先铸号；铸了不用也没事 —— 分配器只增不减）。
+        let live_id = match outcome.entry {
+            Some(_) => {
+                let mut guard = self.session.storage.lock().await;
+                let storage = match guard.as_mut() {
+                    Some(storage) => storage,
+                    None => {
+                        return Err(crate::error::SessionError::Internal(
+                            "session is closed".to_string(),
+                        ))
+                    }
+                };
+                storage.mint_id().map_err(crate::error::SessionError::from)?
+            }
+            None => 0,
+        };
+        Ok(SubmitAdmission {
+            submission_id: outcome.id,
+            entry_id: outcome.entry,
+            status: match outcome.status {
+                pi_durable::types::SubmissionStatus::Placed => "placed".to_string(),
+                pi_durable::types::SubmissionStatus::Queued => "queued".to_string(),
+                pi_durable::types::SubmissionStatus::Done => "done".to_string(),
+                pi_durable::types::SubmissionStatus::Unanswered => "unanswered".to_string(),
+            },
+            live_id,
         })
     }
 
@@ -537,6 +625,7 @@ pub async fn resume_orphan(
     };
     let failing = commands.clone();
     tokio::spawn(async move {
+        crate::turn::mark_turn_started(conversation);
         if let Err(error) = driver.run(request).await {
             eprintln!(
                 "nous-server: 续写失败（会话 {conversation}，submission {submission}）：{error}"
@@ -548,6 +637,7 @@ pub async fn resume_orphan(
                 eprintln!("nous-server: submission 收敛失败：{fail}");
             }
         }
+        crate::turn::mark_turn_finished(conversation);
     });
     wait_for_first_commit(&session, live, since_ms).await
 }

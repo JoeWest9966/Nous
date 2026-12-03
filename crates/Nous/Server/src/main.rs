@@ -377,6 +377,8 @@ async fn run() -> Result<(), RunError> {
     // 只有 faux 装配才在点火后自动跑一轮（和 `POST /messages` 同一条规矩：真 provider
     // 的轮次由各自的生成路径负责，这里拿 faux Model 硬跑一轮会产出一条假回复）。
     let trigger_driver = if faux { Some(assembled.driver.clone()) } else { None };
+    // fixspec ⑤：宿主循环要 driver（睡眠的 generation 续跑走它）—— 先 clone 再 move。
+    let host_driver = assembled.driver.clone();
     let state = state.with_runtime(Arc::new(assembled));
     // faux 验收模式保留自己的固定编目（原来由 assemble 注入），它优先于文件编目。
     // 真 provider 走 `nous_device` 的文件/内联来源。
@@ -396,6 +398,30 @@ async fn run() -> Result<(), RunError> {
         nous_server::resume::resume_orphans(&state, orphan_scan.takeover, scan_now_ms).await;
     if resumed > 0 {
         eprintln!("nous-server: 已接管 {resumed} 条断点（起轮提交已落库）");
+    }
+
+    // fixspec ⑤：引擎启动路径接上调度器 —— `Scheduler::open`（全库 running 对账 +
+    // abandonOnRestart 首轮 pass）+ Harness 宿主循环（睡眠 / signal 唤醒）。放在接管之后：
+    // 接管先起轮（登记在飞），宿主循环只补「睡着的 generation」唤醒，不双驱。
+    // 这是「kill -9 → 重启续跑」在真引擎上成立的前提。
+    if state.runtime().is_some() {
+        let session = state
+            .commands()
+            .session()
+            .expect("有 runtime 就一定有写后端 Session");
+        match nous_server::host::spawn(
+            session,
+            host_driver,
+            state.commands().clone(),
+            nous_server::clock::system_clock(),
+        )
+        .await
+        {
+            Ok(_) => {
+                eprintln!("nous-server: 宿主循环已启动（调度器 open + Harness 唤醒）")
+            }
+            Err(error) => eprintln!("nous-server: 宿主循环启动失败：{error}"),
+        }
     }
 
     // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.

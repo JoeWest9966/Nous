@@ -54,6 +54,9 @@ pub struct TurnOutcome {
     pub tool_calls: Vec<String>,
     /// #70：终态 entry 的完整记录（waitMs>0 要原样回给调用方）。
     pub entry: serde_json::Value,
+    /// 这一轮**睡在非就绪态**（§5.6）：驱动到睡眠点就交回宿主，submission 保持 `placed`
+    /// 不结算；宿主循环到点 / signal 到达后续跑（评审 fixspec ②⑤）。
+    pub parked: bool,
 }
 
 /// 应用层的轮次驱动器。
@@ -263,6 +266,22 @@ impl TurnDriver for HarnessTurnDriver {
             .get("status")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        if outcome.parked {
+            // 睡在非就绪态：不失败、不结算 —— run 还在，宿主循环续跑（§5.6）。
+            let assistant: AssistantMessage = serde_json::from_value(serde_json::json!({
+                "role": "assistant",
+                "content": [],
+            }))
+            .map_err(|error| format!("parked 轮的空消息构造失败：{error}"))?;
+            return Ok(TurnOutcome {
+                submission,
+                assistant,
+                terminal: TerminalReason::Done,
+                tool_calls: Vec::new(),
+                entry: serde_json::Value::Null,
+                parked: true,
+            });
+        }
         if status != "completed" {
             if status == "aborted" {
                 return Err(
@@ -316,6 +335,7 @@ impl TurnDriver for HarnessTurnDriver {
             terminal: TerminalReason::Done,
             tool_calls,
             entry: value,
+            parked: false,
         })
     }
 }
@@ -373,6 +393,30 @@ use tokio_util::sync::CancellationToken;
 /// 客户端 abort / 内核超时 / 扩展进程死三源共用的 token 观察点。
 pub struct AbortWatcher {
     token: tokio_util::sync::CancellationToken,
+}
+
+/// fixspec ⑤：宿主循环要知道「哪个会话现在有活轮次在驱动」，才不会在到点唤醒时
+/// 又起一条并发轮次去抢同一份 `pi.generation`。进程内登记（单进程单写者，
+/// app 层状态；跨进程的重启本来就从库里重建）。
+static INFLIGHT: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+
+/// 一条轮次（messages / 接管 / 宿主唤醒续跑）开始驱动这条会话。
+pub fn mark_turn_started(conversation: i64) {
+    let mut inflight = INFLIGHT.lock().expect("inflight poisoned");
+    if !inflight.contains(&conversation) {
+        inflight.push(conversation);
+    }
+}
+
+/// 一条轮次结束驱动这条会话（成功 / 失败 / parked 都算）。
+pub fn mark_turn_finished(conversation: i64) {
+    let mut inflight = INFLIGHT.lock().expect("inflight poisoned");
+    inflight.retain(|id| *id != conversation);
+}
+
+/// 这条会话有没有活轮次在驱动（宿主唤醒前查）。
+pub fn has_inflight_turn(conversation: i64) -> bool {
+    INFLIGHT.lock().expect("inflight poisoned").contains(&conversation)
 }
 
 impl AbortWatcher {

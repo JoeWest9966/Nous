@@ -89,7 +89,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 async fn inject_system_sections(
     state: &Arc<AppState>,
     session_id: i64,
-    submitted: &crate::commands::SubmitResult,
+    entry_id: i64,
 ) -> Option<pi_ai::Message> {
     // 1. 已提交的段表（宿主投影：扩展与增量算都读这一份）。
     let entries = state.source().entries(session_id).ok()?;
@@ -115,7 +115,7 @@ async fn inject_system_sections(
     // 4. 唯一写入口：同一份 shown / desired 交给 planner；空 = 零增量。
     let writes = pi_durable::session::system::writes(
         session_id,
-        submitted.entry_id + 4,
+        entry_id + 4,
         &shown,
         &desired,
         "extensions",
@@ -260,7 +260,7 @@ pub(crate) async fn start_turn(
     state: &Arc<AppState>,
     session: i64,
     start: TurnStart,
-    inject: Option<&crate::commands::SubmitResult>,
+    inject_entry: Option<i64>,
 ) {
     let Some(runtime) = state.runtime() else {
         return;
@@ -269,13 +269,14 @@ pub(crate) async fn start_turn(
     let completions = runtime.completions.clone();
     let commands = state.commands().clone();
     let mut turn_context = pi_ai::Context::new(Vec::new());
-    if let Some(submitted) = inject {
+    if let Some(entry_id) = inject_entry {
         // #72 / #83 / #148：模板、技能、扩展的段合成**一条** `pi.system`（唯一写入口）。
         // 缺模板只记诊断，不阻断轮次。注入失败也照跑（诊断可查，不让用户卡住）。
-        if let Some(message) = inject_system_sections(state, session, submitted).await {
+        if let Some(message) = inject_system_sections(state, session, entry_id).await {
             turn_context.messages.push(message);
         }
     }
+    nous_sessions::turn::mark_turn_started(session);
     let TurnStart {
         submission,
         entry_id,
@@ -299,7 +300,10 @@ pub(crate) async fn start_turn(
             .await;
         match outcome {
             Ok(outcome) => {
-                let _ = completions.send((submission, outcome.entry));
+                if !outcome.parked {
+                    let _ = completions.send((submission, outcome.entry));
+                }
+                // parked：run 还在睡，宿主循环续跑（§5.6）；不结算、不失败。
             }
             Err(error) => {
                 // #70：失败也必须收敛 submission，不能停在 queued 假装受理。
@@ -312,6 +316,7 @@ pub(crate) async fn start_turn(
                 }
             }
         }
+        nous_sessions::turn::mark_turn_finished(session);
     });
 }
 
@@ -349,37 +354,51 @@ async fn messages(
             .as_u64()
             .ok_or_else(|| ServerError::BadRequest("waitMs must be a non-negative integer".to_string()))?,
     };
-    // #156：三种取值，**没有第四种**。`followUp` 是 `queue` 的有界别名（同样的「忙时排队」
-    // 行为），`steer` / `reject` 明确不支持 —— 400 并指向能力声明，绝不静默换成排队。
-    let when_busy = match &body.when_busy {
-        None | Some(Value::Null) => "queue",
-        Some(Value::String(value)) if value == "queue" || value == "interrupt" => value.as_str(),
-        Some(Value::String(value)) if value == "followUp" => "queue",
-        Some(Value::String(value)) if value == "steer" || value == "reject" => {
-            return Err(ServerError::BadRequest(format!(
-                "whenBusy={value} 还没实现；本进程收 queue / interrupt / followUp \
+    // #156：取值封闭（`wire.md` / `capabilities.agent.whenBusy`）：`queue`（默认）与
+    // `followUp`（`queue` 的有界别名）走 D1 的 inbox/submission 准入；`steer` / `reject`
+    // 明确不支持 —— 400 并指向能力声明，绝不静默换成排队；非法值 400。
+    //
+    // fixspec ①：忙时行为**不再在 server 手判**（那份封闭清单与 `Device/src/agent.rs`
+    // 重复）——忙不忙、排队还是落地，全部由 `submissions::admit` 按 `pi.live` 决定：
+    // 忙 → 排进 `pi.inbox`、202、不起轮（轮次结束时的 final 边界答它）；空闲 → 落地并起轮。
+    let queue_like = match &body.when_busy {
+        None | Some(Value::Null) => true,
+        Some(Value::String(value))
+            if value == "queue" || value == "followUp" || value == "steer" || value == "reject" =>
+        {
+            match value.as_str() {
+                "steer" | "reject" => {
+                    return Err(ServerError::BadRequest(format!(
+                        "whenBusy={value} 还没实现；本进程收 queue / interrupt / followUp \
                  （见 /v1/capabilities 的 agent.whenBusy）"
-            )))
+                    )))
+                }
+                _ => true,
+            }
         }
+        Some(Value::String(value)) if value == "interrupt" => false,
         _ => {
             return Err(ServerError::BadRequest(
                 "whenBusy must be queue, interrupt or followUp".to_string(),
             ))
         }
     };
-    if when_busy == "interrupt" && state.commands().busy(session).await? {
+    if !queue_like && state.commands().busy(session).await? {
         // #70：先停当前轮次（abort 会 cancel 同一个 token、写 user_cancel 终态），
         // 再受理新的一条。停不掉就报错，不许「假装打断」。
         state.commands().abort(session).await?;
     }
     // #70：模型解析在**受理之前**。没有来源就 503，不许先 202 再沉默。
     let model = turn_model(&state, session, body.model.as_ref())?;
-    let result = state
+    // D1 #150 的准入：写 entry / submission / inbox 一次提交决定；忙时只是排队。
+    let admission = state
         .commands()
-        .submit(session, body.content, body.request_id)
+        .submit_input(session, body.content, body.request_id)
         .await?;
 
-    // #70：受理后一律起一轮。faux 只决定模型来源，不决定「跑不跑」。
+    // 受理后**只有真的起了一轮**才 spawn（空闲落地 / interrupt 停完当前轮）。忙时排队 ——
+    // 当前轮次的 final 边界会把排队的 followUp 放置并起后继 run（§6），同一次轮次内驱动，
+    // 绝不并发第二条轮次去抢同一份 `pi.generation`（评审 fixspec ①）。
     // 事件只用 wire 已有的类型：user entry 的 message_start/entry_appended 由
     // durable 的 CommitObserver → project 投影发出，assistant 由轮次的投影发；
     // 这里不再手工补帧（之前补的假 entry 是重复且形状不对的）。
@@ -388,27 +407,29 @@ async fn messages(
     } else {
         None
     };
-    start_turn(
-        &state,
-        session,
-        TurnStart {
-            submission: result.submission_id,
-            entry_id: result.assistant_entry_id,
-            live: result.live_id,
-            model,
-            attempt: 1,
-            prefill: None,
-        },
-        Some(&result),
-    )
-    .await;
+    if let Some(entry_id) = admission.entry_id {
+        start_turn(
+            &state,
+            session,
+            TurnStart {
+                submission: admission.submission_id,
+                entry_id,
+                live: admission.live_id,
+                model,
+                attempt: 1,
+                prefill: None,
+            },
+            Some(entry_id),
+        )
+        .await;
+    }
 
     if wait_ms > 0 {
         if let Some(mut rx) = completion_rx {
             let deadline = tokio::time::Duration::from_millis(wait_ms);
             loop {
                 match tokio::time::timeout(deadline, rx.recv()).await {
-                    Ok(Ok((id, answer))) if id == result.submission_id => {
+                    Ok(Ok((id, answer))) if id == admission.submission_id => {
                         return Ok((StatusCode::OK, Json(answer)));
                     }
                     Ok(Ok(_)) => continue,
@@ -421,7 +442,7 @@ async fn messages(
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
-                "submissionId": result.submission_id,
+                "submissionId": admission.submission_id,
                 "status": "running",
             })),
         ));
@@ -429,9 +450,10 @@ async fn messages(
 
     Ok((
         StatusCode::ACCEPTED,
+        // wire.md 的 202 形状固定 `status: "queued"`（受理了、流还没到）；忙闲都一样。
         Json(json!({
-            "submissionId": result.submission_id,
-            "status": result.status,
+            "submissionId": admission.submission_id,
+            "status": "queued",
         })),
     ))
 }

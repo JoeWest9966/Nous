@@ -398,6 +398,7 @@ async fn a3_crash_at_prepare_resumes_and_sends_exactly_one_request() {
     let outcome = pi_durable::tasks::generation::GenerationOutcome {
         entry_id: outcome_of(&record)["result"]["entryId"].as_i64(),
         outcome: outcome_of(&record),
+        parked: false,
     };
     generation::settle_outcome(&session, 200, &outcome).await.unwrap();
 
@@ -427,6 +428,7 @@ async fn a3_crash_at_request_charges_one_failed_attempt_then_retries_once() {
     let outcome = pi_durable::tasks::generation::GenerationOutcome {
         entry_id: outcome_of(&record)["result"]["entryId"].as_i64(),
         outcome: outcome_of(&record),
+        parked: false,
     };
     generation::settle_outcome(&session, 200, &outcome).await.unwrap();
 
@@ -756,6 +758,7 @@ async fn a3_retryable_error_sleeps_then_answers() {
         &pi_durable::tasks::generation::GenerationOutcome {
             entry_id: outcome_of(&record)["result"]["entryId"].as_i64(),
             outcome: outcome_of(&record),
+            parked: false,
         },
     )
     .await
@@ -799,4 +802,130 @@ async fn a3_empty_context_fails_nothing_to_answer_without_a_request() {
     assert_eq!(backend.stream_count(), 0, "无对象可答时不发请求");
     assert_eq!(submission_status(&path)["status"], json!("unanswered"));
     assert_eq!(submission_status(&path)["reason"], json!("nothing_to_answer"));
+}
+
+// ── fixspec ②：睡着的任务不进「现在可跑」集合（signal / deadline 才醒） ────────────
+
+/// 建一条睡着的 generation 任务：`until` / `signals` 至少给一个（与生产同一形状）。
+async fn seed_sleeping(
+    path: &PathBuf,
+    input: &GenerationInput,
+    checkpoint: Value,
+    until: Option<i64>,
+    signal: Option<&str>,
+) {
+    let session = Arc::new(Session::open(path).unwrap());
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_000));
+    let host = pi_durable::session::tasks::TaskHost::new(session.clone(), clock);
+    let task = host
+        .create(NewTask {
+            conversation_id: input.conversation,
+            kind: "pi.generation".to_string(),
+            version: 3,
+            input: serde_json::to_value(input).unwrap(),
+            owner: None,
+            background: false,
+            abandon_on_restart: false,
+            checkpoint,
+        })
+        .await
+        .unwrap();
+    let signals = match signal {
+        Some(name) => {
+            let token = pi_durable::tasks::signals::define_signal(name, 1, json!({}));
+            token.key("k").unwrap().into()
+        }
+        None => vec![],
+    };
+    let next = pi_durable::tasks::NextState::Sleeping {
+        checkpoint: json!({ "phase": "retry", "attempt": 1 }),
+        until: until.map(|ms| ms as u64),
+        signals,
+    };
+    let _ = host.commit_state_with(task.id, next, Vec::new()).await.unwrap();
+    drop(host);
+    drop(session);
+}
+
+#[tokio::test]
+async fn fixspec_signals_only_sleep_parks_the_drive_without_spinning_or_blocking() {
+    let path = temp_db("sig-sleep");
+    let input = input_at(300, None);
+    seed_base_file(&path).await;
+    seed_sleeping(&path, &input, json!({ "phase": "retry", "attempt": 1 }), None, Some("sig"))
+        .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>)
+            .await;
+
+    // 只等 signal 的睡眠（无 until、无值）：驱动**parked** —— 旧代码立刻
+    // `run_task_now`（相位再睡，热自旋）或 `clock.wait_until`（阻塞整轮，绕过 §5.6）。
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(outcome.parked, "signal-only 睡眠应 parked，交宿主唤醒");
+    let record = scheduler.host().load(task_id).await.unwrap().unwrap();
+    assert_eq!(status(&record).unwrap(), TaskStatus::Sleeping, "任务还睡着");
+    assert_eq!(backend.stream_count(), 0, "没发请求");
+    assert!(
+        !matches!(status(&record).unwrap(), TaskStatus::Terminal),
+        "没被 fault / 结算"
+    );
+
+    // signal 投递（B2 deliver）→ ready_signal 变真 → 驱动续跑。
+    let token = pi_durable::tasks::signals::define_signal("sig", 1, json!({}));
+    scheduler
+        .host()
+        .signal(task_id, &token, "k", json!("go"))
+        .await
+        .unwrap();
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(!outcome.parked, "signal 到了就该续跑");
+    assert_eq!(outcome_of(&scheduler.host().load(task_id).await.unwrap().unwrap())["status"], json!("completed"));
+    drop(session);
+}
+
+#[tokio::test]
+async fn fixspec_sleep_with_future_deadline_parks_until_due() {
+    let path = temp_db("deadline-sleep");
+    let input = input_at(300, None);
+    seed_base_file(&path).await;
+    seed_sleeping(
+        &path,
+        &input,
+        json!({ "phase": "retry", "attempt": 1 }),
+        Some(50_000),
+        None,
+    )
+    .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>)
+            .await;
+
+    // 未到点：parked，不推进（旧代码在这里 wait_until 阻塞整轮）。
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(outcome.parked, "未到点的睡眠应 parked");
+    assert_eq!(backend.stream_count(), 0, "没发请求");
+
+    // 到点（宿主唤醒点）：续跑。
+    clock.advance(50_000);
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(!outcome.parked, "到点就该续跑");
+    assert_eq!(outcome_of(&scheduler.host().load(task_id).await.unwrap().unwrap())["status"], json!("completed"));
+    assert_eq!(backend.stream_count(), 1, "到点后只发一次");
+    drop(session);
 }

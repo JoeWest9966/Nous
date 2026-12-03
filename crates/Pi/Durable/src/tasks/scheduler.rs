@@ -424,12 +424,27 @@ impl Scheduler {
 
     /// `Conversation.abort()`：标记从这条会话普通遍历到的活非后台任务；`background: true` 时跨过
     /// 后台边界并等它标到的全部任务终态。
+    ///
+    /// §5.4：`Conversation.abort()` **撤回排队输入**（`onAbort: "keep"` 的留着、排队 write 留着），
+    /// `background: true` 时撤遍历到达的**每个**会话的排队输入。级联（reconcile 派生的 mark）同理：
+    /// 级联到达的每个会话撤排队输入，但取消任务**自己**的会话不撤（级联从它之下开始）。
     pub async fn abort_conversation(
         self: &Arc<Self>,
         conversation: Id,
         background: bool,
     ) -> Result<(), SchedulerError> {
         let reached = self.scope_live(conversation, background).await?;
+        // 撤回排队输入：先于打 mark（上游顺序：withdraw 与 mark 同属这次 abort 的清理面）。
+        let mut targets = vec![conversation];
+        if background {
+            let guard = self.session.storage.lock().await;
+            let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+            let index = OwnershipIndex::load(storage).map_err(SchedulerError::from)?;
+            targets.extend(index.scope_conversations(conversation, true));
+        }
+        for target in targets {
+            self.withdraw_queued_inputs(target).await?;
+        }
         for id in &reached {
             if let Some(record) = self.host.load(*id).await? {
                 if matches!(status(&record), Ok(TaskStatus::Terminal)) {
@@ -811,6 +826,8 @@ impl Scheduler {
         };
 
         let mut wrote = false;
+        // 级联是否非空要在消费 `plan.cascade` 之前记（后面还要借它判「要不要扫级联会话」）。
+        let cascade_empty = plan.cascade.is_empty();
         for id in plan.abandon {
             self.host.set_abort(id, Some(AbortReason::Restart)).await?;
             wrote = true;
@@ -818,6 +835,28 @@ impl Scheduler {
         for (id, reason) in plan.cascade {
             self.host.set_abort(id, reason).await?;
             wrote = true;
+        }
+        // §5.4 级联的会话面：级联到达的每个会话都像 `Conversation.abort()` 一样撤排队输入
+        // （`onAbort: "keep"` 留着、排队 write 留着）；取消任务**自己**的会话不撤 —— 级联从
+        // 它之下开始。只在实际打了 mark 的 owner 上做（没写就不扫，避免每轮空扫）。
+        if !cascade_empty {
+            let guard = self.session.storage.lock().await;
+            let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+            let index = OwnershipIndex::load(storage).map_err(SchedulerError::from)?;
+            let owners: Vec<Id> = {
+                let mut owners = Vec::new();
+                for record in index.live() {
+                    if has_intent(record) {
+                        owners.push(record.id);
+                    }
+                }
+                owners
+            };
+            for owner in owners {
+                for conversation in index.cascade_conversations(owner) {
+                    self.withdraw_queued_inputs(conversation).await?;
+                }
+            }
         }
         for (id, reason) in plan.failfast {
             self.host.set_abort(id, reason).await?;
@@ -829,6 +868,20 @@ impl Scheduler {
             }
         }
         Ok(wrote)
+    }
+
+    /// 撤这条会话**排队的用户输入**（§5.4 / §6）：`keep_kept` 为真时保留 `onAbort: "keep"`
+    /// 的项，其余置 `unanswered`/`aborted` 并移出 inbox；排队 write 一律留着等之后的边界。
+    async fn withdraw_queued_inputs(&self, conversation: Id) -> Result<(), SchedulerError> {
+        crate::harness::submissions::withdraw_queued_inputs(
+            &self.session,
+            conversation,
+            "aborted",
+            true,
+        )
+        .await
+        .map_err(|error| SchedulerError::Message(error.to_string()))?;
+        Ok(())
     }
 
     async fn idle(&self, conversation: Option<Id>) -> Result<bool, SchedulerError> {

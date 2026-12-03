@@ -4096,3 +4096,43 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 **反悔点**：若「按提交时间归桶」被证明不够（同一提交里有跨天的时间戳），把时间归属改成「entry
 自己的时间戳优先，缺了才用提交时间」—— 现在是提交内取最小 entry 时间戳，规则集中在
 `doc_usage::scan_entries`。
+
+## 2026-12-20 · fixspec：独立评审 5 条规格轴的修复（whenBusy 排队 / 睡眠唤醒 / abort 撤输入 / 结算两件 / 生产接 Scheduler::open）
+
+**背景**：一轮 20 票的实现里独立评审查出 5 个真问题（`prompt-fixspec.md` 评审原文），全部修掉。
+每条先写红判据再修实现。
+
+1. **`whenBusy` 忙时排队（最严重）**：`routes.rs` 只对 `interrupt` 判忙，其余直接 `submit` + spawn
+   第二条轮次 —— 忙时两条轮次同时驱动同一份 `pi.generation`、同写 `pi.live`，`reconcile_task`
+   把 `running` 改回 `pending` 并 `restarts+1`。修法：`POST /messages` 改走 D1 的
+   `submissions::admit`（新 `CommandSource::submit_input`）：忙 → 排进 `pi.inbox`、202、
+   **不起轮**；空闲 → 落地并起轮；`interrupt` 先 `abort` 再受理。Server 里那份 `whenBusy`
+   封闭清单的手判删掉（`Device/src/agent.rs` 的能力声明是另一份，留在那）；`steer` / `reject`
+   的 400 仍在路由层（wire 契约）。后继 run 由当前轮次的 final 边界在同一次轮次内驱动。
+2. **睡眠热自旋**：`drive_task` 的 `Sleeping` 分支对 signals-only 睡眠立刻 `run_task_now`
+   （相位再睡，热自旋），有 `until` 则 `clock.wait_until` 阻塞整轮（绕过 §5.6 的 onWake /
+   轮询契约）。修法：睡着的任务**不进「现在可跑」集合** —— 只有 `ready_signal`（B2）或
+   deadline 到期才续跑；否则返回 `parked`（`GenerationOutcome::parked` / `TurnOutcome::parked`），
+   submission 保持 `placed` 不结算，交给宿主循环唤醒。
+3. **abort 撤排队输入**：`Scheduler::abort_conversation` 不撤排队输入，
+   `withdraw_queued_inputs` 零调用者，`onAbort:"keep"` 从不被读。修法：`abort_conversation`
+   （含 `background:true` 的遍历到达会话）与 reconcile 的级联都撤排队输入（`onAbort:"keep"`
+   留着、排队 write 留着；级联从取消任务自己之下开始，它的会话不撤）。`OwnershipIndex`
+   加 `scope_conversations` / `cascade_conversations`。
+4. **孤儿/故障结算漏两件**：`settle_builtin` 只清 inputs+run。补上 §5.4 末段的两件：已提交
+   partial → aborted `pi.assistant` entry（与 abort handler 同规矩）；task-scoped documents
+   retire（`commit_outcome_full` 已在非 hold 路径做，判据钉住）。
+5. **生产从不 `Scheduler::open`**：启动无全库 `running` 对账、无 `abandonOnRestart` 首轮
+   pass；`session::Harness` 在 src 外零引用。修法：新增 `nous-server::host` —— 启动时
+   `Scheduler::open`（对账 + 首轮 pass）+ Harness 宿主循环（`wake()` / `due_sleeps()` /
+   `ready_signal`）。睡着的 `pi.generation` 到点 / signal-ready 时交给 driver 续跑（driver
+   持有 provider backend，宿主循环不自己驱动 generation；`nous_sessions::turn` 的在飞
+   登记表防并发第二条轮次）。
+
+**判据**：`crates/Pi/Durable/tests/fixspec_abort_settle.rs`（③④ 六条）、
+`generation_task.rs` 的 `fixspec_signals_only_sleep_parks_*` / `fixspec_sleep_with_future_deadline_*`（②）、
+`crates/Nous/Server/tests/fixspec_e2e.rs`（① 进程内 router + ⑤ 真起 `nous-app`：running
+对账、睡着的 generation 重启续跑）。
+
+**反悔点**：宿主循环以 500ms 轮询只等 signal 的睡眠（§5.6 允许 onWake 或轮询两种宿主形态）；
+真要可驱逐宿主时给 `HarnessOptions::evictable` 接一条 onWake（进程外 alarm），轮询改事件。
