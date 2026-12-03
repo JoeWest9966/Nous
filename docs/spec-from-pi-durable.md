@@ -29,10 +29,10 @@
 | §4 / §4.1 事务 / deferred commit | 提交线、延后落库 | 提交线已落；**deferred 不做**（永久，见 §3） |
 | §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | 已落（A1 #133：`pi_durable::tasks` + `session::tasks::TaskHost`；调度循环仍在 A2） |
 | §5.2–5.3 Effect sandwich / Terminal | intent→副作用→outcome；终态原子四件事 | 已落（A5 #134：`pi_durable::tasks::effect` + `session::tasks::TaskHost` 的 `commit_intent` / `recover_tool` / `finish_tool` / `finalize_completing`；接线到 turn 工具环等 A2 调度器与 B3 park） |
-| §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership；derived blocked 三原因 / abort → `orphaned` / 内置任务收尾 | 已落（A2 #135；#157 补派生 blocked、`orphaned` 与 `settle_builtin`） |
-| §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`） |
+| §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership；derived blocked 三原因 / abort → `orphaned` / 内置任务收尾 | 已落（A2 #135；#157 补派生 blocked、`orphaned` 与 `settle_builtin`；**fixspec** 补 abort/级联撤排队输入、partial → aborted entry、task 文档退役） |
+| §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`；**fixspec** 生产启动路径接上 `Scheduler::open` + Harness 宿主循环，睡着的任务不再热自旋、由唤醒点续跑） |
 | §5.7 Signals | 等外部世界、`harness.signal()` | 已落（B2 #139：`pi_durable::tasks::signals` + `TaskHost::signal` / `signal_writes` / `read_signal`，`NextState::Sleeping` 带 `signals`、预留写 `wake`，`/v1/tasks/:id/signal`；`migrate` 回调与 signal 注册表未做） |
-| §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | 已落（D1 #150：`harness::submissions` 准入 / wait / withdraw + `harness::inbox` 三态边界 + `pi.generation` postTools/final 边界与后继 run。判据 `inbox_submissions.rs`。**生产 `turn.rs` 已切成 `pi.generation` 薄壳**（#158；`TaskRuntime::admit` 让 hook 任务也能放输入，见 decisions 2026-12-17） |
+| §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | 已落（D1 #150：`harness::submissions` 准入 / wait / withdraw + `harness::inbox` 三态边界 + `pi.generation` postTools/final 边界与后继 run。判据 `inbox_submissions.rs`。**生产 `turn.rs` 已切成 `pi.generation` 薄壳**（#158；`TaskRuntime::admit` 让 hook 任务也能放输入，见 decisions 2026-12-17；**fixspec** `/v1/messages` 改走 `admit`：忙时排队不起轮） |
 | §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | 已落（C0 #143：`pi_durable::harness::registry`）；`PromptInput` 的 `agent` / `env` / `shown` 进 section 帧在 C5 #148 |
 | §7.1 wraps | 工具 / 段装饰 | 已落（C6 #149 方案 1 声明式 wrap：清单 `wraps` 声明 + registry `resolve_tool` / `resolve_section` + 宿主解释 aspect；进程外扩展不执行 wrap 代码） |
 | §7.2 Hooks（9 种） | beforeTool / afterTool | 已落（C3 #146：`tasks::hooks` 链 + `tasks::tool` 的 `pi.tool`；gate park / fail-closed，见 decisions 2026-12-14） |
@@ -60,6 +60,9 @@
 
 **任意时刻 `kill -9` 整个引擎进程 → 重启 → 所有非终态 Task 从最后 checkpoint 续跑，
 submission 结算语义不变，replay-safe 工具不重复执行副作用（memo 幂等键）。**
+
+fixspec ⑤ 起这条在真引擎上成立：启动 `Scheduler::open` 对账 running → pending，
+睡着的任务由 Harness 宿主循环在唤醒点续跑（判据 `fixspec_e2e.rs`）。
 
 这条过了，才算拿到 pi-durable 的时间轴。hooks 只是它露在外面的接口。
 

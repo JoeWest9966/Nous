@@ -82,14 +82,15 @@ fn base(value: Value) -> DocumentContent {
 
 // ── 1. 公开面就是 A3 那张表 ───────────────────────────────────────────────────
 
-/// `Session` 的六条：A3 五条 + #42 加的 `create_conversation`（建会话是写，判据签字见
-/// `docs/decisions.md`）。
-const A3_METHODS: [&str; 6] = [
+/// `Session` 的七条：A3 五条 + #42 加的 `create_conversation`（建会话是写，判据签字见
+/// `docs/decisions.md`）+ #159 fixspec 加的 `mint_id`（语义取号，见 `Session::mint_id`）。
+const A3_METHODS: [&str; 7] = [
     "close",
     "closed",
     "commit",
     "create_conversation",
     "get_entry",
+    "mint_id",
     "snapshot",
 ];
 
@@ -130,7 +131,7 @@ fn session_public_face_is_exactly_the_a3_table() {
     assert_eq!(
         async_methods,
         A3_METHODS,
-        "`Session` 的 async 方法必须就是这六条；加方法先改 #13/#42 票面与 docs/decisions.md"
+        "`Session` 的 async 方法必须就是这七条；加方法先改 #13/#42/#159 票面与 docs/decisions.md"
     );
     // 同步的只有构造器：公开面不含「再多一个同步入口」。
     assert_eq!(
@@ -138,6 +139,41 @@ fn session_public_face_is_exactly_the_a3_table() {
         vec!["open", "with_observers"],
         "同步 `pub fn` 只许是构造器"
     );
+}
+
+// ── 1b. `mint_id`：语义取号（不落盘、递增、close 后拒） ─────────────────────────
+
+#[tokio::test]
+async fn mint_id_is_monotonic_does_not_leak_until_a_commit_and_rejects_after_close() {
+    let path = temp_db("mint-id");
+    let session = Session::open(&path).unwrap();
+
+    let first = session.mint_id().await.unwrap();
+    let second = session.mint_id().await.unwrap();
+    assert_eq!(first + 1, second, "连续取号严格递增（entry / task / document 共用命名空间）");
+
+    // 只取号不提交：重开一份库看到的仍是「第一次取号之前」的水位（next_id 跟着下一次
+    // commit 推上去，未提交不落盘）。
+    let fresh = Session::open(&path).unwrap();
+    assert_eq!(
+        fresh.mint_id().await.unwrap(),
+        first,
+        "未提交的号不落盘，重开看到的仍是旧水位"
+    );
+
+    // 提交一次：水位抬过已取号。
+    session
+        .commit(vec![conversation(1)], CommitOptions::default())
+        .await
+        .unwrap();
+    let after = Session::open(&path).unwrap();
+    let next = after.mint_id().await.unwrap();
+    assert!(next > second, "提交把水位推上去（含已取号）");
+
+    session.close().await.unwrap();
+    let error = session.mint_id().await.unwrap_err();
+    assert!(matches!(error, SessionError::Closed), "close 之后取号 = Closed");
+    let _ = path;
 }
 
 // ── 2. 一次提交：先落库、再发布，publication 就是库里的样子 ──────────────────
