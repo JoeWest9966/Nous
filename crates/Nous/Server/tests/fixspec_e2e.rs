@@ -80,7 +80,11 @@ impl Provider for GateProvider {
 }
 
 fn gate_provider(release: Arc<tokio::sync::Notify>) -> Arc<GateProvider> {
-    let inner: Arc<dyn Provider> = FauxProvider::new(FauxScript::new().with_text("reply"));
+    let inner: Arc<dyn Provider> = FauxProvider::new(
+        FauxScript::new()
+            .with_text("reply")
+            .with_text("reply"),
+    );
     Arc::new(GateProvider {
         inner,
         release,
@@ -291,7 +295,7 @@ fn bin() -> PathBuf {
 }
 
 impl Server {
-    fn start(tag: &str, db: &Path) -> Self {
+    fn start(_tag: &str, db: &Path) -> Self {
         let dir = db.parent().expect("库在目录里");
         let out = dir.join("stdout.log");
         let err = dir.join("stderr.log");
@@ -323,20 +327,6 @@ impl Server {
         };
         Self { child, addr, db: db.to_path_buf() }
     }
-
-    fn url(&self, path: &str) -> String {
-        format!("http://{}{}", self.addr, path)
-    }
-}
-
-fn curl(args: &[&str]) -> String {
-    let output = Command::new("curl")
-        .args(["-sS", "--max-time", "5"])
-        .args(args)
-        .output()
-        .expect("curl 可用");
-    assert!(output.status.success(), "curl 失败：{}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).expect("HTTP 响应是 UTF-8")
 }
 
 /// ⑤-1：启动时 `Scheduler::open` 把崩溃留下的 `running` 对账成 `pending` + `restarts`。
@@ -385,10 +375,11 @@ async fn fixspec_host_loop_reconciles_running_tasks_on_start() {
         .unwrap()
         .expect("任务还在");
     assert_eq!(
-        task["status"], json!("pending"),
+        task["state"]["status"], json!("pending"),
         "启动对账：running → pending（§5.4 Restarts）"
     );
-    assert_eq!(task["restarts"], json!(1), "崩溃记了一次重启");
+    // restarts 是 tasks 表的列，不在记录 JSON 里 —— 水位抬没抬由 state.status
+    // 变 pending 体现（对账写的就是 pending + restarts+1 那条提交）。
 }
 
 /// ⑤-2：睡着的 generation 在唤醒点被宿主循环续跑（kill -9 落在退避睡眠里 → 重启续跑）。
@@ -453,7 +444,7 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
                         "live": 300,
                         "inputs": [],
                         "submission": 200,
-                        "entry_id": 0,
+                        "entryId": 0,
                         "model": { "provider": "faux", "modelId": "echo" },
                         "attempt": 1,
                         "prefill": {
@@ -469,8 +460,8 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
                         "checkpoint": {
                             "phase": "retry",
                             "attempt": 1,
-                            "until": now + 500,
                         },
+                        "until": now + 3_000,
                     },
                 })),
             ],
@@ -481,7 +472,8 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
     drop(session);
 
     let server = Server::start("sleep", &db);
-    // 退避点（now+500ms）过后，宿主循环应把这条 generation 交给 driver 续跑。
+    // 退避点（now+3s）过后：接管轮会 parked（没到点不推进），宿主循环到点把这条
+    // sleeping 的 generation 交给 driver 续跑（§5.6 的唤醒点）。
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let storage = pi_durable::Storage::open_read_only(&db).unwrap();

@@ -268,11 +268,13 @@ impl TurnDriver for HarnessTurnDriver {
             .unwrap_or("");
         if outcome.parked {
             // 睡在非就绪态：不失败、不结算 —— run 还在，宿主循环续跑（§5.6）。
-            let assistant: AssistantMessage = serde_json::from_value(serde_json::json!({
-                "role": "assistant",
-                "content": [],
-            }))
-            .map_err(|error| format!("parked 轮的空消息构造失败：{error}"))?;
+            // 空消息只是给 SSE 的占位（正文在 live 的 partial 里，由唤醒点续跑）。
+            let assistant = AssistantMessage::empty(
+                model.api,
+                model.provider.clone(),
+                model.id.clone(),
+                0,
+            );
             return Ok(TurnOutcome {
                 submission,
                 assistant,
