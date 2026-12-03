@@ -91,6 +91,19 @@ pub enum ToolStatus {
     Done,
 }
 
+impl ToolStatus {
+    /// 线格式上的那个值（`status` 字段）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Sleeping => "sleeping",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+        }
+    }
+}
+
 /// 一条工具诊断（上游 `ToolDiagnostic`）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolDiagnostic {
@@ -778,6 +791,35 @@ pub fn set_tool_output(
     Ok(Some(delta_write(live, snapshot, draft)?))
 }
 
+/// 把槽标成 `unoffered`（spec §7.3：请求里没提供这个工具）。任务不跑，结果由调用方写错误结果。
+///
+/// 这是**加法字段**（上游 `unoffered?: true`）且与收尾同一次提交：客户端在这一次提交里就看到
+/// 「这次调用没被提供」，不会先看到 `running` 再消失。
+pub fn unoffer_tool_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("unoffered")],
+            Value::Bool(true),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
+            Value::String("done".into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
 /// 槽收尾（**状态转换提交**）：`done` + 清掉跑动时公布的东西 + 可选结果 entry。
 ///
 /// 上游在终态提交里连结果 entry 一起写；本库最小轮次一条 turn 只有一条终态 entry，工具
@@ -811,6 +853,243 @@ pub fn finish_tool_slot(
         let path = [Seg::key("tools"), Seg::index(index), Seg::key("entry")];
         draft
             .set(&path, Value::from(entry))
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// `pi.live.nestedTools` 里 `task_id` 那个槽的下标。
+///
+/// 嵌套槽按创建序追加，任务 id 按提交顺序递增 —— 所以二分查找成立。一个工具可能发起几千次
+/// 嵌套调用，每次都要在好几个提交里查自己的槽，线性扫描在这条路上太贵（上游也是二分）。
+fn nested_index(value: &Value, task_id: Id) -> Option<usize> {
+    value
+        .get("nestedTools")
+        .and_then(Value::as_array)?
+        .binary_search_by_key(&task_id, |slot| {
+            slot.get("taskId")
+                .and_then(Value::as_i64)
+                .unwrap_or(i64::MIN)
+        })
+        .ok()
+}
+
+/// 追加一个嵌套调用槽（spec §8.2）。**建子任务的那次提交**里与 `NestedCallDoc` 成员一起写：
+/// 任务 id、槽、文档成员三样原子（否则「有任务没槽」会让 `checkpoint_when` 永远为假）。
+///
+/// 槽必须按创建序追加：父先于子、任务 id 递增（`remove_nested_slots` 的传递删除靠这个前提）。
+pub fn admit_nested_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    slot: &NestedToolSlot,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    if snapshot
+        .value
+        .get("nestedTools")
+        .is_none_or(Value::is_null)
+    {
+        draft
+            .set(&[Seg::key("nestedTools")], Value::Array(Vec::new()))
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    let base = snapshot
+        .value
+        .get("nestedTools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let value = serde_json::to_value(slot).map_err(|error| HarnessError::Shape(error.to_string()))?;
+    draft
+        .set(&[Seg::key("nestedTools"), Seg::index(base)], value)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 槽换状态（park 的 `sleeping` / `waiting`、唤醒时的 `running`）。**状态转换提交**，不被
+/// 节流闸住；槽不在就什么都不写。
+///
+/// 模型发起的调用按 `callId` 认槽；嵌套调用按任务 id 认槽（见 [`set_nested_slot_status`]）。
+pub fn set_tool_slot_status(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    status: ToolStatus,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    set_status_at(live, snapshot, &[Seg::key("tools"), Seg::index(index)], status)
+}
+
+/// 嵌套槽换状态（spec §8.2：park 时 `sleeping` / `waiting`，唤醒那次进 `running`）。
+pub fn set_nested_slot_status(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    task_id: Id,
+    status: ToolStatus,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = nested_index(&snapshot.value, task_id) else {
+        return Ok(None);
+    };
+    set_status_at(
+        live,
+        snapshot,
+        &[Seg::key("nestedTools"), Seg::index(index)],
+        status,
+    )
+}
+
+/// 槽数组里某个槽的 `status` 一次 `Set`。
+fn set_status_at(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    prefix: &[Seg],
+    status: ToolStatus,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    let mut path = prefix.to_vec();
+    path.push(Seg::key("status"));
+    draft
+        .set(&path, Value::String(status.as_str().into()))
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 嵌套槽进 `running`（状态转换提交，不被节流闸住）。槽不在就什么都不写。
+///
+/// 工具开始那次（intent）顺带把槽的 `arguments` 换成它**实际跑的**实参（修复 / `beforeTool` /
+/// 强转之后）；唤醒那次只有一个参数就是实参本身（spec §8.2）。二者相同就不写那个键。
+pub fn start_nested_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    task_id: Id,
+    arguments: Option<&Map<String, Value>>,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = nested_index(&snapshot.value, task_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[
+                Seg::key("nestedTools"),
+                Seg::index(index),
+                Seg::key("status"),
+            ],
+            Value::String(ToolStatus::Running.as_str().into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    let committed = snapshot
+        .value
+        .get("nestedTools")
+        .and_then(Value::as_array)
+        .and_then(|slots| slots.get(index))
+        .and_then(|slot| slot.get("arguments"));
+    if let Some(arguments) = arguments {
+        if committed != Some(&Value::Object(arguments.clone())) {
+            draft
+                .set(
+                    &[
+                        Seg::key("nestedTools"),
+                        Seg::index(index),
+                        Seg::key("arguments"),
+                    ],
+                    Value::Object(arguments.clone()),
+                )
+                .map_err(|error| HarnessError::Ops(error.to_string()))?;
+        }
+    }
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 嵌套槽收尾：`done` + 清掉跑动时公布的东西 + 写状态行 `summary`。结果本身在调用方的
+/// `NestedCallDoc` 里（spec §7.3）。
+pub fn finish_nested_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    task_id: Id,
+    summary: &NestedToolSummary,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = nested_index(&snapshot.value, task_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[
+                Seg::key("nestedTools"),
+                Seg::index(index),
+                Seg::key("status"),
+            ],
+            Value::String("done".into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    for key in ["output", "droppedBytes", "droppedLines", "details", "diagnostics"] {
+        draft
+            .remove(&[
+                Seg::key("nestedTools"),
+                Seg::index(index),
+                Seg::key(key),
+            ])
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    let value =
+        serde_json::to_value(summary).map_err(|error| HarnessError::Shape(error.to_string()))?;
+    draft
+        .set(
+            &[
+                Seg::key("nestedTools"),
+                Seg::index(index),
+                Seg::key("summary"),
+            ],
+            value,
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 删掉调用 `task_id` 底下的嵌套槽（连带传递：列表里父在子前面）。
+///
+/// 调用方结算时用它：调用方一终态，它名下（以及更深）的嵌套调用的**呈现**就不再属于这一轮；
+/// 结果本身已经随调用方任务域文档一起退役。
+pub fn end_nested_slots(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    task_id: Id,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(slots) = snapshot.value.get("nestedTools").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    let mut removed = vec![task_id];
+    let mut keep: Vec<Value> = Vec::with_capacity(slots.len());
+    let mut changed = false;
+    for slot in slots {
+        let parent = slot.get("parentTaskId").and_then(Value::as_i64);
+        if parent.is_some_and(|parent| removed.contains(&parent)) {
+            if let Some(own) = slot.get("taskId").and_then(Value::as_i64) {
+                removed.push(own);
+            }
+            changed = true;
+            continue;
+        }
+        keep.push(slot.clone());
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    if keep.is_empty() {
+        draft
+            .remove(&[Seg::key("nestedTools")])
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    } else {
+        draft
+            .set(&[Seg::key("nestedTools")], Value::Array(keep))
             .map_err(|error| HarnessError::Ops(error.to_string()))?;
     }
     Ok(Some(delta_write(live, snapshot, draft)?))

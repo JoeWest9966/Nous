@@ -89,7 +89,7 @@ fn fixture(tag: &str, templates: &[(&str, &str)]) -> Fixture {
             })]);
             script
         });
-        let tools: Arc<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(Default::default());
+        let tools = Arc::new(nous_sessions::turn::ToolSet::new());
         let d = durable.clone();
         Arc::new(move |actor: &Actor| -> Arc<dyn nous_sessions::turn::TurnDriver> {
             Arc::new(nous_sessions::turn::HarnessTurnDriver::new(

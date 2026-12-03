@@ -214,6 +214,21 @@ impl TaskRuntime {
             .await
     }
 
+    /// 建一条子任务（压缩）。
+    pub async fn create_task(
+        &self,
+        new: crate::session::tasks::NewTask,
+    ) -> Result<TaskRecord, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_create_task(new).await
+    }
+
+    /// 提交一批不绑当前任务状态的写（压缩状态落 `pi.live`）。
+    pub async fn commit_writes(&self, writes: Vec<crate::StorageWrite>) -> Result<(), CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_commit_writes(writes).await
+    }
+
     /// 只提交下一状态。
     pub async fn commit_state(&self, next: NextState) -> Result<TaskRecord, CommitError> {
         self.commit(Some(next), Vec::new()).await
@@ -230,7 +245,7 @@ impl TaskRuntime {
     ) -> Result<Committed, CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>,
     {
         self.gate()?;
         self.scheduler
@@ -258,7 +273,7 @@ impl TaskRuntime {
     ) -> Result<(Committed, crate::session::tasks::MintedIds), CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>,
     {
         self.gate()?;
         self.scheduler
@@ -354,6 +369,20 @@ impl TaskRuntime {
         self.gate()?;
         self.scheduler
             .runtime_find_document(self.conversation_id, kind)
+            .await
+    }
+
+    /// 按 `(kind, key)` 取 `task_id` 作用域里**在世**的文档（B4 #141 的 `NestedCallDoc`：
+    /// 调用方的任务域文档族，key = 嵌套调用的 key）。缺文档返回 `None`。
+    pub async fn task_document(
+        &self,
+        task_id: Id,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<crate::StoredDocument>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_find_task_document(task_id, kind, key)
             .await
     }
 

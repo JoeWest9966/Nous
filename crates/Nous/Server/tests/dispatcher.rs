@@ -84,8 +84,7 @@ fn fixture(tag: &str) -> Fixture {
         })]);
         script
     });
-    let tools: Arc<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> =
-        Arc::new(Default::default());
+    let tools = Arc::new(nous_sessions::turn::ToolSet::new());
     let durable_for_driver = durable.clone();
     let driver_factory: Arc<dyn Fn(&Actor) -> Arc<dyn nous_sessions::turn::TurnDriver> + Send + Sync> = Arc::new(
         move |actor: &Actor| {

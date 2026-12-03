@@ -37,6 +37,7 @@
 
 pub mod effect;
 pub mod defs;
+pub mod compaction;
 pub mod generation;
 pub mod generation_hooks;
 pub mod hooks;
@@ -52,9 +53,9 @@ pub mod tool;
 pub mod version;
 
 pub use effect::{
-    aborted_outcome, completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
-    tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
-    ToolResultEntry,
+    aborted_outcome, completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome,
+    nested_outcome, recover, tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery,
+    Replay, ToolPhase, ToolResultEntry,
 };
 pub use defs::{
     AbortHandler, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry,

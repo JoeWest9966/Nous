@@ -335,7 +335,7 @@ async fn d4_a_60s_tool_shows_running_within_1s_and_grows_output_while_it_runs() 
     );
     let runtime = TurnRuntime {
         providers: provider.clone(),
-        tools: Arc::new(tools),
+        tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
@@ -460,7 +460,7 @@ async fn d4_between_two_tools_the_live_document_is_a_complete_base() {
     let provider = FauxProvider::new(script);
     let runtime = TurnRuntime {
         providers: provider.clone(),
-        tools: Arc::new(tools),
+        tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);

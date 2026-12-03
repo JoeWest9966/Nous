@@ -27,6 +27,7 @@ use pi_chord::watch::WatchEnd;
 use serde_json::{json, Value};
 
 use crate::actor::Actor;
+use crate::harness::agent::AgentState;
 use crate::harness::generation::LIVE_KIND;
 use crate::storage::writes::{CopySource, StorageWrite};
 use crate::types::{EntryRecord, TerminalReason};
@@ -328,6 +329,62 @@ pub async fn resolve_live_document(
     )
     .await?;
     Ok(id)
+}
+
+/// 读一条会话的 `pi.agent` 工具选择（`tools` / `modelTools`），spec §2.2 的工具面。
+///
+/// 这是 `conversation.agent()` 解出 `tools` / `callable` 的前半：存储选择读这里，注册表在
+/// 调用方（`ToolSet` / `harness::agent::resolve`）。没有文档 = 全缺省（不是错）。
+/// 只读：不建文档、不改任何东西。
+pub async fn agent_state(session: &Session, conversation: Id) -> Result<AgentState, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard
+        .as_ref()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))?;
+    let address = json!({
+        "kind": crate::harness::agent::AGENT_DOC_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let Some(record) = storage.find_document(&address, DocumentPoint::Current)? else {
+        return Ok(AgentState::default());
+    };
+    let Some(id) = record.get("id").and_then(Value::as_i64) else {
+        return Ok(AgentState::default());
+    };
+    let Some(stored) = storage.materialize(id, DocumentPoint::Current)? else {
+        return Ok(AgentState::default());
+    };
+    AgentState::from_json(&stored.value).map_err(CommandError::BadRequest)
+}
+
+/// 按 `(kind, key)` 取一个任务作用域里**在世**的文档（B4 #141 的 `NestedCallDoc` 读面）。
+///
+/// 只读。任务一终态它的任务域文档就退役了，所以调用方要在结算前读；`None` = 没有这份文档
+/// （还没建 / 已经退役 / 这个任务没发过这次嵌套调用）。
+pub async fn task_document(
+    session: &Session,
+    task: Id,
+    kind: &str,
+    key: &str,
+) -> Result<Option<crate::StoredDocument>, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard
+        .as_ref()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))?;
+    let address = json!({
+        "kind": kind,
+        "scope": { "kind": "task", "taskId": task },
+        "key": key,
+    });
+    let Some(record) = storage.find_document(&address, DocumentPoint::Current)? else {
+        return Ok(None);
+    };
+    let Some(id) = record.get("id").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    storage
+        .materialize(id, DocumentPoint::Current)
+        .map_err(CommandError::from)
 }
 
 /// 取消结果。`tasks` 是这次被打上 `abortRequested` 的任务；`terminal_entry` 是终态那条 entry。
@@ -1671,6 +1728,12 @@ pub async fn configure_session(
     if !value.is_object() {
         value = json!({});
     }
+    // `compaction` 的 token 数在这里 fail-fast：上游 `configure()` 对非整数 / 负数抛 `RangeError`，
+    // 对应物就是 400（`BadRequest`）。不是整数的 JSON 在反序列化那一步就挂，不会静默变 0。
+    if let Some(next) = patch.get("compaction") {
+        crate::harness::compaction::CompactionSettings::from_value(next.clone())
+            .map_err(|error| CommandError::BadRequest(error.to_string()))?;
+    }
     for key in [
         "readOnly",
         "model",
@@ -1681,6 +1744,7 @@ pub async fn configure_session(
         "template",
         "machine",
         "cwd",
+        "compaction",
     ] {
         // #83：`skills` / `extensions` 的请求值是 {add,remove} patch，不是生效值本身；
         // 必须在下面单独做相对增删，不能被这一段整份覆盖掉（否则第二次 config 只剩 add 项）。

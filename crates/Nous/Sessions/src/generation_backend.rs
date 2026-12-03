@@ -20,7 +20,7 @@ use pi_durable::harness::clock::Clock;
 use pi_durable::harness::generation::{self, StreamRequest};
 use pi_durable::harness::live::{
     self, admit_tool_slots, append_tool_output, end_tool_slots, finish_tool_slot, set_tool_output,
-    start_tool_slot, SlotProgress, ToolSlot, ToolStatus,
+    start_tool_slot, unoffer_tool_slot, SlotProgress, ToolSlot, ToolStatus,
 };
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::tasks::generation::{GenerationBackend, ToolExecution};
@@ -82,16 +82,33 @@ impl ProviderBackend {
         self
     }
 
-    fn tools_schema(&self) -> Vec<pi_ai::Tool> {
-        self.runtime
+    /// `conversation.agent()` 的工具面（spec §2.2 / §7.3）：存储选择（`pi.agent` 的 `tools` /
+    /// `modelTools`）× 目录声明 → 三张表。模型可见的声明只留 pi-ai `Tool` 的字段
+    /// （`callers` / `deferred` 是应用元数据，结构性不进转录）。
+    async fn agent(&self) -> Result<pi_durable::harness::agent::Agent, String> {
+        let state = pi_durable::session::commands::agent_state(&self.session, self.conversation)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(self.runtime.tools.resolve(&state))
+    }
+
+    /// 模型可见的工具表（spec §2.2 / §7.3）：`agent.tools`。
+    async fn tools_schema(&self) -> Result<Vec<pi_ai::Tool>, String> {
+        let agent = self.agent().await?;
+        Ok(agent
             .tools
-            .values()
-            .map(|tool| tool.schema().clone())
-            .collect()
+            .iter()
+            .filter_map(|decl| {
+                self.runtime
+                    .tools
+                    .get(&decl.name)
+                    .map(|tool| pi_durable::harness::agent::to_tool_declaration(decl, tool.schema()))
+            })
+            .collect())
     }
 
     fn tools(&self) -> BTreeMap<String, Arc<dyn AgentTool>> {
-        (*self.runtime.tools).clone()
+        self.runtime.tools.to_map()
     }
 
     /// 这次调用要用的工具表：装了 `CallMaterials` 就**每次执行前**现造环境（fresh per call）；
@@ -125,7 +142,7 @@ impl GenerationBackend for ProviderBackend {
                 context.messages.push(message);
             }
         }
-        context.tools = self.tools_schema();
+        context.tools = self.tools_schema().await?;
         let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
         let stream = self
             .runtime
@@ -163,30 +180,36 @@ impl GenerationBackend for ProviderBackend {
     }
 
     async fn begin_tool_round(&self, calls: &[Value]) -> Result<(), String> {
+        // 请求里没提供的调用在**入场那次提交**里就带 `unoffered`（spec §8.2）：客户端立刻看见
+        // 「这次调用没被提供」，而不是先 `pending` 再消失。
+        let agent = self.agent().await?;
         let slots: Vec<ToolSlot> = calls
             .iter()
-            .map(|call| ToolSlot {
-                progress: SlotProgress {
-                    call_id: call
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    name: call
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    status: ToolStatus::Pending,
-                    output: None,
-                    dropped_bytes: None,
-                    dropped_lines: None,
-                    details: None,
-                    diagnostics: None,
-                },
-                task_id: None,
-                unoffered: false,
-                entry: None,
+            .map(|call| {
+                let name = call
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                ToolSlot {
+                    progress: SlotProgress {
+                        call_id: call
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        name: name.clone(),
+                        status: ToolStatus::Pending,
+                        output: None,
+                        dropped_bytes: None,
+                        dropped_lines: None,
+                        details: None,
+                        diagnostics: None,
+                    },
+                    task_id: None,
+                    unoffered: !agent.offers(&name),
+                    entry: None,
+                }
             })
             .collect();
         if slots.is_empty() {
@@ -204,6 +227,25 @@ impl GenerationBackend for ProviderBackend {
         name: &str,
         arguments: Value,
     ) -> ToolExecution {
+        // 请求里没提供这个工具（spec §7.3）：槽标 `unoffered`（与收尾同一次提交），不跑工具。
+        // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]` —— 工具之间的调用不走这条门。
+        let offered = match self.agent().await {
+            Ok(agent) => agent.offers(name),
+            Err(error) => {
+                let _ = commit_live_change(&self.session, self.live, |snapshot| {
+                    finish_tool_slot(self.live, snapshot, call_id, None)
+                })
+                .await;
+                return ToolExecution::error(error);
+            }
+        };
+        if !offered {
+            let _ = commit_live_change(&self.session, self.live, |snapshot| {
+                unoffer_tool_slot(self.live, snapshot, call_id)
+            })
+            .await;
+            return ToolExecution::error(format!("Tool {name} is not available"));
+        }
         let tools = match self.call_tools() {
             Ok(tools) => tools,
             Err(error) => {

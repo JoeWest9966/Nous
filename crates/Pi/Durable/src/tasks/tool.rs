@@ -34,13 +34,19 @@
 //! 这里只把 park / cancel / invalid_park / replay 与 `beforeTool` / `afterTool` 链、gate park 的
 //! 核心语义与记录面钉住。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
-use crate::session::tasks::{NewTask, TaskHostError, ToolFinishPlan, ToolOutcome};
+use crate::harness::live::{
+    admit_nested_slot, end_nested_slots, finish_nested_slot, set_nested_slot_status,
+    set_tool_slot_status, start_nested_slot, NestedToolSlot, NestedToolSummary, SlotProgress,
+    ToolStatus,
+};
+use crate::session::tasks::{NewTask, TaskHostError, ToolFinishPlan, ToolOutcome, ToolReceipt};
+use crate::StorageWrite;
 use crate::tasks::defs::{
     AbortHandler, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry, TaskRegistry, TaskSpec,
 };
@@ -72,32 +78,70 @@ pub const PHASE_PARKED: &str = "parked";
 // ── 输入形状 ──────────────────────────────────────────────────────────────
 
 /// 一次工具调用在记录面上的身份（B3 形状）。输入落 `TaskRecord.input`。
+///
+/// B4 #141 加上**嵌套调用**身份（[`NestedIdentity`]）：模型发起的调用的参数在 assistant entry
+/// 里，嵌套调用的参数没有 entry 可住，只能住在自己的 input 里（spec §7.3 `ToolTaskInput`）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCallSpec {
     /// 工具名（`ToolBackend` 认它）。
     pub tool: String,
     /// 调用参数。
     pub arguments: Value,
-    /// 模型发起的调用 id（`pi.tool-result` 的 `toolCallId`）。
+    /// 模型发起的调用 id（`pi.tool-result` 的 `toolCallId`）；嵌套调用是 `<父 callId>/<key>`。
     pub call_id: String,
+    /// 嵌套调用的身份；`None` = 模型发起的调用。
+    pub nested: Option<NestedIdentity>,
+}
+
+/// 一次嵌套调用（`executeTool()`）在 input 上的身份（spec §7.3）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedIdentity {
+    /// 发起这次调用的工具任务。
+    pub parent: Id,
+    /// 发起它的那个调用的 `callId`。
+    pub parent_call_id: String,
+    /// 在调用方里的 key（`NestedCallDoc` 的成员键）。
+    pub key: String,
+    /// `progress: false`：只把状态写进槽，不写跑动中的输出 / details / diagnostics。
+    pub progress: bool,
 }
 
 impl ToolCallSpec {
-    pub fn new(tool: impl Into<String>, arguments: Value, call_id: impl Into<String>) -> Self {
+    pub fn new(
+        tool: impl Into<String>,
+        arguments: Value,
+        call_id: impl Into<String>,
+    ) -> Self {
         Self {
             tool: tool.into(),
             arguments,
             call_id: call_id.into(),
+            nested: None,
         }
+    }
+
+    /// `input.kind == "nested"`：没有 entry，结果住调用方的 `NestedCallDoc` 里。
+    pub fn is_nested(&self) -> bool {
+        self.nested.is_some()
     }
 
     /// 落任务 `input` 的 JSON。
     pub fn to_input(&self) -> Value {
-        json!({
+        let mut value = json!({
             "tool": self.tool,
             "arguments": self.arguments,
             "callId": self.call_id,
-        })
+        });
+        if let Some(nested) = &self.nested {
+            value["kind"] = json!("nested");
+            value["parent"] = json!(nested.parent);
+            value["parentCallId"] = json!(nested.parent_call_id);
+            value["key"] = json!(nested.key);
+            if !nested.progress {
+                value["progress"] = json!(false);
+            }
+        }
+        value
     }
 }
 
@@ -119,10 +163,43 @@ pub fn tool_input(task: &TaskRecord) -> Result<ToolCallSpec, String> {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| format!("call-{}", task.id));
+    let nested = if input.get("kind").and_then(Value::as_str) == Some("nested") {
+        let parent = input
+            .get("parent")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| format!("nested tool task {} input has no `parent`: {input}", task.id))?;
+        let parent_call_id = input
+            .get("parentCallId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                format!(
+                    "nested tool task {} input has no `parentCallId`: {input}",
+                    task.id
+                )
+            })?
+            .to_string();
+        let key = input
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("nested tool task {} input has no `key`: {input}", task.id))?
+            .to_string();
+        Some(NestedIdentity {
+            parent,
+            parent_call_id,
+            key,
+            progress: input
+                .get("progress")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+        })
+    } else {
+        None
+    };
     Ok(ToolCallSpec {
         tool: tool.to_string(),
         arguments,
         call_id,
+        nested,
     })
 }
 
@@ -229,6 +306,11 @@ pub struct ToolExecutionResult {
     pub details: Option<Value>,
     /// diagnostic 数组（`[{"severity":"error","message":"...","code":"..."}]`）。
     pub diagnostics: Option<Value>,
+    /// 给**程序**读的值（spec §7.3 `structuredOutput`）：声明了 schema 的工具的校验值；
+    /// schema 工具的错误结果可以缺它。模型看不见它。
+    pub structured_output: Option<Value>,
+    /// 这次执行自己的花销（如一次模型调用）；落在结果上并计入 `pi.usage.tools`。
+    pub usage: Option<Value>,
 }
 
 impl ToolExecutionResult {
@@ -238,6 +320,8 @@ impl ToolExecutionResult {
             is_error: false,
             details: None,
             diagnostics: None,
+            structured_output: None,
+            usage: None,
         }
     }
 
@@ -247,6 +331,8 @@ impl ToolExecutionResult {
             is_error: true,
             details: None,
             diagnostics: None,
+            structured_output: None,
+            usage: None,
         }
     }
 
@@ -258,14 +344,129 @@ impl ToolExecutionResult {
             is_error: true,
             details: None,
             diagnostics: Some(json!([{ "severity": "error", "message": text, "code": code }])),
+            structured_output: None,
+            usage: None,
         }
     }
+
+    /// 带 `structuredOutput` 的结果（程序读它，模型看不见）。
+    #[must_use]
+    pub fn with_structured_output(mut self, value: Value) -> Self {
+        self.structured_output = Some(value);
+        self
+    }
+
+    /// 带花销的结果（spec §8.6：结算时计入 `pi.usage.tools`）。
+    #[must_use]
+    pub fn with_usage(mut self, usage: Value) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+}
+
+/// 嵌套调用（`executeTool()`）给**程序**读的结果（spec §7.3 `NestedToolExecutionResult`）。
+///
+/// 没有 `output`（那只是模型读的，存一份就够）、没有 `control`（只对模型发起的调用适用）。
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedToolExecutionResult {
+    /// 这次调用的工具任务。
+    pub task_id: Id,
+    /// 工具自己的值：schema 工具的校验 `structuredOutput`；schema-less 工具的有界输出。
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub structured_output: Option<Value>,
+    pub is_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub details: Option<Value>,
+    #[serde(default)]
+    pub diagnostics: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub duration_ms: Option<u64>,
+}
+
+/// `executeTool()` 的启动选项（spec §7.3 `{ key, progress, wait }`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NestedCallOptions {
+    /// 在调用方里的 key。缺省 = 这个 invocation 里的位置（`1`, `2`, ...）；唤醒后必填。
+    pub key: Option<String>,
+    /// `wait: false` 只拿句柄；`wait: true` （缺省）未结算时由调用方 park 等它。
+    pub wait: bool,
+    /// `progress: false` 不往槽里写跑动中的输出 / details / diagnostics。
+    pub progress: bool,
+}
+
+impl Default for NestedCallOptions {
+    fn default() -> Self {
+        Self {
+            key: None,
+            wait: true,
+            progress: true,
+        }
+    }
+}
+
+/// 一次已建（或已找到）的嵌套调用的句柄（spec §7.3 `NestedToolCall`）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct NestedToolCall {
+    /// 这次调用的工具任务，给 park 的 `wait.on` 用。
+    pub task_id: Id,
+    /// `<父 callId>/<key>`。
+    pub call_id: String,
+    pub key: String,
+    /// 已经结算就带着存储的那份结果（`None` = 还在跑）。
+    pub settled: Option<NestedToolExecutionResult>,
+}
+
+impl NestedToolCall {
+    pub fn is_settled(&self) -> bool {
+        self.settled.is_some()
+    }
+}
+
+/// 工具里调另一个工具的接口（spec §7.3 `api.executeTool()`）。
+///
+/// **本库的调度器是串行的**：handler 里不允许把子任务跑一遍（那会重入同一个调度循环）。
+/// 所以 `wait: true` 而结果还没落库时，调用方必须 park 在 `{kind:"wait", on:[taskId], policy}`
+/// 上；醒来后带同一个 key 再问一次（`result(key)` 或 `execute_tool` 重放）拿结果。
+#[async_trait]
+pub trait NestedCalls: Send + Sync {
+    /// 建（或按 key 找到）一次嵌套调用。key 用错 / 同名不同参 → `Err`（spec：throws）。
+    async fn execute_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        options: NestedCallOptions,
+    ) -> Result<NestedToolCall, String>;
+
+    /// `NestedToolCall.result()`：读调用方 `NestedCallDoc` 里已落库的结果（`None` = 未结算）。
+    async fn result(&self, key: &str) -> Result<Option<NestedToolExecutionResult>, String>;
+}
+
+/// 嵌套调用的结果文档族 kind（spec §7.3 `NestedCallDoc`）：任务作用域，key = 嵌套调用的 key。
+pub const NESTED_CALL_DOC_KIND: &str = "pi.tool.nested-call";
+
+/// 嵌套调用 key 的规则（spec §7.3）：非空、不含 `/`、不是 `__proto__`、不是**正整数**。
+///
+/// 正整数被排除是因为缺省的 key 就是 `1`, `2`, ...；两者混用会让 call ID 在「位置」与
+/// 「显式 key」之间撞车。与上游 `/^[1-9][0-9]*$/` 逐字对齐：`0` / `007` 不是正整数，放行。
+pub fn check_nested_key(key: &str) -> Result<(), String> {
+    let positive_integer = !key.is_empty()
+        && key.starts_with(|ch: char| ('1'..='9').contains(&ch))
+        && key.chars().all(|ch| ch.is_ascii_digit());
+    if key.is_empty() || key.contains('/') || key == "__proto__" || positive_integer {
+        return Err(format!(
+            "Nested call key {key:?} must be non-empty, without \"/\", not \"__proto__\", and not a positive integer"
+        ));
+    }
+    Ok(())
 }
 
 /// 一次 `execute()` / `cancel()` 的入参。`wake` / `checkpoint` 由宿主从落库的 checkpoint 注入：
 /// 全新调用两者都是 `None`；唤醒那次 `wake` 说明为什么（`{reason:"signal"|"time"|"expired"|"tasks"}`），
 /// `checkpoint` 是 park 时存的那份；`cancel` 里 `wake` 恒 `None`。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ToolRunRequest {
     pub tool: String,
     pub arguments: Value,
@@ -275,6 +476,26 @@ pub struct ToolRunRequest {
     /// 前几趟累积下来的 details / diagnostics（唤醒那趟会带着它继续加）。
     pub details: Option<Value>,
     pub diagnostics: Option<Value>,
+    /// 这次调用自己的 `callId`（模型发起的是 assistant 里的 id，嵌套的是 `<父>/<key>`）。
+    pub call_id: String,
+    /// `api.executeTool()`（spec §7.3）。`None` = 这个后端 / 这次调用不接受嵌套调用。
+    pub nested: Option<Arc<dyn NestedCalls>>,
+}
+
+impl std::fmt::Debug for ToolRunRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolRunRequest")
+            .field("tool", &self.tool)
+            .field("arguments", &self.arguments)
+            .field("idempotency_key", &self.idempotency_key)
+            .field("wake", &self.wake)
+            .field("checkpoint", &self.checkpoint)
+            .field("details", &self.details)
+            .field("diagnostics", &self.diagnostics)
+            .field("call_id", &self.call_id)
+            .field("nested", &self.nested.is_some())
+            .finish()
+    }
 }
 
 // ── 后端 ──────────────────────────────────────────────────────────────────
@@ -321,6 +542,16 @@ pub trait ToolBackend: Send + Sync {
     /// `afterTool` 链的注入点（B3 的观察缝；真正的 hook 链走得是 [`run_after_chain`]）。默认原样返回。
     async fn after_tool(&self, _tool: &str, result: ToolExecutionResult) -> ToolExecutionResult {
         result
+    }
+
+    /// 嵌套调用（`executeTool()`）的**解析面**：这条会话里工具之间能调哪些工具
+    /// （spec §7.1 / §7.3 `agent.callable`）。
+    ///
+    /// 缺省 `None` = 这个后端不接受嵌套调用（工具拿到 `nested: None`）。`Some` 里没有的名字
+    /// = `tool_unavailable` —— 嵌套调用照样建任务、照样结算成错误结果，因为「不可用」也是
+    /// 一次调用（spec §7.3）。
+    fn callable(&self, _conversation: Id) -> Option<Vec<crate::harness::registry::ToolDecl>> {
+        None
     }
 }
 
@@ -409,6 +640,471 @@ fn harness_error_result(code: &str, message: impl Into<String>) -> ToolExecution
     ToolExecutionResult::error_with_code(code, message)
 }
 
+// ── 嵌套调用（`api.executeTool()`） ──────────────────────────────────────────
+
+/// 一次嵌套调用的宿主实现（spec §7.3）。
+///
+/// 一次提交里建三样：**子任务**（`pi.tool`，owner = 调用方任务）、**成员文档**
+/// （`NestedCallDoc`，`{kind:"nested", taskId}`）、**`pi.live.nestedTools` 槽**。三样同批落库：
+/// 只落了任务没有槽，「有调用在跑」就没人看得见，`checkpoint_when` 也会永远为假。
+///
+/// 重放：带同一个 key 再来（同一趟 / replay-safe 重跑 / 唤醒后），先找成员文档 —— 找到同一个
+/// 工具同一份参数就复用那个任务，名字或参数不同则 `Err`（spec：throws）。**不重跑子调用**。
+pub struct NestedCallHost {
+    rt: TaskRuntime,
+    /// 调用方（发起 `executeTool()` 的那个 `pi.tool` 任务）。
+    task: TaskRecord,
+    parent_call_id: String,
+    /// 这一趟是被 park 唤醒的：位置不再稳定，key 必须显式（spec §7.3）。
+    after_wake: bool,
+    /// 调用方是不是 replay-safe：不是的话，嵌套调用跟着 `abandonOnRestart`（spec §5.4）。
+    caller_replay: Replay,
+    /// 缺省 key 的位置计数（`1`, `2`, ...）：一次 invocation 一个。
+    reserved: Mutex<u64>,
+}
+
+/// 一份 `StoredDocument` 的文档 id（`record` 是原始记录，id 在它里面）。
+fn document_id(document: &crate::StoredDocument) -> Result<Id, String> {
+    document
+        .record
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("stored document has no id: {}", document.record))
+}
+
+/// 某条调用名下（含更深层）的嵌套调用任务 id，按创建序（父先于子）。
+///
+/// 槽按创建序追加，所以一趟线性扫就能传递到孙辈：先见到的父已经在 `reached` 里。
+fn live_descendants(live: &Value, task_id: Id) -> Vec<Id> {
+    let Some(slots) = live.get("nestedTools").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut reached = vec![task_id];
+    let mut out = Vec::new();
+    for slot in slots {
+        let parent = slot.get("parentTaskId").and_then(Value::as_i64);
+        if parent.is_some_and(|parent| reached.contains(&parent)) {
+            if let Some(own) = slot.get("taskId").and_then(Value::as_i64) {
+                reached.push(own);
+                out.push(own);
+            }
+        }
+    }
+    out
+}
+
+/// 这条调用在 `pi.live` 上的槽写一条状态（`running` / `sleeping` / `waiting`）。
+///
+/// **状态转换自带一次提交**（D4 #153）：park 一次、唤醒一次，不被节流闸住。嵌套调用按任务 id
+/// 认槽，模型发起的调用按 `callId` 认槽；槽不在（生成侧还没摆槽）= 不写。
+async fn slot_status_writes(
+    rt: &TaskRuntime,
+    task: &TaskRecord,
+    call_id: &str,
+    nested: bool,
+    status: ToolStatus,
+) -> Result<Vec<crate::StorageWrite>, String> {
+    let Some(live) = rt
+        .conversation_document(crate::harness::generation::LIVE_KIND)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
+    let live_id = document_id(&live)?;
+    let write = if nested {
+        set_nested_slot_status(live_id, &live, task.id, status)
+    } else {
+        set_tool_slot_status(live_id, &live, call_id, status)
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(write.into_iter().collect())
+}
+
+/// 一次新的 execute 要进 `running`（spec §8.2）：状态转换提交。嵌套调用顺带把槽的实参换成
+/// 修复 / `beforeTool` / 强转之后的那份。
+async fn start_slot_writes(
+    rt: &TaskRuntime,
+    task: &TaskRecord,
+    call_id: &str,
+    nested: bool,
+    arguments: Option<&serde_json::Map<String, Value>>,
+) -> Result<Vec<crate::StorageWrite>, String> {
+    if !nested {
+        return slot_status_writes(rt, task, call_id, false, ToolStatus::Running).await;
+    }
+    let Some(live) = rt
+        .conversation_document(crate::harness::generation::LIVE_KIND)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(Vec::new());
+    };
+    let live_id = document_id(&live)?;
+    let write = start_nested_slot(live_id, &live, task.id, arguments)
+        .map_err(|error| error.to_string())?;
+    Ok(write.into_iter().collect())
+}
+
+impl NestedCallHost {
+    fn new(rt: &TaskRuntime, task: &TaskRecord, call_id: String, after_wake: bool, caller_replay: Replay) -> Self {
+        Self {
+            rt: rt.clone(),
+            task: task.clone(),
+            parent_call_id: call_id,
+            after_wake,
+            caller_replay,
+            reserved: Mutex::new(0),
+        }
+    }
+
+    /// 下一个缺省 key（`1`, `2`, ...）。
+    fn next_position(&self) -> String {
+        let mut next = self.reserved.lock().expect("nested key counter");
+        *next += 1;
+        next.to_string()
+    }
+
+    /// 成员文档 → 已落库的结果（没有 = 还在跑）。
+    fn settled_of(value: &Value) -> Result<Option<NestedToolExecutionResult>, String> {
+        let Some(result) = value.get("result") else {
+            return Ok(None);
+        };
+        if result.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(result.clone())
+            .map(Some)
+            .map_err(|error| format!("nested call result does not fit its type: {error}"))
+    }
+
+    /// 读这次嵌套调用的结果：先看成员文档，再看子任务是不是已经终态。
+    ///
+    /// 子任务被调度器 faulted / 当孤儿时**没有存储的结果**（终态提交没跑成），上游给一个合成的
+    /// `isError` 结果（spec §7.3）。没有它，调用方会永远等一条不会落库的结果。
+    async fn stored_result(
+        &self,
+        record: &TaskRecord,
+        document: &Value,
+    ) -> Result<Option<NestedToolExecutionResult>, String> {
+        if let Some(settled) = Self::settled_of(document)? {
+            return Ok(Some(settled));
+        }
+        if crate::tasks::status(record).map_err(|error| error.to_string())? != crate::tasks::TaskStatus::Terminal {
+            return Ok(None);
+        }
+        let name = tool_input(record).map(|input| input.tool).unwrap_or_default();
+        Ok(Some(fallback_nested_result(
+            record.id,
+            &name,
+            crate::tasks::outcome(record),
+        )))
+    }
+}
+
+/// 子任务 faulted / 孤儿时给程序的合成错误结果（spec §7.3 `fallbackResult`）：没有
+/// `structuredOutput`，诊断说明为什么没有结果。
+fn fallback_nested_result(
+    task_id: Id,
+    name: &str,
+    outcome: Option<&Value>,
+) -> NestedToolExecutionResult {
+    let state = outcome.and_then(|outcome| outcome.get("status")).and_then(Value::as_str);
+    let message = match state {
+        Some("faulted") => {
+            let error = outcome
+                .and_then(|outcome| outcome.get("error"))
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("faulted");
+            format!("Tool {name} failed: {error}")
+        }
+        Some("orphaned") => {
+            let reason = outcome
+                .and_then(|outcome| outcome.get("reason"))
+                .and_then(Value::as_str)
+                .unwrap_or("orphaned");
+            format!("Tool {name} could not resume: {reason}")
+        }
+        _ => format!("Tool {name} ended without a result"),
+    };
+    let code = state.unwrap_or("orphaned");
+    NestedToolExecutionResult {
+        task_id,
+        structured_output: None,
+        is_error: true,
+        details: None,
+        diagnostics: vec![json!({ "severity": "error", "message": message, "code": code })],
+        usage: None,
+        duration_ms: None,
+    }
+}
+
+#[async_trait]
+impl NestedCalls for NestedCallHost {
+    async fn execute_tool(
+        &self,
+        name: &str,
+        arguments: Value,
+        options: NestedCallOptions,
+    ) -> Result<NestedToolCall, String> {
+        let key = match options.key.as_deref() {
+            Some(key) => {
+                check_nested_key(key)?;
+                key.to_string()
+            }
+            None => {
+                if self.after_wake {
+                    return Err(format!(
+                        "tool call {} needs an explicit key for a nested call after a wake",
+                        self.parent_call_id
+                    ));
+                }
+                self.next_position()
+            }
+        };
+        let call_id = format!("{}/{key}", self.parent_call_id);
+        // 重放：成员文档在就是「这次调用已经建过」。
+        if let Some(document) = self
+            .rt
+            .task_document(self.task.id, NESTED_CALL_DOC_KIND, &key)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let task_id = document
+                .value
+                .get("taskId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| format!("nested call {call_id} has no taskId in its member"))?;
+            let existing = self
+                .rt
+                .get_task(task_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("nested call {call_id} names a missing task {task_id}"))?;
+            let input = tool_input(&existing)?;
+            let same = input.nested.is_some() && input.tool == name && input.arguments == arguments;
+            if !same {
+                return Err(format!(
+                    "Nested call {call_id} was already made with another tool or other arguments"
+                ));
+            }
+            return Ok(NestedToolCall {
+                task_id,
+                call_id,
+                key,
+                settled: self.stored_result(&existing, &document.value).await?,
+            });
+        }
+
+        // 新建：一次提交里落子任务 + 成员文档 + 槽。
+        let live = self
+            .rt
+            .conversation_document(crate::harness::generation::LIVE_KIND)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| {
+                "nested calls need the conversation's pi.live: start the run first".to_string()
+            })?;
+        let live_id = document_id(&live)?;
+        let member_document_id = self.rt.mint_id().await.map_err(|error| error.to_string())?;
+        let spec = ToolCallSpec {
+            tool: name.to_string(),
+            arguments: arguments.clone(),
+            call_id: call_id.clone(),
+            nested: Some(NestedIdentity {
+                parent: self.task.id,
+                parent_call_id: self.parent_call_id.clone(),
+                key: key.clone(),
+                progress: options.progress,
+            }),
+        };
+        let child = NewTask {
+            conversation_id: self.task.conversation_id,
+            kind: TOOL_TASK.to_string(),
+            version: TOOL_TASK_VERSION,
+            input: spec.to_input(),
+            owner: Some(self.task.id),
+            background: false,
+            abandon_on_restart: !self.caller_replay.is_safe(),
+            checkpoint: json!({ "phase": PHASE_CALL }),
+        };
+        let parent = self.task.id;
+        let parent_call_id = self.parent_call_id.clone();
+        let slot_progress = SlotProgress {
+            call_id: call_id.clone(),
+            name: name.to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            dropped_bytes: None,
+            dropped_lines: None,
+            details: None,
+            diagnostics: None,
+        };
+        let slot_arguments = arguments
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let member_key = key.clone();
+        let (_, ids) = self
+            .rt
+            .spawn_children(
+                vec![child],
+                Vec::new(),
+                Vec::new(),
+                |_| None,
+                move |ids| {
+                    let child = *ids
+                        .children
+                        .first()
+                        .ok_or_else(|| "nested call commit minted no task".to_string())?;
+                    let mut writes = vec![StorageWrite::DocumentCreate {
+                        id: member_document_id,
+                        record: json!({
+                            "id": member_document_id,
+                            "kind": NESTED_CALL_DOC_KIND,
+                            "key": member_key,
+                            "scope": { "kind": "task", "taskId": parent },
+                        }),
+                        content: crate::DocumentContent::Base {
+                            version: 1,
+                            value: json!({ "kind": "nested", "taskId": child }),
+                        },
+                    }];
+                    let slot = NestedToolSlot {
+                        progress: slot_progress,
+                        parent_call_id,
+                        parent_task_id: parent,
+                        task_id: child,
+                        arguments: slot_arguments,
+                        summary: None,
+                    };
+                    match admit_nested_slot(live_id, &live, &slot) {
+                        Ok(Some(write)) => writes.push(write),
+                        Ok(None) => {}
+                        Err(error) => return Err(error.to_string()),
+                    }
+                    Ok(writes)
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let task_id = *ids
+            .children
+            .first()
+            .ok_or_else(|| "nested call commit minted no task".to_string())?;
+        Ok(NestedToolCall {
+            task_id,
+            call_id,
+            key,
+            settled: None,
+        })
+    }
+
+    async fn result(&self, key: &str) -> Result<Option<NestedToolExecutionResult>, String> {
+        let Some(document) = self
+            .rt
+            .task_document(self.task.id, NESTED_CALL_DOC_KIND, key)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let Some(task_id) = document.value.get("taskId").and_then(Value::as_i64) else {
+            return Self::settled_of(&document.value);
+        };
+        let Some(record) = self
+            .rt
+            .get_task(task_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            // 子任务不见了（被清理 / 从没落库）：按孤儿给合成错误，不让调用方永远等下去。
+            return Ok(Some(fallback_nested_result(task_id, "", None)));
+        };
+        self.stored_result(&record, &document.value).await
+    }
+}
+
+/// 嵌套调用给程序读的结果（spec §7.3）：没有 `output`、没有 `control`。
+///
+/// schema-less 工具的「有界输出，collapsed」：一个文本块 → 它的字符串，一个图片 → 自身，
+/// 没有 → `""`，其余 → content 列表。
+fn nested_result_of(
+    task_id: Id,
+    entry: &ToolResultEntry,
+    structured_output: Option<Value>,
+    usage: Option<Value>,
+    duration_ms: u64,
+) -> NestedToolExecutionResult {
+    // 声明了 schema 的工具给校验过的 `structuredOutput`；schema-less 的给有界输出（collapsed）。
+    let structured_output = structured_output.or_else(|| {
+        if entry.is_error && entry.content.is_null() {
+            None
+        } else {
+            Some(collapse_output(&entry.content))
+        }
+    });
+    NestedToolExecutionResult {
+        task_id,
+        structured_output,
+        is_error: entry.is_error,
+        details: entry.details.clone(),
+        diagnostics: entry
+            .diagnostics
+            .as_ref()
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        usage,
+        duration_ms: Some(duration_ms),
+    }
+}
+
+/// schema-less 工具的输出收成程序可读的值（spec §7.3）。
+fn collapse_output(content: &Value) -> Value {
+    let Some(items) = content.as_array() else {
+        return Value::String(String::new());
+    };
+    match items.as_slice() {
+        [] => Value::String(String::new()),
+        [only] => match only.get("type").and_then(Value::as_str) {
+            Some("text") => only
+                .get("text")
+                .cloned()
+                .unwrap_or_else(|| Value::String(String::new())),
+            // 图片：程序拿到 `ImageContent` 本身。
+            _ => only.clone(),
+        },
+        _ => content.clone(),
+    }
+}
+
+/// 嵌套调用的状态行（spec §7.3 `NestedToolSummary`）：错误标志、耗时、花销、最多 500 字的错误文本。
+fn summary_of(result: &NestedToolExecutionResult, output: &Value) -> NestedToolSummary {
+    let error = result.is_error.then(|| {
+        let text = one_text(output).unwrap_or_default();
+        text.chars().take(500).collect::<String>()
+    });
+    NestedToolSummary {
+        is_error: result.is_error,
+        duration_ms: result.duration_ms,
+        usage: result.usage.clone(),
+        error,
+    }
+}
+
+fn one_text(content: &Value) -> Option<String> {
+    let items = content.as_array()?;
+    let mut out = String::new();
+    for item in items {
+        if item.get("type").and_then(Value::as_str) == Some("text") {
+            out.push_str(item.get("text").and_then(Value::as_str).unwrap_or_default());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 // ── 相位运行上下文 ────────────────────────────────────────────────────────
 
 /// 一次 run 从哪续起：`wake` 为什么醒、`checkpoint` 上次 park 存了什么、累积的 details / diagnostics。
@@ -488,6 +1184,24 @@ async fn phase_call(
     let snapshot = snapshot_of(rt);
     let api = RuntimeHookApi { rt };
 
+    // 嵌套调用解析在 `agent.callable`（spec §7.3）：后端给了这张表、名字却不在里面 = `tool_unavailable`。
+    // 照样建了任务、照样走完闸门链 —— 「不可用」是一次调用的错误结果，不是宿主异常。
+    if parsed.nested.is_some() {
+        if let Some(callable) = backend.callable(task.conversation_id) {
+            if !callable.iter().any(|decl| decl.name == parsed.tool) {
+                let result = harness_error_result(
+                    "tool_unavailable",
+                    format!("Tool {} is not callable by tools", parsed.tool),
+                );
+                return settle(
+                    rt, &backend, &hooks, task, &call, &snapshot, &api, result,
+                    ToolOutcome::Completed,
+                )
+                .await;
+            }
+        }
+    }
+
     // 到重启上限：不再跑，写 restart_limit 错误结果。
     if limit::cut_off_too_often(rt.restart_limit(), task) {
         let message = limit::tool_cut_off_message(&call.name, task);
@@ -554,10 +1268,19 @@ async fn phase_call(
         }
     };
 
-    // intent：提交 execute checkpoint（之后 beforeTool 永不再跑）。
+    // intent：提交 execute checkpoint（之后 beforeTool 永不再跑）。槽在同一次提交里进 `running`
+    // （spec §8.2：状态转换自带一次提交，不被节流闸住）；嵌套调用的槽顺带换成实际跑的实参。
     let key = idempotency_key(task);
     let checkpoint = effect::execute_checkpoint(final_arguments.clone(), tool.replay, key);
-    rt.commit_state(NextState::Running { checkpoint })
+    let extra = start_slot_writes(
+        rt,
+        task,
+        &call.call_id,
+        parsed.nested.is_some(),
+        final_arguments.as_object(),
+    )
+    .await?;
+    rt.commit(Some(NextState::Running { checkpoint }), extra)
         .await
         .map_err(|error| error.to_string())?;
 
@@ -593,7 +1316,22 @@ async fn park_at_gate(
             .await;
     }
     let checkpoint = json!({ "phase": PHASE_CALL });
-    match rt.sleep_signals(gate.signals, gate.until, checkpoint).await {
+    let parsed = tool_input(task)?;
+    // 槽在 park 的这次提交里换成 `sleeping`（spec §8.2 / D4 #153）。
+    let extra = slot_status_writes(
+        rt,
+        task,
+        &call.call_id,
+        parsed.nested.is_some(),
+        ToolStatus::Sleeping,
+    )
+    .await?;
+    let next = NextState::Sleeping {
+        checkpoint,
+        until: gate.until,
+        signals: gate.signals,
+    };
+    match rt.commit(Some(next), extra).await {
         Ok(_) => Ok(()),
         Err(error) => {
             let result = harness_error_result(
@@ -635,7 +1373,18 @@ async fn phase_parked(
         wake.clone(),
         tool_checkpoint.clone(),
     );
-    rt.advance(intent).await.map_err(|error| error.to_string())?;
+    rt.commit(Some(NextState::Running { checkpoint: intent }), {
+        start_slot_writes(
+            rt,
+            task,
+            &parsed.call_id,
+            parsed.nested.is_some(),
+            arguments.as_object(),
+        )
+        .await?
+    })
+    .await
+    .map_err(|error| error.to_string())?;
     let call = ToolCall::new(parsed.call_id, parsed.tool, arguments);
     let hooks = hooks_reg.hooks_for(task.conversation_id);
     let snapshot = snapshot_of(rt);
@@ -733,6 +1482,18 @@ async fn run_and_finish(
     api: &dyn HookApi,
     resumed: Resumed,
 ) -> Result<(), String> {
+    // 嵌套调用的入口：后端说得出 `agent.callable` 才给 `executeTool()`（spec §7.3）。
+    let nested: Option<Arc<dyn NestedCalls>> = backend
+        .callable(task.conversation_id)
+        .map(|_| {
+            Arc::new(NestedCallHost::new(
+                rt,
+                task,
+                call.call_id.clone(),
+                resumed.wake.is_some(),
+                backend.replay(&call.name),
+            )) as Arc<dyn NestedCalls>
+        });
     let request = ToolRunRequest {
         tool: call.name.clone(),
         arguments: call.arguments.clone(),
@@ -741,6 +1502,8 @@ async fn run_and_finish(
         checkpoint: resumed.checkpoint.clone(),
         details: resumed.details.clone(),
         diagnostics: resumed.diagnostics.clone(),
+        call_id: call.call_id.clone(),
+        nested,
     };
     let returned = match backend.execute(request).await {
         Ok(returned) => returned,
@@ -789,6 +1552,19 @@ async fn run_and_finish(
                 details,
                 diagnostics,
             );
+            let status = match &parsed {
+                ValidPark::Sleep { .. } => ToolStatus::Sleeping,
+                ValidPark::Wait { .. } => ToolStatus::Waiting,
+            };
+            // 槽在 park 的这次提交里换成 `sleeping` / `waiting`（spec §8.2 / D4 #153）。
+            let extra = slot_status_writes(
+                rt,
+                task,
+                &call.call_id,
+                tool_input(task)?.nested.is_some(),
+                status,
+            )
+            .await?;
             let next = match parsed {
                 ValidPark::Sleep {
                     until, signals, ..
@@ -803,7 +1579,7 @@ async fn run_and_finish(
                     policy,
                 },
             };
-            match rt.commit_state(next).await {
+            match rt.commit(Some(next), extra).await {
                 Ok(_) => Ok(()),
                 Err(crate::tasks::state::CommitError::AbortMarked) => {
                     // park 的 commit 因为期间被 abort 标记而拒绝：用**这份从未存储的** park checkpoint
@@ -881,13 +1657,109 @@ async fn settle(
             .await
             .map_err(|error| error.to_string())?;
     }
-    rt.finish_tool(ToolFinishPlan {
-        result: entry,
-        outcome,
-        submission: None,
-    })
-    .await
-    .map_err(|error| error.to_string())?;
+    let parsed = tool_input(task)?;
+    // 结算前给它名下的**活**嵌套调用打 abort 标记（spec §7.3）：它们先报进槽里，槽才随这次结算
+    // 离开 `pi.live`。标记与结算写进**同一批**（不另开一个窗口），所以不会出现「调用方已终态、
+    // 子调用还在跑」。调用方自有工作没排干时 `completing` hold 会先接住终态（spec §5.5 rule 4）。
+    let mut abort_marks = Vec::new();
+    if let Some(live) = rt
+        .conversation_document(crate::harness::generation::LIVE_KIND)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        for id in live_descendants(&live.value, task.id) {
+            let Some(record) = rt.get_task(id).await.map_err(|error| error.to_string())? else {
+                continue;
+            };
+            if status(&record).map_err(|error| error.to_string())? == TaskStatus::Terminal
+                || record.abort_requested
+            {
+                continue;
+            }
+            let marked = crate::tasks::set_abort_mark(&record, None)
+                .map_err(|error| error.to_string())?;
+            abort_marks.push(StorageWrite::Task(
+                serde_json::to_value(&marked).map_err(|error| error.to_string())?,
+            ));
+        }
+    }
+    let Some(nested) = parsed.nested.clone() else {
+        // 模型发起的调用：追加结果 entry；同一批里把它名下的嵌套槽删掉（结果文档随任务域退役）。
+        let mut extra = abort_marks;
+        if let Some(live) = rt
+            .conversation_document(crate::harness::generation::LIVE_KIND)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let live_id = document_id(&live)?;
+            if let Some(write) =
+                end_nested_slots(live_id, &live, task.id).map_err(|error| error.to_string())?
+            {
+                extra.push(write);
+            }
+        }
+        let plan = ToolFinishPlan {
+            result: entry,
+            outcome,
+            submission: None,
+            receipt: ToolReceipt::Model,
+            extra,
+        };
+        rt.finish_tool(plan).await.map_err(|error| error.to_string())?;
+        return Ok(());
+    };
+
+    // 嵌套调用（spec §7.3）：**不追加 entry**；结果写进调用方的 `NestedCallDoc` 成员，
+    // 槽在同一批里收尾（`done` + 状态行）。回执是 `{kind:"nested"}`。
+    let started = task.started_at.unwrap_or_else(|| rt.now_ms());
+    let duration_ms = (rt.now_ms() - started).max(0) as u64;
+    let nested_result = nested_result_of(
+        task.id,
+        &entry,
+        result.structured_output.clone(),
+        result.usage.clone(),
+        duration_ms,
+    );
+    let member = rt
+        .task_document(nested.parent, NESTED_CALL_DOC_KIND, &nested.key)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "nested call {} has no member document under task {}",
+                call.call_id, nested.parent
+            )
+        })?;
+    let member_id = document_id(&member)?;
+    let mut extra = abort_marks;
+    extra.push(StorageWrite::DocumentChange {
+        id: member_id,
+        content: crate::DocumentContent::Base {
+            version: member.version + 1,
+            value: json!({
+                "kind": "nested",
+                "taskId": task.id,
+                "result": nested_result,
+            }),
+        },
+    });
+    if nested.progress {
+        if let Some(live) = rt
+            .conversation_document(crate::harness::generation::LIVE_KIND)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            let summary = summary_of(&nested_result, &entry.content);
+            let live_id = document_id(&live)?;
+            if let Some(write) = finish_nested_slot(live_id, &live, task.id, &summary)
+                .map_err(|error| error.to_string())?
+            {
+                extra.push(write);
+            }
+        }
+    }
+    let plan = ToolFinishPlan::nested(entry, outcome, nested.parent, nested.key.clone(), extra);
+    rt.finish_tool(plan).await.map_err(|error| error.to_string())?;
     Ok(())
 }
 

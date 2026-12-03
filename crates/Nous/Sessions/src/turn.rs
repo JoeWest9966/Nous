@@ -19,6 +19,8 @@ use pi_durable::Id;
 
 use nous_env::ExecutionEnv;
 
+pub use crate::tool_set::ToolSet;
+
 /// 一轮的输入。
 #[derive(Debug, Clone)]
 pub struct TurnRequest {
@@ -73,7 +75,9 @@ pub trait TurnDriver: Send + Sync {
 #[derive(Clone)]
 pub struct TurnRuntime {
     pub providers: Arc<dyn Provider>,
-    pub tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>>,
+    /// 工具目录：实现 + 声明（`callers` / `deferred`）。给模型的表与嵌套解析面都从它解
+    /// （`conversation.agent()`，见 [`ToolSet::resolve`]）。
+    pub tools: Arc<ToolSet>,
     /// 这一轮用的时钟：partial 节拍闸与 `generation.startedAt` 都读它。
     pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
 }
