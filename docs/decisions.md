@@ -3390,6 +3390,50 @@ handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt
 write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
 改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
 `generation::start` 统一维护。
+## 2026-12-14 · C3（#146）：`beforeTool` / `afterTool` 落在 `tasks::{hooks,tool}`，熔断 fail-closed
+
+**背景**：上游 §7.2 的 Hooks 表与 Gates 全节：hook 是任务在提交决策前问的一个 typed question，
+由任务在 phase 边界 commit；`beforeTool` 是参数替换链（第一个 block/sleep 短路），`afterTool` 是结果
+替换链。本仓把扩展进程外置后多出一个上游没有的维度：**hook 不可用但工具仍可用**。
+
+**决定**：
+
+1. **语义在 `pi-durable`、传输在 `library-extend`**。`tasks::hooks` 只放纯类型（`Decision` /
+   `GateSleep` / `ToolCall` / `HookClass` / `HookError`）与组合函数（`run_before_chain` /
+   `run_after_chain`）；`tasks::tool` 是 `pi.tool` 任务（`call` / `execute` 两相位 + abort），把
+   `resolve → repair → validate → beforeTool 链 → 再 validate → intent → execute → afterTool` 串起来。
+   hook 的真正来源是宿主侧的 `ToolHook` / `ToolHookRegistry` 接缝；进程外怎么把帧送到扩展是
+   `library-extend` 那一层的事（`ToolHook` 的进程外实现留待扩展 handshake 声明 hook 之后再接）。
+2. **gate park = 睡眠落库 + 每次 wake 从顶部重跑整个 `call` phase**。`sleep` 提交 `sleeping`、
+   checkpoint 仍 `{phase:"call"}`、槽位 `sleeping`；预留把 `wake` 写下来，`call` 重跑解析 / 校验 /
+   每条 `beforeTool` / 再校验。**intent 落库后 `beforeTool` 永不再跑**（checkpoint 换 `execute`，只由
+   恢复到达）。deadline 用 hook 自己的 `api.memo()` first-writer-wins 固定一次，跨 wake / 重启 / 注册表
+   变更都复用（判据 `c3_deadline_is_fixed_across_wakes_by_memo`）。
+3. **注册表说了算**：`Scheduler::publish_gates()`（注册表发布 / 快照替换）与 open 首轮把 parked 的
+   `pi.tool` gate 调用（`gatedCall`：`sleeping` + `{phase:"call"}`）放成可跑，让**现在装着的 gate**
+   重审；`until` 已过走 deadline 路径（`expired`）。这是 spec §7.2「The gates installed now decide」。
+4. **fail-open / fail-closed（本仓独有，上游没有）**：扩展熔断时 gate 不可用。**gate 类
+   （`HookClass::Gate`，能 block/sleep 的）fail-closed**，返回 `block("审批扩展不可用…")`——审批者缺席
+   时宁可不放行；**section / observer 类（`HookClass::Observer`）fail-open**，跳过、保留 `shown`
+   零增量、不影响别的段或工具。判据 `c3_gate_breaker_fails_closed` / `c3_observer_breaker_is_fail_open`。
+   反悔点：若将来能便宜地判断「这个 gate 本来会不会挡这条调用」，可收窄成「只挡它本来会挡的」，
+   避免熔断时连无害工具也挡。
+5. **审批绑定参数 + 参数修改类扩展排在审批类之前**：审批的 key 由它**看到的参数**派生；后面的 hook
+   改参数会让调用以没人批过的参数执行。所以**宿主的扩展编排**把「参数修改类」排在「审批类」之前，
+   让审批看到的是最终参数（判据 `c3_approval_sees_replaced_arguments`：用原参数 key 不解锁、用替换后
+   参数 key 解锁且工具按替换后参数执行）。这条组合策略是宿主的事，不是单个 hook 能自保的。
+6. **`afterTool` 吃每一个结果**：`call` 拒绝（`tool_unavailable` / `invalid` / `blocked` /
+   `invalid_park`）与 `execute` 的 `interrupted` / `restart_limit` / abort 都构造成带 diagnostic `code`
+   的 Harness 错误结果，**同样过 `afterTool` 链**；过了 `restartLimit` 链不再跑
+   （`limit::after_tool_runs`）；abort 在 abort handler 里跑链。harness 错误结果仍 `completed`
+   （isError 结果照 spec「An isError result still completes」），`execute()` 抛错才 `failed`。
+7. **hook 没有 commit 权**：hook 只回答 `Decision`，任务在 phase 边界 commit；hook 的外部副作用随
+   phase 重跑，必须按任务派生的键幂等，预留资源由 `afterTool` 在结果里释放。
+
+**边界**：只做 `beforeTool` / `afterTool`；其余 7 种 hook 归 C4 #147。`parked`（工具内部 park，`execute()`
+返回 `ToolPark`）归 B3 #140，本票的 gate park 用的是 `{phase:"call"}` 睡眠，不是 `parked`。
+**未接**：扩展进程的 `beforeTool` / `afterTool` 帧（需 handshake 先声明扩展提供哪些 hook；C0 的
+`HookRegistration` 目前只记任务名）。判据用 `StaticToolHooks` 注入进程内假实现。
 ## 2026-12-16 · D1（#150）：Inbox 三态、`admit`、final 后继 run 与 `SubmissionSettled`
 
 **背景**：spec §6 全章 + §2.2 的 `SubmissionDraft` + README「Busy Conversations」+ 示例 `19-inbox`

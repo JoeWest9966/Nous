@@ -308,6 +308,11 @@ pub fn failed_outcome(entry_id: Id, message: impl Into<String>) -> Value {
     })
 }
 
+/// 被 abort 时的终态（spec §8.4 abort handler）：`{ status: "aborted", result: { entryId } }`。
+pub fn aborted_outcome(entry_id: Id) -> Value {
+    json!({ "status": "aborted", "result": { "entryId": entry_id } })
+}
+
 /// `replay = unsafe` 恢复时的终态：失败 + 一条说明为什么没重跑。
 pub fn interrupted_outcome(entry_id: Id, tool_name: &str) -> Value {
     failed_outcome(

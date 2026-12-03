@@ -147,7 +147,8 @@ pub enum ToolOutcome {
     Completed,
     Failed,
     Interrupted,
-    /// 被 abort（park 期间被停 / 醒来后被掐断）：终态 `aborted`（spec §8.4 abort handler）。
+    /// 被 abort（park 期间被停 / 醒来后被掐断 / abort handler 跑完 `afterTool` 链）：终态 `aborted`
+    /// （spec §8.4 abort handler，B3 #140 + C3 #146）。
     Aborted,
 }
 
@@ -1249,7 +1250,7 @@ impl TaskHost {
             ToolOutcome::Interrupted => {
                 effect::interrupted_outcome(entry_id, &plan.result.tool_name)
             }
-            ToolOutcome::Aborted => json!({ "status": "aborted" }),
+            ToolOutcome::Aborted => effect::aborted_outcome(entry_id),
         };
         // `completing` hold：任务自有普通工作还活着 → 先 hold（spec §5.5 rule 4）。
         let held = {
