@@ -17,12 +17,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use pi_durable::storage::cursor::{Cursor, ScanOrder};
+// `BEGIN DEFERRED` / `COMMIT` 走 `SqliteExecutor`（快照要在同一个读事务里）。
+use pi_durable::SqliteExecutor;
 use pi_durable::storage::import::ImportedStore;
 use pi_durable::storage::sessions::SessionItem;
 pub use pi_durable::SearchItem;
 use serde_json::{json, Value};
 
 use crate::error::{self, Result, SessionError};
+
+/// `#156`：SSE 首帧要的**同一份切点**上的全部基线数据。
+///
+/// 为什么不是「路由层自己拼几个 GET」：`seq` 与各表必须来自同一个读事务，否则
+/// 「快照到 N，另一个 GET 读到 N+10」没有对账方法（票面 §1 明令禁止）。真源在
+/// 一个 `BEGIN DEFERRED` 读事务里把五样一起读出来；假源给默认实现。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SnapshotView {
+    /// 切点：这份数据对应的提交 `seq`（空库 `None` / 假源 `None`）。
+    pub seq: Option<i64>,
+    /// 完整的 `pi.live`（`run` / `generation` / `tools` / `nestedTools` / `compactions` …）。
+    pub live: Option<Value>,
+    /// entry 历史，新的在前（`snapshot.entries`）。
+    pub entries: Vec<Value>,
+    /// 活的 `tasks` 记录（`status != "terminal"`），id 升序。
+    pub tasks: Vec<Value>,
+    /// 还没收场的提交（`queued` / `placed` / `unanswered`），id 升序 = 队列顺序。
+    pub submissions: Vec<Value>,
+    /// 会话作用域文档的当前值：`[{documentId, kind, key, value}]`。
+    pub documents: Vec<Value>,
+}
 
 /// 端点要读的两类东西：会话快照 + 分页历史。
 pub trait SessionSource: Send + Sync {
@@ -67,12 +90,26 @@ pub trait SessionSource: Send + Sync {
     /// 正在生成的那条消息（`snapshot.generation.message`）；没有就是 `None`。
     fn live_message(&self, session: i64) -> Result<Option<Value>>;
 
+    /// `#156`：首帧的完整基线（同一份切点）。默认实现只拼老的三样 ——
+    /// 假源不假装读得出库里的任务 / 提交 / 文档。
+    fn snapshot_view(&self, session: i64) -> Result<SnapshotView> {
+        let message = self.live_message(session)?;
+        let live = message.map(|message| json!({ "generation": { "message": message } }));
+        Ok(SnapshotView {
+            seq: None,
+            live,
+            entries: self.entries(session)?,
+            tasks: Vec::new(),
+            submissions: Vec::new(),
+            documents: Vec::new(),
+        })
+    }
+
     /// 会话在不在。不存在时端点返回 404，而不是空快照。
     fn exists(&self, session: i64) -> Result<bool> {
         Ok(self.sessions()?.iter().any(|item| item.id == session))
     }
 
-    /// #85：一次性搜索投影。服务端扫一次库，不让客户端逐会话拉历史。
     fn search(&self, query: &str, kind: &str) -> Result<Vec<SearchItem>> {
         let _ = (query, kind);
         Err(SessionError::Conflict("search not configured".into()))
@@ -201,6 +238,45 @@ impl SessionSource for ImportedSource {
     fn live_message(&self, session: i64) -> Result<Option<Value>> {
         pi_durable::storage::sessions::render_live_message_query(&self.db()?, &Self::schema(), session)
             .map_err(|error| SessionError::Internal(format!("render live message: {error}")))
+    }
+
+    /// **一个读事务里的五样**：`seq`（`durable_metadata.next_seq - 1`）、`pi.live`、
+    /// entries、活任务、未收场提交、会话作用域文档。SQLite 的 deferred 事务在第一次读
+    /// 时定住快照，之后的提交看不见 —— 所以这五样对得上同一个 `seq`。
+    ///
+    /// 不缓存连接（见模块顶部那段）：事务只活这一个请求。
+    fn snapshot_view(&self, session: i64) -> Result<SnapshotView> {
+        let db = self.db()?;
+        let schema = Self::schema();
+        db.exec("BEGIN DEFERRED")
+            .map_err(|error| SessionError::Internal(format!("snapshot begin: {error}")))?;
+        let result = (|| {
+            let seq = pi_durable::storage::sessions::current_seq_query(&db, &schema)?;
+            let live = pi_durable::storage::sessions::conversation_live_query(&db, &schema, session)?;
+            let entries = pi_durable::storage::sessions::render_entries_query(&db, &schema, session)?;
+            let tasks = pi_durable::storage::sessions::conversation_tasks_query(&db, &schema, session)?;
+            let submissions =
+                pi_durable::storage::sessions::conversation_submissions_query(&db, &schema, session)?;
+            let documents =
+                pi_durable::storage::sessions::conversation_documents_query(&db, &schema, session)?;
+            Ok::<_, pi_durable::StorageError>(SnapshotView {
+                seq: Some(seq),
+                live,
+                entries,
+                tasks,
+                submissions,
+                documents,
+            })
+        })();
+        // 读事务永远以 `COMMIT` 收尾（它只定快照，不写）；出错也回滚掉，不让它挂在连接上。
+        let finish = match result {
+            Ok(_) => db.exec("COMMIT"),
+            Err(_) => db.exec("ROLLBACK"),
+        };
+        if let Err(error) = finish {
+            return Err(SessionError::Internal(format!("snapshot end: {error}")));
+        }
+        result.map_err(|error| SessionError::Internal(format!("snapshot: {error}")))
     }
 
     fn search(&self, query: &str, kind: &str) -> Result<Vec<SearchItem>> {

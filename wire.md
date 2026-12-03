@@ -312,12 +312,17 @@
 
 用量与账本。`totals` 与 `rows[]` 的四元组完全相同：`totalTokens` / `costTotal` /
 `requests` / `errors`；额外 `rows[].key`（桶名）与 `rows[].label`（可直接上屏）。
-`group_by=day` 用 UTC 日期 `YYYY-MM-DD`（按 entry 的 `model[].timestamp` 归桶）；
-`model` 用 `provider/modelId`（缺失记 `unknown`）；`conversation` 用会话 id 字符串。
+**值来自每会话一份的 `pi.usage` 文档**（spec §8.6，见「用量文档 `pi.usage`」），不是从 entry 现算。
+`group_by=day` 用 UTC 日期 `YYYY-MM-DD`（按**记录这笔花费的提交**里 entry 的 `model[].timestamp`
+归桶）；`model` 用 `provider/<modelId>`（文档的桶键：assistant 消息的 `provider` + `modelId`，
+只有 `model` 字段的方言就取它；工具的花费没有模型身份，归 `unknown`）；
+`conversation` 用会话 id 字符串。
 - `from` / `to` 都是 **epoch 毫秒**，闭开区间 `[from, to)` —— `from` 命中、`to` 不命中。
-  缺省 `from` = 全量起点、缺省 `to` = 全量终点；无时间戳的 entry 不进任何桶、也不进 totals。
-- `requests` 计有时间戳的 `pi.assistant` entry，`errors` 计 `model[].stopReason == "error"`。
-- 只聚合 durable 库里现存 entry；归档/fixture 副本不在内。只读，无分页。
+  缺省 `from` = 全量起点、缺省 `to` = 全量终点；**没有提交时间戳的变更**（只可能来自没带时间戳
+  entry 的提交）不进任何桶、也不进 totals。
+- `requests` 计文档 `models` 桶有内容的变更（一次模型请求一条；压缩摘要那笔没有 entry 也算），
+  `errors` 计 `model[].stopReason == "error"` 的 assistant entry（文档不记请求结局）。
+- 只聚合 durable 库里现存的文档；归档/fixture 副本不在内。只读，无分页。
 
 ### GET /v1/stats/tasks
 
@@ -356,7 +361,8 @@ plugins 这一份与 `nous-app --check` 之后那条插件库检查共用 `Store
 数据监控室「会话树」屏：总数、每会话一行、一份合计。每会话给的是会话 id、所属会话与任务、
 entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首末时间、标题。
 
-`tokens` = 该会话所有 assistant entry 的 `usage.totalTokens` 之和；`models` 去重；
+`tokens` = 该会话 `pi.usage` 文档的合计（`models` + `tools`），`cost` 同源、仍是整数；
+`models` = 文档 `models` 桶的键去掉 `provider/` 前缀后去重；
 `title` 取首条 `pi.user` 的正文（无用户输入时 `(没有用户输入)`）。
 
 ### GET /v1/stats/conversation/:id
@@ -378,10 +384,15 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 数据监控室「账单」屏：合计、按天 / 按小时 / 按模型 / 按会话四组桶，外加一句备注。
 
-- 合计：entry 数、tokens，以及 input / output / cacheRead / cacheWrite / reasoning 分项和 cost。
+- 合计：模型请求数（JSON 字段名仍是 `entries`）、tokens，以及 input / output / cacheRead /
+cacheWrite / reasoning 分项和 cost。
 - 四组桶每桶：label、tokens、cost、调用数，以及 input / output / cacheRead 分项；
   按模型 / 按会话两组按 tokens 降序。
 - 备注固定一句「cost 为 0 不代表免费」—— provider 不回 price 时 `cost` 记 0，`tokens` 才是真数。
+
+值同 `/v1/stats/usage`：来自 `pi.usage` 文档；`byDay` / `byHour` 按记录花费的提交时间归桶；
+工具结果 / 嵌套调用的花费进 tokens / cost / 分项，不进 `calls`（它没有模型身份）也不进 `byModel`。
+**本票落地前没有 `pi.usage` 文档的会话，历史读数从 0 起**（不强行回填，见 decisions 2026-12-19）。
 
 `/v1/stats/usage` 是**单** `group_by` 四元组；`cost` 是**四组一起**带 usage 分项 + 按小时，两者不重复。
 
@@ -427,8 +438,14 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
   `model` → 编目 `default` → 都没有就 **503 `{error:"没有可用模型"}`**，不许静默受理。
 - `waitMs`：`0`（或省略）回 202；`>0` 最多等这么久，轮次完成回 **200 且带答案 entry**，
   超时回 202（答案仍走 SSE）。真实等待绑在轮次完成信号上，不是 sleep 轮询。
-- `whenBusy`：`queue`（默认，忙时排队）或 `interrupt`（先停当前轮次再受理）；
-  非法值 400。忙时判定以服务端会话状态为准，客户端不自己猜。
+- `whenBusy`：三个可收的值 + 一个明确不支持的清单（`#156`，契约升到 2）。
+  - `queue`（默认）：忙时排队，轮次结束后答。
+  - `interrupt`：先停当前轮次再受理（旧语义，一字不变）。
+  - `followUp`：**`queue` 的有界别名**（上游 `followUp` 就是「排在 run 之后」）。
+  - `steer` / `reject`：**明确不支持**，回 **400**，错误文本指向
+    `/v1/capabilities` 的 `agent.whenBusy`。**不静默换成排队** —— 那会把一句插话变成
+    另一种行为。功能本体在 D1 #150 的 HTTP 接入票，落地时先改这一节与 `agent` 块。
+  - 非法值 400。忙时判定以服务端会话状态为准，客户端不自己猜。
 - 起轮时**一条** `pi.system` 承载本轮的系统提示词（C5 #148 起只有一个写入口）：模板/技能正文
   在 `sections.prompts`，扩展渲染的段**按 section key** 放进 `sections.<key>`（不是合并过的
   `sections.extensions`），值已按清单的 `tag` 包成 `<tag>\n…\n</tag>`（`tag` 为空则原样）。
@@ -450,7 +467,7 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 | type | 我们依赖什么 | 备注 |
 |---|---|---|
-| `snapshot` | `generation?.message`；`entries[].model[].timestamp` | 重连第一帧。有正在生成的消息就续上，没有就只当「连上了」。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
+| `snapshot` | `generation?.message`；`entries[].model[].timestamp`；另有 `live` / `tasks` / `submissions` / `documents` / `signals` / `context`（见下面「首帧」一节） | 重连第一帧 + **完整基线**（同一读事务、同一 `seq` 切点）。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
 | `message_start` | `message.role === "assistant"` | user/system 也发，只有 assistant 该开口一个气泡 |
 | `message_update` | `changes[]` | 见下 |
 | `message_end` | `entry.kind === "pi.assistant"` 时收尾 | 助手气泡结束，把攒的字定稿 |
@@ -459,6 +476,62 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 | `task_failed` | `message` `taskId` | 只在任务进入终态且 `outcome.status == "failed"` 时发；中途状态与成功的终态都不发 |
 | `tool_execution_start` | `toolCallId` `toolName` | 开一个工具卡片 |
 | `tool_execution_update` | `toolCallId` `output` | `output.append` / `output.set` 追加 / 覆盖 |
+
+#### 帧信封：`sessionId` + `seq`（#156）
+
+每一帧都带两个**信封**字段（加法，事件体一个字段都不改）：
+
+- `sessionId`（数字）：这一帧属于哪条会话。
+- `seq`（数字）：这一帧对应的**提交序**。快照帧的 `seq` 是**切点**。
+- `seqFrom`（数字，**只在合帧跨提交时出现**）：这一帧合并的第一条提交；`seq` 是最后一条。
+  单提交帧不带它，客户端别把它当「总是有」。
+
+规则：
+
+- **`seq` 跳号不是丢帧。** 一条提交可以产 0 帧（`docs/projection.md` §1 的「0 帧」格子），
+  客户端**不许**假设 `seq + 1`。唯一认丢帧的方式是连接被关。
+- **同一份提交重放 = 逐字节相同的帧。** 客户端按身份（`seq` + 对象 id）去重，不按到达顺序。
+- **状态转换不被文本合帧压住**：只有 `message_update` 参与 16ms 合帧；遇到别的帧先把缓冲
+  冲掉再发它（`tool_execution_start` 不许等工具结束）。
+- group commit（D6 #155）不改变逐提交的 `seq` 与发布线序。
+
+稳定身份（能挂对象的键，**不许**用数组下标 / 进程内计数 / 正文 / 到达顺序）：
+
+| 对象 | 身份键 |
+|---|---|
+| 会话 / 提交 | `sessionId`、`seq` |
+| run | `pi.live.run.taskId`（generation 的任务；**没有**单独的 `runId`） |
+| 任务 | `taskId`（`task_failed.taskId`、快照 `tasks[].id`、`live.compactions[].taskId` …） |
+| 提交 / 输入 | `submissionId`、`requestId`（幂等锚） |
+| 工具调用 | `callId`；嵌套调用再加 `parentCallId`（=`<父 callId>/<key>` 的前缀） |
+| 消息 / entry | `messageId`（= entry id）、`entryId`（`entry.id`） |
+
+**流式中的那条消息还没有 entry id**：`message_update` 靠 `sessionId` + `seq` 关联（一条会话
+同一刻只有一条 live generation；`pi.live.generation.startedAt` 是它的开始时刻）。它收尾时才
+变成 entry，`message_start` / `message_end` 带 `messageId` / `entryId`。**`contentIndex` 是块
+下标，不是消息身份** —— 别拿它当 key 去重。
+
+#### 首帧 `snapshot`：完整基线（#156）
+
+`snapshot` 是**替换基线**，不是叠加。它在**同一个读事务**里取下面这些，信封上的 `seq`
+就是那个切点（不存在「快照到 N、另一个 GET 读到 N+10」）：
+
+| 字段 | 内容 | 老客户端 |
+|---|---|---|
+| `session` | `GET /v1/sessions` 里那一条 | 同前 |
+| `generation.message` | 正在生成的半截消息（= `live.generation.message`） | 同前 |
+| `entries` | entry 历史，**新的在前**；唯一的时间源 | 同前 |
+| `live` | **完整 `pi.live`**：`run`（`taskId` / `inputs` / `turns` / `first` / `afterRun` / `yield`）、`generation`（`attempt` / `startedAt` / `message` / `retry` / `deferred`）、`tools`、`nestedTools`、`compactions`、`compactionFailure`、`runFailure` | 加法键 |
+| `tasks` | 活的 `tasks` 记录（`status != "terminal"`），id 升序 | 加法键 |
+| `submissions` | 还没收场的提交（`queued` / `placed` / `unanswered`），**id 升序 = 队列顺序** | 加法键 |
+| `documents` | 会话作用域文档的当前值 `[{documentId, kind, key, value}]`（`pi.inbox` / `pi.agent` …） | 加法键 |
+| `signals` | 还没消费 / 没过期的等待键：`{taskId, signal, version?, key, deadline?, arrived}`。`arrived:true` = 值已到、任务还没消费（early signal） | 加法键 |
+| `context` | 当前上下文起点：`{startEntryId, boundary:{entryId, kind, head}}`。`pi.reset` 的 `head` 是自己；`pi.compaction` 的 `head` 是第一条保留的 entry（库里渲染成 `parent`）；两者都没有 = `startEntryId:null`（从第一条起） | 加法键 |
+
+**慢消费者：`broadcast::Lagged` 后关流，不 `continue`。** 服务端不替客户端重放补丁流
+（`docs/streaming.md` §2.2：补丁流不是可独立应用的快照）。落后超过通道容量、或未发送
+字节撞 1MB 硬顶，这条 SSE 连接就被关闭；客户端重连拿一份新 `snapshot`。没有
+`resync_required` 事件 —— 关流本身就是信号，少一种客户端必须解释的帧。
 
 `message_update` 的 `changes[]` —— **全集来自 pi-durable 的 `MessageChange`**
 （`node_modules/@earendil-works/pi-durable/dist/harness/events.d.ts`），不是猜的：
@@ -698,6 +771,68 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
   「这个发行版有这条代码」：只读装配 / `--check` / 没装运行时（provider 与工具表）的进程回
   `false` —— 那种进程根本起不了轮，报 `true` 就是假话。宿主侧的判定是
   `Host::resume_orphans()`（= 有装配运行时），客户端不读它也不改变行为（见下一节）。
+
+#### 能力粒度：`agent` 块（#156）
+
+`Sessions` 模块的 `enabled` 只说「装没装」，说不了「能不能 steer」「审批门在哪」
+「慢客户端会怎样」。桌面端的 `capability.rs` **只读这一块**，不靠 404 猜。
+
+- 顶层 `contract` 从 1 升到 **2**（`whenBusy` 加了 `followUp` 别名、`agent` 是加法块；
+  老客户端不读 `agent`，行为不变）。
+- 块里的值按功能票落地推进；**未实现就写 `false`，不写「大概能用」。**
+- 扩展的可观察状态：`pi.ext` 文档 + `POST /v1/extensions/reload` 之后注册表重新发布
+  （能力表在 reload 后**不变**：它描述发行版，不描述某次装载）。
+
+<!-- agent-capabilities:start -->
+```json
+{
+  "contract": 2,
+  "snapshot": {
+    "cut": "seq",
+    "fields": [
+      "session", "generation", "live", "entries", "tasks",
+      "submissions", "documents", "signals", "context"
+    ]
+  },
+  "events": {
+    "identity": [
+      "sessionId", "seq", "taskId", "submissionId", "requestId",
+      "callId", "parentCallId", "messageId", "entryId"
+    ],
+    "runIdentity": "live.run.taskId",
+    "seq": { "last": "seq", "first": "seqFrom", "gapsAreLossless": true },
+    "slowConsumer": "disconnect"
+  },
+  "features": {
+    "signals": true,
+    "approvals": false,
+    "steer": false,
+    "followUp": true,
+    "reset": false,
+    "handoff": false,
+    "compaction": { "configure": true, "manual": false, "auto": false, "triggers": [] },
+    "nestedTools": { "snapshot": true, "events": false },
+    "backgroundTasks": { "observe": true, "signal": true, "abort": false }
+  },
+  "whenBusy": {
+    "accepted": ["queue", "interrupt", "followUp"],
+    "aliases": { "followUp": "queue" },
+    "unsupported": ["steer", "reject"]
+  },
+  "extensions": {
+    "protocol": 4,
+    "stateDocument": "pi.ext",
+    "reload": true,
+    "probe": true,
+    "registryRefresh": "reload"
+  }
+}
+```
+<!-- agent-capabilities:end -->
+
+判据：`crates/Nous/Server/tests/client_contract.rs` 的 `capabilities_declare_agent_granularity`
+（逐键）与 `the_agent_capability_block_in_wire_md_matches_the_declaration`（**本文件这段 JSON
+与编译器里的常量逐字段相等** —— 文档不是散文）。
 
 #### 启动续写：`resumeOrphans`（#113）
 
@@ -1133,6 +1268,26 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 - **纯度纪律**：扩展只允许读宿主喂的已提交状态与注入的 `now`；**不许**持跨调用可变状态、
   取进程时钟 / 随机 / 环境变量。写在 SDK 的 `Section` / `Tool` 文档与探针判据里
   （`nous-ext-probe state-purity` / `state-resume` / `state-idempotent`）。
+
+### 用量文档 `pi.usage`（#152 D3）
+
+**花费的真相在文档域**：每会话一份 `pi.usage`，`/v1/stats/*` 的用量与账单只做投影
+（spec §8.6）。会话第一次记账时铸造（`fork: initial` 的子会话从零起算），字段名照上游 camelCase：
+
+| 字段 | 值 |
+|---|---|
+| `kind` | `pi.usage` |
+| `scope` | `{kind: "conversation", conversationId}` |
+| `history` | `rewindable`（as-of 读 = 该点的用量；**与上游 `latest` 的偏离见 decisions 2026-12-19**） |
+| `fork` | `initial`（子会话从零起算，父后续花费不泄漏） |
+| 值 | `{models: {"provider/modelId": Usage}, tools: {toolName: Usage}}` |
+
+- **`models`**：assistant entry 的 `usage`（按消息自己的 `provider/modelId` 归桶），外加压缩摘要
+  每次尝试的响应 `usage`（§8.7，那笔没有 entry）。
+- **`tools`**：`pi.tool-result` 的 `usage`，按工具名归桶（工具的花费没有模型身份）；嵌套调用的
+  结果提交也计在这里。
+- **记账点 = 提交点**：每次 `commit` 一次变更、写整份 base（§8.6 `checkpoint: complete base on
+  every change`），与产生它的 entry / 状态转换**同一个 commit**，不是事后补账。
 
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 

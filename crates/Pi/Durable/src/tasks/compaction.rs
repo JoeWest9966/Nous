@@ -221,75 +221,24 @@ async fn update_status(
 
 // ── 记账：摘要花费进 pi.usage ─────────────────────────────────────────
 
-/// 把一次摘要响应的 usage 加到 `pi.usage.models[provider/modelId]`（一次提交）。
+/// 把一次摘要响应的 `usage` 记进会话的 `pi.usage.models[provider/modelId]`（spec §8.6 / §8.7）。
+///
+/// 返回**与分类这次尝试同一个提交**的写：摘要没有 entry（放不放进上下文都一样），这笔花费只能
+/// 记在这里；放不进去 / 失败 / 中止 / 过期的尝试同样计。累加与文档铸造走 `usage_ledger`（D3
+/// 收口的那一套），本文件不再自己写一份算术 —— 缺文档时那套会顺手铸一份（`fork: initial`）。
 async fn record_usage(
     rt: &crate::tasks::runtime::TaskRuntime,
-    conversation: Id,
     response: &Value,
 ) -> Result<Vec<StorageWrite>, String> {
-    let Some(usage) = response.get("usage") else {
+    let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) else {
         return Ok(Vec::new());
     };
-    let provider = response.get("provider").and_then(Value::as_str).unwrap_or("");
-    let model = response.get("model").and_then(Value::as_str).unwrap_or("");
-    let key = format!("{provider}/{model}");
-    let existing = rt
-        .conversation_document("pi.usage")
+    let Some(key) = crate::usage_ledger::model_key(response) else {
+        return Ok(Vec::new());
+    };
+    rt.record_usage(&[crate::UsageContribution::model(key, usage.clone())])
         .await
-        .map_err(|error| error.to_string())?;
-    let mut value = existing
-        .as_ref()
-        .map(|document| document.value.clone())
-        .unwrap_or_else(|| json!({ "models": {}, "tools": {} }));
-    if !value.get("models").is_some_and(Value::is_object) {
-        value["models"] = json!({});
-    }
-    let mut entry = value["models"]
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| json!({ "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 } }));
-    merge_usage(&mut entry, usage);
-    value["models"][&key] = entry;
-    Ok(match existing {
-        Some(document) => {
-            let id = document
-                .record
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| "pi.usage record has no id".to_string())?;
-            vec![StorageWrite::DocumentChange {
-                id,
-                content: DocumentContent::Base {
-                    version: document.version.max(1),
-                    value,
-                },
-            }]
-        }
-        None => {
-            // 文档 id：用会话现存的 live id 之外的单例。没有就交给调用方建；这里借 task 会话的 live 不行，
-            // 因此缺文档时直接跳过（D3 落地后统一建）。至少不 panic。
-            let _ = conversation;
-            Vec::new()
-        }
-    })
-}
-
-fn merge_usage(entry: &mut Value, usage: &Value) {
-    for key in ["input", "output", "cacheRead", "cacheWrite", "totalTokens"] {
-        let add = usage.get(key).and_then(Value::as_i64).unwrap_or(0);
-        let current = entry.get(key).and_then(Value::as_i64).unwrap_or(0);
-        entry[key] = json!(current + add);
-    }
-    if let Some(cost) = usage.get("cost") {
-        if !entry.get("cost").is_some_and(Value::is_object) {
-            entry["cost"] = json!({});
-        }
-        for key in ["input", "output", "cacheRead", "cacheWrite", "total"] {
-            let add = cost.get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            let current = entry["cost"].get(key).and_then(Value::as_f64).unwrap_or(0.0);
-            entry["cost"][key] = json!(current + add);
-        }
-    }
+        .map_err(|error| error.to_string())
 }
 
 // ── 设置 ──────────────────────────────────────────────────────────────
@@ -546,7 +495,7 @@ async fn phase_summarize(
         }),
     };
 
-    let mut extra = record_usage(rt, input.conversation, &response).await?;
+    let mut extra = record_usage(rt, &response).await?;
     if let Some(summary) = compaction::summary_text(&response) {
         extra.extend(clear_status_and_failure(rt, input.conversation, input.live, task.id).await?);
         return place(rt, task, &input, first_kept, &summary, extra).await;

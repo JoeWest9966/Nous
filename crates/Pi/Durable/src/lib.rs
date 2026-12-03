@@ -19,6 +19,7 @@ pub mod session;
 pub mod storage;
 pub mod tasks;
 pub mod types;
+pub mod usage_ledger;
 
 pub use error::{Result, StorageError};
 pub use storage::commit::{
@@ -30,6 +31,8 @@ pub use storage::scans::{DocumentQuery, SubmissionQuery, TaskQuery};
 pub use storage::search::{ext_refs, search_documents, search_sessions, usage, SearchItem};
 pub use storage::storage::{EntryQuery, Storage};
 pub use storage::documents::{DocumentPoint, StoredDocument};
+/// `pi.usage` 的花费账本原语（spec §8.6）：类型、记录、累加与写。
+pub use usage_ledger::{diff_values, model_key, UsageContribution};
 /// 只读直查的共用面（`nous-sessions` 的 `ImportedSource` 用它）：库、schema、查询版渲染。
 pub use pi_chord::sqlite::{LocalDatabase, SqliteExecutor, SqliteValue};
 pub use storage::sqlite::schema::SqliteSchema;

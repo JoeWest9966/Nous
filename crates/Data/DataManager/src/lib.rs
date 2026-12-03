@@ -22,6 +22,7 @@ pub mod util;
 pub mod overview;
 pub mod conversations;
 pub mod cost;
+pub mod doc_usage;
 pub mod health;
 
 /// 聚合错误：读口失败一律带路径与原因，端点层映射成 `{error}`。
@@ -98,13 +99,6 @@ pub struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, other: Totals) {
-        self.total_tokens += other.total_tokens;
-        self.cost_total += other.cost_total;
-        self.requests += other.requests;
-        self.errors += other.errors;
-    }
-
     fn as_json(self) -> Value {
         json!({
             "totalTokens": self.total_tokens,
@@ -118,44 +112,6 @@ impl Totals {
 /// 金额按原值累加（真库里是数字；避免微单位编码引入解析歧义）。
 fn cost_json(total: f64) -> Value {
     json!(total)
-}
-
-fn number(value: Option<&Value>) -> i64 {
-    value
-        .and_then(|v| v.as_i64())
-        .or_else(|| value.and_then(Value::as_u64).and_then(|n| i64::try_from(n).ok()))
-        .or_else(|| value.and_then(Value::as_f64).map(|n| n as i64))
-        .unwrap_or(0)
-}
-
-/// 一条 assistant entry 的 `model[]` 里的那一条消息。只认有时间戳的消息；
-/// 没有时间戳就无法归桶（wire.md 钉死：不进任何桶，也不进 totals）。
-fn entry_totals(record: &Value) -> Option<(i64, String, Totals)> {
-    if record.get("kind").and_then(Value::as_str) != Some("pi.assistant") {
-        return None;
-    }
-    let message = record.get("model")?.as_array()?.first()?;
-    let at = number(message.get("timestamp"));
-    if at == 0 {
-        return None;
-    }
-    let usage = message.get("usage");
-    let tokens = number(usage.and_then(|u| u.get("totalTokens")));
-    let cost = number(usage.and_then(|u| u.get("cost")).and_then(|c| c.get("total")));    let errors = i64::from(
-        message.get("stopReason").and_then(Value::as_str) == Some("error"),
-    );
-    let model = message
-        .get("provider")
-        .and_then(Value::as_str)
-        .zip(message.get("modelId").and_then(Value::as_str))
-        .map(|(provider, model_id)| format!("{provider}/{model_id}"))
-        .unwrap_or_else(|| "unknown".to_string());
-    Some((at, model, Totals {
-        total_tokens: tokens,
-        cost_total: cost as f64,
-        requests: 1,
-        errors,
-    }))
 }
 
 fn utc_day(epoch_ms: i64) -> String {
@@ -180,8 +136,14 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// `GET /v1/stats/usage`：全量扫 `entries.record` 一次，Rust 侧解析 JSON 聚合。
-/// 不建索引、不建物化表、不改 durable、不另开写通道（票面实现约束 1/2/3）。
+/// `GET /v1/stats/usage`：从每会话的 `pi.usage` 文档现算（#152 / D3，spec §8.6），
+/// Rust 侧解析 JSON 聚合。不建索引、不建物化表、不改 durable、不另开写通道。
+///
+/// 花费（tokens / cost）的真相在文档里；`requests` = 文档修订链上 `models` 桶有内容的那几条
+/// 变更（一次模型请求 = 一次这样的提交，§8.6；压缩摘要的也用没有 entry、只记在这里）；
+/// `errors` 仍是请求结局，住在 assistant entry 上。时间归属 = 变更所在提交的时间戳
+/// （模块 `doc_usage` 头）。带 `group_by=model` 时工具的花费（无模型身份）归 `unknown` 键，
+/// 所以 `rows` 的和总是回到 `totals`。
 pub fn usage(
     durable_db: &Path,
     window: UsageWindow,
@@ -190,35 +152,39 @@ pub fn usage(
     let db = LocalDatabase::open_read_only(durable_db).map_err(|error| {
         StatsError::Storage(format!("open {}: {error}", durable_db.display()))
     })?;
-    let rows = db
-        .all("SELECT record FROM entries", &[])
-        .map_err(|error| StatsError::Storage(error.to_string()))?;
+    let scan = crate::doc_usage::scan_entries(&db)?;
+    let docs = crate::doc_usage::load_docs(&db)?;
+
     let mut totals = Totals::default();
     let mut buckets: BTreeMap<String, Totals> = BTreeMap::new();
-    for row in rows {
-        let text = match row.get("record").and_then(SqliteValue::as_str) {
-            Some(text) => text,
-            None => continue,
-        };
-        let record: Value = match serde_json::from_str(text) {
-            Ok(record) => record,
-            Err(_) => continue,
-        };
-        let Some((at, model, request)) = entry_totals(&record) else { continue };
-        // 闭开区间 [from, to)：from 命中、to 不命中（wire.md 钉死）。
-        if window.from.is_some_and(|from| at < from) || window.to.is_some_and(|to| at >= to) {
+    for doc in &docs {
+        for change in crate::doc_usage::changes(doc, &scan.times) {
+            if !crate::doc_usage::in_window(change.at, window.from, window.to) {
+                continue;
+            }
+            accumulate(
+                &mut totals,
+                &mut buckets,
+                group_by,
+                change.at,
+                doc.conversation,
+                &change.value,
+            );
+        }
+    }
+    // errors：请求结局住在 assistant entry 上（文档不记它），窗口按 entry 时间戳；
+    // 归桶规则与 #62 一致（day / model / conversation），所以每个桶的 errors 之和仍等于 totals。
+    for (at, model, conversation) in &scan.errors {
+        if !crate::doc_usage::in_window(*at, window.from, window.to) {
             continue;
         }
+        totals.errors += 1;
         let key = match group_by {
-            GroupBy::Day => utc_day(at),
-            GroupBy::Model => model,
-            GroupBy::Conversation => record
-                .get("conversationId")
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "unknown".to_string()),
+            GroupBy::Day => utc_day(*at),
+            GroupBy::Model => model.clone(),
+            GroupBy::Conversation => conversation.clone(),
         };
-        totals.add(request);
-        buckets.entry(key).or_default().add(request);
+        buckets.entry(key).or_default().errors += 1;
     }
     let rows = buckets
         .into_iter()
@@ -244,6 +210,38 @@ pub fn usage(
         "totals": totals.as_json(),
         "rows": rows,
     }))
+}
+
+/// 把一次变更的花费加进 totals 与当前 `group_by` 的桶。
+///
+/// `models` 桶每有一条（= 一次模型请求）算一次 `requests`；`tools` 桶只算 tokens / cost。
+/// `group_by=model` 时工具的花费归 `unknown`（它没有模型身份），于是行和总能回到 totals。
+fn accumulate(
+    totals: &mut Totals,
+    buckets: &mut BTreeMap<String, Totals>,
+    group_by: GroupBy,
+    at: i64,
+    conversation: i64,
+    delta: &Value,
+) {
+    for (field, tools_key) in [("models", None), ("tools", Some("unknown"))] {
+        for (key, usage) in crate::doc_usage::bucket_of(delta, field) {
+            let parts = crate::doc_usage::parts(&usage);
+            let bucket_key = match group_by {
+                GroupBy::Model => tools_key.map(str::to_string).unwrap_or(key),
+                GroupBy::Day => utc_day(at),
+                GroupBy::Conversation => conversation.to_string(),
+            };
+            let requests = i64::from(field == "models");
+            totals.total_tokens += parts.tokens;
+            totals.cost_total += parts.cost;
+            totals.requests += requests;
+            let bucket = buckets.entry(bucket_key).or_default();
+            bucket.total_tokens += parts.tokens;
+            bucket.cost_total += parts.cost;
+            bucket.requests += requests;
+        }
+    }
 }
 
 /// `GET /v1/stats/tasks`：`tasks` 表 `GROUP BY status` 现算（不从内存计数器读）。

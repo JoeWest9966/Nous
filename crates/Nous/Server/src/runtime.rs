@@ -111,6 +111,9 @@ pub fn faux_catalog() -> ModelsResponse {
 
 /// faux 的 provider 实例：固定文本 + 无节流的多帧流，终态 stop。
 /// 用 factory 每次现造一条脚本，连发多条消息也都是同一句固定回复（不是一次性队列）。
+///
+/// `#156`：`NOUS_FAUX_SCENARIO` 换脚本（只认 `docs/faux-scenarios.md` 里那 11 个名字）。
+/// 默认一字不变；场景只是验收入口，不进任何产品路径。
 fn faux_provider() -> Arc<dyn pi_ai::Provider> {
     use pi_ai::providers::faux::{
         faux_assistant_message, FauxProvider, FauxScript, FauxStep,
@@ -123,9 +126,33 @@ fn faux_provider() -> Arc<dyn pi_ai::Provider> {
         "http://localhost:0",
     );
     let script = FauxScript::new();
-    script.append_responses(vec![FauxStep::factory(|_| {
-        faux_assistant_message(FAUX_REPLY, pi_ai::StopReason::Stop)
-    })]);
+    match crate::scenarios::from_env().as_deref() {
+        // 两条各答一次：客户端要能画「多 assistant message」的先后。
+        Some("multi-message") => script.append_responses(vec![
+            FauxStep::text("first reply（场景一：第一条 assistant message）"),
+            FauxStep::text("second reply（场景一：第二条 assistant message）"),
+        ]),
+        // 慢流：让「只连不读的客户端」在可观察的时间里把广播缓冲顶满。
+        Some("slow-stream") => {
+            script.append_responses(vec![FauxStep::factory(|_| {
+                faux_assistant_message(
+                    "slow stream 场景：一长串字，按 40 token/s 吐出来。".repeat(20),
+                    pi_ai::StopReason::Stop,
+                )
+            })]);
+            script.append_responses(vec![FauxStep::factory(|_| {
+                faux_assistant_message(FAUX_REPLY, pi_ai::StopReason::Stop)
+            })]);
+        }
+        _ => script.append_responses(vec![FauxStep::factory(|_| {
+            faux_assistant_message(FAUX_REPLY, pi_ai::StopReason::Stop)
+        })]),
+    }
+    let script = if crate::scenarios::from_env().as_deref() == Some("slow-stream") {
+        FauxScript::with_tokens_per_second(script, 40.0)
+    } else {
+        script
+    };
     FauxProvider::with_models(script, vec![model])
 }
 

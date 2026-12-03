@@ -3935,6 +3935,56 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
 - D3 #152 决定 `pi.usage` 的文档 id / 形状与本票不同 → 只改 `tasks::compaction::record_usage`
   一处，别在两处记账。
 
+## 2026-12-18 `#156` Agent 客户端契约：帧信封 / 完整快照 / 能力块 / `whenBusy` 别名
+
+**背景**：`#132` 的 20 张票各自加 `/v1` 语义，但没人规定「重连第一帧够不够当基线」「每帧怎么挂回
+提交」「慢客户端会怎样」。NousDesk 只能猜；`Lagged(_) => continue` 这种实现还能悄悄跳过一段。
+
+**决定 1：帧信封是加法，`sessionId` + `seq` 每帧都带。**
+事件体一个字段不改；信封由 `nous_wire::Frame` 手写序列化（不是 `#[serde(flatten)]`，那会给
+`#[serde(other)]` 的 `Unknown` 变体添无意义字段）。`seq` 是「这一帧最后一个来源提交」，
+合帧跨提交时另带 `seqFrom`（第一个）。**`seq` 跳号不是丢帧**（一次提交可以 0 帧），客户端唯一
+的丢帧判据是连接被关。run 没有单独的 `runId` —— 就是 `pi.live.run.taskId`（与 generation
+同一个任务），不再造第二个身份。
+
+**决定 2：首帧快照在同一个读事务里取全量，`seq` 是切点。**
+`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 = 队列顺序）、
+`documents`（会话作用域当前值）、`signals`（等待键 + early signal）、`context`（reset/handoff/
+compaction 边界）全部内嵌。不内嵌任何要靠第二个 GET 去对账的东西。终态任务不进快照：线上调度器
+心跳有十几万行，按库龄增长的首帧不是一个客户端基线。
+
+**决定 3：慢消费者关流，不发 `resync_required`。**
+广播 `Lagged` 与「未发送字节撞 1MB」走同一条路：关掉这条 SSE。客户端重连拿新 `snapshot`
+（替换基线，不是叠加）。少一种客户端必须解释的帧；补丁流不是可独立应用的快照
+（`docs/streaming.md` §2.2）。
+
+**决定 4：`whenBusy` 的契约升到 2，`followUp ≡ queue` 是有界别名，`steer` / `reject` 400。**
+旧值 `queue` / `interrupt` 一字不变。`followUp`（上游「排在 run 之后」）与今天的 `queue` 行为
+相同，收下并写进 `capabilities.agent.whenBusy.aliases`。`steer` / `reject` 在 D1 的 HTTP 接入
+之前**明确 400**，错误文本指向能力块 —— **不静默换成排队**，否则一句插话会变成另一种行为。
+契约从 1 升到 2（`/v1/capabilities.contract` 与 `agent.contract` 两处同值）。
+
+**决定 5：能力粒度进 `/v1/capabilities.agent`，不在模块 `enabled` 里猜。**
+`signals` / `approvals` / `steer` / `followUp` / `reset` / `handoff` / `compaction`
+（configure/manual/auto/triggers 分开）/ `nestedTools`（snapshot/events 分开）/
+`backgroundTasks`（observe/signal/abort 分开）/ `extensions`（PROTOCOL 4、`pi.ext`、reload、
+probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
+`nous_device::agent::declaration()` 由测试逐字段比对（文档不是散文）。
+
+**决定 6：11 条 faux 场景落成可跑的名字（`NOUS_FAUX_SCENARIO`），状态夹具与真轮次分开。**
+`Provider` 场景（multi-message / slow-stream）由 faux 脚本驱动真轮次；`State` 场景在启动时把
+`pi.live` / `tasks` / `submissions` / `entries` / 会话文档写成目标状态 —— 功能本体仍归
+`#133–#155`，本票只保证客户端今天就有确定形状可跑。目录见 `docs/faux-scenarios.md`。
+
+**反悔点**：
+
+- D1 的 HTTP 接入落地时：`steer` / `reject` 变成真值，`followUp` 与 `queue` 若语义分叉
+  （例如 `queue` 保留「先 abort 再排队」的旧含义）→ 再升契约，并把别名写进同一张表。
+- 若客户端确实需要「补丁流重放」而不是重连（例如移动端断线续传）→ 先证明补丁流可独立应用，
+  再加 `resync_required`；今天的关流语义不许改。
+- 终态任务进快照的诉求出现（例如「最近失败的任务」）→ 加**有界**窗口（最近 N 条），
+  不许把整表塞进首帧。
+
 ## 2026-12-18 · #157：derived blocked（三原因）/ abort → orphaned / 内置任务收尾 / `tool_unavailable` 补分支
 
 **背景**：A1（#133）的版本闸只看「记录 vs 定义」，A2（#135）的 abort 五步法假设「定义总能接这
@@ -3991,3 +4041,58 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
   要换成持久化清单的 sha，而不是进程内计数器 —— 只改 `identity()` 一处。
 - 如果出现并行调度（多个 invocation 真并发），`abort_task` 的「没有活 invocation」判断要改成
   查在飞表，而不是「记录不是 `running`」；那一条写在 `abort_task` 的注释里。
+
+## 2026-12-19 · D3（#152）：`pi.usage` 迁文档域，DataManager 只剩投影
+
+**背景**：spec §8.6 —— 用量是**会话文档**，随会话走、随 fork / rewind；§8.4 嵌套调用的结果提交
+也记 `usage`；§8.7 摘要的花费计入 `pi.usage`。此前用量在 `crates/Data/DataManager/src/cost.rs`，
+是管理库的独立账：fork 之后子会话继承多少无法表达，rewind 不回溯。
+
+**决定**：
+
+1. **真相在文档域，每会话一份 `pi.usage`**，值形状 `{models: {"provider/modelId": Usage},
+   tools: {toolName: Usage}}`（字段名照上游 camelCase，`Usage` 原样 JSON 逐计数器累加，不引
+   强类型 —— 见 `crates/Pi/Durable/src/usage_ledger.rs` 头）。`models` 收 assistant 消息与压缩
+   摘要（后者没有 entry）的 `usage`；`tools` 收工具结果（含嵌套调用）自报的 `usage`，按工具名
+   归桶（工具的花费没有模型身份）。
+2. **记账点 = 提交点**：`TaskRuntime::record_usage` 在同一把存储锁里找到（或铸出）这份文档、
+   累加、产出写，调用方把写并进**产生它的那次 commit**（模型请求的 assistant entry、工具结果的
+   `pi.tool-result`、摘要的分类提交）。不允许事后补账：读侧靠「相邻两份 base 的差」摊明细，
+   补账会让一笔花费落在错误的提交时间上。
+3. **每次变更写整份 base**（§8.6 `checkpoint: () => true`）：读侧只要相邻 base 相减就能归桶，
+   不必另建明细表（票面约束：不建表、不改 durable schema）。
+4. **与上游的一处刻意偏离**：`history` 用 `rewindable`（上游 §8.6 写的是 `latest`）。理由：
+   「用量随文档回到该点」这条判据要能用 as-of 读验证，`latest` 会把旧 revision 丢掉；代价是修订链
+   变长（每笔花费一条 base），由 DataManager 侧只读摊平，不影响写路径。反悔点：修订链被实测成
+   写入瓶颈（每天上万笔）时改回 `latest` + 一张派生汇总表，判据改成「派生表随文档一起回滚」。
+5. **`fork: initial`**：fork 出来的子会话**从零起算**（§8.6「A fork starts at zero」），父会话
+   已有的花费不复制进子；父后续的花费也进不了子（各写各的文档）。子会话首次记账时才铸第一份文档。
+6. **迁移只向前**：本票落地前 DataManager 从 entry 现算的历史账目**保留只读、不回填**
+   （`entries.record` 一行没动，历史仍能按旧口径读出）；本票之后的新花费只进文档，`/v1/stats/*`
+   的用量与账单**只从文档读**。于是旧会话在本票之后读数从 0 起 —— 这是明说的代价，见 `wire.md`
+   的 `/v1/stats/cost` 段。反悔点：需要一致的历史曲线时，写一个一次性的回填器把 entry 的 usage
+   摊成 `pi.usage` 的 base（本事票据不做的理由：回填会把「当时的价格」与「回填时刻」混在一起，
+   且票面要求「不强行回填」）。
+7. **端点形状不变、只是换数据源**：`/v1/stats/{usage,cost,conversations}` 的 JSON 字段一个不改
+   （`cost.totals.entries` 仍叫 `entries`，值是模型请求数；会话树的 `cost` 仍是整数）；`errors`
+   仍从 assistant entry 的 `stopReason` 数（文档不记请求结局）。`cost.byConv` 的 label 仍是
+   `#<id>`。
+8. **零花费不写 base**：一笔全零 usage（provider 报 0 的重试、没有正文的续跑）不往修订链里塞
+   一条「什么都没变」的 base；反过来说，一个**首次出现**的全零桶仍算一次请求（`diff_values` 只
+   删「上一份 base 里已有、这回减完是零」的桶条）。这条同时钉住 `/v1/stats/usage` 的 `requests`
+   口径：一次模型请求一条 `models` 变更。
+
+9. **摘要记账收口**：D2 #151 落地时在 `tasks/compaction.rs` 自己写过一个临时记账口（只认固定几个
+   计数器、缺文档时直接跳过、base 版本号用 `max(1)`）。本票把它换成 `usage_ledger` 那一套：
+   响应里的 `usage` 原样累加（provider 多给的计数器不丢）、缺文档时顺手铸一份、`version + 1`。
+   `tests/compaction.rs::d2_summary_usage_goes_into_pi_usage` 仍是端到端那条判据。
+10. **懒铸 vs 建会话时就铸**：上游 §8.6 写「created with every Harness conversation」。本库把
+   `fork: initial` 的文档在**第一次记账时**才铸 —— 与 fork 的 `initial` 复制策略（`fork_document_writes`
+   不复制，子会话首次访问时按定义造）是同一件事，值上等价，且不给「建了从不花」的会话留空文档。
+   反悔点：真需要「每会话恒有一份」时，在 `create` / `fork` 的同一批写里加一条 `DocumentCreate`。
+
+**边界**：不做定价表本身（沿用 DataManager 现有价格数据）；不改 `/v1` 端点形状。
+
+**反悔点**：若「按提交时间归桶」被证明不够（同一提交里有跨天的时间戳），把时间归属改成「entry
+自己的时间戳优先，缺了才用提交时间」—— 现在是提交内取最小 entry 时间戳，规则集中在
+`doc_usage::scan_entries`。

@@ -1271,6 +1271,22 @@ impl Scheduler {
             .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))
     }
 
+    /// 把一批花费记进会话的 `pi.usage`：在同一把存储锁里找到（或铸出）文档、累加、产出写。
+    ///
+    /// 单会话单写者前提下，读到的快照到提交之间没有第二个 usage 写者（与本库 `pi.live` 同一前提）。
+    pub(crate) async fn runtime_usage_writes(
+        &self,
+        conversation: Id,
+        contributions: &[crate::UsageContribution],
+    ) -> Result<Vec<StorageWrite>, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let storage = guard
+            .as_mut()
+            .ok_or_else(|| CommitError::Task(TaskError::Shape("session is closed".to_string())))?;
+        crate::usage_ledger::storage_usage_writes(storage, conversation, contributions)
+            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))
+    }
+
     pub(crate) async fn runtime_entries(
         &self,
         conversation_id: Id,

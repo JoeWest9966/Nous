@@ -22,7 +22,7 @@
 
 use std::time::Duration;
 
-use nous_wire::{MessageChange, RemoteEvent};
+use nous_wire::{Frame, MessageChange, RemoteEvent};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -41,8 +41,8 @@ pub enum Framing {
 /// 起一个合帧任务：读 `input`，写 `output`。任一端的关闭都会让任务结束。
 pub fn spawn(
     framing: Framing,
-    input: mpsc::Receiver<RemoteEvent>,
-    output: mpsc::Sender<RemoteEvent>,
+    input: mpsc::Receiver<Frame>,
+    output: mpsc::Sender<Frame>,
 ) -> JoinHandle<()> {
     tokio::spawn(run(framing, input, output))
 }
@@ -50,8 +50,8 @@ pub fn spawn(
 /// 合帧循环本体。测试可以直接 `spawn(run(...))`，与生产同一条路径。
 pub async fn run(
     framing: Framing,
-    mut input: mpsc::Receiver<RemoteEvent>,
-    output: mpsc::Sender<RemoteEvent>,
+    mut input: mpsc::Receiver<Frame>,
+    output: mpsc::Sender<Frame>,
 ) {
     let mut buffer = UpdateBuffer::default();
     let mut deadline: Option<Instant> = None;
@@ -72,21 +72,22 @@ pub async fn run(
                 deadline = None;
             }
             received = input.recv() => {
-                let Some(event) = received else {
+                let Some(frame) = received else {
                     // 上游关了：把缓冲里最后那批发出去（这不是「尾帧必交」，是连接关闭前
                     // 不让已经收到的字符凭空消失；`wire.md` 没有「尾帧丢弃」的规矩）。
                     flush(&mut buffer, &output).await;
                     return;
                 };
-                match event {
+                match frame.event {
                     RemoteEvent::MessageUpdate { changes, message_id, message } => {
                         if framing == Framing::Immediate {
-                            if output.send(RemoteEvent::MessageUpdate { changes, message_id, message }).await.is_err() {
+                            let event = RemoteEvent::MessageUpdate { changes, message_id, message };
+                            if output.send(Frame { event, envelope: frame.envelope }).await.is_err() {
                                 return;
                             }
                             continue;
                         }
-                        buffer.absorb(changes, message_id, message);
+                        buffer.absorb(changes, message_id, message, frame.envelope);
                         if deadline.is_none() {
                             deadline = Some(Instant::now() + FRAME_INTERVAL);
                         }
@@ -98,7 +99,7 @@ pub async fn run(
                             return;
                         }
                         deadline = None;
-                        if output.send(other).await.is_err() {
+                        if output.send(Frame { event: other, envelope: frame.envelope }).await.is_err() {
                             return;
                         }
                     }
@@ -114,6 +115,9 @@ struct UpdateBuffer {
     changes: Vec<MessageChange>,
     message_id: Option<String>,
     message: Option<serde_json::Value>,
+    /// 合帧跨越的提交区间：`first` 是第一条，`last` 是最后一条（`#156`）。
+    first: Option<nous_wire::Envelope>,
+    last: Option<nous_wire::Envelope>,
 }
 
 impl UpdateBuffer {
@@ -122,7 +126,12 @@ impl UpdateBuffer {
         changes: Vec<MessageChange>,
         message_id: Option<String>,
         message: Option<serde_json::Value>,
+        envelope: nous_wire::Envelope,
     ) {
+        if self.first.is_none() {
+            self.first = Some(envelope);
+        }
+        self.last = Some(envelope);
         self.changes.extend(changes);
         if message_id.is_some() {
             self.message_id = message_id;
@@ -136,17 +145,29 @@ impl UpdateBuffer {
         self.changes.is_empty() && self.message_id.is_none() && self.message.is_none()
     }
 
-    fn take(&mut self) -> RemoteEvent {
-        RemoteEvent::MessageUpdate {
+    /// 合帧后的信封：`seq` 取最后一条，`seqFrom` 取第一条（相同则省略）。
+    fn take(&mut self) -> Frame {
+        let first = self.first.take();
+        let last = self.last.take();
+        let event = RemoteEvent::MessageUpdate {
             changes: std::mem::take(&mut self.changes),
             message_id: self.message_id.take(),
             message: self.message.take(),
-        }
+        };
+        let session_id = last
+            .and_then(|envelope| envelope.session_id)
+            .or_else(|| first.and_then(|envelope| envelope.session_id));
+        Frame::merged(
+            event,
+            session_id,
+            first.map(|envelope| envelope.seq).unwrap_or(None),
+            last.map(|envelope| envelope.seq).unwrap_or(None),
+        )
     }
 }
 
 /// 冲掉缓冲。返回 `false` 表示下游已关，循环该停了。
-async fn flush(buffer: &mut UpdateBuffer, output: &mpsc::Sender<RemoteEvent>) -> bool {
+async fn flush(buffer: &mut UpdateBuffer, output: &mpsc::Sender<Frame>) -> bool {
     if buffer.is_empty() {
         return true;
     }

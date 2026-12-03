@@ -488,6 +488,9 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
     // #123：附件上传能力位（**加法键**，老桌面端忽略它；Desk#73 读 `extra.resources.upload`）。
     // 形状钉在 `wire.md`：`{"resources": {"upload": bool}}`。
     body["resources"] = json!({ "upload": host.resources_upload() });
+    // #156：能力**粒度**（signals / steer / compaction / nested tools / whenBusy …）。
+    // 桌面端只读这一块，不靠 404 猜。字段逐条对应 `wire.md` 的 `agent` 一节。
+    body["agent"] = crate::agent::declaration();
     Json(body)
 }
 
@@ -652,7 +655,8 @@ pub fn capabilities_body(
         })
         .collect();
     json!({
-        "contract": 1,
+        // #156：`whenBusy` 加 `followUp` 别名（并明确 steer/reject 不支持）时 1 → 2。
+        "contract": 2,
         "server": { "name": "nous", "version": server_version },
         "modules": modules,
         "runtime": {

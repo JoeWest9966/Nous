@@ -47,8 +47,8 @@
 | §8.3 Generation | 九相位任务 | 已落（A3 #136 七相位 + C4 #147 的 `afterTools` / `yield`；`runtime_commit_then` / `runtime_spawn_then` 让「子任务 id」能在一次提交里写进 `pi.live.run` / `waiting.on`；答案 entry id 用 D1 的 `TaskRuntime::mint_id` 先铸；判据 `generation_task.rs` / `generation_hooks.rs` / `generation_adapter.rs`）。`turn.rs` 已是薄壳（#158：1086 → 384 行，旧循环零残留，resume.rs 退役） |
 | §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 `call` / `execute` / `parked` + abort handler；`call` / `execute` 在 C3 #146 上带 `beforeTool` / `afterTool` 链与 gate park；调用身份 **C1 #144**） |
 | §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |
-| §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
-| §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | 已落（D2 #151：`harness::compaction` 纯半（四层取值 / `selectCut` / token 估算 / 摘要提示）+ `tasks::compaction` 的 `pi.compaction` 三相位任务；`compact(instructions?)` 手动、阈值阻塞 / 后台、溢出后重试一次；摘要放置走 D1 的 `admit`（忙则排队、切点过旧结算 `stale`）；`pi.live.compactions` / `compactionFailure`、摘要花费记 `pi.usage`。判据 `tests/compaction.rs` 的 `d2_*` 与上游 `24-compaction` 改写）。**摘要花费的记账口是临时实现，等 D3 #152 对齐** |
+| §8.6 `pi.usage` | 用量入文档域 | 已落（D3 #152：每会话一份 `pi.usage`，`crates/Pi/Durable/src/usage_ledger.rs`；记账点 = 提交点（模型请求 / 工具结果 / 嵌套调用 / 摘要），`fork: initial` 从零起算、`history: rewindable` 支持 as-of 读；DataManager 只剩投影，`/v1/stats/*` 从文档读。摘要把 D2 的临时记账口收进 `usage_ledger`。与上游的偏离与回填政策见 decisions 2026-12-19） |
+| §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | 已落（D2 #151：`harness::compaction` 纯半（四层取值 / `selectCut` / token 估算 / 摘要提示）+ `tasks::compaction` 的 `pi.compaction` 三相位任务；`compact(instructions?)` 手动、阈值阻塞 / 后台、溢出后重试一次；摘要放置走 D1 的 `admit`（忙则排队、切点过旧结算 `stale`）；`pi.live.compactions` / `compactionFailure`、摘要花费记 `pi.usage`（记账口在 D3 #152 收口）。判据 `tests/compaction.rs` 的 `d2_*` 与上游 `24-compaction` 改写） |
 | §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
 | §9.4 task graph | 活任务的结构值 | 已落（#157：`tasks::graph` 纯投影 + `Scheduler::task_graph()`；`blocked` 按当前 Registry 重算）。Desk 只消费它，不另推一份 |
 | §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |

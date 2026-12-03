@@ -15,10 +15,19 @@ use nous_server::{ServerError, SessionSource};
 use nous_sessions::Result;
 use serde_json::{json, Value};
 
+#[derive(Default)]
 pub struct FakeSource {
     pub sessions: Vec<SessionItem>,
     pub entries: HashMap<i64, Vec<Value>>,
     pub live: HashMap<i64, Value>,
+    /// `#156`：整份 `pi.live` 文档值（有它就用它，没有就由 `live` 里的 message 包一层）。
+    pub live_documents: HashMap<i64, Value>,
+    /// `#156`：快照里的活任务 / 未收场提交 / 会话作用域文档。
+    pub tasks: HashMap<i64, Vec<Value>>,
+    pub submissions: HashMap<i64, Vec<Value>>,
+    pub documents: HashMap<i64, Vec<Value>>,
+    /// `#156`：快照切点（假源也可以给一个确定的 seq）。
+    pub seq: Option<i64>,
 }
 
 impl FakeSource {
@@ -45,6 +54,11 @@ impl FakeSource {
             sessions: vec![item(2, "second"), item(1, "first")],
             entries,
             live,
+            live_documents: HashMap::new(),
+            tasks: HashMap::new(),
+            submissions: HashMap::new(),
+            documents: HashMap::new(),
+            seq: None,
         })
     }
 }
@@ -60,6 +74,24 @@ impl SessionSource for FakeSource {
 
     fn live_message(&self, session: i64) -> Result<Option<Value>> {
         Ok(self.live.get(&session).cloned())
+    }
+
+    fn snapshot_view(&self, session: i64) -> Result<nous_sessions::source::SnapshotView> {
+        let live = match self.live_documents.get(&session) {
+            Some(document) => Some(document.clone()),
+            None => self
+                .live
+                .get(&session)
+                .map(|message| json!({ "generation": { "message": message } })),
+        };
+        Ok(nous_sessions::source::SnapshotView {
+            seq: self.seq,
+            live,
+            entries: self.entries.get(&session).cloned().unwrap_or_default(),
+            tasks: self.tasks.get(&session).cloned().unwrap_or_default(),
+            submissions: self.submissions.get(&session).cloned().unwrap_or_default(),
+            documents: self.documents.get(&session).cloned().unwrap_or_default(),
+        })
     }
 }
 

@@ -34,6 +34,7 @@ pub mod module_toggles;
 pub mod repos;
 pub mod resume;
 pub mod runtime;
+pub mod scenarios;
 
 pub use app::{plugins_db_path, AppState};
 pub use coalesce::{Framing, FRAME_INTERVAL};
