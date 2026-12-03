@@ -970,3 +970,20 @@ user → 续跑 user → 答案，最后一条是 assistant。
 **解**：续跑段**总是**先 `rt.mint_id()` 铸答案 id、再在提交里铸续跑 `pi.user` entry（ids 天然
 递增）；第一段仍用 `input.entry_id`（A3 判据钉住）。
 
+
+## 2026-12-17 · `#155`：`submit_message` 的 `entry_id + 2 / + 3` 是算术保留，不落库
+
+**症状**：两条会话先后受理、任一轮次的第一次提交之前，先受理那一条的 turn 立刻失败：
+`live commit refused: Some(IdAlreadyBelongs { id: 6, table: Submission })`（submission 全收敛成
+`model_error`）。32 条并发对话时是常态，不是偶发。
+
+**根因**：`submit_message` 只 `mint_id()` 两次（user entry + submission），而
+`assistant_entry_id = entry_id + 2` / `live_id = entry_id + 3` 只是**调用方的算术**；`mint_id`
+只推内存里的 `next_id`，落库靠下一次提交的 `candidate_next_id_of`。于是提交之后 `next_id` 仍是
+`entry_id + 2`，第二条会话的 `submit` 正好铸走这两个号 —— 第一条 turn 的 `seed_live`
+（`DocumentCreate(live)`）与终态 Entry 就撞上别人的行。
+
+**解**：**另开票**（纯性能票 `#155` 不动写语义）。修法方向：准入时把 assistant entry / live 的
+id 也铸掉并**落库**（占位行或一次 `next_id` 保留提交），或者在 turn 的第一次提交里铸它们而不是
+由调用方算。在那之前，**判据与基准别用 `entry_id + 2`**：`group_commit_bench.rs` 用负 id
+（`mint_id` 只向前走，负 id 永远不会被铸到）绕开。
