@@ -688,7 +688,7 @@ async fn place(
                     outcome: json!({ "status": "completed", "result": { "entryId": entry_id } }),
                 })
             },
-            |_| Vec::new(),
+            |_| Ok(Vec::new()),
         )
         .await
         .map_err(|error| error.to_string())?;
@@ -772,7 +772,7 @@ where
             },
             move |ids| {
                 let Some(child) = ids.children.first().copied() else {
-                    return Vec::new();
+                    return Ok(Vec::new());
                 };
                 let status = CompactionStatus {
                     task_id: child,
@@ -780,7 +780,7 @@ where
                 };
                 // `status_writes` 只在 JSON 序列化失败时报错（不可能：类型全是我们自己的），
                 // 这里没有可传播的去处 —— 退化成「live 里没这条状态」，任务与 waiting 照落。
-                status_writes(existing.as_ref(), live, conversation, status).unwrap_or_default()
+                Ok(status_writes(existing.as_ref(), live, conversation, status).unwrap_or_default())
             },
         )
         .await
