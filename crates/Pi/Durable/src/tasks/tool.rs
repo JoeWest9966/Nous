@@ -45,6 +45,7 @@ use crate::tasks::defs::{
     AbortHandler, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry, TaskRegistry, TaskSpec,
 };
 use crate::tasks::effect::{self, Replay, ToolResultEntry};
+use crate::tasks::generation::TRANSCRIPT_ENTRY_LIMIT;
 use crate::tasks::hooks::{
     hook_snapshot, run_after_chain, run_before_chain, Decision, GateSleep, HookApi, HookError,
     ToolCall, ToolHook, ToolHookRegistry,
@@ -360,6 +361,41 @@ impl HookApi for RuntimeHookApi<'_> {
             self.rt.conversation_id(),
             self.rt.now_ms(),
         ))
+    }
+    async fn doc(&self, kind: &str) -> Result<Option<Value>, String> {
+        Ok(self
+            .rt
+            .conversation_document(kind)
+            .await
+            .map_err(|error| error.to_string())?
+            .map(|document| document.value))
+    }
+    async fn entry(&self, id: Id) -> Result<Option<Value>, String> {
+        let entries = self
+            .rt
+            .entries(self.rt.conversation_id(), TRANSCRIPT_ENTRY_LIMIT)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(entries
+            .into_iter()
+            .find(|entry| entry.get("id").and_then(Value::as_i64) == Some(id)))
+    }
+    async fn entries(&self, min: Id, max: Id, limit: usize) -> Result<Vec<Value>, String> {
+        let entries = self
+            .rt
+            .entries(self.rt.conversation_id(), TRANSCRIPT_ENTRY_LIMIT)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|id| id >= min && id <= max)
+            })
+            .take(limit)
+            .collect())
     }
 }
 

@@ -10,7 +10,7 @@ use pi_durable::harness::live::{
     remove_compaction_status, remove_nested_slots, set_tool_output, start_tool_slot, tool_slot,
     AfterRun, CompactionFailure, CompactionReason, CompactionStatus, Deferred, DiagnosticSeverity,
     LiveGeneration, LiveRun, LiveState, NestedToolSlot, NestedToolSummary, Retry, RunEnd, RunFailure,
-    RunFailureReason, SlotProgress, ToolDiagnostic, ToolSlot, ToolStatus,
+    RunFailureReason, RunYield, SlotProgress, ToolDiagnostic, ToolSlot, ToolStatus,
 };
 use pi_durable::types::SubmissionSettlement;
 use pi_durable::Id;
@@ -44,6 +44,10 @@ fn everything() -> LiveState {
             first: Some(10),
             after_run: Some(AfterRun {
                 tasks: Some(vec![13]),
+            }),
+            yield_: Some(RunYield {
+                answer: 10,
+                tasks: vec![13],
             }),
         }),
         generation: Some(LiveGeneration {
@@ -115,6 +119,7 @@ fn live_state_serializes_the_field_names_upstream_uses() {
                 "turns": 2,
                 "first": 10,
                 "afterRun": {"tasks": [13]},
+                "yield": {"answer": 10, "tasks": [13]},
             },
             "generation": {
                 "attempt": 2,
@@ -338,6 +343,7 @@ fn end_run_settles_the_inputs_and_clears_the_round() {
         turns: 1,
         first: Some(10),
         after_run: None,
+        yield_: None,
     });
     live.generation = Some(LiveGeneration::default());
     live.tools = Some(vec![model_slot("c1", Some(7), ToolStatus::Done)]);
@@ -369,6 +375,7 @@ fn end_run_records_a_failure_only_when_no_answer_arrived() {
         turns: 2,
         first: Some(10),
         after_run: None,
+        yield_: None,
     });
 
     let settlements = end_run(
@@ -413,6 +420,7 @@ fn end_run_records_a_failure_only_when_no_answer_arrived() {
         after_run: Some(AfterRun {
             tasks: Some(vec![13]),
         }),
+        yield_: None,
     });
     let settlements = end_run(
         &mut answered,
@@ -439,6 +447,7 @@ fn end_run_of_another_task_leaves_the_run_and_still_clears_the_round() {
         turns: 0,
         first: None,
         after_run: None,
+        yield_: None,
     });
     live.generation = Some(LiveGeneration::default());
 

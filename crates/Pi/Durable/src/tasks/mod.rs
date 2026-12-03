@@ -38,6 +38,7 @@
 pub mod effect;
 pub mod defs;
 pub mod generation;
+pub mod generation_hooks;
 pub mod hooks;
 pub mod limit;
 pub mod machine;
@@ -82,6 +83,11 @@ pub use hooks::{
     approval_unavailable, hook_snapshot, run_after_chain, run_before_chain, BeforeOutcome,
     Decision, GateSleep, HookApi, HookClass, HookError, NoToolHooks, ParentCall, StaticToolHooks,
     ToolCall, ToolHook, ToolHookRegistry, APPROVAL_UNAVAILABLE,
+};
+pub use generation_hooks::{
+    after_tools_terminate, hook_task, CompactDecision, GenerationHook, GenerationHookRegistry,
+    HookAsk, HookName, HookReport, HookTask, HookTaskRequest, NoGenerationHooks,
+    StaticGenerationHooks, YieldAnswer,
 };
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
