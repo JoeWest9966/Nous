@@ -259,8 +259,9 @@ fn reset_admission_error(error: crate::harness::submissions::AdmissionError) -> 
 /// live 是会话级**单例**（上游 `tx.doc(LiveDoc, conversation)` 的语义）：每轮收尾只清
 /// `generation`，**从不退役**，所以从第二轮起必须复用同一份文档 —— 再拿新 id 去
 /// `DocumentCreate` 会被 `AddressAlreadyCurrent` 拒（那是「一个会话只能成功跑一轮」的根因）。
-/// 这条读就是 get-or-create 的「get」半边，起轮方（`turn.rs` 的 `seed_live`）先问这里，
-/// 问不到才用自己手里的候选 id 新建。只读，不写库、不锁写者之外的任何状态。
+/// 这条读就是 get-or-create 的「get」半边，只读、不锁写者之外的任何状态。生产起轮走
+/// [`resolve_live_document`]（get-or-create 一整跳、同一次提交里建），这里是诊断 / 只读视图用的
+/// 同一个地址读，两条读的是同一份 `pi.live`。
 pub async fn current_live_document(
     session: &Session,
     conversation: Id,
@@ -280,15 +281,62 @@ pub async fn current_live_document(
         .and_then(serde_json::Value::as_i64))
 }
 
+/// 取（或建）这条会话的 `pi.live` 文档 id：地址里有在世化身就复用；没有就在**同一次提交**里
+/// 建一份，候选 id 已被占用时铸一个新 id。
+///
+/// 为什么不是「调用方拿 `entry_id + 3` 当候选、轮次自己建」：起轮前还可能写系统段
+/// （`pi.system`）和 generation 任务，它们会占掉候选 id；`DocumentCreate` 撞上已有记录会
+/// 直接拒绝并把会话关掉。这里先把地址与 id 分配收敛到一个入口。
+pub async fn resolve_live_document(
+    session: &Session,
+    conversation: Id,
+    candidate: Id,
+) -> Result<Id, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let address = serde_json::json!({
+        "kind": LIVE_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let existing = {
+        let storage = storage_mut(&mut guard)?;
+        storage
+            .find_document(&address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(serde_json::Value::as_i64))
+    };
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let id = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.id_in_use(candidate)? {
+            storage.mint_id()?
+        } else {
+            candidate
+        }
+    };
+    let record = crate::harness::generation::live_record(id, conversation);
+    commit_and_publish(
+        session,
+        &mut guard,
+        vec![StorageWrite::DocumentCreate {
+            id,
+            record,
+            content: crate::DocumentContent::Base {
+                version: 0,
+                value: serde_json::json!({}),
+            },
+        }],
+    )
+    .await?;
+    Ok(id)
+}
+
 /// 读一条会话的 `pi.agent` 工具选择（`tools` / `modelTools`），spec §2.2 的工具面。
 ///
 /// 这是 `conversation.agent()` 解出 `tools` / `callable` 的前半：存储选择读这里，注册表在
-/// 调用方（`turn.rs` 的 `ToolSet` / `harness::agent::resolve`）。没有文档 = 全缺省（不是错）。
+/// 调用方（`ToolSet` / `harness::agent::resolve`）。没有文档 = 全缺省（不是错）。
 /// 只读：不建文档、不改任何东西。
-pub async fn agent_state(
-    session: &Session,
-    conversation: Id,
-) -> Result<AgentState, CommandError> {
+pub async fn agent_state(session: &Session, conversation: Id) -> Result<AgentState, CommandError> {
     let guard = session.storage.lock().await;
     let storage = guard
         .as_ref()

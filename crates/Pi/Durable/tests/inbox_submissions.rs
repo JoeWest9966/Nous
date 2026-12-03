@@ -178,6 +178,9 @@ struct FakeTool {
     calls: Mutex<Vec<ToolRunRequest>>,
 }
 
+// B4 #141 给 `ToolExecutionResult` 加了 `structuredOutput` / `usage`，这个夹具的变体差过大；
+// 装箱只会把每个匹配点写脏，判据本身不关心大小。
+#[allow(clippy::large_enum_variant)]
 enum ToolStep {
     Result(ToolExecutionResult),
     Park(Value),
@@ -224,6 +227,7 @@ fn input_at(entry_id: i64, submission: i64) -> GenerationInput {
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     }
 }
 
@@ -720,6 +724,7 @@ async fn d1_write_is_done_without_a_run_and_continue_is_placed_without_an_entry(
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     };
     let outcome = generation::run_generation(session.clone(), clock, backend, input)
         .await
@@ -812,6 +817,7 @@ async fn d1_abort_withdraws_default_inputs_and_keeps_keep_for_the_next_run() {
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     };
     let outcome = generation::run_generation(session.clone(), clock, backend, input)
         .await
@@ -958,6 +964,7 @@ async fn d1_submission_settled_wakes_a_parked_parent_tool() {
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     };
     generation::run_generation(session.clone(), clock.clone(), backend, child_input)
         .await

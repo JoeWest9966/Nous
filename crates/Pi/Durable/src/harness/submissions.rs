@@ -160,8 +160,41 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// 任务运行时里的准入错误：准入拒绝（Busy / Idle …）与那次同批提交失败是两件事。
+#[derive(Debug)]
+pub enum RuntimeAdmissionError {
+    Admission(AdmissionError),
+    Commit(crate::tasks::state::CommitError),
+}
+
+impl std::fmt::Display for RuntimeAdmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RuntimeAdmissionError::Admission(error) => write!(f, "{error}"),
+            RuntimeAdmissionError::Commit(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RuntimeAdmissionError {}
+
+impl From<AdmissionError> for RuntimeAdmissionError {
+    fn from(error: AdmissionError) -> Self {
+        RuntimeAdmissionError::Admission(error)
+    }
+}
+
+impl From<crate::tasks::state::CommitError> for RuntimeAdmissionError {
+    fn from(error: crate::tasks::state::CommitError) -> Self {
+        RuntimeAdmissionError::Commit(error)
+    }
+}
+
 /// 准入的核心（纯记录 + 写列表，不提交）。镜像上游 `admitSubmission`。
-fn admit_locked(
+///
+/// `pub(crate)`：`TaskHost::runtime_admit` 要在**任务自己的提交锁里**复用它，这样 hook 任务
+/// 能把「放一条 write / steer / follow-up」与自己的写写成同一批（#158）。
+pub(crate) fn admit_locked(
     storage: &mut Storage,
     conversation: Id,
     draft: &SubmissionDraft,

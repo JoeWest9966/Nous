@@ -30,7 +30,7 @@ use pi_durable::tasks::{
     EntryDraft, InvocationMode, NextState, Scheduler, TaskDefinition, TaskRuntime, TaskSpec,
     TaskStatus,
 };
-use pi_durable::types::TaskRecord;
+use pi_durable::types::{SubmissionDraft, TaskRecord, WhenBusy};
 use pi_durable::StorageWrite;
 use serde_json::{json, Value};
 
@@ -563,6 +563,75 @@ fn probe_task(
     )
 }
 
+/// 一个**在自己的相位里放输入**的任务（#158）：`rt.admit` 是 D1 的 `admit` 在 TaskRuntime 上的
+/// 投影 —— hook 任务拿不到 `Session`，但能借同一把写锁把 write / steer / follow-up 排进 inbox。
+fn admit_task(name: &'static str, content: &'static str) -> Arc<TaskSpec> {
+    admit_task_with(name, content, Some(WhenBusy::FollowUp), None)
+}
+
+/// 同 [`admit_task`]，但能指定忙时的处置与「和准入同批提交的额外写」（`extra`）。
+///
+/// `extra_kind` 有值时，任务先在自己的 id 锁里铸一个 id、写一条该 kind 的 entry，再与准入一起
+/// 提交 —— 这是 `admit(draft, extra)` 的「同一批」那一半的判据面。
+fn admit_task_with(
+    name: &'static str,
+    content: &'static str,
+    when_busy: Option<WhenBusy>,
+    extra_kind: Option<&'static str>,
+) -> Arc<TaskSpec> {
+    let phase = Arc::new(FnPhase(move |task: TaskRecord, rt: TaskRuntime| {
+        Box::pin(async move {
+            let draft = SubmissionDraft::Input {
+                content: json!(content),
+                when_busy,
+                when_idle: None,
+                on_abort: None,
+                entry: None,
+                request_id: Some(format!("{name}-follow-up")),
+                notify: None,
+            };
+            let extra = match extra_kind {
+                Some(kind) => {
+                    let id = rt.mint_id().await.map_err(|error| error.to_string())?;
+                    vec![StorageWrite::Entry(json!({
+                        "id": id,
+                        "conversationId": task.conversation_id,
+                        "kind": kind,
+                    }))]
+                }
+                None => Vec::new(),
+            };
+            rt.admit(&draft, extra)
+                .await
+                .map_err(|error| error.to_string())?;
+            rt.commit_state(NextState::Terminal {
+                outcome: json!({ "status": "completed", "result": null }),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        }) as HandlerFut
+    })) as Arc<dyn PhaseHandler>;
+    Arc::new(
+        TaskSpec::new(
+            name,
+            1,
+            vec![("run".to_string(), phase)],
+            Arc::new(FnAbort(|_task: TaskRecord, rt: TaskRuntime| {
+                Box::pin(async move {
+                    rt.commit_state(NextState::Terminal {
+                        outcome: json!({ "status": "aborted" }),
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                    Ok(())
+                }) as HandlerFut
+            })),
+        )
+        .with_initial(|_| Ok(json!({ "phase": "run" }))),
+    )
+}
+
 /// `initial()` 会抛的定义（坏 `hookTask` 的一支）。
 fn throwing_task() -> Arc<TaskSpec> {
     let phase = Arc::new(FnPhase(|_task: TaskRecord, _rt: TaskRuntime| {
@@ -607,6 +676,7 @@ fn input_at(entry_id: i64) -> GenerationInput {
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     }
 }
 
@@ -1761,5 +1831,277 @@ async fn c4_before_compact_seam_is_first_decision_wins() {
     assert!(
         hook.asked().is_empty(),
         "D2（#151）落地前 generation 不问 beforeCompact"
+    );
+}
+
+// ── #158：hook 任务在自己的相位里放输入 ────────────────────────────────
+
+/// D1 的 `admit` 当时只在 `Session` 级；`afterRun` / `afterTools` 任务拿不到 `Session`。
+/// #158 把它投影成 `TaskRuntime::admit(draft, extra)`：任务在自己的提交锁里排队，drain 的
+/// final 边界再把这条 follow-up 当成后继 run 的输入（上游 example 32 的 fix run）。
+#[tokio::test]
+async fn wiring_after_run_task_admits_a_follow_up_that_the_drain_boundary_starts() {
+    let path = temp_db("hook-admit");
+    let session = Arc::new(Session::open(&path).unwrap());
+    seed_base(&session).await;
+    drop(session);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![
+        Step::Text("first answer".into()),
+        Step::Text("fix answer".into()),
+    ]);
+    let hook = TestHook::new("fixer", vec![HookName::AfterRun])
+        .after_run(vec![Some(vec![hook_task("app.admit", Value::Null)])]);
+    let hooks = StaticGenerationHooks::new(vec![hook])
+        .with_tasks(vec![admit_task("app.admit", "fix it")]);
+    let outcome = generation::run_generation_with(
+        Arc::new(Session::open(&path).unwrap()),
+        clock,
+        backend.clone() as Arc<dyn GenerationBackend>,
+        hooks,
+        input_at(300),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    assert_eq!(
+        backend.stream_count(),
+        2,
+        "afterRun 任务放下的 follow-up 要在 drain 边界起后继 run"
+    );
+    let all = entries(&path);
+    assert!(
+        all.iter().any(|entry| {
+            entry["kind"] == json!("pi.user") && entry["model"][0]["content"] == json!("fix it")
+        }),
+        "准入的输入要真的落成 user entry：{all:?}"
+    );
+    let assistants: Vec<_> = all
+        .iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 2, "后继 run 也答上：{assistants:?}");
+    assert_eq!(
+        assistants[1]["model"][0]["content"][0]["text"],
+        json!("fix answer")
+    );
+}
+
+/// 提交观察者：按 `seq` 收下每一批改动，好让判据问「这两条是不是同一批」。
+#[derive(Clone, Default)]
+struct SeqRecorder {
+    seen: Arc<Mutex<Vec<pi_durable::session::CommitPublication>>>,
+}
+
+impl pi_durable::session::CommitObserver for SeqRecorder {
+    fn advance(
+        &self,
+        publication: &pi_durable::session::CommitPublication,
+        _context: &pi_chord::context::Context,
+    ) {
+        self.seen.lock().unwrap().push(publication.clone());
+    }
+    fn end(&self, _end: &pi_chord::watch::WatchEnd) {}
+}
+
+/// `admit(draft, extra)` 的「同一批提交」是可查的：观察者按 `seq` 收到的那一批里，任务自己的
+/// `extra` entry 与准入的写（submission + `pi.inbox` 里那条排队项）**同一个 seq**。分成两次
+/// 提交就会是两批（#158 (b)）。忙时 `followUp` 的 `pi.user` 要到 drain 边界才落地，所以这里不
+/// 拿它当「同批」的证据 —— 那是边界的事，见上一条判据。
+#[tokio::test]
+async fn wiring_runtime_admit_puts_extra_in_the_same_commit_as_the_admitted_input() {
+    let path = temp_db("hook-admit-extra");
+    let registry = pi_durable::session::ObserverRegistry::new();
+    let recorder = SeqRecorder::default();
+    let _observation = registry.attach(Arc::new(recorder.clone()));
+    let session = Arc::new(Session::with_observers(
+        pi_durable::Storage::open(&path).unwrap(),
+        registry,
+    ));
+    seed_base(&session).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![
+        Step::Text("first answer".into()),
+        Step::Text("fix answer".into()),
+    ]);
+    let hook = TestHook::new("fixer", vec![HookName::AfterRun])
+        .after_run(vec![Some(vec![hook_task("app.admit-extra", Value::Null)])]);
+    let hooks =
+        StaticGenerationHooks::new(vec![hook]).with_tasks(vec![admit_task_with(
+            "app.admit-extra",
+            "fix it",
+            Some(WhenBusy::FollowUp),
+            Some("app.marker"),
+        )]);
+    let outcome = generation::run_generation_with(
+        session.clone(),
+        clock,
+        backend as Arc<dyn GenerationBackend>,
+        hooks,
+        input_at(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+
+    let publications = recorder.seen.lock().unwrap().clone();
+    let value_of = |publication: &pi_durable::session::CommitPublication| {
+        serde_json::to_value(publication).unwrap()
+    };
+    let dumped: Vec<Value> = publications.iter().map(value_of).collect();
+    // 忙时 `followUp` 不落 user entry（它在 `pi.inbox` 里排队，等边界才落地），所以「同一批」
+    // 要看的是：extra entry + 这条 submission + `pi.inbox` 里那个 item —— 三样同一个 seq。
+    let batch = publications
+        .iter()
+        .find(|publication| {
+            let value = value_of(publication);
+            value["changes"].as_array().is_some_and(|changes| {
+                changes.iter().any(|change| {
+                    change["type"] == json!("entry")
+                        && change["value"]["kind"] == json!("app.marker")
+                })
+            })
+        })
+        .unwrap_or_else(|| panic!("extra 那条 entry 要真的落库：{dumped:?}"))
+        .clone();
+    let value = value_of(&batch);
+    let changes = value["changes"].as_array().expect("一批改动是数组");
+    let has_marker = changes.iter().any(|change| {
+        change["type"] == json!("entry") && change["value"]["kind"] == json!("app.marker")
+    });
+    let has_submission = changes.iter().any(|change| {
+        change["type"] == json!("submission")
+            && change["value"]["requestId"] == json!("app.admit-extra-follow-up")
+    });
+    let has_queued_input = changes.iter().any(|change| {
+        change["type"] == json!("document")
+            && change["record"]["kind"] == json!("pi.inbox")
+            && change["value"]["items"].as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["content"] == json!("fix it"))
+            })
+    });
+    assert!(
+        has_marker && has_submission && has_queued_input,
+        "准入的 submission / pi.inbox item 与 extra 必须在同一个 seq（seq {}）：{value:?}",
+        batch.seq
+    );
+}
+
+/// 被拒（忙 + `whenBusy: reject`）时**一条也不落**：准入的 `pi.user` 与同一批的 `extra` 都不在，
+/// 而 drain 照常收尾（任务 faulted 是终态，不拖垮这一轮）。
+#[tokio::test]
+async fn wiring_runtime_admit_rejection_writes_neither_the_input_nor_the_extra() {
+    let path = temp_db("hook-admit-reject");
+    let session = Arc::new(Session::open(&path).unwrap());
+    seed_base(&session).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("first answer".into())]);
+    let hook = TestHook::new("rejecter", vec![HookName::AfterRun])
+        .after_run(vec![Some(vec![hook_task("app.admit-reject", Value::Null)])]);
+    let hooks =
+        StaticGenerationHooks::new(vec![hook]).with_tasks(vec![admit_task_with(
+            "app.admit-reject",
+            "spicy",
+            Some(WhenBusy::Reject),
+            Some("app.marker"),
+        )]);
+    let outcome = generation::run_generation_with(
+        session.clone(),
+        clock,
+        backend,
+        hooks,
+        input_at(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.outcome["status"],
+        json!("completed"),
+        "子任务自己的结局不影响 run 的收尾（JoinPolicy::AllSettled）"
+    );
+    let all = entries(&path);
+    assert!(
+        !all.iter().any(|entry| {
+            entry["kind"] == json!("pi.user") && entry["model"][0]["content"] == json!("spicy")
+        }),
+        "被拒的输入不许落库：{all:?}"
+    );
+    assert!(
+        !all.iter().any(|entry| entry["kind"] == json!("app.marker")),
+        "同一批的 extra 也必须一条不落：{all:?}"
+    );
+    assert!(
+        !submissions(&path)
+            .iter()
+            .any(|record| record["requestId"] == json!("app.admit-reject-follow-up")),
+        "被拒的准入连 submission 记录都不许留：{:?}",
+        submissions(&path)
+    );
+    // 负向哨兵：任务真的跑过、真的被拒（faulted）。不看这一条，「什么也没发生」也能让上面两条绿。
+    let child = tasks(&path)
+        .into_iter()
+        .find(|task| task.kind == "app.admit-reject")
+        .map(|task| serde_json::to_value(&task).unwrap())
+        .expect("afterRun 任务要真的被建出来");
+    assert_eq!(
+        child["state"]["outcome"]["status"],
+        json!("faulted"),
+        "忙 + whenBusy=reject 要让任务看到 Busy 并收敛成 faulted：{child:?}"
+    );
+}
+
+/// 上游 example 46 的「改向」形状：`afterRun` 任务用 `whenBusy: steer` 放一条输入，drain 边界
+/// 把它当后继 run 的输入（与 follow-up 走同一个 `admit`，区别只是 `pi.inbox` 里的 `mode`，
+/// 那是 D1 的三态语义，见 `inbox_submissions.rs`）。
+#[tokio::test]
+async fn wiring_after_run_task_can_steer_the_successor_run() {
+    let path = temp_db("hook-steer");
+    let session = Arc::new(Session::open(&path).unwrap());
+    seed_base(&session).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![
+        Step::Text("first answer".into()),
+        Step::Text("steered answer".into()),
+    ]);
+    let hook = TestHook::new("steerer", vec![HookName::AfterRun])
+        .after_run(vec![Some(vec![hook_task("app.admit-steer", Value::Null)])]);
+    let hooks =
+        StaticGenerationHooks::new(vec![hook]).with_tasks(vec![admit_task_with(
+            "app.admit-steer",
+            "turn left",
+            Some(WhenBusy::Steer),
+            None,
+        )]);
+    let outcome = generation::run_generation_with(
+        session.clone(),
+        clock,
+        backend.clone() as Arc<dyn GenerationBackend>,
+        hooks,
+        input_at(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    assert_eq!(
+        backend.stream_count(),
+        2,
+        "steer 放下的输入要在 drain 边界起后继 run"
+    );
+    let all = entries(&path);
+    assert!(
+        all.iter().any(|entry| {
+            entry["kind"] == json!("pi.user") && entry["model"][0]["content"] == json!("turn left")
+        }),
+        "steer 的输入要真的落成 user entry：{all:?}"
+    );
+    assert!(
+        all.iter().any(|entry| {
+            entry["kind"] == json!("pi.assistant")
+                && entry["model"][0]["content"][0]["text"] == json!("steered answer")
+        }),
+        "后继 run 要用改向后的输入答上：{all:?}"
     );
 }

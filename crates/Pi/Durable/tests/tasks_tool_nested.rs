@@ -71,6 +71,8 @@ async fn scene(session: &Session) {
 
 // ── 假后端：脚本按 execute 次数依次消费 ──────────────────────────────────────
 
+// 判据夹具：`ToolExecutionResult` 比别的变体大得多，装箱只会把每个调用点写脏。
+#[allow(clippy::large_enum_variant)]
 enum Step {
     Result(ToolExecutionResult),
     /// 起一次嵌套调用并 park 等它；唤醒后读调用方文档里的结果，把它当自己的结果交回。

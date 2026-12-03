@@ -29,7 +29,7 @@ struct StubTool {
 }
 
 impl StubTool {
-    fn new(name: &str) -> Arc<dyn AgentTool> {
+    fn stub(name: &str) -> Arc<dyn AgentTool> {
         Arc::new(Self {
             schema: Tool {
                 name: name.to_string(),
@@ -64,16 +64,16 @@ impl AgentTool for StubTool {
 
 fn catalog() -> ToolSet {
     let mut set = ToolSet::new();
-    set.insert("read", StubTool::new("read"));
-    set.insert("bash", StubTool::new("bash"));
+    set.insert("read", StubTool::stub("read"));
+    set.insert("bash", StubTool::stub("bash"));
     set.insert_declared(
         "mcp__github__search",
-        StubTool::new("mcp__github__search"),
+        StubTool::stub("mcp__github__search"),
         ToolDecl::new("mcp__github__search").with_callers(Callers::tools_only()),
     );
     set.insert_declared(
         "browser_open",
-        StubTool::new("browser_open"),
+        StubTool::stub("browser_open"),
         ToolDecl::new("browser_open").with_deferred(true),
     );
     set

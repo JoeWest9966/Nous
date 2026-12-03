@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 use crate::tasks::limit::RestartLimit;
 use crate::tasks::state::{CommitError, JoinPolicy, NextState};
 use crate::session::tasks::ToolFinishPlan;
-use crate::types::TaskRecord;
+use crate::types::{SubmissionDraft, TaskRecord};
 use crate::Id;
 
 use super::scheduler::Scheduler;
@@ -163,6 +163,28 @@ impl TaskRuntime {
             .runtime_commit(self.task_id, self.mode, next, extra)
             .await?;
         Ok(record)
+    }
+
+    /// **准入一条 submission**，与 `extra` 同一批提交（#158；上游 `admit(tx, draft)` 的投影）。
+    ///
+    /// C4 的 `afterRun` / `afterTools` 任务用它放 write / steer / follow-up：`pi.live.run` 还
+    /// 在时（包括 `run.inputs = []` 的收尾段）按 `whenBusy` 排队，任务自己的写与准入同一次
+    /// 提交；被拒（`Busy` / `Idle`）时一条也不落。任务记录本身不变。
+    pub async fn admit(
+        &self,
+        draft: &SubmissionDraft,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<
+        crate::harness::submissions::AdmissionOutcome,
+        crate::harness::submissions::RuntimeAdmissionError,
+    > {
+        self.gate()
+            .map_err(crate::harness::submissions::RuntimeAdmissionError::Commit)?;
+        let (outcome, _record) = self
+            .scheduler
+            .runtime_admit(self.task_id, self.mode, draft, extra)
+            .await?;
+        Ok(outcome)
     }
 
     /// 同 [`commit`](Self::commit)，但**在同一次提交里**追加若干 entry（id 锁内 mint），

@@ -3704,8 +3704,9 @@ reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor �
    `modelTools` **只收窄 `tools`**，绝不进 `callable`；谁都不能加宽 `tools`（点到一个没启用的名字
    无声消失）；`deferred` 只是「不给模型」，其它工具随时可调，`modelTools` 的数组或 `add` 点名
    即装载。`AgentState` 从 `pi.agent` 文档读（`session::commands::agent_state`，只读、不建文档）。
-2. **声明面与实现面分开**：`ToolSet`（`turn.rs`）把 `Arc<dyn AgentTool>` 与 `ToolDecl` 配对，
-   `turn.rs` 与 `generation_backend` 都读 `resolve()`；模型可见的声明只经 `to_tool_declaration`
+2. **声明面与实现面分开**：`ToolSet`（`crates/Nous/Sessions/src/tool_set.rs`）把
+   `Arc<dyn AgentTool>` 与 `ToolDecl` 配对，`generation_backend` 读 `resolve()`（#158 把 `turn.rs`
+   切成 `pi.generation` 薄壳后，给模型的 schema 与工具执行都在后端适配器里）；模型可见的声明只经 `to_tool_declaration`
    （pi-ai `Tool` 的字段），`callers` / `deferred` 是应用元数据，结构性不进转录。生产 5 个内置
    工具没有声明来源（全部缺省 = 两者都行）；扩展清单给 `callers` / `deferred` 是后续票的事。
 3. **`callers` 的缺省与空数组不同**：不写 = 两者都行（`Callers::both`），写 `[]` = 谁都不能调。
@@ -3734,8 +3735,9 @@ reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor �
    换 `sleeping` / `waiting`、唤醒回 `running`、终态 `done` + `summary`。这条补上 D4 #153 留给
    「工具 park 接线」的写入点（`ToolStatus::{Sleeping,Waiting}` 此前只有值、没有写入者）。
 9. **`unoffered` 走同一条门**：模型点到一个请求里没提供的名字（`modelTools` 收窄或
-   `callers:["tools"]`），`turn.rs` 不建任务，槽标 `unoffered` + `done`，回 `tool_unavailable`
-   错误结果。工具之间的调用不走这条门（它们解析在 `callable`）。
+   `callers:["tools"]`），`generation_backend` 不跑工具：入场那次提交给槽带 `unoffered`，执行口
+   再标 `done` 并回 `tool_unavailable` 错误结果。工具之间的调用不走这条门（它们解析在
+   `callable`）。
 
 **边界 / 未做**：
 
@@ -3754,3 +3756,111 @@ reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor �
 （wait children settle）落在 `settle` 之外的一次驱动里；那时 §7.3 的「调用方永远不早于自己的嵌套
 调用终态」可以用真等待表达，不必再靠 `completing` hold。若 `pi.agent` 的 `modelTools` 需要
 `control.addTools` 的写入口，加在 `tasks::generation` 的 `tools` 相位，不要加在 `turn.rs`。
+
+## 2026-12-17 · 接线 #158：`turn.rs` 切成 `pi.generation` 薄壳；`TaskRuntime::admit`；mint 跨句柄同步
+
+**背景**：A3/A4/D1/C4 的能力都已经落在 `pi-durable`，但生产 `HarnessTurnDriver::run` 仍是手写循环
+（SSE 投影、actor 盖章、工具环、自建 `pi.live.generation`），且 `TaskRuntime` 拿不到 `Session`，
+hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a)(b)）。
+
+**决定**：
+
+1. **`turn.rs` 只做「建输入 → 驱动 → 映射」**：`run` 构造 `GenerationInput`，调
+   `generation::run_generation`，从已提交转录里取答案 entry，映射回 `TurnOutcome`，并用
+   `project::entry_events` 补发终态 entry 的帧。手写循环、`seed_live`、工具环与
+   `ToolSlotPublisher` 全部删掉/搬走；partial 与工具帧仍由 `CommitObserver → project` 出。
+2. **actor 进 `GenerationInput`**：`answer_entry`、工具轮的 assistant / tool-result、
+   `onYield` 续跑的 `pi.user`、handoff 的 `pi.reset` 都盖上组装根的 actor；旧任务缺这个键时
+   不盖章（`Option`），不伪造。
+3. **起轮的两件事落 `prepare`**：`generation.startedAt`（接管屏障读它）与续写基线（半截正文
+   归一成一条文本块，partial 从它起算）。`resume.rs` 保留为薄壳：扫描 → 解析模型 →
+   `resume_orphan`；半截文本 / 原 submission / attempt+1 / settle 用原 id 的语义不变。
+4. **答案 entry id 改由边界提交 mint**：起轮先铸 generation 任务 id，工具轮还会先铸 assistant /
+   tool-result。`turn.rs` 传 `entry_id: 0`（`AnswerEntry::of` 把 0 当 Mint），答案 id 在
+   final boundary 与 answer entry 同批铸出；调用方按 `entry_id + 2` 推出的候选不再安全。
+5. **`TaskRuntime::admit(draft, extra)`**：`TaskHost::runtime_admit` 在任务自己的存储锁里复用
+   `submissions::admit_locked`，准入写与 `extra` 同一批提交（被拒全不落）；任务记录不变。
+   hook 任务因此在 `afterRun` / `afterTools` 相位里能放 write / steer / follow-up。
+6. **`Storage::mint_id` 先对齐库里的 `next_id`**：同一份库可能被第二个 `Storage` 句柄写过
+   （判据里的双句柄形状），只靠打开时的内存分配器会铸出已属于 entry/task 的 id。提交时的
+   `next_id` 仍取两边较大者。
+
+**边界 / 未做**：不接 `pi.live` 槽位（#158 第 4 条）与 `Session::commit_with` 真并发
+（第 5 条）；`GenerationBackend` 仍以 JSON 面交流。
+
+**反悔点**：若以后必须保留调用方预铸的答案 id，需要给任务 id 单独的命名空间（或先预留答案 id），
+不能再从同一个 `next_id` 序列里铸；若 hook 任务需要「终态 + 准入」严格同一次提交，给
+`TaskRuntime::admit` 补一个带 `NextState` 的变体（现在准入与任务结束是两次提交）。
+
+## 2026-12-17 · 接线 #158 收尾：`resume.rs` 只留一跳；`admit` 加「同批 / 拒绝全不落」判据；check-desk 对到现行 `wire.md`
+
+**背景**：`turn.rs` 已切成薄壳（同日上一条），剩下的两件事要各自钉住：接管语义不许有两份实现；
+`TaskRuntime::admit` 的「同一批提交」要有可查的判据，而不是只看「输入最终出现了」。
+
+**决定**：
+
+1. **`resume.rs` 不重复实现接管语义**：`prepare` 拥有 `generation.startedAt` 与续写基线，
+   `run_generation` 用 `input.submission` 结算，半截文本经 `GenerationInput.prefill` 交给 provider。
+   本文件只剩「扫描结果 → 解析模型 → `resume_orphan`」这一跳；模块文档不再声称自己是基线 / 预填的
+   另一半（那句 `merge_prefill` 已随薄壳一起消失）。判据仍是 `turn_resume_orphans.rs` 的三条不同源
+   断言：entries（一条 `pi.user`、正文是半截 + 续写）、submissions（原 id 变 `done`、`answer` 指向
+   答案 entry）、SSE（`message_update` / `message_end`）。
+2. **`admit(draft, extra)` 两条新判据**（`generation_hooks.rs`）：
+   `wiring_runtime_admit_puts_extra_in_the_same_commit_as_the_admitted_input` 用提交观察者按 `seq`
+   断言「extra entry + 准入的 submission + `pi.inbox` 里那条排队项」同一批；
+   `wiring_runtime_admit_rejection_writes_neither_the_input_nor_the_extra` 断言 Busy 时一条不落，
+   并且任务真的跑过、真的 `faulted`（负向哨兵：不建任务也能让「没有写」变绿）。
+   忙时 `followUp` 的 `pi.user` 要到 drain 边界才落地，所以「同批」不拿它当证据 —— 那是边界的事，
+   由 `wiring_after_run_task_admits_a_follow_up_that_the_drain_boundary_starts` 钉。
+3. **`scripts/check-desk.sh` 对齐 `wire.md`**（`Presets` 模块名 / 扁平 preset body / `presets` 键 /
+   `Ultimate-Template` 段）：它在基线上就是红的（不在 `verify.sh` 里，烂了三周没人发现，记进
+   `docs/pitfalls.md`）。改完跑了负向哨兵：把一条期望值改成 599 必须变红。
+
+**边界**：本票仍不做 (c) `pi.live` 槽位与 (d) `Session::commit_with` 真并发。
+
+**反悔点**：`resume.rs` 若将来扫描也搬进 sessions（模型进会话配置），就能整个删掉，`main` 直接调
+`nous_sessions::commands::resume_orphan`；`check-desk.sh` 若再被新载荷甩开，说明它该挂进 `verify.sh`
+（或者干脆删掉 —— 一个没人跑的判据脚本就是假绿）。
+## 2026-12-17 · D6（#155）：group commit **暂缓**（benchmark 先行的结论）
+
+**决定**：不实现上游 `docs/group-commit.md`（design revision 2）的提交合批。本票以「暂缓 + 数据」
+收口；`Storage` 侧只留一个基准用的往返注入开关（`Storage::set_commit_latency`，默认 `None`，
+语义零变化）。数字与跑法在 `docs/bench-commit.md` 的「`#155` D6：group commit 的前置基线」。
+
+**理由**（四条，都能复现）：
+
+1. **上游那个 4 ms 往返在我们这儿没有对应物。** 上游的基线是 `MemoryStorage` + 每次调用注入一次
+   往返（远地存储的形状）。我们的存储是本地一份 SQLite 文件：`Storage::commit` 实测中位数
+   **0.082 ms**（32 条会话并发下同一条写线，9 次提交/run）。多后端（memory / jsonl / IndexedDB /
+   Cloudflare）在 `docs/spec-from-pi-durable.md` §3 已明确**不采纳**，复评点写的是「出现第二宿主
+   形态时再评」—— 合批要解决的那个延迟，今天没有出处。
+2. **注入 4 ms 时我们确实撞线（写线占用 90-93%、20-25 runs/s，上游改前 26.8）**，说明模型成立；
+   但那是**假想后端**的数字，不是本库的数字。注入 0 ms 时写线只占 9-27%，瓶颈在别处（32 条会话
+   挤 8 个 worker 的 CPU：JSON 投影、转录扫描、文档 diff）—— 合批买不到那 70-90%。
+3. **按线上真实节拍，写线只占 1.1-1.5%。** 32 条会话全部在生成、每个 run 等 2 秒模型：到站
+   15.5 runs/s ≈ 140 次提交/秒，而这条线一秒能做约 12,000 次（`1 / 0.082 ms`）。合批能省掉的
+   等待量在噪声里；`run` 的墙钟由模型决定，不由提交决定。
+4. **代价是整套发布/栅栏语义。** 上游要 `Storage.commit(batches, receive)`（前缀落库 + 逐批回执）、
+   未发布写集（每 key 最新写者）、gate、按线序的结局栅栏、`MAX_OUTSTANDING`、逐 part 的
+   结局矩阵（§3.4）与发布线序（§5.3）。我们是「没有 `Tx` 回调」的 Rust 面，但这套东西照样要落在
+   `Session::commit` / `publish` / `ObserverRegistry` 上 —— 用语义面换一个还没出现的性能需求，不值。
+
+**顺带记下本票量出来的两条事实**（不属于决定，但影响将来重跑）：
+
+- 一次带工具的回答 = **9 次提交**（上游 12），`snapshot()` 另有 4-5 次写线读（本基准不注入读的往返）。
+  合批之后上游的收益模型（26.8 → ~250）在我们的形状下大致成立，只是前提不成立。
+- `submit_message` 的 `assistant_entry_id = entry_id + 2` / `live_id = entry_id + 3` 是**算术保留**，
+  不落库：两条会话在任一 turn 的第一次提交之前先后受理，第二条会拿走第一条的保留位
+  （实测 `IdAlreadyBelongs { table: Submission }`）。判据与复现在 `docs/pitfalls.md` 2026-12-17 ——
+  这是**既有缺陷**，与 group commit 无关，另开票修（不在这张纯性能票里动）。
+
+**反悔点**：出现下面任一条就回来做，按上游 §3.1 / §4 / §5 逐条落，并用本票的 bench 前后对比
+（`crates/Nous/Sessions/tests/group_commit_bench.rs` 四档，跑法见 `docs/bench-commit.md`）：
+
+- **存储搬到另一个进程 / 另一台机器**（第二宿主形态、远地 store、网络文件系统上的库）：一次往返
+  进入 1 ms 以上量级，写线立刻变 80-93% 占用 —— 那时合批的收益就是 4 ms 那档从 23 爬到 ~250 runs/s。
+- **线上出现写线排队**：判据不是「感觉慢」，而是 `Storage::commit` 的中位数或写线占用被测量出来
+  接近饱和（本票的 `line_busy` 口径：`提交次数 × 单次中位数 / 墙钟`，生产节拍下超过 ~50%）。
+  出现这种负载的第一个信号是 run 的 p95 被提交排队拖长，而不是模型慢。
+- **一次 run 的提交次数涨到几十**（例如每个 token 一次提交、或工具输出按 16 ms 合帧真落库）：
+  那时 `9 次/run` 这个前提不成立，重算这张表。
