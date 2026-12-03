@@ -14,12 +14,24 @@ use serde_json::{json, Value};
 use crate::content::Handles;
 use crate::frame::{read_frame, write_frame, FrameError, PROTOCOL};
 
-/// 一次 section 调用的入参。**帧里只有三样**：`conversationId` / `cwd` / `extensions`
-/// （EX-08）；`shown` / `read` / `model` 不进帧（EX-12）。
+/// 一次 section 调用的入参。
+///
+/// 上游 `PromptInput`（spec §7.1）在进程外的投影：
+///
+/// | 上游 | 这里 |
+/// |---|---|
+/// | `conversationId` | `conversation_id` |
+/// | `agent.tools` | `agent`（`{tools: [名字…]}`） |
+/// | `env` | `env`（准备期环境投影，今天只有 `{cwd}`） |
+/// | `shown` | `shown`（宿主从**已提交** `pi.system` 重放出的段表） |
+/// | `read` | **不进帧**（`DocumentReader` 是函数，过不了进程边界；EX-12） |
 ///
 /// `extensions` 是**本会话选中的名字**，不是装载名：`skill:<名>` / `prompt:<名>`，顺序即
 /// 选中顺序。内核从会话的 `pi.agent` 文档里拼（技能清单 + 模板名），扩展只按名字挑自己
 /// 那几条 —— 装载名（`skills` / `prompts` 这种进程名）对扩展没有信息量，它自己就是其中之一。
+///
+/// **没有任何进程内历史**：`shown` / `state` / `snapshot` 全是宿主投影的已提交事实
+/// （C5 #148）。上一轮渲染出来的文本不驻在扩展进程里，也不驻在宿主的内存里。
 #[derive(Debug, Clone)]
 pub struct SectionInput {
     pub conversation_id: i64,
@@ -32,6 +44,13 @@ pub struct SectionInput {
     pub state: Option<Value>,
     /// 等价 `api.snapshot()`：`{ now（注入钟）, agent: { selected }, state }`。
     pub snapshot: Value,
+    /// **已生效**的段表（有序 `key → text`，宿主从已提交 `pi.system` 重放得到）。
+    /// 失败时要「保留上一轮」就读这里，别指望进程里还有什么缓存。
+    pub shown: Vec<(String, String)>,
+    /// 本次请求解析出的工具表（`B4` 的 `agent.tools`）：`{ "tools": [名字…] }`。
+    pub agent: Value,
+    /// 本次准备构建的环境投影（`B5` 的 `CallMaterials`）：今天只有 `{ "cwd" }`。
+    pub env: Value,
     /// 任务自己的 memos（与 hook memo 共享命名空间，hook 作者加前缀）。
     pub memo: Value,
 }
@@ -40,6 +59,28 @@ impl SectionInput {
     /// 把 `probe` 句柄（样例用的场景开关）当一行文本读出来。正式扩展不该用它。
     pub fn probe(&self) -> Option<&str> {
         self.handles.get("probe").and_then(|content| content.first_text())
+    }
+
+    /// 某个段现在生效的文本（宿主重放出来的那份）；没有就是 `None`。
+    pub fn shown_text(&self, key: &str) -> Option<&str> {
+        self.shown
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// 本次请求可用的工具名（`agent.tools`）。
+    pub fn tools(&self) -> Vec<&str> {
+        self.agent
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// 准备期环境的 cwd（`env.cwd`）；没有就是空串。
+    pub fn env_cwd(&self) -> &str {
+        self.env.get("cwd").and_then(Value::as_str).unwrap_or("")
     }
 }
 
@@ -406,6 +447,19 @@ fn send(writer: &SharedWriter, frame: &Value) {
 
 fn section_input(frame: &Value, handles: &Handles) -> SectionInput {
     let input = frame.get("input").cloned().unwrap_or_else(|| json!({}));
+    // `shown` 按对象顺序读回成有序表：顺序就是段的顺序，排序会改模型读到的位置。
+    let shown = frame
+        .get("shown")
+        .and_then(Value::as_object)
+        .map(|sections| {
+            sections
+                .iter()
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|text| (key.clone(), text.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     SectionInput {
         conversation_id: input
             .get("conversationId")
@@ -430,6 +484,9 @@ fn section_input(frame: &Value, handles: &Handles) -> SectionInput {
         handles: handles.clone(),
         state: frame.get("state").cloned().filter(|value| !value.is_null()),
         snapshot: frame.get("snapshot").cloned().unwrap_or(Value::Null),
+        shown,
+        agent: frame.get("agent").cloned().unwrap_or(Value::Null),
+        env: frame.get("env").cloned().unwrap_or(Value::Null),
         memo: frame.get("memo").cloned().unwrap_or_else(|| json!({})),
     }
 }

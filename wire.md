@@ -407,6 +407,11 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 - `?system=1` 是回放开关：额外回 `system`（回放全部 `pi.system` 后**当前生效**的提示词，
   可能为空串），并给每条 `pi.system` 的 `items[]` 补 `delta`（它自己带来的文本）。
   不传时仍过滤 `pi.system`，且**没有** `system` 键。
+- 回放的合并规则（C5 #148，与引擎喂给扩展的 `shown` **同一个函数**）：按 entry id 升序走
+  `pi.system`，`model[0].sections` 逐键应用 —— 同名就地替换、`null` 删除、删掉再加落到末尾；
+  `system` = 生效值的纯文本（`content` 与各段值按空行连接），`delta` = 这一条自己的 `content`
+  与 `sections` 值（`null` 不算文本）。以前只读 `model[].content`，而引擎写的段在 `sections` 里，
+  于是这个开关永远回空串。
 
 ### POST /v1/sessions/:id/messages
 
@@ -423,12 +428,18 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
   超时回 202（答案仍走 SSE）。真实等待绑在轮次完成信号上，不是 sleep 轮询。
 - `whenBusy`：`queue`（默认，忙时排队）或 `interrupt`（先停当前轮次再受理）；
   非法值 400。忙时判定以服务端会话状态为准，客户端不自己猜。
-- 起轮时除了模板/技能（`sections.prompts`，#72/#83），还会把**扩展渲染出来的段**落成一条
-  `pi.system`，段名 `sections.extensions`（entry id = `entry_id + 4`，模板/技能是 `+5`：
-  扩展先合并，preamble 排在技能正文前面）。扩展进程拿到的帧里 `input.extensions` 是
-  **本会话选中的名字**（`skill:<名>` / `prompt:<名>`，顺序即选中顺序），不是装载名。
-  没有扩展运行时（精简装配）时这一条不出现，轮次照跑。判据：
-  `crates/Nous/Server/tests/extension_injection.rs`、`nous-ext-probe frame-selection`。
+- 起轮时**一条** `pi.system` 承载本轮的系统提示词（C5 #148 起只有一个写入口）：模板/技能正文
+  在 `sections.prompts`，扩展渲染的段**按 section key** 放进 `sections.<key>`（不是合并过的
+  `sections.extensions`），值已按清单的 `tag` 包成 `<tag>\n…\n</tag>`（`tag` 为空则原样）。
+  同名段由后写者就地替换；模板/技能段永远排最后（上游把 agent instructions 放最后是同一条规矩）。
+  entry id = `entry_id + 4`；顺序变了要「先全删再全加」时是 `+4` / `+5` 两条。
+  **内容与顺序都没变 = 零增量**：不新增 entry（`pi.system` 条数不随轮次涨）。
+  扩展进程拿到的帧里 `input.extensions` 是**本会话选中的名字**（`skill:<名>` / `prompt:<名>`，
+  顺序即选中顺序），不是装载名；帧顶层另有 `shown`（已生效段表，`key → text`）、
+  `agent`（`{tools}`）、`env`（准备期环境投影，今天只有 `{cwd}`）。
+  没有扩展运行时（精简装配）时这一条只剩模板/技能（都没有就整条不出现），轮次照跑。判据：
+  `crates/Nous/Server/tests/extension_injection.rs`、`crates/Nous/Server/tests/c5_sections_restart.rs`、
+  `nous-ext-probe frame-selection`。
 
 ### GET /v1/sessions/:id/events —— SSE
 

@@ -15,6 +15,7 @@
 //! ## 现在有什么
 //!
 //! - [`entries`] —— 六个 entry 判别键（`pi.user` … `pi.compaction`）；
+//! - [`system`] —— `pi.system` 的唯一写入口：段表重放 + 最小增量 + 记录形状（C5 #148）；
 //! - [`publish`] —— 提交发布面：`CommitPublication` / `CommitChange` 与观察者名单；
 //! - [`Session`] —— 六个方法的公开面（`commit` / `close` / `closed` / `snapshot` / `get_entry`
 //!   / `create_conversation`）。第六个是 #42 加的建会话写命令；判据从 5 改 6 已在
@@ -32,6 +33,7 @@
 pub mod commands;
 pub mod entries;
 pub mod harness;
+pub mod system;
 pub mod tasks;
 pub mod transcript;
 pub mod publish;

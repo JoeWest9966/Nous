@@ -143,6 +143,9 @@ pub fn frame_selection() -> i32 {
 }
 
 /// `shown` / `read` / `model` / 句柄值路径都不进帧（EX-12）。
+///
+/// C5 #148 把 `shown`（已生效段表）**移出**禁入列表：进程外模型下它就是宿主投影的
+/// `PromptInput.shown`，不给扩展就没法实现「失败保留上一轮」。`read` / `model` 仍不进帧。
 pub fn frame_forbidden_keys(dirty: bool) -> i32 {
     let sandbox = Sandbox::new("frame-forbidden");
     section_ext(&sandbox, "section");
@@ -151,13 +154,12 @@ pub fn frame_forbidden_keys(dirty: bool) -> i32 {
     let _ = runtime.render_turn(7, 1, "/tmp/work");
     let mut frames = runtime.frames();
     if dirty {
-        frames.push(json!({ "kind": "section", "input": { "shown": "leak" } }));
+        frames.push(json!({ "kind": "section", "input": { "read": "leak" } }));
     }
     let mut hits = 0;
     for frame in &frames {
         let text = frame.to_string();
-        if text.contains("\"shown\"")
-            || text.contains("\"read\"")
+        if text.contains("\"read\"")
             || text.contains("\"model\"")
             || text.contains("/opt/Nous-skills")
         {
@@ -288,7 +290,8 @@ pub fn pi_system_count() -> i32 {
     section_ext(&sandbox, "section");
     let runtime = sandbox.runtime();
     let _ = runtime.start_all();
-    let text = runtime.render_turn(7, 1, "/tmp/work").text;
+    let turn = runtime.render_turn(7, 1, "/tmp/work");
+    let text = turn.text;
     // 铺底：7 轮用户输入 = 第 7 代；12 条 pi.system，最后一条就是现在这份提示词。
     if let Some(audit_arc) = runtime.audit_arc() {
         let mut audit = audit_arc.lock().expect("audit");
@@ -299,10 +302,11 @@ pub fn pi_system_count() -> i32 {
         for _ in 0..11 {
             let _ = audit.commit_entry(7, "pi.system", json!({ "text": "old" }));
         }
-        let _ = audit.ensure_system(7, 7, &text);
+        let _ = audit.ensure_system(7, 7, &turn.sections);
     }
     let _ = runtime.render_turn(7, 7, "/tmp/work");
-    let _ = runtime.ensure_system(7, 7, &text);
+    let _ = runtime.ensure_system(7, 7, &turn.sections);
+    let _ = text;
     let pi_system = runtime.count_kind(7, "pi.system");
     let generation = runtime
         .audit()
@@ -396,7 +400,7 @@ pub fn crash_once() -> i32 {
     let runtime = sandbox.runtime();
     let _ = runtime.start_all();
     // 铺底 12 条：最后一条等于「只有 preamble 的那份提示词」。
-    let preamble = "You are an agent inside Nous\n".to_string();
+    let preamble = vec![("preamble".to_string(), "You are an agent inside Nous".to_string())];
     if let Some(audit_arc) = runtime.audit_arc() {
         let mut audit = audit_arc.lock().expect("audit");
         let _ = audit.ensure_session(7);
