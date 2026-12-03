@@ -156,13 +156,6 @@ impl std::fmt::Display for CompactionError {
 
 impl std::error::Error for CompactionError {}
 
-/// 子会话 / fork 的压缩设置继承：源会话有的字段整份照抄（`modelOverrides` 也在内）。
-///
-/// 上游 fork 拷 `AgentState.compaction`。这里只给纯函数，真正搬去 fork 写命令由调用方做。
-pub fn inherit(source: &Option<CompactionSettings>) -> Option<CompactionSettings> {
-    source.clone()
-}
-
 /// `beforeCompact` 的入参（spec §7.2）：范围选定后、摘要前给钩子看的那一份。
 ///
 /// **扩展侧协议归 C4**（票面边界）：本票只把接缝留在 [`crate::tasks::generation::GenerationBackend`]
@@ -304,7 +297,7 @@ fn safe_json_len(value: &Value) -> i64 {
 }
 
 /// 一条 model 消息的 token 估算。`estimateMessageTokens` 的对应物。
-pub fn estimate_message_tokens(message: &Value) -> i64 {
+fn estimate_message_tokens(message: &Value) -> i64 {
     let role = message.get("role").and_then(Value::as_str).unwrap_or("");
     match role {
         "system" => {
@@ -631,7 +624,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// 把消息序列化成纯文本给摘要模型读（`serializeConversation`）。system 与 thinking 省略。
-pub fn serialize_conversation(messages: &[Value]) -> String {
+fn serialize_conversation(messages: &[Value]) -> String {
     let mut parts: Vec<String> = Vec::new();
     for message in messages {
         match message.get("role").and_then(Value::as_str).unwrap_or("") {
@@ -896,16 +889,6 @@ mod tests {
             Err(CompactionError::Range(_))
         ));
         assert!(CompactionSettings::from_value(json!({ "reserveTokens": 0 })).is_ok());
-    }
-
-    #[test]
-    fn d2_inherit_copies_all_fields() {
-        let source = Some(CompactionSettings {
-            enabled: Some(false),
-            reserve_tokens: Some(7),
-            ..Default::default()
-        });
-        assert_eq!(inherit(&source), source);
     }
 
     // d2_ 范围选择：从尾往前走累计到 keepRecentTokens，切在第一个不早于该 entry 的候选。

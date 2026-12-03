@@ -18,6 +18,7 @@ mod cases_manifest;
 mod cases_section;
 mod cases_state;
 mod cases_tool;
+mod cases_wrap;
 mod sandbox;
 mod server;
 
@@ -89,6 +90,12 @@ fn main() {
         "eacces" => cases_tool::eacces(),
         "inflight-across-reload" => cases_tool::inflight_across_reload(),
         "callid-across-reload" => cases_tool::callid_across_reload(),
+        // #149 C6：声明式 wrap（timing / deny / argvPrefix / wrapSection / 清单校验）
+        "wrap-timing" => cases_wrap::wrap_timing(),
+        "wrap-deny" => cases_wrap::wrap_deny(),
+        "wrap-argv-prefix" => cases_wrap::wrap_argv_prefix(),
+        "wrap-section" => cases_wrap::wrap_section(),
+        "wrap-manifest-rejects-unknown-aspect" => cases_wrap::wrap_manifest_rejects_unknown_aspect(),
         // C2 #145：扩展状态 / 注入钟 / 幂等
         "state-purity" => cases_state::purity_no_process_clock(),
         "state-resume" => cases_state::state_resume_same_decision(),

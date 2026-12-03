@@ -40,7 +40,15 @@ pub struct TaskSpec {
     pub abort: Arc<dyn AbortHandler>,
     /// 相邻一步的迁移（复用 A1 的 [`TaskMigrator`]）。没有就不迁移。
     pub migrator: Option<Arc<dyn TaskMigrator + Send + Sync>>,
+    /// 上游 `initial(input)`：新建这条任务时的起始 checkpoint。
+    ///
+    /// `hookTask` 的校验面（spec §8.3：安装的定义的 `initial()` 必须返回它某个相位的
+    /// checkpoint）要它；built-in `pi.*` 任务与判据里的假任务可以不提供。
+    pub initial: Option<InitialFn>,
 }
+
+/// `initial(input)` 闭包（C4 #147 的 `hookTask` 校验面）。
+pub type InitialFn = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
 impl TaskSpec {
     pub fn new(
@@ -55,7 +63,17 @@ impl TaskSpec {
             phases: phases.into_iter().collect(),
             abort,
             migrator: None,
+            initial: None,
         }
+    }
+
+    /// 给定义装上 `initial(input)`。
+    pub fn with_initial<F>(mut self, initial: F) -> Self
+    where
+        F: Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        self.initial = Some(Arc::new(initial));
+        self
     }
 
     pub fn with_migrator(mut self, migrator: Arc<dyn TaskMigrator + Send + Sync>) -> Self {

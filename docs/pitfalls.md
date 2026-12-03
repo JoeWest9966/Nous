@@ -913,3 +913,100 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 
 **解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
 `session is closed` 误导。
+
+## 工具槽的第一次进度提交必须是 `Set`，不是 `Append`（D4 #153）
+
+- 症状：槽刚进 `running`（`output` 键还不存在）就发 `Append(["tools",i,"output"])`，
+  draft 直接 `unresolvable path`。
+- 根因：chord 的 `append_text` 要求路径当前**真的是字符串**；上游那句「`output` 作为一个
+  字符串字段赋值，Chord 再 diff 成追加」就是这个意思 —— 第一次没有旧值可追加。
+- 解：`append_tool_output` 里先查槽有没有 `output`，没有就走 `set_tool_output`（整段），
+  之后的增量才是 `a`。发布器侧同理：全量与已提交前缀配不上时整段覆盖。
+## #149 C6：注册表的工具束永远是空的 —— 握手不广播工具名
+
+**症状**：`call_tool_selected` 解析工具恒得 `UnknownTool`，注册表 `tools()` 为空；C0 注释
+写的是「工具名来自握手的名牌」。
+
+**根因**：SDK 握手的 `nameplates` 帧只报**内容派生**的名字（`skill:<名>`，清单写不出来、
+扫句柄才知道）；扩展注册的工具（`Extension::tool(...)`）从不向宿主自报名字。`project_extension`
+拿 `handshake.names` 当工具束，于是进程外模型下注册表工具束必然为空。
+
+**解**：工具归属由调用方给（`call_tool_selected(extension, tool, …)`）；注册表的
+`resolve_tool` / `tool_wraps` 留作 agent 侧解析（工具束从 durable 真值填）的规则层，
+`wraps` 声明（清单里的）才是注册表现在真正持有的。
+
+## 2026-12-16 · D1：预铸 entry id 小于边界新 mint 的 id → 后继 run「nothing_to_answer」
+
+**症状**：final 边界选中 followUp/steer 起后继 run，新 run 的 `prepare` 判 `nothing_to_answer`。
+**根因**：entry 表按 **id** 排序；答案 entry 用调用方预铸的 id（如 300），边界 entry 用
+`mint_id`（如 17/18），历史里答案排到了下一轮输入之后，`last_non_system_role` 看到 assistant。
+**解**：答案 entry 先 mint（`entry_id == 0` 时在 `finish_answer` 里 mint），边界 entry 后 mint；
+判据里手工固定 id 时先把分配器推过它们（`Storage::mint_id` 空推 + 一次提交）。
+
+## 2026-12-16 · D1：`drive_to_end` 用 Run 模式驱动带 abort mark 的任务会空转
+
+**症状**：会话 abort 后 `run_generation` 永不返回（测试 60s 超时）。
+**根因**：`run_loop` 规则 3 见到 `abortRequested` 直接返回、不落任何状态；`drive_to_end` 每轮又用
+`InvocationMode::Run` 调 `run_task_now`，任务停在 `running`，循环没有进展。
+**解**：`drive_to_end` 按 `record.abort_requested` 选 `InvocationMode::Abort`，让 abort handler 落终态。
+## 2026-12-15 · `?system=1` 一直回空串
+
+**症状**：`GET /v1/sessions/:id/entries?system=1` 的 `system` 与每条 `delta` 都是 `""`，模型却确实
+看到了提示词。
+
+**根因**：端点只读 `model[].content`，引擎把段写在 `model[].sections` 里；两条 `pi.system` 写路径
+（`routes.rs` 的 `model[].sections` 与 `audit.rs` 的 `data.text`）形状不同，读者挑错了那一份。
+
+**解**：写与读都收敛到 `pi_durable::session::system`（`replay_sections` / `entry_text`）。
+## 2026-12-15 · C4：`onYield` 续跑的答案 entry 不能复用 `input.entry_id`
+
+**症状**：续跑之后第二轮 `prepare` 以 `nothing_to_answer` 结束，run failed；库里答案 entry 的 id
+比续跑 `pi.user` entry 的 id 大。
+
+**根因**：上下文顺序按 entry id（`active_messages` 按扫描序拼）。`input.entry_id` 是受理时铸的
+（比当时所有 entry 都大），而 `pi.user` 续跑 entry 是提交时铸的（更小），于是顺序变成
+user → 续跑 user → 答案，最后一条是 assistant。
+
+**解**：续跑段**总是**先 `rt.mint_id()` 铸答案 id、再在提交里铸续跑 `pi.user` entry（ids 天然
+递增）；第一段仍用 `input.entry_id`（A3 判据钉住）。
+
+
+## 2026-12-17 · `#155`：`submit_message` 的 `entry_id + 2 / + 3` 是算术保留，不落库
+
+**症状**：两条会话先后受理、任一轮次的第一次提交之前，先受理那一条的 turn 立刻失败：
+`live commit refused: Some(IdAlreadyBelongs { id: 6, table: Submission })`（submission 全收敛成
+`model_error`）。32 条并发对话时是常态，不是偶发。
+
+**根因**：`submit_message` 只 `mint_id()` 两次（user entry + submission），而
+`assistant_entry_id = entry_id + 2` / `live_id = entry_id + 3` 只是**调用方的算术**；`mint_id`
+只推内存里的 `next_id`，落库靠下一次提交的 `candidate_next_id_of`。于是提交之后 `next_id` 仍是
+`entry_id + 2`，第二条会话的 `submit` 正好铸走这两个号 —— 第一条 turn 的 `seed_live`
+（`DocumentCreate(live)`）与终态 Entry 就撞上别人的行。
+
+**解**：**另开票**（纯性能票 `#155` 不动写语义）。修法方向：准入时把 assistant entry / live 的
+id 也铸掉并**落库**（占位行或一次 `next_id` 保留提交），或者在 turn 的第一次提交里铸它们而不是
+由调用方算。在那之前，**判据与基准别用 `entry_id + 2`**：`group_commit_bench.rs` 用负 id
+（`mint_id` 只向前走，负 id 永远不会被铸到）绕开。
+
+## 2026-12-18 · `#151`：任何提交被拒在任务里都显示「session is closed」
+
+**症状**：生成的终态是 `{"status":"faulted","error":{"message":"session is closed"}}`，但会话
+明明开着、跑得好好的；真正的原因是提交被存储拒了（例如 `ID 656 already belongs to task`）。
+
+**根因**：`commit_from_host` / `host_commit` 把 `TaskHostError::Command(_)` 一律映射成
+`CommitError::Closed`，把原消息丢了。
+
+**解**：只有 `CommandError::Session(SessionError::Closed)` 是 `Closed`，其余按
+`TaskError::Shape(原消息)` 带出来（`#151` 已改）。
+
+## 2026-12-18 · `#151`：答案 entry id 预铸时别落在「下一次 mint 出来的号」上
+
+**症状**：`ID <n> already belongs to task` / `IdAlreadyBelongs`，任务被 fault；n 正好是答案
+entry 的 id。
+
+**根因**：entry / task / submission 共用一条 id 序列（`Storage::next_id`），调用方预铸的答案
+id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 铸到的号就撞上它。同一个坑在
+`#155` 记过一次（`entry_id + 2` 的算术保留）。
+
+**解**：预铸 id 要么走 `mint_id()` 同一条线（生产路径），要么从 `Storage::next_id()` 留出足够
+距离（判据里用 `+50`）或干脆用负 id（`mint_id` 只向前走）。别手写「刚好下一个」的数。

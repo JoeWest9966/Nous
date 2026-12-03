@@ -65,6 +65,7 @@ struct FakeBackend {
     summaries: AtomicU64,
     window: Mutex<(u64, u64)>,
     settings: Mutex<CompactionSettings>,
+    retry: Mutex<RetryPolicy>,
 }
 
 impl FakeBackend {
@@ -78,6 +79,7 @@ impl FakeBackend {
             summaries: AtomicU64::new(0),
             window: Mutex::new((1_000_000, 10_000)),
             settings: Mutex::new(CompactionSettings::default()),
+            retry: Mutex::new(RetryPolicy { enabled: false, max_retries: 0, delay_ms: 1_000 }),
         })
     }
 
@@ -88,6 +90,12 @@ impl FakeBackend {
 
     fn settings(self: &Arc<Self>, settings: CompactionSettings) -> Arc<Self> {
         *self.settings.lock().unwrap() = settings;
+        self.clone()
+    }
+
+    /// 摘要失败时的重试策略（默认关）。
+    fn retry(self: &Arc<Self>, max_retries: u64, delay_ms: u64) -> Arc<Self> {
+        *self.retry.lock().unwrap() = RetryPolicy { enabled: true, max_retries, delay_ms };
         self.clone()
     }
 
@@ -195,7 +203,7 @@ impl GenerationBackend for FakeBackend {
     }
 
     fn retry_policy(&self) -> RetryPolicy {
-        RetryPolicy { enabled: false, max_retries: 0, delay_ms: 1_000 }
+        *self.retry.lock().unwrap()
     }
 }
 
@@ -250,6 +258,7 @@ fn input(entry_id: i64) -> GenerationInput {
         conversation: CONVERSATION,
         live: LIVE,
         submission: 200,
+        inputs: vec![200],
         entry_id,
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
@@ -273,6 +282,12 @@ async fn read_entries(path: &PathBuf) -> Vec<Value> {
         .unwrap()
         .unwrap()
         .items
+}
+
+/// 库里的下一个 id（`Storage::next_id`，跨表单调）。答案 entry id 由调用方预铸，必须避开
+/// 「下一次 mint 出来的 id」（那会和任务 / 摘要 entry 撞 id），所以留一段距离。
+fn next_id(path: &PathBuf) -> i64 {
+    read_storage(path).next_id()
 }
 
 fn read_storage(path: &PathBuf) -> pi_durable::Storage {
@@ -572,9 +587,14 @@ async fn d2_abort_cancels_manual_compaction() {
     let id = compaction::compact(&scheduler, CONVERSATION, LIVE, json!({"provider":"fake","modelId":"m"}), None)
         .await
         .unwrap();
-    // 还没跑就 abort。
-    let _ = scheduler.abort_task(id).await.unwrap();
-    let record = scheduler.host().load(id).await.unwrap().unwrap();
+    // 还没跑就 Esc（会话级 `abort()`）：它给这个会话所有活任务打 abort 标记，压缩任务也在内。
+    pi_durable::session::commands::abort(&session, CONVERSATION)
+        .await
+        .unwrap();
+    let marked = scheduler.host().load(id).await.unwrap().unwrap();
+    assert!(marked.abort_requested, "abort() 给压缩任务打了标记");
+    // 调度器跑 abort handler：终态 aborted，不写 entry。
+    let record = pump(&scheduler, &clock, id).await;
     assert_eq!(pi_durable::tasks::status(&record).unwrap(), TaskStatus::Terminal);
     assert_eq!(record.state["outcome"]["status"], json!("aborted"));
     let entries = read_entries(&path).await;
@@ -582,6 +602,7 @@ async fn d2_abort_cancels_manual_compaction() {
         !entries.iter().any(|e| e["kind"] == json!("pi.compaction")),
         "中止的压缩不写 entry"
     );
+    assert_eq!(backend.summary_count(), 0, "中止后不再请模型摘要");
     drop(session);
 }
 
@@ -738,6 +759,116 @@ async fn d2_summary_usage_goes_into_pi_usage() {
     assert_eq!(usage["models"]["fake/m"]["input"], json!(40));
     assert_eq!(usage["models"]["fake/m"]["totalTokens"], json!(50));
     drop(session);
+}
+
+// ── 判据：摘要失败的退避写进 pi.live.compactions 的 retry ────────────
+
+#[tokio::test]
+async fn d2_summary_retry_backoff_shows_in_live() {
+    let path = temp_db("summary-retry");
+    seed(
+        &path,
+        vec![user_entry(5, "hello"), assistant_entry(6, "hi"), user_entry(7, "next")],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![],
+        vec![
+            SummaryStep::Error { message: "rate limited".into(), retryable: true },
+            SummaryStep::Ok { text: "second time lucky".into(), usage: None },
+        ],
+    )
+    .settings(small_keep_recent())
+    .retry(1, 5_000);
+    let (session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let id = compaction::compact(
+        &scheduler,
+        CONVERSATION,
+        LIVE,
+        json!({ "provider": "fake", "modelId": "m" }),
+        None,
+    )
+    .await
+    .unwrap();
+    // 跑一轮：select + summarize 失败 → 睡着退避。这时 live 里能看见 attempt / retry。
+    scheduler.run_once().await.unwrap();
+    let live = live_state(&path).await;
+    let status = live
+        .compactions
+        .as_ref()
+        .and_then(|statuses| statuses.iter().find(|each| each.task_id == id))
+        .expect("运行中的压缩状态还在");
+    assert_eq!(status.trigger, pi_durable::harness::live::CompactionReason::Manual);
+    assert!(!status.blocking, "会话自有的压缩不阻塞生成");
+    assert_eq!(status.attempt, 1);
+    let retry = status.retry.as_ref().expect("退避写进了 retry");
+    assert!(retry.at >= 1_000 + 5_000, "at 是退避到点：{}", retry.at);
+    assert!(retry.error.contains("rate limited"), "{}", retry.error);
+
+    // 睡醒后第二次摘要成功，摘要落库、状态清掉。
+    let record = pump(&scheduler, &clock, id).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    assert_eq!(backend.summary_count(), 2, "失败一次 + 成功一次");
+    assert!(live_state(&path).await.compactions.is_none());
+    let entries = read_entries(&path).await;
+    let entry = entries
+        .iter()
+        .find(|entry| entry["kind"] == json!("pi.compaction"))
+        .expect("第二次摘要落库");
+    let text = entry["model"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("second time lucky"), "{text}");
+    drop(session);
+}
+
+// ── 判据：会话 enabled:false 关掉阈值与溢出压缩；溢出也不直接重试 ────
+
+#[tokio::test]
+async fn d2_enabled_false_disables_threshold_and_overflow() {
+    let path = temp_db("disabled");
+    seed(
+        &path,
+        vec![
+            user_entry(5, &"x".repeat(700)),
+            assistant_entry(6, &"y".repeat(700)),
+            user_entry(7, "short"),
+        ],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![ChatStep::Overflow("prompt is too long".into())],
+        vec![SummaryStep::Ok { text: "should not happen".into(), usage: None }],
+    )
+    .window(200, 100)
+    .settings(CompactionSettings {
+        enabled: Some(false),
+        reserve_tokens: Some(10),
+        keep_recent_tokens: Some(1),
+        background_tokens: Some(0),
+        ..Default::default()
+    });
+    let outcome = generation::run_generation(
+        Arc::new(Session::open(&path).unwrap()),
+        clock,
+        backend.clone() as Arc<dyn GenerationBackend>,
+        input(300),
+    )
+    .await
+    .unwrap();
+
+    // 阈值压缩没起（一次请求），溢出也不重试（`stream_count == 1` 就是它只发了一次）。
+    assert_eq!(outcome.outcome["status"], json!("failed"));
+    assert_eq!(outcome.outcome["error"]["detail"]["reason"], json!("model_error"));
+    assert_eq!(backend.stream_count(), 1, "溢出永远不直接重试");
+    assert_eq!(backend.summary_count(), 0, "enabled:false 不摘要");
+    let entries = read_entries(&path).await;
+    assert!(
+        !entries.iter().any(|entry| entry["kind"] == json!("pi.compaction")),
+        "关掉压缩就不落 pi.compaction"
+    );
 }
 
 // ── 判据：四层取值（modelOverrides 换模型阈值随之变） ───────────────
@@ -979,7 +1110,8 @@ async fn d2_manual_compaction_while_busy_queues_then_boundary_places() {
         .iter()
         .find(|entry| entry["kind"] == json!("pi.compaction"))
         .expect("边界上落了摘要");
-    assert_eq!(placed["head"], json!(5), "切点照 select 时选的");
+    // keepRecentTokens=1：只保留最近一条（entry 7），摘要覆盖 5..6。
+    assert_eq!(placed["head"], json!(7), "切点照 select 时选的");
     let done = submission(&path, submission_id);
     assert_eq!(done["status"], json!("done"));
     assert_eq!(done["entry"], placed["id"]);
@@ -1149,12 +1281,14 @@ async fn d2_example_24_long_chat_background_then_overflow() {
     assert!(stored_before >= 4, "旧 entry 都还在库里：{stored_before}");
 
     // 又问一句（上下文以 user 结尾才能发请求）。
-    append_entry(&path, user_entry(700, "Any museums?")).await;
+    // 答案 entry id 由调用方预铸：从 `next_id()` 起留一段距离（运行期会 mint 任务 / 摘要 entry）。
+    let base = next_id(&path);
+    append_entry(&path, user_entry(base, "Any museums?")).await;
     let second = generation::run_generation(
         Arc::new(Session::open(&path).unwrap()),
         clock.clone(),
         backend.clone() as Arc<dyn GenerationBackend>,
-        input(801),
+        input(base + 50),
     )
     .await
     .unwrap();
@@ -1164,17 +1298,17 @@ async fn d2_example_24_long_chat_background_then_overflow() {
     let mut settings = backend.settings.lock().unwrap().clone();
     settings.background_tokens = Some(0);
     *backend.settings.lock().unwrap() = settings;
-    append_entry(&path, user_entry(900, "Summarize the plan for my partner")).await;
-    let overflow_session = Session::open(&path).unwrap();
+    // 答案 entry id 由调用方预铸：从 `next_id()` 起留一段距离，避开运行期 mint 出来的 id。
+    let next = next_id(&path);
+    append_entry(&path, user_entry(next, "Summarize the plan for my partner")).await;
     let overflow = generation::run_generation(
         Arc::new(Session::open(&path).unwrap()),
         clock.clone(),
         backend.clone() as Arc<dyn GenerationBackend>,
-        input(901),
+        input(next + 50),
     )
     .await
     .unwrap();
-    let _ = &overflow_session;
     assert_eq!(
         overflow.outcome["status"],
         json!("completed"),

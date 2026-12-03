@@ -65,3 +65,8 @@
 
 **还没做的**：`triggers.rs` 的 faux 轮次（`submission_to_turn` 拿不到 `AppState`）没有扩展段；
 触发器只跑 faux 回声，先不接。
+
+**2026-12-15 补（C5 #148）**：上面那条的形状变了 —— 两条注入（`inject_extension_section` /
+`inject_prompt_section`）合成一条 `inject_system_sections`，段**按 section key** 进 `sections`
+（不再是合并的 `sections.extensions`），entry id 仍是 `+4`（重排时才用 `+5`），内容不变就
+**零增量**。判据改读回放后的生效提示词；细节见 `docs/decisions.md` 2026-12-15。

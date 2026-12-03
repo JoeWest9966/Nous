@@ -393,5 +393,11 @@ async fn system_switch_adds_system_entries_and_replays_the_effective_prompt() {
     assert!(items.len() > default_items.len(), "system=1 的 items 应包括 pi.system：{system}");
     assert!(items.iter().any(|item| item["kind"] == json!("pi.system") && item["delta"].is_string()), "system entry 要带 delta：{system}");
     let replay = system["system"].as_str().unwrap_or_default();
-    assert!(replay.contains("new persona") && !replay.contains("you are helpful"), "system 是回放后生效的提示词：{system}");
+    // C5 #148：回放规则对齐 spec §7.4 —— `content` 按转录顺序**累积**（"Non-empty content
+    // appends instructions"，SystemMessage 永远是补丁、不能抹掉旧 content），段值随后。
+    // 这里两条 baseline 的 content 重放成两段（空行连接），比以前的「只看最后一条」更紧。
+    assert_eq!(
+        replay, "you are helpful\n\nnew persona",
+        "system 是回放后生效的提示词：{system}"
+    );
 }

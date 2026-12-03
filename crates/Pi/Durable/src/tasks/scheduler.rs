@@ -124,6 +124,9 @@ struct SchedulerState {
     closing: bool,
     /// `abandonOnRestart` 的首次预留 pass 还没跑过（纯 open 不标记，第一次调度才标）。
     first_pass_pending: bool,
+    /// 有一次「gate 该被唤醒重审」的信号（open 首轮 / 注册表发布 / 快照替换）。
+    /// 下一次 `candidates()` 会把它消费掉，把睡着的 parked gate 放成可跑。
+    gate_wake_pending: bool,
 }
 
 /// 一条待打的取消标记：目标任务 + 可选的 `restart` 原因。
@@ -163,6 +166,7 @@ impl Scheduler {
             state: Mutex::new(SchedulerState {
                 closing: false,
                 first_pass_pending: true,
+                gate_wake_pending: true,
             }),
         }))
     }
@@ -210,6 +214,7 @@ impl Scheduler {
             state: Mutex::new(SchedulerState {
                 closing: false,
                 first_pass_pending: false,
+                gate_wake_pending: true,
             }),
         }))
     }
@@ -254,6 +259,12 @@ impl Scheduler {
     /// 让第一次调度 pass 去标 `abandonOnRestart`（宿主第一次 submission / wait 时调）。
     pub fn resume(&self) {
         // 首轮 pass 标志本来就在 open 时置 true；resume 只是给宿主一个明确的入口。
+    }
+
+    /// **注册表发布 / 快照替换**后调一次：唤醒所有睡在 gate 上的 parked 调用重审
+    /// （spec §7.2「The gates installed now decide」）。下一次调度 pass 会把它们放成可跑。
+    pub fn publish_gates(&self) {
+        self.state.lock().expect("state poisoned").gate_wake_pending = true;
     }
 
     /// 跑到没有进展为止（预留 + 跑 + 对账，直到稳定）。
@@ -475,6 +486,11 @@ impl Scheduler {
     /// 宿主何时还要进程：有能跑 / 在跑的任务就算 active；`pending` 但被定义挡住的**不算**
     /// （B1 的 `wake_of` 一律算 active，这一层收窄它）。
     pub async fn wake(&self) -> Result<sleep::Wake, SchedulerError> {
+        let gate_wake = self
+            .state
+            .lock()
+            .expect("state poisoned")
+            .gate_wake_pending;
         let guard = self.session.storage.lock().await;
         let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
         let index = OwnershipIndex::load(storage)?;
@@ -495,6 +511,11 @@ impl Scheduler {
                         active = true;
                         continue;
                     }
+                    // 注册表发布 / open 首轮：parked gate 要被唤醒重审。
+                    if gate_wake && is_gated_call(record) {
+                        active = true;
+                        continue;
+                    }
                     match sleep_deadline(record) {
                         Some(until) if until <= now => active = true,
                         Some(until) => at = Some(at.map_or(until, |earliest| earliest.min(until))),
@@ -512,6 +533,12 @@ impl Scheduler {
 
     /// 这一轮可以预留的任务（id + run/abort 模式）。
     async fn candidates(&self) -> Result<Vec<(Id, InvocationMode)>, SchedulerError> {
+        let gate_wake = {
+            let mut state = self.state.lock().expect("state poisoned");
+            let pending = state.gate_wake_pending;
+            state.gate_wake_pending = false;
+            pending
+        };
         let guard = self.session.storage.lock().await;
         let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
         let index = OwnershipIndex::load(storage)?;
@@ -544,7 +571,9 @@ impl Scheduler {
                         .map(|until| until <= now)
                         .unwrap_or(false);
                     // 到点，或某个 listed key 上已有未消费的值（signal-ready）都能跑。
-                    if !due && signals::ready_signal(record).is_none() {
+                    // 另：open 首轮 / 注册表发布后，parked 的 gate 调用即使未到点也唤醒重审。
+                    let gate_wake_now = gate_wake && is_gated_call(record);
+                    if !due && signals::ready_signal(record).is_none() && !gate_wake_now {
                         continue;
                     }
                 }
@@ -913,25 +942,34 @@ impl Scheduler {
         self.host.load(id).await.map_err(commit_from_host)
     }
 
-    /// 一次工具终态结果的提交（B3 #140）。run 模式下带 abort mark 的任务拒绝（与 run 的其它
-    /// gated 提交一致：mark 出现后同一次 run 不得再写结果）。
+    /// 铸一个新 id（D1 #150）：边界在**一次提交**里同时写 entry / submission / 后继任务，
+    /// 需要先拿到 id 再拼那批写。`Storage::mint_id` 只推进内存里的分配器，随下一批提交落库；
+    /// 期间别的写者铸的 id 只会更大，不会撞。
+    pub(crate) async fn runtime_mint_id(&self) -> Result<Id, CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let storage = guard.as_mut().ok_or_else(|| {
+            CommitError::Task(TaskError::Shape("session is closed".to_string()))
+        })?;
+        storage
+            .mint_id()
+            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))
+    }
+
+    /// 一次工具终态结果的提交（B3 #140 + C3 #146）。run 模式下带 abort mark 的任务拒绝（与 run
+    /// 的其它 gated 提交一致：mark 出现后同一次 run 不得再写结果）。返回 `ToolFinish`。
     pub(crate) async fn runtime_finish_tool(
         &self,
         id: Id,
         mode: InvocationMode,
         plan: crate::session::tasks::ToolFinishPlan,
-    ) -> Result<(), CommitError> {
+    ) -> Result<crate::session::tasks::ToolFinish, CommitError> {
         if mode == InvocationMode::Run {
             let record = self.host.load(id).await.map_err(commit_from_host)?;
             if record.map(|record| record.abort_requested).unwrap_or(false) {
                 return Err(CommitError::AbortMarked);
             }
         }
-        self.host
-            .finish_tool(id, plan)
-            .await
-            .map(|_| ())
-            .map_err(commit_from_host)
+        self.host.finish_tool(id, plan).await.map_err(commit_from_host)
     }
 
     pub(crate) async fn runtime_document(
@@ -1012,17 +1050,74 @@ impl Scheduler {
             .await
     }
 
-    /// 压缩 / 工具落地：mint entry id、写 entry、结算 `completed { entryId }`，一次事务。
-    pub(crate) async fn runtime_finish_with_entry(
+    /// 同 [`runtime_commit_with`](Self::runtime_commit_with)，但下一状态 / 额外写在那批 entry 的 id
+    /// 铸好之后才算（C4 #147）。
+    pub(crate) async fn runtime_commit_then<F, G>(
         &self,
         id: Id,
         mode: InvocationMode,
-        entry: crate::tasks::runtime::EntryDraft,
+        entries: Vec<crate::tasks::runtime::EntryDraft>,
         extra: Vec<StorageWrite>,
-    ) -> Result<(crate::types::TaskRecord, Id), CommitError> {
+        next_of: F,
+        extra_of: G,
+    ) -> Result<crate::tasks::runtime::Committed, CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+    {
         self.host
-            .finish_with_entry(id, entry, extra, mode == InvocationMode::Run)
+            .runtime_commit_then(
+                id,
+                entries,
+                extra,
+                mode == InvocationMode::Run,
+                next_of,
+                extra_of,
+            )
             .await
+    }
+
+    /// 同 [`runtime_commit_then`](Self::runtime_commit_then)，但这一批里还建若干子任务
+    /// （C4 #147 的 `hookTask`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn runtime_spawn_then<F, G>(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        children: Vec<crate::session::tasks::NewTask>,
+        entries: Vec<crate::tasks::runtime::EntryDraft>,
+        extra: Vec<StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(crate::tasks::runtime::Committed, crate::session::tasks::MintedIds), CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+    {
+        self.host
+            .runtime_spawn_then(
+                id,
+                children,
+                entries,
+                extra,
+                mode == InvocationMode::Run,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
+    /// 准入一条 submission（会话级 `harness::submissions::admit` 的任务侧投影）。
+    pub(crate) async fn runtime_admit(
+        &self,
+        conversation: Id,
+        draft: &crate::types::SubmissionDraft,
+    ) -> Result<crate::harness::submissions::AdmissionOutcome, CommitError> {
+        crate::harness::submissions::admit(&self.session, conversation, draft)
+            .await
+            .map_err(|error| {
+                CommitError::Task(crate::tasks::state::TaskError::Shape(error.to_string()))
+            })
     }
 
     /// 建一条子任务（压缩归生成所有时用）。
@@ -1079,6 +1174,19 @@ impl Scheduler {
     ) -> Result<Value, CommitError> {
         self.host.memo(id, name, candidate).await.map_err(commit_from_host)
     }
+
+    /// `readSignal()`：`beforeTool` 醒来后用它的 key 读值 / 过期 / 还没有（spec §5.7）。
+    pub(crate) async fn runtime_read_signal(
+        &self,
+        id: Id,
+        token: &crate::tasks::signals::SignalToken,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, CommitError> {
+        self.host
+            .read_signal(id, token, key)
+            .await
+            .map_err(commit_from_host)
+    }
 }
 
 // ── 纯函数 ───────────────────────────────────────────────────────────────
@@ -1094,7 +1202,12 @@ fn machine_checkpoint(record: &TaskRecord) -> Value {
 fn commit_from_host(error: TaskHostError) -> CommitError {
     match error {
         TaskHostError::Task(error) => CommitError::Task(error),
-        TaskHostError::Command(_) => CommitError::Closed,
+        // 会话真关了才是 `Closed`；其它命令错误（形状 / 地址冲突 / 版本闸）带上原消息 —— 否则
+        // 排查时只看到一句误导的「session is closed」。
+        TaskHostError::Command(crate::session::commands::CommandError::Session(
+            crate::session::SessionError::Closed,
+        )) => CommitError::Closed,
+        TaskHostError::Command(error) => CommitError::Task(TaskError::Shape(error.to_string())),
     }
 }
 
@@ -1160,4 +1273,21 @@ fn keeps_abandoned(index: &OwnershipIndex, record: &TaskRecord) -> bool {
         .and_then(|checkpoint| checkpoint.get("phase"))
         .and_then(Value::as_str);
     matches!(phase, Some("call") | Some("parked"))
+}
+
+/// 一条睡着的记录是不是「工具任务停在 gate 上」（spec §7.2 `gatedCall`）：kind `pi.tool`、
+/// `sleeping`、checkpoint 是 `{phase:"call"}`。这类调用会在注册表发布 / open 首轮被唤醒重审。
+fn is_gated_call(record: &TaskRecord) -> bool {
+    if record.kind != "pi.tool" {
+        return false;
+    }
+    if !matches!(status(record), Ok(TaskStatus::Sleeping)) {
+        return false;
+    }
+    record
+        .state
+        .get("checkpoint")
+        .and_then(|checkpoint| checkpoint.get("phase"))
+        .and_then(Value::as_str)
+        == Some("call")
 }

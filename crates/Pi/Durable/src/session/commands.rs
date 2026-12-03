@@ -203,155 +203,54 @@ pub async fn reset(
     request: ResetRequest,
     actor: &Actor,
 ) -> Result<ResetOutcome, CommandError> {
-    let mut guard = session.storage.lock().await;
-    let (entry_id, submission_id) = {
-        let storage = storage_mut(&mut guard)?;
-        if storage.conversation(request.conversation)?.is_none() {
-            return Err(CommandError::NotFound(format!(
-                "session {} not found",
-                request.conversation
-            )));
-        }
-        (storage.mint_id()?, storage.mint_id()?)
-    };
-
-    // 文档 / run 的读取都在锁内、在第一次表写之前。
-    let busy = {
-        let storage = storage_mut(&mut guard)?;
-        let live_address = json!({
-            "kind": LIVE_KIND,
-            "scope": { "kind": "conversation", "conversationId": request.conversation },
-        });
-        let live_id = storage
-            .find_document(&live_address, DocumentPoint::Current)?
-            .and_then(|record| record.get("id").and_then(Value::as_i64));
-        match live_id {
-            Some(id) => storage
-                .materialize(id, DocumentPoint::Current)?
-                .is_some_and(|doc| doc.value.get("run").is_some_and(|run| !run.is_null())),
-            None => false,
-        }
-    };
-
-    // 空闲且没有排队项：直接落地。
-    let inbox_address = json!({
-        "kind": crate::harness::inbox::INBOX_KIND,
-        "scope": { "kind": "conversation", "conversationId": request.conversation },
-    });
-    let inbox_snapshot = {
-        let storage = storage_mut(&mut guard)?;
-        let inbox_id = storage
-            .find_document(&inbox_address, DocumentPoint::Current)?
-            .and_then(|record| record.get("id").and_then(Value::as_i64));
-        match inbox_id {
-            Some(id) => storage.materialize(id, DocumentPoint::Current)?,
-            None => None,
-        }
-    };
-    let queued_items = inbox_snapshot
-        .as_ref()
-        .map(|doc| crate::harness::inbox::items_of(&doc.value))
-        .unwrap_or_default();
-
-    if !busy && queued_items.is_empty() {
-        let mut entry = json!({
-            "id": entry_id,
-            "conversationId": request.conversation,
-            "kind": "pi.reset",
-            "head": entry_id,
-            "actor": actor,
-        });
-        if let Some(handoff) = request.handoff.as_deref() {
-            entry["model"] = json!([{
-                "role": "user",
-                "content": handoff,
-                "timestamp": now_ms(),
-            }]);
-        }
-        let mut submission = json!({
-            "id": submission_id,
-            "conversationId": request.conversation,
-            "type": "write",
-            "status": "done",
-            "entry": entry_id,
-            "actor": actor,
-        });
-        if let Some(request_id) = request.request_id {
-            submission["requestId"] = Value::String(request_id);
-        }
-        commit_and_publish(
-            session,
-            &mut guard,
-            vec![StorageWrite::Entry(entry), StorageWrite::Submission(submission)],
-        )
-        .await?;
-        return Ok(ResetOutcome {
-            submission_id,
-            entry_id: Some(entry_id),
-            status: "done".to_string(),
-        });
-    }
-
-    // 忙 / 有排队项：排进 inbox，等 generation 在边界上落地。
-    let mut entry_draft = json!({
+    // reset 是**一条 write**（`head: "self"`），不是一次生成：走统一的 `admit` 准入。空闲且
+    // 没有排队项时直接落地（`done`）；忙、或已有排队项时排进 `pi.inbox`，真正落地由
+    // `pi.generation` 在工具轮 / final 边界上做（当前 run 以 `reset` 结算）。这条路径 A4 已经
+    // 走通过，D1 把它的落地逻辑统一到 `admit` / `plan_boundary` 上，不再自开一套。
+    let mut entry = json!({
         "kind": "pi.reset",
         "head": "self",
+        "actor": actor,
     });
     if let Some(handoff) = request.handoff.as_deref() {
-        entry_draft["model"] = json!([{
+        entry["model"] = json!([{
             "role": "user",
             "content": handoff,
             "timestamp": now_ms(),
         }]);
     }
-    let mut items = queued_items;
-    items.push(crate::harness::inbox::InboxItem::Write {
-        id: submission_id,
-        entry: entry_draft,
-    });
-    let items_value = serde_json::to_value(&items)
-        .map_err(|error| CommandError::BadRequest(format!("inbox items: {error}")))?;
-    let mut writes = Vec::new();
-    match &inbox_snapshot {
-        Some(doc) => {
-            let id = doc
-                .record
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| CommandError::BadRequest("pi.inbox record has no id".to_string()))?;
-            writes.push(
-                crate::harness::generation::live_fields_change(id, doc, &[("items", Some(items_value))])
-                    .map_err(|error| CommandError::BadRequest(error.to_string()))?,
-            );
-        }
-        None => {
-            writes.push(StorageWrite::DocumentCreate {
-                id: entry_id,
-                record: crate::harness::inbox::inbox_record(entry_id, request.conversation),
-                content: DocumentContent::Base {
-                    version: 0,
-                    value: json!({ "items": items_value }),
-                },
-            });
-        }
-    }
-    let mut submission = json!({
-        "id": submission_id,
-        "conversationId": request.conversation,
-        "type": "write",
-        "status": "queued",
-        "actor": actor,
-    });
-    if let Some(request_id) = request.request_id {
-        submission["requestId"] = Value::String(request_id);
-    }
-    writes.push(StorageWrite::Submission(submission));
-    commit_and_publish(session, &mut guard, writes).await?;
+    let draft = crate::types::SubmissionDraft::Write {
+        entry,
+        request_id: request.request_id,
+        notify: None,
+    };
+    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft)
+        .await
+        .map_err(reset_admission_error)?;
     Ok(ResetOutcome {
-        submission_id,
-        entry_id: None,
-        status: "queued".to_string(),
+        submission_id: outcome.id,
+        entry_id: outcome.entry,
+        status: match outcome.status {
+            crate::types::SubmissionStatus::Done => "done",
+            crate::types::SubmissionStatus::Queued => "queued",
+            crate::types::SubmissionStatus::Placed => "placed",
+            crate::types::SubmissionStatus::Unanswered => "unanswered",
+        }
+        .to_string(),
     })
+}
+
+/// 把准入失败翻译成命令层的错误码（HTTP 映射在端点层）。
+fn reset_admission_error(error: crate::harness::submissions::AdmissionError) -> CommandError {
+    use crate::harness::submissions::AdmissionError;
+    match error {
+        AdmissionError::NotFound(id) => CommandError::NotFound(format!("session {id} not found")),
+        AdmissionError::Busy(id) | AdmissionError::Idle(id) => {
+            CommandError::Conflict(format!("conversation {id} is busy or idle"))
+        }
+        AdmissionError::BadRequest(message) => CommandError::BadRequest(message),
+        AdmissionError::Session(error) => CommandError::Session(error),
+    }
 }
 
 /// 按**地址**取这个会话当前在世的 `pi.live` 文档 id；没有在世的返回 `None`。
@@ -484,6 +383,25 @@ pub async fn cancel(
             record["status"] = Value::String("unanswered".to_string());
             record["reason"] = Value::String(request.reason.as_str().to_string());
             writes.push(StorageWrite::Submission(record));
+        }
+        // D1 #150：会话 abort（Stop）撤回排队的用户输入 —— `onAbort: "keep"` 的留着，
+        // 排队 write 一律留着等之后的边界（spec §6）。超时 / 扩展死 / 孤儿不是会话 abort，
+        // 只让失败的那一轮结算自己的输入，inbox 原样留着。
+        if request.reason == TerminalReason::UserCancel && !tasks.is_empty() {
+            let (_, inbox_withdrawn) = crate::harness::submissions::withdraw_locked(
+                storage,
+                request.conversation,
+                "aborted",
+                true,
+                0,
+            )
+            .map_err(|error| match error {
+                crate::harness::submissions::AdmissionError::Session(error) => {
+                    CommandError::Session(error)
+                }
+                other => CommandError::BadRequest(other.to_string()),
+            })?;
+            writes.extend(inbox_withdrawn);
         }
         (
             CancelOutcome {

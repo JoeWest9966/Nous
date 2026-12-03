@@ -192,19 +192,6 @@ impl TaskRuntime {
             .await
     }
 
-    /// 压缩 / 工具落地用：同一次事务里 mint entry id、写 entry、结算成 `completed { entryId }`。
-    /// 返回 `(committed record, entry id)`。
-    pub async fn finish_with_entry(
-        &self,
-        entry: EntryDraft,
-        extra: Vec<crate::StorageWrite>,
-    ) -> Result<(TaskRecord, Id), CommitError> {
-        self.gate()?;
-        self.scheduler
-            .runtime_finish_with_entry(self.task_id, self.mode, entry, extra)
-            .await
-    }
-
     /// 建一条子任务（压缩）。
     pub async fn create_task(
         &self,
@@ -212,6 +199,17 @@ impl TaskRuntime {
     ) -> Result<TaskRecord, CommitError> {
         self.gate()?;
         self.scheduler.runtime_create_task(new).await
+    }
+
+    /// 在会话层做一次准入（`harness::submissions::admit`）：write 空闲即落 / 忙则排队 / 目标
+    /// 过旧即 `stale`。压缩的会话自有摘要走它（spec §8.7：没别的写者能 append 到忙会话）。
+    pub async fn admit(
+        &self,
+        conversation: Id,
+        draft: &crate::types::SubmissionDraft,
+    ) -> Result<crate::harness::submissions::AdmissionOutcome, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_admit(conversation, draft).await
     }
 
     /// 提交一批不绑当前任务状态的写（压缩状态落 `pi.live`）。
@@ -223,6 +221,61 @@ impl TaskRuntime {
     /// 只提交下一状态。
     pub async fn commit_state(&self, next: NextState) -> Result<TaskRecord, CommitError> {
         self.commit(Some(next), Vec::new()).await
+    }
+
+    /// 同 [`commit_with`](Self::commit_with)，但下一状态与额外写在这一批 entry 的 id 铸好之后
+    /// 才算（C4 #147：答案 entry 的 id 要在同一批里写进 `outcome` / `pi.live.run`）。
+    pub async fn commit_then<F, G>(
+        &self,
+        entries: Vec<EntryDraft>,
+        extra: Vec<crate::StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<Committed, CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+    {
+        self.gate()?;
+        self.scheduler
+            .runtime_commit_then(
+                self.task_id,
+                self.mode,
+                entries,
+                extra,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
+    /// 在同一次提交里建若干**子任务**（C4 #147 的 `hookTask`）：子任务 id 由提交点铸，
+    /// `next_of` / `extra_of` 拿到两组 id（entry / children）之后才决定 `waiting.on` 与
+    /// `pi.live.run.afterRun.tasks`。
+    pub async fn spawn_children<F, G>(
+        &self,
+        children: Vec<crate::session::tasks::NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<crate::StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, crate::session::tasks::MintedIds), CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+    {
+        self.gate()?;
+        self.scheduler
+            .runtime_spawn_then(
+                self.task_id,
+                self.mode,
+                children,
+                entries,
+                extra,
+                next_of,
+                extra_of,
+            )
+            .await
     }
 
     /// 推进到下一个 checkpoint（`running`）。
@@ -326,6 +379,14 @@ impl TaskRuntime {
         self.scheduler.runtime_get_task(id).await
     }
 
+    /// 铸一个新 id（D1 #150）。边界要在**同一次提交**里写 entry / submission / 后继任务，
+    /// 所以先在这里拿 id，再自己拼那批写（与 [`commit_with`](Self::commit_with) 的 entry 薄荷
+    /// 同一分配器；`mint_id` 只推进内存分配器，随下一批提交落库）。
+    pub async fn mint_id(&self) -> Result<Id, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_mint_id().await
+    }
+
     /// 一批任务的终态 outcome（按给定顺序）。任一未终态就报错。
     pub async fn outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {
         self.gate()?;
@@ -340,10 +401,26 @@ impl TaskRuntime {
             .await
     }
 
-    /// **提交一条工具终态结果**（`pi.tool` 相位用，票 #140 / B3）：结果 entry + 终态 / `completing`
-    /// hold 走 A5 `TaskHost::finish_tool` 的同一条原子路径（entry id 锁内 mint、`durationMs` 从
-    /// `startedAt` 算起，含 park 整段）。run 模式下任务已带 abort mark 时拒绝（结构性 gate）。
-    pub async fn finish_tool(&self, plan: ToolFinishPlan) -> Result<(), CommitError> {
+    /// 读一个 signal key 的已提交状态（`beforeTool` 醒来后用）：`None` / `Value` / `Expired`。
+    pub async fn read_signal(
+        &self,
+        token: &crate::tasks::signals::SignalToken,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_read_signal(self.task_id, token, key)
+            .await
+    }
+
+    /// **提交一条工具终态结果**（`pi.tool` 相位用，票 #140 / B3 + #146 / C3）：结果 entry + 终态 /
+    /// `completing` hold 走 A5 `TaskHost::finish_tool` 的同一条原子路径（entry id 锁内 mint、
+    /// `durationMs` 从 `startedAt` 算起，含 park 整段）。run 模式下任务已带 abort mark 时拒绝
+    /// （结构性 gate）。返回 `ToolFinish`（终态 / `completing`），供调用方判断是否已 hold。
+    pub async fn finish_tool(
+        &self,
+        plan: ToolFinishPlan,
+    ) -> Result<crate::session::tasks::ToolFinish, CommitError> {
         self.gate()?;
         self.scheduler
             .runtime_finish_tool(self.task_id, self.mode, plan)

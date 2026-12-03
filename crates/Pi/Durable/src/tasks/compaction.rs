@@ -28,15 +28,13 @@ use serde_json::{json, Value};
 
 use crate::harness::compaction::{self, CompactionSettings};
 use crate::harness::generation::{live_fields_change, live_record};
-use crate::harness::inbox::{self, InboxItem};
 use crate::harness::live::{CompactionReason, CompactionStatus, LiveState};
 use crate::session::tasks::NewTask;
-use crate::session::Session;
 use crate::tasks::defs::{FnAbort, FnPhase, PhaseHandler, TaskSpec};
 use crate::tasks::runtime::EntryDraft;
-use crate::tasks::state::{checkpoint, sleep_deadline, status, NextState, TaskStatus};
+use crate::tasks::state::{checkpoint, NextState};
 use crate::tasks::{limit, Scheduler};
-use crate::types::TaskRecord;
+use crate::types::{SubmissionDraft, TaskRecord};
 use crate::{DocumentContent, Id, StorageWrite};
 
 use super::generation::GenerationBackend;
@@ -164,21 +162,6 @@ async fn write_live(
             }])
         }
     }
-}
-
-/// 加一条压缩状态。
-pub async fn add_status(
-    rt: &crate::tasks::runtime::TaskRuntime,
-    conversation: Id,
-    live: Id,
-    status: CompactionStatus,
-) -> Result<(), String> {
-    let mut state = read_live(rt, live).await?;
-    crate::harness::live::add_compaction_status(&mut state, status);
-    let writes = write_live(rt, conversation, live, &state).await?;
-    rt.commit_writes(writes)
-        .await
-        .map_err(|error| error.to_string())
 }
 
 /// 删掉某任务的状态（放置 / 中止时）。
@@ -341,6 +324,7 @@ fn max_tokens_for(backend: &Arc<dyn GenerationBackend>, model: &Value, reserve_t
 
 async fn phase_select(
     backend: Arc<dyn GenerationBackend>,
+    hooks: Option<Arc<dyn crate::tasks::generation_hooks::GenerationHookRegistry>>,
     task: &TaskRecord,
     rt: &crate::tasks::runtime::TaskRuntime,
 ) -> Result<(), String> {
@@ -382,7 +366,8 @@ async fn phase_select(
         messages: compaction::summarized_messages(&view, cut),
         instructions: input.instructions.clone(),
     };
-    match backend.before_compact(&range).await {
+    let decision = ask_before_compact(&backend, hooks, rt, &input, &range).await?;
+    match decision {
         Some(compaction::CompactionDecision::Decline) => {
             return complete_nothing(rt, &input, task.id).await;
         }
@@ -410,6 +395,40 @@ async fn phase_select(
     });
     rt.advance(checkpoint).await.map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// `beforeCompact`（spec §7.2）：先问 C4 的 generation hook 表（第一个决策获胜），没接 hook 表
+/// 或 hook 都不表态时再看 [`GenerationBackend::before_compact`] 这条接缝。
+async fn ask_before_compact(
+    backend: &Arc<dyn GenerationBackend>,
+    hooks: Option<Arc<dyn crate::tasks::generation_hooks::GenerationHookRegistry>>,
+    rt: &crate::tasks::runtime::TaskRuntime,
+    input: &CompactionInput,
+    range: &compaction::CompactionRange,
+) -> Result<Option<compaction::CompactionDecision>, String> {
+    if let Some(registry) = hooks {
+        let hooks = registry.hooks_for(input.conversation);
+        if !hooks.is_empty() {
+            let snapshot = crate::tasks::generation::snapshot_of(rt);
+            let api = crate::tasks::generation::GenerationHookApi { rt };
+            let ask = crate::tasks::HookAsk::new(input.conversation, &snapshot, &api);
+            let value = serde_json::to_value(range).map_err(|error| error.to_string())?;
+            match ask.before_compact(&hooks, &value).await {
+                Ok(Some(crate::tasks::generation_hooks::CompactDecision::Decline)) => {
+                    return Ok(Some(compaction::CompactionDecision::Decline));
+                }
+                Ok(Some(crate::tasks::generation_hooks::CompactDecision::Summary(summary))) => {
+                    return Ok(Some(compaction::CompactionDecision::Summary { summary }));
+                }
+                Ok(None) => {}
+                Err(crate::tasks::hooks::HookError::Aborted(message)) => return Err(message),
+                // 普通 throw 已在 `HookAsk` 里记为诊断（`onReport`），这里按「不表态」继续。
+                Err(crate::tasks::hooks::HookError::Ordinary(_)) => {}
+            }
+            crate::tasks::generation::report_all(registry.as_ref(), &ask);
+        }
+    }
+    Ok(backend.before_compact(range).await)
 }
 
 /// 没东西可压 / 被 `beforeCompact` decline：删状态，`completed {}`。
@@ -631,45 +650,14 @@ async fn phase_retry(
 // ── 放置 ──────────────────────────────────────────────────────────────
 
 /// 当前上下文的起点：最新 head 标记的 `head`（没有就是 `i64::MIN`）。
-async fn active_start(rt: &crate::tasks::runtime::TaskRuntime, conversation: Id) -> Result<i64, String> {
-    let entries = rt
-        .entries(conversation, TRANSCRIPT_LIMIT)
-        .await
-        .map_err(|error| error.to_string())?;
-    let start = entries
-        .iter()
-        .rev()
-        .find(|entry| entry.get("head").is_some())
-        .map(|entry| match entry.get("head") {
-            Some(Value::String(text)) if text == "self" => entry_id(entry),
-            Some(value) => value.as_i64().unwrap_or(i64::MIN),
-            None => i64::MIN,
-        });
-    Ok(start.unwrap_or(i64::MIN))
-}
-
-async fn is_busy(rt: &crate::tasks::runtime::TaskRuntime, live: Id) -> Result<bool, String> {
-    Ok(read_live(rt, live)
-        .await?
-        .run
-        .is_some())
-}
-
-async fn inbox_items(
-    rt: &crate::tasks::runtime::TaskRuntime,
-) -> Result<(Option<crate::StoredDocument>, Vec<InboxItem>), String> {
-    let document = rt
-        .conversation_document(inbox::INBOX_KIND)
-        .await
-        .map_err(|error| error.to_string())?;
-    let items = document
-        .as_ref()
-        .map(|document| inbox::items_of(&document.value))
-        .unwrap_or_default();
-    Ok((document, items))
-}
-
 /// 摘要入口：算 entry，按归属放置。`extra` 是已备好的写（记账 + 清状态）。
+///
+/// - **归生成所有**（`task.owner` 有值）：那次生成占着 run，摘要**直接 append** —— 同一次提交里
+///   写 entry、把任务结算成 `completed { entryId }`、带上 `extra`。entry id 在这批写里铸。
+/// - **会话自己的**：走 D1 的准入（`submissions::admit`）—— 空闲且 inbox 空 → 立刻 append；
+///   忙 / 有排队项 → 排进 inbox 等下个边界；切点早于当前上下文起点 → 结算 `unanswered/stale`
+///   （spec §8.7：多个在飞时切得最远的那个生效）。`requestId = compaction:<taskId>` 让崩溃重进
+///   的第二次准入幂等。
 async fn place(
     rt: &crate::tasks::runtime::TaskRuntime,
     task: &TaskRecord,
@@ -679,54 +667,6 @@ async fn place(
     extra: Vec<StorageWrite>,
 ) -> Result<(), String> {
     let now = rt.now_ms();
-    let entry = EntryDraft::new(
-        "pi.compaction",
-        json!({
-            "head": first_kept,
-            "model": [{
-                "role": "user",
-                "content": [{ "type": "text", "text": compaction::wrapped_summary(summary) }],
-                "timestamp": now,
-            }],
-            "data": { "reason": reason_str(input.reason) },
-        }),
-    );
-
-    // 归生成所有：那次生成占着 run，直接 append。
-    if task.owner.is_some() {
-        rt.finish_with_entry(entry, extra)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-
-    // 会话自己的：先做 stale 结算（切点早于当前上下文起点 → 不落）。
-    let start = active_start(rt, input.conversation).await?;
-    if first_kept < start {
-        rt.commit_with(
-            Some(NextState::Terminal {
-                outcome: json!({ "status": "completed", "result": {} }),
-            }),
-            Vec::new(),
-            extra,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-
-    let busy = is_busy(rt, input.live).await?;
-    let (_inbox_doc, items) = inbox_items(rt).await?;
-    if !busy && items.is_empty() {
-        // 空闲且无排队项：立即 append。
-        rt.finish_with_entry(entry, extra)
-            .await
-            .map_err(|error| error.to_string())?;
-        return Ok(());
-    }
-
-    // 忙 / 有排队项：排进 inbox，等下个边界放置。submission id 用 task id（全局唯一）。
-    let mut queued = items;
     let entry_value = json!({
         "kind": "pi.compaction",
         "head": first_kept,
@@ -737,56 +677,119 @@ async fn place(
         }],
         "data": { "reason": reason_str(input.reason) },
     });
-    queued.push(InboxItem::Write {
-        id: task.id,
-        entry: entry_value,
-    });
-    let items_value = serde_json::to_value(&queued).map_err(|error| error.to_string())?;
-    let mut writes = extra;
-    match rt
-        .conversation_document(inbox::INBOX_KIND)
+
+    if task.owner.is_some() {
+        let outcome_entry = entry_value.clone();
+        rt.commit_then(
+            vec![EntryDraft::new("pi.compaction", outcome_entry)],
+            extra,
+            |ids| {
+                let entry_id = ids.entries.first().copied().unwrap_or(0);
+                Some(NextState::Terminal {
+                    outcome: json!({ "status": "completed", "result": { "entryId": entry_id } }),
+                })
+            },
+            |_| Vec::new(),
+        )
         .await
-        .map_err(|error| error.to_string())?
-    {
-        Some(document) => {
-            let id = document
-                .record
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| "pi.inbox record has no id".to_string())?;
-            writes.push(
-                live_fields_change(id, &document, &[("items", Some(items_value))])
-                    .map_err(|error| error.to_string())?,
-            );
-        }
-        None => {
-            writes.push(StorageWrite::DocumentCreate {
-                id: task.id,
-                record: inbox::inbox_record(task.id, input.conversation),
-                content: DocumentContent::Base {
-                    version: 0,
-                    value: json!({ "items": items_value }),
-                },
-            });
-        }
+        .map_err(|error| error.to_string())?;
+        return Ok(());
     }
-    writes.push(StorageWrite::Submission(json!({
-        "id": task.id,
-        "conversationId": input.conversation,
-        "type": "write",
-        "status": "queued",
-        "requestId": format!("compaction:{}", task.id),
-    })));
+
+    let admitted = rt
+        .admit(
+            input.conversation,
+            &SubmissionDraft::Write {
+                entry: entry_value,
+                request_id: Some(format!("compaction:{}", task.id)),
+                notify: None,
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let result = match admitted.entry {
+        Some(entry_id) => json!({ "entryId": entry_id }),
+        None => json!({ "submissionId": admitted.id }),
+    };
     rt.commit_with(
         Some(NextState::Terminal {
-            outcome: json!({ "status": "completed", "result": { "submissionId": task.id } }),
+            outcome: json!({ "status": "completed", "result": result }),
         }),
         Vec::new(),
-        writes,
+        extra,
     )
     .await
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 建一条**归生成所有**（阻塞）的压缩任务，并与「生成进入 `waiting`」落在同一次提交里。
+///
+/// 为什么必须同一次：否则崩溃会落在「建了任务、生成还没等它」之间 —— 生成重进 `prepare` 会再建一条，
+/// 两条都直接 append 摘要。`waiting.on` 与 `pi.live.compactions` 都按这次铸出的子任务 id 写。
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_blocking<F>(
+    rt: &crate::tasks::runtime::TaskRuntime,
+    conversation: Id,
+    live: Id,
+    model: Value,
+    reason: CompactionReason,
+    instructions: Option<String>,
+    owner: Id,
+    checkpoint_of: F,
+) -> Result<Id, String>
+where
+    F: FnOnce(Id) -> Value,
+{
+    let input = CompactionInput {
+        conversation,
+        live,
+        reason,
+        instructions,
+        model,
+        first_kept: None,
+        tail: None,
+        max_tokens: None,
+    };
+    let new = new_task(conversation, &input, Some(owner), reason);
+    let existing = rt.document(live).await.map_err(|error| error.to_string())?;
+    let template = CompactionStatus {
+        task_id: 0,
+        trigger: reason,
+        blocking: true,
+        attempt: 1,
+        retry: None,
+    };
+    let (_, ids) = rt
+        .spawn_children(
+            vec![new],
+            Vec::new(),
+            Vec::new(),
+            move |ids| {
+                let child = ids.children.first().copied()?;
+                Some(NextState::Waiting {
+                    checkpoint: checkpoint_of(child),
+                    on: ids.children.clone(),
+                    policy: crate::tasks::state::JoinPolicy::AllSettled,
+                })
+            },
+            move |ids| {
+                let Some(child) = ids.children.first().copied() else {
+                    return Vec::new();
+                };
+                let status = CompactionStatus {
+                    task_id: child,
+                    ..template
+                };
+                status_writes(existing.as_ref(), live, conversation, status).unwrap_or_default()
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    ids.children
+        .first()
+        .copied()
+        .ok_or_else(|| "spawn_blocking minted no child".to_string())
 }
 
 fn reason_str(reason: CompactionReason) -> &'static str {
@@ -819,35 +822,51 @@ async fn abort_handler(
 // ── 装配 ──────────────────────────────────────────────────────────────
 
 /// `pi.compaction` 的 [`TaskSpec`]（版本 1）。
-pub fn compaction_spec(backend: Arc<dyn GenerationBackend>) -> Arc<TaskSpec> {
-    fn of<F>(backend: Arc<dyn GenerationBackend>, f: F) -> Arc<dyn PhaseHandler>
+///
+/// `hooks` 是 C4 #147 的 generation hook 表：`beforeCompact` 在「范围选定、摘要之前」问一次，
+/// 第一个决策获胜。没有 hook 表时只看 [`GenerationBackend::before_compact`] 这条接缝。
+pub fn compaction_spec(
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Option<Arc<dyn crate::tasks::generation_hooks::GenerationHookRegistry>>,
+) -> Arc<TaskSpec> {
+    fn of<F>(
+        backend: Arc<dyn GenerationBackend>,
+        hooks: Option<Arc<dyn crate::tasks::generation_hooks::GenerationHookRegistry>>,
+        f: F,
+    ) -> Arc<dyn PhaseHandler>
     where
-        F: Fn(Arc<dyn GenerationBackend>, TaskRecord, crate::tasks::runtime::TaskRuntime) -> crate::tasks::defs::HandlerFut
+        F: Fn(
+                Arc<dyn GenerationBackend>,
+                Option<Arc<dyn crate::tasks::generation_hooks::GenerationHookRegistry>>,
+                TaskRecord,
+                crate::tasks::runtime::TaskRuntime,
+            ) -> crate::tasks::defs::HandlerFut
             + Send
             + Sync
             + 'static,
     {
         Arc::new(FnPhase(move |task: TaskRecord, rt: crate::tasks::runtime::TaskRuntime| {
             let backend = backend.clone();
-            f(backend, task, rt)
+            let hooks = hooks.clone();
+            f(backend, hooks, task, rt)
         }))
     }
     let phases = vec![
         (
             PHASE_SELECT.to_string(),
-            of(backend.clone(), |b, task, rt| {
-                Box::pin(async move { phase_select(b, &task, &rt).await })
+            of(backend.clone(), hooks.clone(), |b, h, task, rt| {
+                Box::pin(async move { phase_select(b, h, &task, &rt).await })
             }),
         ),
         (
             PHASE_SUMMARIZE.to_string(),
-            of(backend.clone(), |b, task, rt| {
+            of(backend.clone(), hooks.clone(), |b, _h, task, rt| {
                 Box::pin(async move { phase_summarize(b, &task, &rt).await })
             }),
         ),
         (
             PHASE_RETRY.to_string(),
-            of(backend.clone(), |b, task, rt| {
+            of(backend.clone(), hooks.clone(), |b, _h, task, rt| {
                 Box::pin(async move { phase_retry(b, &task, &rt).await })
             }),
         ),
@@ -861,7 +880,7 @@ pub fn compaction_spec(backend: Arc<dyn GenerationBackend>) -> Arc<TaskSpec> {
 }
 
 /// 把一条压缩状态写进 `pi.live` 的必要写（文档不在就建）。
-async fn status_writes(
+fn status_writes(
     existing: Option<&crate::StoredDocument>,
     live: Id,
     conversation: Id,
@@ -944,7 +963,7 @@ pub async fn create_for_task(
         attempt: 1,
         retry: None,
     };
-    let writes = status_writes(existing.as_ref(), live, conversation, status).await?;
+    let writes = status_writes(existing.as_ref(), live, conversation, status)?;
     if !writes.is_empty() {
         rt.commit_writes(writes)
             .await
@@ -986,7 +1005,7 @@ pub async fn create(
         attempt: 1,
         retry: None,
     };
-    let writes = status_writes(existing.as_ref(), live, conversation, status).await?;
+    let writes = status_writes(existing.as_ref(), live, conversation, status)?;
     if !writes.is_empty() {
         scheduler.commit_writes(writes).await?;
     }
@@ -1011,39 +1030,4 @@ pub async fn compact(
         None,
     )
     .await
-}
-
-/// 一个会话当前活着的压缩任务（`pi.live.compactions` 里的 id）。
-pub async fn running(session: &Session, live: Id) -> Result<Vec<Id>, String> {
-    let document = session
-        .snapshot(live)
-        .await
-        .map_err(|error| error.to_string())?;
-    let Some(document) = document else {
-        return Ok(Vec::new());
-    };
-    let state: LiveState = serde_json::from_value(document.value)
-        .map_err(|error| format!("pi.live is not a LiveState: {error}"))?;
-    Ok(state
-        .compactions
-        .map(|statuses| statuses.into_iter().map(|status| status.task_id).collect())
-        .unwrap_or_default())
-}
-
-/// 读一条任务是否终态（驱动器 / 判据用）。
-pub fn is_terminal(record: &TaskRecord) -> bool {
-    matches!(status(record), Ok(TaskStatus::Terminal))
-}
-
-/// 该任务的 checkpoint 是否以 `phase` 收尾（判据用）。
-pub fn in_phase(record: &TaskRecord, phase: &str) -> bool {
-    checkpoint(record)
-        .and_then(|checkpoint| checkpoint.get("phase"))
-        .and_then(Value::as_str)
-        == Some(phase)
-}
-
-/// 供驱动器判断：任务是否睡到某个时刻（测试推进钟用）。
-pub fn sleeping_until(record: &TaskRecord) -> Option<u64> {
-    sleep_deadline(record)
 }

@@ -3390,3 +3390,414 @@ handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt
 write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
 改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
 `generation::start` 统一维护。
+
+## 2026-12-13 · D4（#153）：`pi.live` 提交纪律 —— 每状态转换一次提交
+
+**拍板**：工具槽 `pending → running → done`、nested slot、`sleeping` / `waiting` 状态、
+generation 的 attempt / retry / deferred、压缩的每次状态变化，**各自带一次提交**，不许攒到
+下一次别的事件（`live.rs` 模块注释那条纪律，`turn.rs` 此前没兑现）。`checkpoint_when`
+照抄不改，不加 delta 计数上限。节流（100 ms 时间闸 + 单飞 + 100 KiB/s 配速）**只管进度、
+不管状态**。
+
+**落地**：
+
+1. `harness/live.rs` 补六个 draft 变更形状（提交点在调用方）：`admit_tool_slots`（一轮全部
+   `pending` 槽一次入场）、`start_tool_slot` / `finish_tool_slot` / `append_tool_output` /
+   `set_tool_output` / `end_tool_slots`；`ToolStatus` 补齐上游五值（`sleeping` / `waiting`
+   随工具 park 接线落写入点）；`output_pause_ms` 把上游 `PROGRESS_BYTES_PER_SECOND`
+   （100 KiB/s）+ 100 ms 最小间隔的配速公式落在 durable 层。
+2. `turn.rs` 工具环按纪律逐次提交：入场一次 → 每调用 running 一次 → 节流进度若干次 →
+   done 一次 → 轮结束删 `tools` 一次。进度发布器（`ToolSlotPublisher`）吃 `on_update`
+   全量输出，追加配准、配不上整段覆盖；`stop_and_flush` 在 `execute` 返回后等在飞的那次、
+   再终局 flush（上游：终态提交前的最后一次 flush）。
+3. `harness/project.rs` 的工具投影认批量入场两种形状（整数组 `Set` / `Splice`），且
+   `Start` **只在 `running`**：入场那批是 `pending`，卡片在进 running 的那次提交里开
+   （否则每个 pending 槽都开一张空卡片）。
+
+**边界 / 已知偏离**：
+
+- 最小轮次**没有每调用结果 entry**（一轮一条终态 entry，工具结果在它的 `data` 里），
+  所以 `ToolSlot.entry` 恒缺席（同 faulted / 孤儿那样不写这个键）。
+- `sleeping` / `waiting` 只补了类型面与 `checkpoint_when` 断言；写入点随 B4 #141（嵌套
+  槽）与工具 park 接线落，B3 的 `pi.tool` 相位按票面边界不碰 `pi.live`。
+- 配速**对齐规则、不对齐类型**：`pi_chord::output::Progress` 的同步定时器 API 接不进
+  `turn.rs` 的异步发布路径，节流在发布器里按同一公式实现（100 ms 闸 + 单飞 + 100 KiB/s）。
+- 未知工具仍按既有行为**报错结束这一轮**（不改成 `tool_unavailable` 错误结果），但槽先
+  收尾成 `done`，不把 `tools` 留在 live 里。
+- 压缩的状态提交点（`add/remove/fail_compaction_status` 的调用方）随 D2 #151 落。
+
+**反悔点**：B4 落嵌套调用时，`NestedToolSlot` 的写入点直接复用本票的 `tool_slot` /
+`finish_slot` 与 draft 形状；`turn.rs` 切成薄壳（generation 任务驱动）后，工具环的提交点
+从 `commit_live_change` 换成 `tasks::generation` 的相位提交，纪律不变。
+
+## 2026-12-14 · C3（#146）：`beforeTool` / `afterTool` 落在 `tasks::{hooks,tool}`，熔断 fail-closed
+
+**背景**：上游 §7.2 的 Hooks 表与 Gates 全节：hook 是任务在提交决策前问的一个 typed question，
+由任务在 phase 边界 commit；`beforeTool` 是参数替换链（第一个 block/sleep 短路），`afterTool` 是结果
+替换链。本仓把扩展进程外置后多出一个上游没有的维度：**hook 不可用但工具仍可用**。
+
+**决定**：
+
+1. **语义在 `pi-durable`、传输在 `library-extend`**。`tasks::hooks` 只放纯类型（`Decision` /
+   `GateSleep` / `ToolCall` / `HookClass` / `HookError`）与组合函数（`run_before_chain` /
+   `run_after_chain`）；`tasks::tool` 是 `pi.tool` 任务（`call` / `execute` 两相位 + abort），把
+   `resolve → repair → validate → beforeTool 链 → 再 validate → intent → execute → afterTool` 串起来。
+   hook 的真正来源是宿主侧的 `ToolHook` / `ToolHookRegistry` 接缝；进程外怎么把帧送到扩展是
+   `library-extend` 那一层的事（`ToolHook` 的进程外实现留待扩展 handshake 声明 hook 之后再接）。
+2. **gate park = 睡眠落库 + 每次 wake 从顶部重跑整个 `call` phase**。`sleep` 提交 `sleeping`、
+   checkpoint 仍 `{phase:"call"}`、槽位 `sleeping`；预留把 `wake` 写下来，`call` 重跑解析 / 校验 /
+   每条 `beforeTool` / 再校验。**intent 落库后 `beforeTool` 永不再跑**（checkpoint 换 `execute`，只由
+   恢复到达）。deadline 用 hook 自己的 `api.memo()` first-writer-wins 固定一次，跨 wake / 重启 / 注册表
+   变更都复用（判据 `c3_deadline_is_fixed_across_wakes_by_memo`）。
+3. **注册表说了算**：`Scheduler::publish_gates()`（注册表发布 / 快照替换）与 open 首轮把 parked 的
+   `pi.tool` gate 调用（`gatedCall`：`sleeping` + `{phase:"call"}`）放成可跑，让**现在装着的 gate**
+   重审；`until` 已过走 deadline 路径（`expired`）。这是 spec §7.2「The gates installed now decide」。
+4. **fail-open / fail-closed（本仓独有，上游没有）**：扩展熔断时 gate 不可用。**gate 类
+   （`HookClass::Gate`，能 block/sleep 的）fail-closed**，返回 `block("审批扩展不可用…")`——审批者缺席
+   时宁可不放行；**section / observer 类（`HookClass::Observer`）fail-open**，跳过、保留 `shown`
+   零增量、不影响别的段或工具。判据 `c3_gate_breaker_fails_closed` / `c3_observer_breaker_is_fail_open`。
+   反悔点：若将来能便宜地判断「这个 gate 本来会不会挡这条调用」，可收窄成「只挡它本来会挡的」，
+   避免熔断时连无害工具也挡。
+5. **审批绑定参数 + 参数修改类扩展排在审批类之前**：审批的 key 由它**看到的参数**派生；后面的 hook
+   改参数会让调用以没人批过的参数执行。所以**宿主的扩展编排**把「参数修改类」排在「审批类」之前，
+   让审批看到的是最终参数（判据 `c3_approval_sees_replaced_arguments`：用原参数 key 不解锁、用替换后
+   参数 key 解锁且工具按替换后参数执行）。这条组合策略是宿主的事，不是单个 hook 能自保的。
+6. **`afterTool` 吃每一个结果**：`call` 拒绝（`tool_unavailable` / `invalid` / `blocked` /
+   `invalid_park`）与 `execute` 的 `interrupted` / `restart_limit` / abort 都构造成带 diagnostic `code`
+   的 Harness 错误结果，**同样过 `afterTool` 链**；过了 `restartLimit` 链不再跑
+   （`limit::after_tool_runs`）；abort 在 abort handler 里跑链。harness 错误结果仍 `completed`
+   （isError 结果照 spec「An isError result still completes」），`execute()` 抛错才 `failed`。
+7. **hook 没有 commit 权**：hook 只回答 `Decision`，任务在 phase 边界 commit；hook 的外部副作用随
+   phase 重跑，必须按任务派生的键幂等，预留资源由 `afterTool` 在结果里释放。
+
+**边界**：只做 `beforeTool` / `afterTool`；其余 7 种 hook 归 C4 #147。`parked`（工具内部 park，`execute()`
+返回 `ToolPark`）归 B3 #140，本票的 gate park 用的是 `{phase:"call"}` 睡眠，不是 `parked`。
+**未接**：扩展进程的 `beforeTool` / `afterTool` 帧（需 handshake 先声明扩展提供哪些 hook；C0 的
+`HookRegistration` 目前只记任务名）。判据用 `StaticToolHooks` 注入进程内假实现。
+## 2026-12-15 · C6（#149）：wraps 走**方案 1 声明式 wrap**（进程外置下唯一能落地的形态）
+
+**背景**：上游 `wrapTool(bash, b => ({ ...b, execute: timed(b.execute) }))` / `wrapSection(key, …)`
+同进程拿到工具 / 段对象、返回新对象；跨扩展同名工具后者替换前者，`wrapTool()` 装饰的是
+**胜出的那个**；wrapper 纯函数、永不 park、原样返回 base 的 park（spec §7.1 / §7.3）。
+进程外扩展两样都拿不到：宿主内存里的对象看不见，别的扩展注册了什么也看不见 —— 这是**信息面
+问题**，不是 IPC 预算问题（多贵的帧往返也换不来「看见 base 对象」）。票面三条出路里，
+方案 2（wrap 帧往返）仍只能包参数与结果、每次调用两跳 IPC；方案 3（放弃）把最常见的三类
+横切一起扔掉。
+
+**决定**：走**方案 1「声明式 wrap」**。
+
+1. **`nous.json` 增 `wraps` 声明，aspect 是枚举**：工具 `timing` / `argvPrefix` / `deny`；
+   段 `prefix` / `suffix`（文本后处理）。不接受任意代码 —— 清单无权声明预算（E7）的
+   哲学一致：能声明的只有「包什么」，不能声明「怎么包」。`PROTOCOL` 不变（纯清单层，
+   帧协议一字不动）。argvPrefix 的前缀文本 / deny 的理由 / 段的先后缀文本都是清单里的
+   **数据**（`text` 字段），不是代码。
+2. **能力窄但可审计**：枚举 aspect 覆盖最常见的三类横切（计时 / 参数或前缀改写 / 拒绝），
+   每个声明都能在清单里逐条读出来；宿主按枚举实现，进程外扩展不执行任何新代码。
+3. **解析在 registry、应用在宿主**：`pi-durable` 的 `RegistrySnapshot::resolve_tool` /
+   `resolve_section` 按 spec §7.1 落「选中的扩展按序 → 同名后者胜 → wrap 装饰胜出的那个」
+   （纯数据，可单测）；`library-extend` 在调用时解释 aspect：deny 直接拒（调用不进扩展
+   进程）、argvPrefix 改写 args、timing 量出耗时写进 `ToolOutcome.duration_ms`（将来
+   接 durable 结果时进 `durationMs`）、段 wrap 在渲染装配后做文本前后缀。
+   **工具归属的真相在调用方**：握手只自报内容派生的名牌（`skill:<名>`），**不广播工具名**
+   （C0 注释「工具名来自握手的名牌」与实现不符，#149 顺手纠正）——注册表的工具束为空，
+   `call_tool_selected` 收调用方解析好的扩展名（agent 侧解析时按注册表规则定胜负），
+   wrap 声明（清单里写的）走注册表按选中序收。agent 侧把 `resolve_tool` 接进工具解析
+   时，工具束要从 durable 侧的真值填（后续接线票）。
+4. **官方三条保留**：按选中扩展顺序应用（扩展序 → 声明序）；纯（声明式天然纯：数据进、
+   数据出，不改入参、不产生新副作用面）；永不改变 park 语义（wrap 层不碰 park 路径，
+   base park 原样回传）。
+
+**边界 / 已知偏离**：
+
+- **argvPrefix 的语义钉死**：args 是对象时前缀接到**第一个字符串字段值**前面（bash 的
+  `command` 就是它，venv 场景 `source .venv/bin/activate ls`）；args 是字符串时直接前缀；
+  数组取第一个字符串元素；其它（无字符串可前缀）不改参数并记一条诊断 —— 不静默吞掉。
+- **同名工具跨扩展在真机上的定胜负时机**：本运行时的名牌是全局唯一槽位（EX-59），两个
+  扩展声明同一工具名时**后装载的直接拒载**，到不了解析层；registry 的「后者胜」规则在
+  注册表层成立（重装、换序、将来若名牌放开时），真机演示用「wrap 扩展不占工具名」的
+  形态（timing / deny / venv 都不提供被包工具）。
+- **没有「wrapper 抛错 / 改名」这条路**：上游 wrapper 抛错或换了目标名会让目标在那次解析里消失
+  （`tool_unavailable`）；声明式 wrap 没有可执行体，自然也不会抛错、不会改名。`deny` 的语义
+  因此定在**调用**而不是解析：工具仍在清单 / 工具表里，宿主拒掉调用（`tool_denied`），
+  调用不进扩展进程 —— 这是「可见但不可用」，与上游「目标消失」是有意差别。
+- **wrap-only 扩展仍要有一件自足能力**：上游 `Timing` 只声明 `wraps`；本仓 EX-03 拒绝
+  空能力扩展（`Manifest::is_empty` 只看 sections / handles），所以 timing / deny / venv 这类
+  样例都带一个 `probe` 句柄才装得上。wrap 只装饰别人的工具 / 段，不算自足能力。
+- **失败轮不二次装饰**：某扩展这一轮调不通时，它的段文本来自已提交 `pi.system`（C5 #148 的
+  `shown`，上一轮已含 wrap 装饰）；wrap 只装饰本轮新渲染的文本，失败轮跳过 —— 否则每失败
+  一次就多一层前缀。
+- **会话选中的扩展名还没接线**：`pi.agent` 的 `extensions` 字段、宿主按会话解析选中项
+  归后续票；本票的运行时 API（`call_tool_selected` / `render_turn_with_extensions`）
+  收显式选中项列表，服务端现接线处传空 = 不应用 wrap（行为同今天）。
+
+**反悔点**：出现枚举覆盖不了的真实横切需求时，回到方案 2（wrap 帧往返）：每次调用两跳
+IPC、仍只能包参数与结果，且要新增往返帧 schema；届时在本文追加条目写清代价。
+
+## 2026-12-16 · D1（#150）：Inbox 三态、`admit`、final 后继 run 与 `SubmissionSettled`
+
+**背景**：spec §6 全章 + §2.2 的 `SubmissionDraft` + README「Busy Conversations」+ 示例 `19-inbox`
+/ `34-submit-in-commit` / `43-subagent-waits`。A4 只落了 `pi.inbox` 的 write / reset 一半。
+
+**决定**：
+
+1. **准入是一批写，不是 `Tx`**：`harness::submissions::admit` / `admit_with(session, draft, extra)`
+   在存储锁内读快照（requestId 去重、`pi.live` busy、`pi.inbox`、活动范围 head），算好下一版后
+   与宿主的 `extra` **一次提交**。被拒（`Busy` / `Idle`）时宿主的写一条不落。上游要求「准入先于
+   提交的第一条表写」；本库把读快照与写放在同一个 `admit_with` 里，天然满足。
+2. **边界是纯函数 + 一次提交**：`harness::inbox::plan_boundary` 只算 appends / users / stale /
+   remaining。`apply_boundary`（准入内）与 `generation::finish_answer` / `apply_post_tools_boundary`
+   （run 内）各自 mint entry id、拼 placement / stale / notify 写，**一次 commit 落全批**。
+3. **final 边界在同一提交里起后继 generation**：答案 entry 先 mint，边界选中的 user entry 后 mint
+   （保证「答案在前、下一轮输入在后」），同时写后继 `TaskRecord`(pending) 与 `pi.live.run`。
+   `run_generation` 驱动完一条任务后读 `pi.live.run.taskId`，是未终态的新任务就继续驱动 ——
+   这就是「followUp 排到 run 之后」在本库的落点。`entry_id == 0` 表示调用方没预铸答案 entry，
+   在该提交里 mint（`TaskRuntime::mint_id`）。
+4. **`SubmissionSettled` 与结算同批**：结算一条带 `notify` 的 submission 时，用
+   `signals::deliver` 把**结算后的记录**投给 `notify.taskId` 的 `notify.key`，任务记录写与
+   submission 终态写在同一批；generation 的 `settle_run_inputs` 与准入 / 边界的 write 放置都走它。
+5. **abort**：`commands::cancel` 在 `reason == user_cancel` 且这条会话有活任务时，同一提交撤回排队
+   user 输入（`onAbort: "keep"` 留着、排队 write 留着）；超时 / 扩展死 / 孤儿只让失败那轮结算自己的
+   输入，inbox 原样留。`Submission.abort()`（`submissions::abort_submission`）连 keep 也撤。
+6. **`wait()` 是宿主侧轮询**：`submissions::wait` 读终态（done / unanswered+reason），丢掉 future
+   只取消等待；结算发生在别的提交里，不需要额外等待通道。
+7. **`drive_to_end` 跟 abort mark**：带 `abortRequested` 的任务用 `InvocationMode::Abort` 驱动；
+   否则 `run_loop` 规则 3 直接停，drive 会空转。
+8. **`TaskMigrator: Send + Sync`**：D1 的并发判据（忙时准入）要把 `run_generation` 放进
+   `tokio::spawn`，而 `run_task` 的 future 会持有 `Option<&dyn TaskMigrator>`；给 trait 加这两个
+   自动 trait 边界（实现者本来就都是纯值）。
+
+**边界 / 已知偏离**：
+
+- 不做 afterRun 任务与 `run.afterRun` 的 `[]` 阶段（C4 #147）；successor 是**普通后继 run**。
+- `runFailure.first`（continue 从失败 run 的 first 续起）未落；`start()` 不写 `pi.live.run.first`，
+  只有 final 后继 run 的 run 值带 `first`。
+- 生产 `turn.rs` 薄壳仍未接线（A3/A4 记过的同一条）；本票判据都走 `pi.generation` + `submissions`。
+- `rust` 侧没有 `Tx`，`admit_with` 的 `extra` 写只保证「同提交 / 被拒全不落」，不保证准入读不到
+  调用方在 `extra` 里的写（上游的 `ReadAfterWrite` 反例）；调用方应把读放在 `extra` 之前。
+
+**反悔点**：真需要「宿主读自己的写之后还能准入」时，给 `Session` 加事务对象（`#13` 的决定反过来）；
+afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun 任务，并让 `run.inputs=[]`
+的 busy 阶段走同一处结算；多写者争 `mint_id` 成为瓶颈时把 `TaskRuntime::mint_id` 并进提交点。
+
+## 2026-12-15 · C5（#148）：`pi.system` 收敛到一个写入口；会话内事实与全局生命周期分家
+
+**决定**：
+
+1. **记录形状与增量只有一处**：`pi_durable::session::system`（`replay_sections` / `plan_patches`
+   / `record` / `writes`）。端点层 `Nous/Server/src/routes.rs::inject_system_sections` 走
+   `Session::commit`；探针那条 `library_extend::audit::ensure_system` 改成调用同一个 planner，
+   只保留自己的 `Storage::commit` 传输。改之前是两条形状不同、互不可见的写路径
+   （`model[0].sections` 与 `data.{text, generation}`），于是「已提交的段文本」有两份真相，
+   扩展手里还有第三份（`Extension.shown`）。
+2. **段按 section key 进 `sections`**（wire 改了：合并的 `sections.extensions` → 每段一键，
+   值是按清单 `tag` 包好的 `<tag>\n…\n</tag>`）。理由：失败回退、零增量比较、顺序重排都得按段算；
+   一个合并键做不到。上游 `replaySections` 本来就是按名字合并、同名就地替换、`null` 删除。
+   模板/技能的 `prompts` 段永远排最后（上游把 agent instructions 放最后是同一条规矩）；
+   扩展也用 `prompts` 这个 key 时，内核那段就地覆盖它（内核是权威）。
+3. **内存 `Extension.shown` 删除**：失败轮「保留 shown、零增量」= 宿主从**已提交**的 `pi.system`
+   重放（`SectionRequest.shown`；探针不给就从自己的审计库读）。扩展与宿主都不持上一轮文本，
+   所以 `kill -9` 重开之后的段文本与崩溃前一致（判据
+   `crates/Nous/Server/tests/c5_sections_restart.rs`）。
+4. **分家**（本票只写清，不动存储位置）：
+   - **会话内**——hook 决策、`pi.ext` state、`pi.tool-result`、段文本 → 会话 commit 线，
+     随 rewind / fork；
+   - **全局生命周期**——装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计、崩溃计数、进程内注册表 →
+     自己的存储 / 进程内，**不属于会话回放域**。`pi.ext` rewind 不重放它们。
+   理由：上游 registry「process-local, not persisted」；把装/卸历史搬进会话文档，等于让
+   fork/rewind 重新定义「这个扩展装过没有」——那是两件不同的事实。
+5. **渲染侧兑现 C0 的 key 规矩**：key 不合 `^[a-z][a-z0-9_-]*$` 或用了保留字 `instructions`
+   的段**不渲染**（并落 `invalid-key` 诊断，不静默吞）；`tag` 非空 = 包 `<tag>\n…\n</tag>`，
+   空 = 不加标签；**空文本段不出现**（Rust 的 `Section::render` 返回 `String`，整不出上游的
+   `undefined`，「空串」就是它的等价物）。清单里的 `tag` 是标签名（字符串）；应答里的 `tag`
+   仍然不算数（EX-16）。标签名不合规时按「不加标签」处理，不把清单字符串原样拼进提示词。
+6. **`PromptInput` 的 `agent` / `env`**：段帧顶层带 `agent: {tools}`（本次请求解析出的工具表，
+   来自组装根的 `tool_names`）与 `env: {cwd}`（准备期环境投影）。`ExecutionEnv` 是 trait 对象、
+   过不了进程边界，所以今天只投影 cwd；段渲染真正需要的是「准备期环境是什么」。
+7. **帧形状**：`shown` / `agent` / `env` 走帧**顶层**（与 C2 的 `state` / `snapshot` / `memo` 同层），
+   `input` 仍是 EX-08 的三样（`conversationId` / `cwd` / `extensions`）—— 少改一条判据。
+   **判据改动**：EX-12 把 `shown` 移出禁入列表（进程外模型下它就是 `PromptInput.shown`），
+   `read` / `model` 仍禁；EX-08 的键集不变。
+
+**反悔点**：
+
+- 段数涨到几十个、或 `pi.system` 每轮都在重排（`writes` 返回两条）→ 该把段表换成 conversation
+  作用域的一份文档 + revision，而不是继续 append entry；动 `system::plan_patches` 一处。
+- `ExecutionEnv` 真需要过进程边界（段要读远端 / 容器描述）→ 给 `env` 加可序列化投影字段，
+  别把 trait 塞进帧。
+- `tests/system_sections.rs` 的扫描口径是「生产段（`#[cfg(test)]` 之前）+ 去掉 `tests/` 与 dev 层
+  `ExtendProbe`」。新增 dev 层 crate 时要一起加进排除名单；它红的时候先看是不是又有人造记录。
+## 2026-12-15 · C4（#147）：其余七种 hook 落在 `tasks::generation_hooks` + `pi.generation` 的 `afterTools` / `yield`
+
+**背景**：上游 §7.2 还剩七种 generation hook（`beforeRequest` / `beforeProviderRequest` /
+`afterResponse` / `onYield` / `afterTools` / `afterRun` / `beforeCompact`）。§8.3 把
+`afterTools` / `yield` 两个相位算在 `pi.generation` version 3 里，`finish` / `drain` 承载
+`afterRun`。C3 已经落过 `beforeTool` / `afterTool` 与 gate。
+
+**决定**：
+
+1. **语义在 `pi-durable`、传输在 `library-extend`（沿用 C3）**。`tasks::generation_hooks` 只放
+   纯类型（`HookTask` / `YieldAnswer` / `CompactDecision` / `HookReport`）、七个组合函数
+   （`HookAsk` 上的方法）与宿主接缝 `GenerationHook` / `GenerationHookRegistry`。进程外扩
+   展怎么把帧送到这里仍未接（与 C3 同一条偏离）；判据用 `StaticGenerationHooks` 注入。
+2. **组合语义逐条照抄 spec §7.2 的表**：`beforeRequest` / `beforeProviderRequest` 是替换链
+   （上一条的替换喂给下一条，只对那一次请求生效）；`afterResponse` 全观察者（延后响应不是终
+   态，不观察）；`onYield` 第一个结果获胜；`afterTools` / `afterRun` 全跑、任务按扩展序拼接；
+   `beforeCompact` 第一个决策获胜。普通 throw 经 `onReport` 记到 hook 所属扩展后继续，abort
+   错误传播。熔断的 hook 跳过（七种都是 observer，没有 gate 语义 → fail-open）。
+3. **`HookApi` 有 `doc` / `entry` / `entries`，没有 `context()`**：run 中途活跃转录会变（压缩
+   摘要 / handoff 的 reset 落地），hook 问「这轮干了什么」读**按 entry id 界**的历史区间 ——
+   entry 不可变、压缩不删 entry，所以同一区间在压缩前后 / 重跑中一样。`doc(kind)` 是
+   `DocumentReader` 那一半（`26-plan-mode` 把状态放在自己的会话文档里）。
+4. **`beforeProviderRequest` 的接缝在 `GenerationBackend`**：pi-durable 不依赖 provider 半，
+   所以 `build_provider_request(model, messages)`（默认 `{model, messages}`）+ `stream_body(model, body, prefill)`
+   （默认从 body 取 messages 后走 `stream`）。真适配器覆盖这两个方法即为「pi-ai 建好 body 之后」。
+5. **续跑用同一条 generation 任务，不新起 successor 任务**（偏离上游 §8.3「creates a successor
+   generation」）：checkpoint 加 `stretch`（续跑段数），`onYield` 的 `{continue}` 追加一条
+   `pi.user` entry、`run.turns` 归 0（每段一整份 `maxTurns` 预算）、回到 `prepare`；输入
+   （submission）保持打开，直到最后一段答完。**反悔点**：需要「旧 generation 完成、`pi.live.run`
+   交给新任务」这种归属（比如宿主按任务 id 展示进度 / 旧任务要独立 abort）时，改成真 successor。
+6. **`onYield` 续跑段的答案 entry 由提交点铸 id**：第一段沿用调用方铸的 `input.entry_id`
+   （A3 判据钉住），续跑段用 `TaskRuntime::mint_id()`（D1 #150 引入）**先铸答案、再铸续跑
+   `pi.user` entry**，两者在同一次提交里落库 —— 上下文的顺序按 entry id，续跑 entry 必须在
+   答案之后，否则下一次 `prepare` 看到最后一条是 assistant（`nothing_to_answer`）。见
+   `docs/pitfalls.md` 2026-12-15。
+7. **`hookTask` 与 fallback 面一起**：`GenerationHookRegistry` 同时给「这条会话问哪些 hook」与
+   「已安装的扩展任务定义」。校验 = 已安装 + 非内置（`pi.*`）+ `initial()` 成功且返回的
+   checkpoint 相位存在；坏请求经 `onReport` 记到 hook 所属扩展后跳过，run 照常结束。`TaskSpec`
+   因此多了一个可选的 `initial`（`with_initial`），built-in `pi.*` 任务不提供。
+8. **一次提交建子任务 + 记下它们 + `waiting`**：`TaskHost::runtime_spawn_then` 在锁内先铸
+   entry id 与子任务 id，再把「下一状态 / 额外写」交给闭包算 —— 于是 `run.afterRun.tasks`、
+   `run.yield`、`waiting.on` 都能与子任务同批落库。崩溃只会落在「建了」或「没建」两侧：
+   `finish` 崩溃重进会**再问一次 hook**（什么都没建）；建了之后只会续 `drain` 的等待。
+9. **`drain` / `yield` / `finish` 到重启上限时按已答收尾**：删 `run`、不记 `runFailure`、
+   `completed` + 答案（inputs `done`），与 spec §8.3 一致；`afterTools` 到限仍按 `tools` 那一
+   支结算 `restart_limit`。
+
+**与 D1 #150（Inbox）的合并**：final 边界不再自己写终态，而是走 D1 的 `apply_final_boundary`
+（答案 entry + 结算 `run.inputs` + 放排队项 + 有选中 user 时同提交起后继 generation）；postTools
+边界（write / steer / followUp 选择）放在 `end_round` 里、**afterTools 任务之后**（spec §8.3：
+afterTools「ends the round as the tools phase ends it」）；terminate 轮选中 `afterRun` 时先进
+`finish`（`run.inputs = []`、输入先结算），否则直接放边界（`RunSummary.last` 仍写进 outcome）。
+`onYield` 的续跑判据用 D1 的 `inbox::plan_boundary(Final)`：边界会选中任何项（user / write /
+reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor 分支换成 C4」这两条由本条接管。
+
+**边界 / 未接**：
+
+- **`beforeCompact` 只留接缝**（`GenerationHook::before_compact` + `HookAsk::before_compact`）。
+  D2 #151 落地后，压缩相位在「范围选定、摘要之前」调一次 `ask.before_compact(&hooks, &compaction)`，
+  `Decline` 就跳过、`Summary(text)` 就用它当摘要即可（判据 `c4_before_compact_first_decision_wins`）。
+- **`admit(tx, draft)` 从任务里够不到**（票据第 6 条）：D1 #150 落了
+  `harness::submissions::admit` / `admit_with`（**Session 级**），但 `TaskRuntime` 手里没有
+  `Session`，所以 `afterRun` / `afterTools` 任务能自己 `commit_with` 追加 entry（判据里就是这么做
+  的），却不能在终态 commit 里准入 write / follow-up / steer。接头接法：给 `TaskHost` /
+  `TaskRuntime` 加一个 `admit(draft, extra)` 投影（内部拿 `Session` 的锁），任务侧即可把
+  「失败起 fix run」「用 steer 改向」写成上游那样。
+- `pi.live.run.yield` 是 §8.2 的加法字段（`RunYield { answer, tasks }`），没有 SSE 投影变化。
+
+## 2026-12-17 · D6（#155）：group commit **暂缓**（benchmark 先行的结论）
+
+**决定**：不实现上游 `docs/group-commit.md`（design revision 2）的提交合批。本票以「暂缓 + 数据」
+收口；`Storage` 侧只留一个基准用的往返注入开关（`Storage::set_commit_latency`，默认 `None`，
+语义零变化）。数字与跑法在 `docs/bench-commit.md` 的「`#155` D6：group commit 的前置基线」。
+
+**理由**（四条，都能复现）：
+
+1. **上游那个 4 ms 往返在我们这儿没有对应物。** 上游的基线是 `MemoryStorage` + 每次调用注入一次
+   往返（远地存储的形状）。我们的存储是本地一份 SQLite 文件：`Storage::commit` 实测中位数
+   **0.082 ms**（32 条会话并发下同一条写线，9 次提交/run）。多后端（memory / jsonl / IndexedDB /
+   Cloudflare）在 `docs/spec-from-pi-durable.md` §3 已明确**不采纳**，复评点写的是「出现第二宿主
+   形态时再评」—— 合批要解决的那个延迟，今天没有出处。
+2. **注入 4 ms 时我们确实撞线（写线占用 90-93%、20-25 runs/s，上游改前 26.8）**，说明模型成立；
+   但那是**假想后端**的数字，不是本库的数字。注入 0 ms 时写线只占 9-27%，瓶颈在别处（32 条会话
+   挤 8 个 worker 的 CPU：JSON 投影、转录扫描、文档 diff）—— 合批买不到那 70-90%。
+3. **按线上真实节拍，写线只占 1.1-1.5%。** 32 条会话全部在生成、每个 run 等 2 秒模型：到站
+   15.5 runs/s ≈ 140 次提交/秒，而这条线一秒能做约 12,000 次（`1 / 0.082 ms`）。合批能省掉的
+   等待量在噪声里；`run` 的墙钟由模型决定，不由提交决定。
+4. **代价是整套发布/栅栏语义。** 上游要 `Storage.commit(batches, receive)`（前缀落库 + 逐批回执）、
+   未发布写集（每 key 最新写者）、gate、按线序的结局栅栏、`MAX_OUTSTANDING`、逐 part 的
+   结局矩阵（§3.4）与发布线序（§5.3）。我们是「没有 `Tx` 回调」的 Rust 面，但这套东西照样要落在
+   `Session::commit` / `publish` / `ObserverRegistry` 上 —— 用语义面换一个还没出现的性能需求，不值。
+
+**顺带记下本票量出来的两条事实**（不属于决定，但影响将来重跑）：
+
+- 一次带工具的回答 = **9 次提交**（上游 12），`snapshot()` 另有 4-5 次写线读（本基准不注入读的往返）。
+  合批之后上游的收益模型（26.8 → ~250）在我们的形状下大致成立，只是前提不成立。
+- `submit_message` 的 `assistant_entry_id = entry_id + 2` / `live_id = entry_id + 3` 是**算术保留**，
+  不落库：两条会话在任一 turn 的第一次提交之前先后受理，第二条会拿走第一条的保留位
+  （实测 `IdAlreadyBelongs { table: Submission }`）。判据与复现在 `docs/pitfalls.md` 2026-12-17 ——
+  这是**既有缺陷**，与 group commit 无关，另开票修（不在这张纯性能票里动）。
+
+**反悔点**：出现下面任一条就回来做，按上游 §3.1 / §4 / §5 逐条落，并用本票的 bench 前后对比
+（`crates/Nous/Sessions/tests/group_commit_bench.rs` 四档，跑法见 `docs/bench-commit.md`）：
+
+- **存储搬到另一个进程 / 另一台机器**（第二宿主形态、远地 store、网络文件系统上的库）：一次往返
+  进入 1 ms 以上量级，写线立刻变 80-93% 占用 —— 那时合批的收益就是 4 ms 那档从 23 爬到 ~250 runs/s。
+- **线上出现写线排队**：判据不是「感觉慢」，而是 `Storage::commit` 的中位数或写线占用被测量出来
+  接近饱和（本票的 `line_busy` 口径：`提交次数 × 单次中位数 / 墙钟`，生产节拍下超过 ~50%）。
+  出现这种负载的第一个信号是 run 的 p95 被提交排队拖长，而不是模型慢。
+- **一次 run 的提交次数涨到几十**（例如每个 token 一次提交、或工具输出按 16 ms 合帧真落库）：
+  那时 `9 次/run` 这个前提不成立，重算这张表。
+
+## 2026-12-18 · D2（#151）：Compaction —— 三相位任务、两个归属、摘要走 `admit`
+
+**决定**：
+
+1. **压缩是 `pi.compaction` 三相位任务**（`select` / `summarize` / `retry` + abort handler），
+   纯函数半在 `harness::compaction`（四层取值、`selectCut`、token 估算、摘要序列化与提示），
+   任务半在 `tasks::compaction`。**不新建 crate**：它属于 `Pi/Durable` 的既有任务面。
+   选摘要范围、算 token 都照上游 `packages/durable/src/harness/compaction.ts` 与
+   `packages/ai/src/utils/estimate.ts`（`CHARS_PER_TOKEN = 3.5`；已测量的 assistant 用
+   `Usage::context_tokens()`，**不动 `pi-ai` 的计数器本身**）。
+2. **两个归属，同一任务**：`owner` 有值 = 阻塞（生成在等它），摘要**直接 append**；没有
+   owner = 会话自有（`compact()` 手动 / 阈值后台），摘要走 **D1 的 `admit`**（`SubmissionDraft::Write`
+   with `requestId = compaction:<taskId>`）。于是「空闲立即放置 / 忙则下一回合边界 / 切点早于
+   活动范围起点结算 `stale`」**一条都不用重写** —— D1 的 `admit` 与 `plan_boundary` 已经是这套语义，
+   多个摘要同时在飞时由 `plan_boundary` 的 `is_stale`（target < 已放置的 head）判，**切得最远的那条
+   生效**（spec §8.7）。`requestId` 让崩溃重进的第二次准入幂等（上游同一条）。
+3. **阻塞压缩与 `waiting` 一次提交**：`spawn_blocking()` 用 C4 的 `TaskRuntime::spawn_children`
+   把「建子任务 + `waiting.on` + `pi.live.compactions` + checkpoint 里的 `compacted`」
+   写在同一批里。否则崩溃会落在「建了任务、生成还没等它」之间，重进 `prepare` 会再建一条、
+   两条都直接 append 摘要。
+4. **`TaskRuntime::admit` 投影落地**（C4 决策里点名的接法）：`harness::submissions::admit` 是
+   Session 级，任务侧拿到的是 `TaskRuntime`；这里加一个 `admit(conversation, draft)` 投影
+   （`Scheduler::runtime_admit` 内部拿 `Session` 的锁）。压缩是第一个用它的任务。
+5. **四层取值逐字照抄**上游 `compactionPolicy`：会话 `modelOverrides[key]` → 全局
+   `modelOverrides[key]` → 会话字段 → 全局；同层会话胜全局；例外是会话自己的 `enabled: false`
+   也胜过全局 model override。`configure()` 对非整数 / 负数 token 抛 400（上游 `RangeError` 的
+   对应物，**整份 patch 不落**）。子会话与 fork 继承（fork 拷 `pi.agent.compaction`）。
+6. **`beforeCompact` 接线**：`select` 相位在范围选定、摘要之前先问 C4 的
+   `HookAsk::before_compact`（第一个决策获胜，普通 throw 记诊断后继续、abort 传播），
+   没有 hook 表时退回 `GenerationBackend::before_compact` 这条接缝（判据的假 backend 用它）。
+   扩展进程侧协议仍归 C4。
+7. **溢出永远不直接重试**：provider 报上下文过长 → 压缩一次 → 重试一次；第二次仍溢出即
+   `model_error`。阻塞压缩失败 → 生成**不发请求**、输入结算 `unanswered` + `model_error` +
+   detail `Compaction failed: <error>`（`Compaction was aborted` 是它的 aborted 变体）；
+   没东西可压 / 被 `decline` → 请求照常发。
+8. **错误别一律报成 `Closed`**：`commit_from_host` / `host_commit` 以前把任何
+   `TaskHostError::Command(_)` 映射成 `CommitError::Closed`，于是任何提交被拒在任务里都显示
+   「session is closed」。现在只有真 `SessionError::Closed` 是 `Closed`，其余带原消息
+   （`TaskError::Shape`）。改这一条的直接收益：本票排查一个 id 冲突时不用猜。
+
+**偏离 / 未做（老实记）**：
+
+- **溢出错误的那条 assistant entry 不落库**：上游在开压缩前 `appendAssistant(tx, …, message)`。
+  本库 `prepare` 要求上下文以 `user` / `toolResult` 结尾，把一条空的 error assistant 留在
+  活动范围里会让重试直接 `nothing_to_answer`；所以这里不落（`pi.live.runFailure` 照旧记）。
+  等「上下文尾部约束」换个位置时再对齐。
+- **阈值估算没把「本次请求计划的 `pi.system` 段」算进去**（上游 `estimateContext(view, planned)`）。
+  段渲染在 C5 的宿主层，`prepare` 这里拿不到 `planned`；差值是每轮段文本的估算量。判据里窗口
+  都留了余量，不会因此抖动。
+- **摘要花费的记账口是临时的**：写 `pi.usage.models["provider/modelId"]`（与上游
+  `recordUsage` 同形），但 `pi.usage` 文档不在时**跳过**（没有 id 可建）。D3 #152 落地后按它的
+  写入口对齐，这一段就该只剩「调一个函数」。
+- `pi.compaction` 手动压缩**没有 `/v1/*` 端点**：端点归插件模块（`docs/magento2-migration.md`），
+  本票只落库面 `tasks::compaction::compact(instructions?)`。
+
+**反悔点**：
+
+- 出现**多个写者**能在忙会话里 append（现在是单写者 + `admit` 准入）→ 摘要的放置改为上游那种
+  强制准入（本库已经是准入，无需改）。
+- `estimateContext` 的偏差让阈值压缩在真实会话里频繁误触发 / 不触发 → 把 `planned` 段算进去，
+  或改成「上次请求的实测 usage 直接当估算」。
+- D3 #152 决定 `pi.usage` 的文档 id / 形状与本票不同 → 只改 `tasks::compaction::record_usage`
+  一处，别在两处记账。

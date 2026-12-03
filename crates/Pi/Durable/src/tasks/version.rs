@@ -50,7 +50,7 @@ pub struct MigratedTask {
 /// 相邻一步的迁移。上游是一个 `migrate(input, checkpoint, fromVersion)` 回调（自己处理所有旧
 /// 版本）；我们把它拆成「一步一次 [`step`](Self::step)」，`reserve` 负责沿链调用 ——
 /// 这样跳版在链上直接断掉，而不是在某个回调的 `match from` 里静默返回原值。
-pub trait TaskMigrator {
+pub trait TaskMigrator: Send + Sync {
     /// 从 `from` 迁到 `from + 1`。`None` = 没有这一步（→ `migration_failed`）。
     fn step(&self, from: i64, input: &Value, checkpoint: &Value) -> Option<Result<MigratedTask, String>>;
 }

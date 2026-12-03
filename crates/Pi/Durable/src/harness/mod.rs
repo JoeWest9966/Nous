@@ -13,6 +13,7 @@ pub mod live;
 pub mod partial;
 pub mod project;
 pub mod registry;
+pub mod submissions;
 
 use nous_ai_types::utils::streaming_json::PathSegment;
 use pi_chord::delta::{Path, Seg};
