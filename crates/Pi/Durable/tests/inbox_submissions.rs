@@ -405,18 +405,18 @@ async fn d1_inbox_steer_followup_write_and_withdraw_while_busy() {
     let waiting = entered.notified();
     let handle = tokio::spawn(generation::run_generation(
         session.clone(),
-        clock,
+        clock.clone(),
         backend.clone() as Arc<dyn GenerationBackend>,
         input_at(10, 200),
     ));
     waiting.await;
 
     // 忙时：默认 followUp、显式 steer、display-only write、以及会被撤回的一条。
-    let follow = submissions::admit(&session, 2, &input_draft("A follow-up"))
+    let follow = submissions::admit(&session, 2, &input_draft("A follow-up"), clock.now_ms())
         .await
         .unwrap();
     assert_eq!(follow.status, pi_durable::types::SubmissionStatus::Queued);
-    let steer = submissions::admit(&session, 2, &steer("A steer"))
+    let steer = submissions::admit(&session, 2, &steer("A steer"), clock.now_ms())
         .await
         .unwrap();
     assert_eq!(steer.status, pi_durable::types::SubmissionStatus::Queued);
@@ -428,12 +428,13 @@ async fn d1_inbox_steer_followup_write_and_withdraw_while_busy() {
             request_id: None,
             notify: None,
         },
+        clock.now_ms(),
     )
     .await
     .unwrap();
     assert_eq!(note.status, pi_durable::types::SubmissionStatus::Done);
     assert!(note.entry.is_some(), "display-only write 立即落 entry");
-    let withdrawn = submissions::admit(&session, 2, &input_draft("Never mind"))
+    let withdrawn = submissions::admit(&session, 2, &input_draft("Never mind"), clock.now_ms())
         .await
         .unwrap();
 
@@ -450,6 +451,7 @@ async fn d1_inbox_steer_followup_write_and_withdraw_while_busy() {
             request_id: None,
             notify: None,
         },
+        clock.now_ms(),
     )
     .await;
     assert!(matches!(rejected, Err(AdmissionError::Busy(2))), "{rejected:?}");
@@ -462,12 +464,15 @@ async fn d1_inbox_steer_followup_write_and_withdraw_while_busy() {
             request_id: None,
             notify: None,
         },
+        clock.now_ms(),
     )
     .await;
     assert!(matches!(continued, Err(AdmissionError::Busy(2))), "{continued:?}");
 
     // 排队 submission 可撤回（unanswered / aborted）。
-    let result = submissions::abort_submission(&session, withdrawn.id).await.unwrap();
+    let result = submissions::abort_submission(&session, withdrawn.id, clock.now_ms())
+        .await
+        .unwrap();
     assert_eq!(result, "aborted");
     assert_eq!(submission(&path, withdrawn.id)["status"], json!("unanswered"));
     assert_eq!(submission(&path, withdrawn.id)["reason"], json!("aborted"));
@@ -547,6 +552,7 @@ async fn d1_admit_joins_the_hosts_commit_and_rejects_atomically() {
             notify: None,
         },
         vec![visitors(900, "must not land")],
+        1_000,
     )
     .await;
     assert!(matches!(idle, Err(AdmissionError::Idle(2))), "{idle:?}");
@@ -589,6 +595,7 @@ async fn d1_admit_joins_the_hosts_commit_and_rejects_atomically() {
             notify: None,
         },
         vec![visitors(901, "Add a test for the build.")],
+        1_000,
     )
     .await
     .unwrap();
@@ -615,6 +622,7 @@ async fn d1_admit_joins_the_hosts_commit_and_rejects_atomically() {
             request_id: Some("ana-2".to_string()),
             notify: None,
         },
+        1_000,
     )
     .await
     .unwrap();
@@ -641,6 +649,7 @@ async fn d1_admit_joins_the_hosts_commit_and_rejects_atomically() {
             notify: None,
         },
         vec![visitors(902, "Delete everything.")],
+        1_000,
     )
     .await;
     assert!(matches!(rejected, Err(AdmissionError::Busy(2))), "{rejected:?}");
@@ -689,6 +698,7 @@ async fn d1_write_is_done_without_a_run_and_continue_is_placed_without_an_entry(
             request_id: None,
             notify: None,
         },
+        1_000,
     )
     .await
     .unwrap();
@@ -705,6 +715,7 @@ async fn d1_write_is_done_without_a_run_and_continue_is_placed_without_an_entry(
             request_id: None,
             notify: None,
         },
+        1_000,
     )
     .await
     .unwrap();
@@ -765,15 +776,20 @@ async fn d1_abort_withdraws_default_inputs_and_keeps_keep_for_the_next_run() {
     ));
     waiting.await;
 
-    let plain = submissions::admit(&session, 2, &input_draft("withdraw me"))
+    let plain = submissions::admit(&session, 2, &input_draft("withdraw me"), clock.now_ms())
         .await
         .unwrap();
-    let kept = submissions::admit(&session, 2, &keep("kept for the next run"))
+    let kept = submissions::admit(&session, 2, &keep("kept for the next run"), clock.now_ms())
         .await
         .unwrap();
-    let kept_but_aborted = submissions::admit(&session, 2, &keep("kept, then explicitly aborted"))
-        .await
-        .unwrap();
+    let kept_but_aborted = submissions::admit(
+        &session,
+        2,
+        &keep("kept, then explicitly aborted"),
+        clock.now_ms(),
+    )
+    .await
+    .unwrap();
 
     // 会话 abort（Stop）：默认输入撤回，keep 留着；排队 write 也留（这里没有）。
     let cancelled = commands::abort(&session, 2).await.unwrap();
@@ -784,7 +800,7 @@ async fn d1_abort_withdraws_default_inputs_and_keeps_keep_for_the_next_run() {
 
     // `Submission.abort()` 连 keep 也撤。
     assert_eq!(
-        submissions::abort_submission(&session, kept_but_aborted.id)
+        submissions::abort_submission(&session, kept_but_aborted.id, clock.now_ms())
             .await
             .unwrap(),
         "aborted"
@@ -798,7 +814,7 @@ async fn d1_abort_withdraws_default_inputs_and_keeps_keep_for_the_next_run() {
     assert_eq!(submission(&path, kept.id)["status"], json!("queued"), "run abort 不动 inbox");
 
     // 下一轮：空闲 + 非空 inbox → 新输入排在 keep 后面，final 边界把两者一起放下。
-    let next = submissions::admit(&session, 2, &input_draft("next question"))
+    let next = submissions::admit(&session, 2, &input_draft("next question"), clock.now_ms())
         .await
         .unwrap();
     let start = next.run.expect("final 边界起了下一轮");
@@ -839,7 +855,7 @@ async fn d1_wait_resolves_on_done_and_unanswered_and_dropping_it_cancels_only_th
     seed_base(&path).await;
     let session = Arc::new(Session::open(&path).unwrap());
     let draft = input_draft("wait for me");
-    let admitted = submissions::admit(&session, 2, &draft).await.unwrap();
+    let admitted = submissions::admit(&session, 2, &draft, 1_000).await.unwrap();
 
     // 取消等待 = 丢掉 future：submission 仍在队列里。
     {
@@ -858,6 +874,7 @@ async fn d1_wait_resolves_on_done_and_unanswered_and_dropping_it_cancels_only_th
         &session,
         admitted.id,
         pi_durable::types::SubmissionSettlement::Done { answer: 800 },
+        1_000,
     )
     .await
     .unwrap();
@@ -865,7 +882,7 @@ async fn d1_wait_resolves_on_done_and_unanswered_and_dropping_it_cancels_only_th
     assert_eq!(done["status"], json!("done"));
     assert_eq!(done["answer"], json!(800));
 
-    let failed = submissions::admit(&session, 2, &input_draft("fail me")).await.unwrap();
+    let failed = submissions::admit(&session, 2, &input_draft("fail me"), 1_000).await.unwrap();
     let waiter = tokio::spawn({
         let session = session.clone();
         let id = failed.id;
@@ -878,6 +895,7 @@ async fn d1_wait_resolves_on_done_and_unanswered_and_dropping_it_cancels_only_th
             reason: "aborted".to_string(),
             detail: None,
         },
+        1_000,
     )
     .await
     .unwrap();
@@ -950,6 +968,7 @@ async fn d1_submission_settled_wakes_a_parked_parent_tool() {
                 key: "answered".to_string(),
             }),
         },
+        clock.now_ms(),
     )
     .await
     .unwrap();

@@ -168,6 +168,7 @@ impl TriggerRuntime {
                 request_id: Some(nous_store::request_id(code, now_ms)),
             },
             &trigger_actor,
+            now_ms,
         )
         .await
         .map_err(|error| internal(format!("submit_message: {error}")))?;

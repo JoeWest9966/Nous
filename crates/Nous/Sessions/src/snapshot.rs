@@ -13,6 +13,7 @@
 //! 之后帧的 `seq` 只会更大（不保证 +1，见 `nous_wire::Frame`）。
 
 use nous_wire::{Generation, RemoteEvent};
+use pi_durable::tasks::signals::{memo_consumed, memo_expired, parse_memo_name};
 use serde_json::{json, Value};
 
 use crate::source::SnapshotView;
@@ -53,7 +54,6 @@ pub fn event(session: Value, view: SnapshotView) -> RemoteEvent {
 ///
 /// 输出按 `taskId`、`key` 排序（不依赖 JSON 对象的键序）。
 pub fn pending_signals(tasks: &[Value]) -> Vec<Value> {
-    const PREFIX: &str = "pi.signal.";
     let mut signals = Vec::new();
     for task in tasks {
         let task_id = task.get("id").and_then(Value::as_i64);
@@ -84,15 +84,12 @@ pub fn pending_signals(tasks: &[Value]) -> Vec<Value> {
             continue;
         };
         for (name, memo) in memos {
-            let Some(rest) = name.strip_prefix(PREFIX) else {
+            // 前缀与分隔规则只有 `tasks::signals` 一处（`SIGNAL_MEMO_PREFIX` /
+            // `parse_memo_name`），不在这边再抄一份 `"pi.signal."`。
+            let Some((signal, key)) = parse_memo_name(name) else {
                 continue;
             };
-            let Some((signal, key)) = rest.split_once('/') else {
-                continue;
-            };
-            if memo.get("consumed").and_then(Value::as_bool) == Some(true)
-                || memo.get("expired").and_then(Value::as_bool) == Some(true)
-            {
+            if memo_consumed(memo) || memo_expired(memo) {
                 continue;
             }
             let mut value = json!({ "signal": signal, "key": key, "arrived": true });
@@ -191,6 +188,82 @@ mod tests {
         task["memos"]["pi.signal.app.answer/answer"] = json!({ "consumed": true });
         let signals = pending_signals(&[task]);
         assert_eq!(signals.len(), 1, "消费掉的值不该再出现：{signals:?}");
+
+        // expired 走同一条（键名与前缀不再抄第二份）：
+        let mut task = sleeping_task();
+        task["memos"]["pi.signal.app.answer/answer"] = json!({ "expired": true });
+        let signals = pending_signals(&[task]);
+        assert_eq!(signals.len(), 1, "过期的值不该再出现：{signals:?}");
+    }
+
+    /// 硬违规判据（review-standards）：前缀与 `consumed` / `expired` 键名的单一来源。
+    /// `parse_memo_name` 是 `memo_name` 的逆，且快照的过滤与 `tasks::signals` 的
+    /// `is_consumed` / `is_expired` 对同一条记录给出同一个答案 —— 任何一处改键名，
+    /// 这条立刻红。
+    #[test]
+    fn signal_memo_names_have_one_source() {
+        // memo 名 ↔ (signal, key) 往返：前缀与分隔只有 signals 一处。
+        let name = pi_durable::tasks::signals::memo_name("app.answer", "answer");
+        assert_eq!(
+            pi_durable::tasks::signals::parse_memo_name(&name),
+            Some(("app.answer", "answer"))
+        );
+        assert_eq!(pi_durable::tasks::signals::SIGNAL_MEMO_PREFIX, "pi.signal.");
+        assert!(pi_durable::tasks::signals::parse_memo_name("pi.signal.no-slash").is_none());
+        assert!(pi_durable::tasks::signals::parse_memo_name("other.app/answer").is_none());
+
+        // 快照的过滤与 signals 的判定对同一条记录一致（键名单一来源）。
+        fn record(name: &str, memo: Value) -> pi_durable::types::TaskRecord {
+            pi_durable::types::TaskRecord {
+                id: 41,
+                conversation_id: 2,
+                kind: "pi.tool".to_string(),
+                version: 1,
+                input: json!({}),
+                owner: None,
+                background: false,
+                abort_requested: false,
+                abort_reason: None,
+                abandon_on_restart: None,
+                started_at: None,
+                ended_at: None,
+                restarts: None,
+                state: json!({ "status": "sleeping" }),
+                memos: Some(json!({ name: memo })),
+            }
+        }
+        assert!(
+            !pi_durable::tasks::signals::is_consumed(
+                &record(&name, json!({ "version": 1, "value": {"ok": true} })),
+                "app.answer",
+                "answer"
+            ),
+            "未消费"
+        );
+        assert!(
+            pi_durable::tasks::signals::is_consumed(
+                &record(&name, json!({ "consumed": true })),
+                "app.answer",
+                "answer"
+            ),
+            "consumed 键被 signals 认"
+        );
+        assert!(
+            pi_durable::tasks::signals::is_expired(
+                &record(&name, json!({ "expired": true })),
+                "app.answer",
+                "answer"
+            ),
+            "expired 键被 signals 认"
+        );
+        assert!(
+            !pi_durable::tasks::signals::is_consumed(
+                &record(&name, json!({ "expired": true })),
+                "app.answer",
+                "answer"
+            ),
+            "expired 不是 consumed"
+        );
     }
 
     #[test]

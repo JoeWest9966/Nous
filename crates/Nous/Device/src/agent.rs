@@ -16,7 +16,22 @@
 //! - 对象：**同一能力里分几件**（压缩的配置 / 手动 / 自动；嵌套工具的 snapshot / 事件），
 //!   每一件单独给值。客户端不要拿对象当 truthy —— 读具体的子键。
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+
+/// `whenBusy` 的封闭清单（wire.md §「`/v1/capabilities` 的 `agent` 块」）。
+///
+/// **单一来源**：能力声明的三张表（`accepted` / `aliases` / `unsupported`）全从这里拼。
+/// 端点层的接受集也该消费这里 —— Server 那份手写 match 随 D1 #150 接线删除（另一条
+/// 修复线），删掉后加值只改这一处，声明与消费者自动一致。
+/// 判据：`when_busy_lists_have_one_source`。
+pub mod when_busy {
+    /// 收的值（含别名）：`queue` / `interrupt` / `followUp`。
+    pub const ACCEPTED: &[&str] = &["queue", "interrupt", "followUp"];
+    /// 「收下但映射到另一个行为」：`followUp` 按 `queue` 排队（上游同名语义）。
+    pub const ALIASES: &[(&str, &str)] = &[("followUp", "queue")];
+    /// 明确不支持：400 并指向能力声明，**不静默换成排队**。
+    pub const UNSUPPORTED: &[&str] = &["steer", "reject"];
+}
 
 /// `agent` 块。字段名与 `wire.md` §「`/v1/capabilities` 的 `agent` 块」逐字一致。
 pub fn declaration() -> Value {
@@ -65,12 +80,9 @@ pub fn declaration() -> Value {
         },
         // `POST /v1/sessions/:id/messages` 的 `whenBusy` 取值。`accepted` 是**收**的值，
         // `aliases` 是「收下但映射到另一个行为」的值，`unsupported` 是明确 400 的值
-        // （不静默换值）。旧客户端读不到这块时按 `queue` / `interrupt` 继续工作。
-        "whenBusy": {
-            "accepted": ["queue", "interrupt", "followUp"],
-            "aliases": { "followUp": "queue" },
-            "unsupported": ["steer", "reject"],
-        },
+        // （不静默换值）。三张表全由 [`when_busy`] 拼出，加值只改那一处。旧客户端读不到
+        // 这块时按 `queue` / `interrupt` 继续工作。
+        "whenBusy": when_busy_block(),
         // C2 #145：扩展运行时是可观察状态（`pi.ext` 文档），reload 后注册表刷新。
         "extensions": {
             "protocol": 4,
@@ -79,6 +91,20 @@ pub fn declaration() -> Value {
             "probe": true,
             "registryRefresh": "reload",
         },
+    })
+}
+
+/// `agent.whenBusy` 那一块：三张封闭表从 [`when_busy`] 拼（单一来源）。
+fn when_busy_block() -> Value {
+    let aliases = Map::from_iter(
+        when_busy::ALIASES
+            .iter()
+            .map(|(from, to)| (from.to_string(), Value::String(to.to_string()))),
+    );
+    json!({
+        "accepted": when_busy::ACCEPTED,
+        "aliases": aliases,
+        "unsupported": when_busy::UNSUPPORTED,
     })
 }
 
@@ -102,5 +128,33 @@ mod tests {
         // `whenBusy` 的别名与不支持项是封闭的两个清单：静默换值会在这里红。
         assert_eq!(agent["whenBusy"]["aliases"]["followUp"], json!("queue"));
         assert_eq!(agent["whenBusy"]["unsupported"], json!(["steer", "reject"]));
+    }
+
+    /// 硬违规判据（review-standards）：`whenBusy` 封闭清单的单一来源。声明的三张表
+    /// 逐格等于 [`when_busy`] 的常量 —— 往常量里加一个值，声明自动跟上；两处手写
+    /// 会在这里红（另一处是 Server 端点层的接受集，随 D1 接线删除）。
+    #[test]
+    fn when_busy_lists_have_one_source() {
+        let agent = declaration();
+        assert_eq!(
+            agent["whenBusy"]["accepted"],
+            json!(super::when_busy::ACCEPTED),
+            "accepted 表由常量拼出"
+        );
+        assert_eq!(
+            agent["whenBusy"]["unsupported"],
+            json!(super::when_busy::UNSUPPORTED),
+            "unsupported 表由常量拼出"
+        );
+        let aliases = agent["whenBusy"]["aliases"]
+            .as_object()
+            .expect("aliases 是对象");
+        for (from, to) in super::when_busy::ALIASES.iter().copied() {
+            assert_eq!(
+                aliases[from],
+                json!(to),
+                "别名 {from} → {to} 由常量拼出"
+            );
+        }
     }
 }

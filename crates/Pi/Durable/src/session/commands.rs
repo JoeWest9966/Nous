@@ -20,8 +20,6 @@
 //! 中止与 fork 的前置条件（会话存在、没有活跃任务）在这里判，因为它们是会话语义，
 //! 不是 HTTP 语义。
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use pi_chord::context::Context;
 use pi_chord::watch::WatchEnd;
 use serde_json::{json, Value};
@@ -87,10 +85,14 @@ pub struct SubmitOutcome {
 }
 
 /// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission。
+///
+/// `now` 是**注入的钟**（调用方的 `Clock::now_ms`）：真相层不读挂钟，user entry 的
+/// 时间戳从这里进来（判据：同一口钟拨到不同毫秒，两条 entry 的时间戳跟着变）。
 pub async fn submit_message(
     session: &Session,
     request: SubmitRequest,
     actor: &Actor,
+    now: i64,
 ) -> Result<SubmitOutcome, CommandError> {
     if !valid_content(&request.content) {
         return Err(CommandError::BadRequest(
@@ -139,7 +141,7 @@ pub async fn submit_message(
         "model": [{
             "role": "user",
             "content": request.content,
-            "timestamp": now_ms(),
+            "timestamp": now,
         }],
         "actor": actor,
     });
@@ -199,10 +201,13 @@ pub struct ResetOutcome {
 ///   真正落地由 `pi.generation` 在工具轮的边界上做（当前 run 以 `reset` 结算）。
 ///
 /// reset 是**一条 write**，不是一次生成：它本身不触发 run。
+///
+/// `now` 同 [`submit_message`]：注入的钟，handoff entry 的时间戳与准入共用的那一口。
 pub async fn reset(
     session: &Session,
     request: ResetRequest,
     actor: &Actor,
+    now: i64,
 ) -> Result<ResetOutcome, CommandError> {
     // reset 是**一条 write**（`head: "self"`），不是一次生成：走统一的 `admit` 准入。空闲且
     // 没有排队项时直接落地（`done`）；忙、或已有排队项时排进 `pi.inbox`，真正落地由
@@ -217,7 +222,7 @@ pub async fn reset(
         entry["model"] = json!([{
             "role": "user",
             "content": handoff,
-            "timestamp": now_ms(),
+            "timestamp": now,
         }]);
     }
     let draft = crate::types::SubmissionDraft::Write {
@@ -225,7 +230,7 @@ pub async fn reset(
         request_id: request.request_id,
         notify: None,
     };
-    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft)
+    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft, now as u64)
         .await
         .map_err(reset_admission_error)?;
     Ok(ResetOutcome {
@@ -1521,11 +1526,14 @@ pub async fn unread_map(session: &Session) -> Result<Value, CommandError> {
 }
 
 /// 标已读：水位推到该会话当前最新 entry id（只进不退），并广播。
+///
+/// `now` 同 [`submit_message`]：注入的钟，`readAt` 的唯一来源。
 pub async fn mark_read(
     session: &Session,
     id: Id,
+    now: i64,
 ) -> Result<MarkReadOutcome, CommandError> {
-    let read_at = now_ms();
+    let read_at = now;
     let mut guard = session.storage.lock().await;
     let storage = storage_mut(&mut guard)?;
     if storage.conversation(id)?.is_none() {
@@ -1855,10 +1863,13 @@ pub struct PurgeResult {
 /// [`StorageWrite::ConversationPurge`]，墓碑与未读水位是同一批里的 `DocumentChange`。
 /// 于是事务边界、`DocumentCache` 失效、`publication` 与 observer 扇出都由提交管线负责 ——
 /// 早先手搓事务时这三样全被绕过去了（撕掉的会话在缓存里还读得到，SSE 收不到墓碑变化）。
+///
+/// `now` 同 [`submit_message`]：注入的钟，purge 时间戳的唯一来源。
 pub async fn purge_session(
     session: &Session,
     id: Id,
     _actor: Actor,
+    now: i64,
 ) -> Result<PurgeResult, CommandError> {
     let mut guard = session.storage.lock().await;
     let storage = storage_mut(&mut guard)?;
@@ -1878,7 +1889,7 @@ pub async fn purge_session(
         )));
     }
     let gen = tomb.map(|t| t.gen).unwrap_or_default();
-    let at = now_ms();
+    let at = now;
     // 造写（只读）→ 同一把写锁下的一个事务 → 发布。`purge_writes` 不再自己落盘。
     let writes = storage.purge_writes(id, at, &gen)?;
     commit_and_publish(session, &mut guard, writes).await?;
@@ -1985,13 +1996,6 @@ fn id_of(record: &Value) -> Result<Id, CommandError> {
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| CommandError::Session(SessionError::Shape("record has no id".to_string())))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 /// 会话取消 token 的只读视图。不是 `Session` 的公开方法（A3 面不许动），

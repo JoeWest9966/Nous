@@ -27,6 +27,9 @@ use pi_durable::session::{
 use pi_durable::{DocumentContent, DocumentPoint, SqliteExecutor, Storage, StorageWrite};
 use serde_json::{json, Value};
 
+/// 判据用的注入时刻（epoch 毫秒）。durable 的命令不读挂钟，时间全从这里进。
+const NOW: i64 = 1_700_000_000_000;
+
 fn temp_db(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "nous-purge-pipeline-{tag}-{}-{}",
@@ -91,7 +94,7 @@ async fn seeded(tag: &str) -> (Session, std::path::PathBuf, Recorder) {
     )
     .await
     .unwrap();
-    mark_read(&session, 2).await.unwrap();
+    mark_read(&session, 2, NOW).await.unwrap();
     (session, path, recorder)
 }
 
@@ -205,7 +208,7 @@ async fn purge_publishes_a_commit_with_the_tombstone_change() {
         .unwrap();
     recorder.seen.lock().unwrap().clear();
 
-    purge_session(&session, 1, Actor::system("test")).await.unwrap();
+    purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap();
 
     let seen = recorder.seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "purge 只该发一次提交");
@@ -247,7 +250,7 @@ async fn purge_publishes_real_changes_not_an_empty_publication() {
         .unwrap();
     recorder.seen.lock().unwrap().clear();
 
-    purge_session(&session, 1, Actor::system("test")).await.unwrap();
+    purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap();
 
     let seen = recorder.seen.lock().unwrap().clone();
     assert!(
@@ -263,7 +266,7 @@ async fn purge_removes_every_row_of_the_purged_conversation_only() {
     archive_conversation(&session, 1, 1_760_000_000_000, Some("20260101".into()))
         .await
         .unwrap();
-    purge_session(&session, 1, Actor::system("test")).await.unwrap();
+    purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap();
 
     let storage = Storage::open_read_only(&path).unwrap();
     assert!(storage.conversation(1).unwrap().is_none(), "会话行没了");
@@ -294,7 +297,7 @@ async fn purge_removes_every_row_of_the_purged_conversation_only() {
 #[tokio::test]
 async fn purge_keeps_the_archive_first_guard() {
     let (session, _path, _recorder) = seeded("guard").await;
-    let error = purge_session(&session, 1, Actor::system("test")).await.unwrap_err();
+    let error = purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap_err();
     assert!(
         matches!(error, CommandError::Conflict(_)),
         "没归档就撕必须 409：{error:?}"
@@ -303,8 +306,8 @@ async fn purge_keeps_the_archive_first_guard() {
     archive_conversation(&session, 1, 1_760_000_000_000, Some("20260102".into()))
         .await
         .unwrap();
-    purge_session(&session, 1, Actor::system("test")).await.unwrap();
-    let again = purge_session(&session, 1, Actor::system("test")).await.unwrap_err();
+    purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap();
+    let again = purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap_err();
     assert!(
         matches!(again, CommandError::Conflict(_)),
         "第二次撕必须 409：{again:?}"
@@ -320,7 +323,7 @@ async fn purging_does_not_recycle_record_ids() {
     archive_conversation(&session, 1, 1_760_000_000_000, Some("20260103".into()))
         .await
         .unwrap();
-    purge_session(&session, 1, Actor::system("test")).await.unwrap();
+    purge_session(&session, 1, Actor::system("test"), NOW).await.unwrap();
     let next_after = Storage::open_read_only(&path).unwrap().next_id();
     assert!(
         next_after >= next_before,

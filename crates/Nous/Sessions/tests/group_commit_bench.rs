@@ -358,6 +358,7 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
                         request_id: None,
                     },
                     &pi_durable::actor::Actor::system("nous-app"),
+                    1_700_000_000_000,
                 )
                 .await
                 .expect("受理");
