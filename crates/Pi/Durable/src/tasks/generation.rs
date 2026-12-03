@@ -28,6 +28,7 @@
 //! #137），`maxTurns` 界一 run 的工具回合数，到限那轮工具照跑、run 以 `unanswered` + `turn_limit`
 //! 结束。
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -36,6 +37,7 @@ use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
 use crate::harness::generation::{self, RetryPolicy};
+use crate::harness::inbox::{self, InboxItem};
 use crate::harness::live::LiveState;
 use crate::session::commands::{fail_submission, settle_submission};
 use crate::session::Session;
@@ -87,6 +89,8 @@ fn one() -> u64 {
 pub struct ToolExecution {
     pub content: String,
     pub is_error: bool,
+    /// 工具结果的 post-tools 控制（spec §8.5 / `ToolControl`）：`terminate` / `handoff` / `addTools`。
+    pub control: Option<ToolControl>,
 }
 
 impl ToolExecution {
@@ -94,14 +98,40 @@ impl ToolExecution {
         Self {
             content: text.into(),
             is_error: false,
+            control: None,
         }
     }
     pub fn error(text: impl Into<String>) -> Self {
         Self {
             content: text.into(),
             is_error: true,
+            control: None,
         }
     }
+    /// 附带一个 post-tools 控制（工具想要结束本轮 / 开新上下文）。
+    pub fn with_control(mut self, control: ToolControl) -> Self {
+        self.control = Some(control);
+        self
+    }
+}
+
+/// 一次工具返回的 post-tools 控制（spec §8.5）。
+///
+/// `terminate`：本轮**每一个**结果都设 `true` 时结束 run，不再发下一次请求；`false` 是无操作。
+/// `handoff`：以这段文本起一个新上下文（写一条 head=`self` 的 `pi.reset`），run **继续**，下一次
+/// 模型请求在新上下文里；一轮里按调用顺序最后一个 handoff 获胜。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolControl {
+    /// 本轮所有调用都 `true` 时结束 run。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminate: Option<bool>,
+    /// 用这段文本起新上下文并继续 run。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
+    /// 追加到 agent 的 tools / modelTools 的工具名（C4 接管；A4 只保留形状）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub add_tools: Vec<String>,
 }
 
 /// 生成的模型 / 工具 / 设置注入点。app 层用真 provider 实现，判据用假实现数请求。
@@ -242,15 +272,62 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
         .entries(conversation, TRANSCRIPT_ENTRY_LIMIT)
         .await
         .map_err(|error| error.to_string())?;
-    let mut messages = Vec::new();
+    Ok(active_messages(&entries))
+}
+
+/// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息。
+///
+/// 三步（spec §2.1 / `context.ts` 的最小面）：
+///
+/// 1. **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
+///    压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
+///    （但它们仍在库里，rewind / fork 照旧）。
+/// 2. **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
+///    messages 替换（`ContextEdit`）。
+/// 3. **拼 flat messages**：按 entry 顺序展开每条的 `model` 数组。
+///
+/// 这是 A4 从「全量拼接」改成的真实语义：工具 handoff 写一条 head=`self` 的 `pi.reset` 之后，
+/// 下一次请求就只看见交接文本 + 之后的 entry。
+pub fn active_messages(entries: &[Value]) -> Vec<Value> {
+    // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
+    let start = entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.get("head").and_then(Value::as_i64));
+    // edits：同一 target 最新一条赢（按 entry 顺序覆盖）。
+    let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
     for entry in entries {
-        if let Some(model) = entry.get("model").and_then(Value::as_array) {
-            for message in model {
-                messages.push(message.clone());
+        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
+            for edit in list {
+                if let Some(target) = edit.get("target").and_then(Value::as_i64) {
+                    edits.insert(target, edit.clone());
+                }
             }
         }
     }
-    Ok(messages)
+    let mut messages = Vec::new();
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if start.is_some_and(|start| id < start) {
+            continue;
+        }
+        if let Some(edit) = edits.get(&id) {
+            match edit.get("action").and_then(Value::as_str) {
+                Some("omit") => continue,
+                Some("replace") => {
+                    if let Some(replacement) = edit.get("messages").and_then(Value::as_array) {
+                        messages.extend(replacement.iter().cloned());
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(model) = entry.get("model").and_then(Value::as_array) {
+            messages.extend(model.iter().cloned());
+        }
+    }
+    messages
 }
 
 fn last_non_system_role(messages: &[Value]) -> Option<&str> {
@@ -716,32 +793,106 @@ async fn phase_tools(
     let attempt = cp.get("attempt").and_then(Value::as_u64).unwrap_or(1);
     let model = cp.get("model").cloned().unwrap_or(Value::Null);
     let turns = cp.get("turns").and_then(Value::as_u64).unwrap_or(1);
-    let calls = cp
-        .get("calls")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let now = rt.now_ms();
-    let mut drafts = Vec::new();
-    for call in &calls {
-        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-        let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
-        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
-        let result = backend.execute_tool(name, arguments).await;
-        drafts.push(EntryDraft::new(
-            "pi.tool-result",
-            json!({
-                "model": [{
-                    "role": "toolResult",
-                    "toolCallId": call_id,
-                    "toolName": name,
-                    "content": [{ "type": "text", "text": result.content }],
-                    "isError": result.is_error,
-                    "timestamp": now,
-                }],
+    let executed = cp.get("executed").and_then(Value::as_bool).unwrap_or(false);
+
+    // ── 第一次进 tools：按调用顺序跑工具（spec §8.5） ──────────────────
+    if !executed {
+        let calls = cp
+            .get("calls")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let now = rt.now_ms();
+        let mut drafts = Vec::new();
+        let mut controls: Vec<Option<ToolControl>> = Vec::new();
+        for call in &calls {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+            let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+            let result = backend.execute_tool(name, arguments).await;
+            controls.push(result.control.clone());
+            drafts.push(EntryDraft::new(
+                "pi.tool-result",
+                json!({
+                    "model": [{
+                        "role": "toolResult",
+                        "toolCallId": call_id,
+                        "toolName": name,
+                        "content": [{ "type": "text", "text": result.content }],
+                        "isError": result.is_error,
+                        "timestamp": now,
+                    }],
+                }),
+            ));
+        }
+        // 本轮的控制（spec §8.5）：每个结果都 terminate=true 才终止；handoff 取调用顺序里最后一个。
+        let terminate = !calls.is_empty()
+            && controls
+                .iter()
+                .all(|control| control.as_ref().and_then(|c| c.terminate) == Some(true));
+        let handoff = controls
+            .iter()
+            .rev()
+            .find_map(|control| control.as_ref().and_then(|c| c.handoff.clone()));
+        // handoff：在工具结果之后追加一条 head=`self` 的 `pi.reset`，下一次请求就在新上下文。
+        if let Some(text) = &handoff {
+            let mut fields = serde_json::Map::new();
+            fields.insert("head".to_string(), json!("self"));
+            fields.insert(
+                "model".to_string(),
+                json!([{ "role": "user", "content": text, "timestamp": now }]),
+            );
+            drafts.push(EntryDraft::new("pi.reset", Value::Object(fields)));
+        }
+        let next = NextState::Running {
+            checkpoint: json!({
+                "phase": PHASE_TOOLS,
+                "executed": true,
+                "attempt": attempt,
+                "model": model,
+                "turns": turns,
+                "terminate": terminate,
+                "handoff": handoff.is_some(),
             }),
-        ));
+        };
+        rt.commit_with(Some(next), drafts, Vec::new())
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
     }
+
+    // ── 已跑完工具：在边界上收尾（spec §8.5） ──────────────────────────
+    let terminate = cp.get("terminate").and_then(Value::as_bool).unwrap_or(false);
+    let handoff = cp.get("handoff").and_then(Value::as_bool).unwrap_or(false);
+
+    // 崩溃续跑：placed 已经落过，只剩终态那一次提交。
+    if cp.get("reset_placed").and_then(Value::as_bool) == Some(true) {
+        let extra = live_write(
+            rt,
+            input.live,
+            &end_fields(Some(run_failure(&input, task.id, "reset", None))),
+        )
+        .await?;
+        let outcome = failed_outcome("reset", "A queued reset started a new context", None);
+        rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), extra)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    // 边界上先看 inbox：排队的 reset 胜过本轮的 handoff，当前 run 以 reset 结算。
+    let inbox = rt
+        .conversation_document(inbox::INBOX_KIND)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(doc) = &inbox {
+        let items = inbox::items_of(&doc.value);
+        if items.iter().any(inbox::is_reset) {
+            return end_at_queued_reset(rt, &input, task, &cp, doc, &items, &model, attempt, turns)
+                .await;
+        }
+    }
+
     // 到 maxTurns 上限：这一轮工具照跑，run 以 unanswered + turn_limit 结束。
     if let Some(max_turns) = backend.max_turns() {
         if turns >= max_turns {
@@ -758,21 +909,184 @@ async fn phase_tools(
                 "turn_limit",
                 Some(detail),
                 message,
-                drafts,
+                Vec::new(),
                 Vec::new(),
             )
             .await?;
             return Ok(());
         }
     }
-    // 否则：落工具结果，回到 request 开下一轮。
+
+    // 全 terminate：run 在 handoff（如果有）之后结束，答案是工具调用那条 assistant。
+    if terminate {
+        let answer = latest_tool_assistant(rt, input.conversation, input.submission)
+            .await
+            .unwrap_or(input.entry_id);
+        let mut result = json!({ "entryId": answer });
+        if handoff {
+            if let Some(last) = latest_reset_id(rt, input.conversation).await {
+                // spec §7.2 `RunSummary.last`：terminate 轮的 last 是它的 handoff 的 reset。
+                result["last"] = json!(last);
+            }
+        }
+        let extra = live_write(rt, input.live, &end_fields(None)).await?;
+        let outcome = json!({ "status": "completed", "result": result });
+        rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), extra)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    // 否则回到 request 开下一轮；带 handoff 时下一次请求就在新上下文（reset 已在上面落下）。
+    let extra = live_write(rt, input.live, &[("generation", None)]).await?;
     let next = NextState::Running {
         checkpoint: json!({ "phase": PHASE_REQUEST, "attempt": attempt, "model": model }),
     };
-    rt.commit_with(Some(next), drafts, Vec::new())
+    rt.commit_with(Some(next), Vec::new(), extra)
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 边界上落地排队的 reset（spec §8.5 的 `postTools` 队首 reset）：
+///
+/// 1. 追加 reset entry（head=`self`），把它从 inbox 删掉；
+/// 2. 它自己的 submission 结算 `done`；
+/// 3. 当前 run 结束，输入以 `unanswered` + reason `reset` 结算，旧 entry 原样留着。
+#[allow(clippy::too_many_arguments)]
+async fn end_at_queued_reset(
+    rt: &TaskRuntime,
+    input: &GenerationInput,
+    task: &TaskRecord,
+    cp: &Value,
+    doc: &crate::StoredDocument,
+    items: &[InboxItem],
+    model: &Value,
+    attempt: u64,
+    turns: u64,
+) -> Result<(), String> {
+    let mut drafts = Vec::new();
+    let mut placed_submissions = Vec::new();
+    let mut remaining = Vec::new();
+    for item in items {
+        match item {
+            InboxItem::Write { id, entry }
+                if entry.get("head").and_then(Value::as_str) == Some("self") =>
+            {
+                let mut fields = entry.as_object().cloned().unwrap_or_default();
+                fields.insert("head".to_string(), json!("self"));
+                let kind = fields
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pi.reset")
+                    .to_string();
+                drafts.push(EntryDraft::new(kind, Value::Object(fields)));
+                placed_submissions.push(*id);
+            }
+            other => remaining.push(other.clone()),
+        }
+    }
+    let doc_id = doc
+        .record
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "pi.inbox record has no id".to_string())?;
+    let inbox_write = generation::live_fields_change(
+        doc_id,
+        doc,
+        &[("items", Some(json!(remaining)))],
+    )
+    .map_err(|error| error.to_string())?;
+    let next = NextState::Running {
+        checkpoint: json!({
+            "phase": PHASE_TOOLS,
+            "executed": true,
+            "reset_placed": true,
+            "attempt": attempt,
+            "model": model,
+            "turns": turns,
+            "terminate": cp.get("terminate").and_then(Value::as_bool).unwrap_or(false),
+            "handoff": cp.get("handoff").and_then(Value::as_bool).unwrap_or(false),
+        }),
+    };
+    let committed = rt
+        .commit_with(Some(next), drafts, vec![inbox_write])
+        .await
+        .map_err(|error| error.to_string())?;
+    // 把排队的 reset submission 结算 `done`（write done = entry，不含 answer）。
+    let mut submission_writes = Vec::new();
+    for (index, submission_id) in placed_submissions.iter().enumerate() {
+        if let Some(entry_id) = committed.entry_ids.get(index) {
+            if let Some(mut record) = rt
+                .submission(*submission_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "done" && status != "unanswered" {
+                    record["status"] = json!("done");
+                    record["entry"] = json!(entry_id);
+                    submission_writes.push(StorageWrite::Submission(record));
+                }
+            }
+        }
+    }
+    let mut extra = live_write(
+        rt,
+        input.live,
+        &end_fields(Some(run_failure(input, task.id, "reset", None))),
+    )
+    .await?;
+    extra.extend(submission_writes);
+    let outcome = failed_outcome("reset", "A queued reset started a new context", None);
+    rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), extra)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// 会话当前最新的 head 标记那条 entry 的 id（reset / compaction 的区间下界）。
+/// 工具轮跑完后它就是刚追加的 handoff reset。
+async fn latest_reset_id(rt: &TaskRuntime, conversation: Id) -> Option<Id> {
+    let entries = rt.entries(conversation, TRANSCRIPT_ENTRY_LIMIT).await.ok()?;
+    entries
+        .iter()
+        .rev()
+        .find_map(|entry| entry.get("head").and_then(Value::as_i64))
+}
+
+/// 这一轮工具调用对应的 assistant entry（`submissionId` 匹配、stopReason=toolUse）。
+async fn latest_tool_assistant(
+    rt: &TaskRuntime,
+    conversation: Id,
+    _submission: Id,
+) -> Option<Id> {
+    let entries = rt.entries(conversation, TRANSCRIPT_ENTRY_LIMIT).await.ok()?;
+    entries.iter().rev().find_map(|entry| {
+        if entry.get("kind").and_then(Value::as_str) != Some("pi.assistant") {
+            return None;
+        }
+        let has_tool_call = entry
+            .get("model")
+            .and_then(Value::as_array)
+            .is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|blocks| {
+                            blocks.iter().any(|block| {
+                                block.get("type").and_then(Value::as_str) == Some("toolCall")
+                            })
+                        })
+                })
+            });
+        if has_tool_call {
+            entry.get("id").and_then(Value::as_i64)
+        } else {
+            None
+        }
+    })
 }
 
 // ── retry ─────────────────────────────────────────────────────────────

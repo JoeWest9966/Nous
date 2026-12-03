@@ -316,13 +316,16 @@ impl TurnDriver for HarnessTurnDriver {
         )
         .await
         .map_err(|error| error.to_string())?;
-        for entry in transcript {
-            if let Some(messages) = entry.model {
-                for message in messages {
-                    if let Ok(message) = serde_json::from_value::<Message>(message) {
-                        context.messages.push(message);
-                    }
-                }
+        // A4：按 head 标记折出**当前活动上下文**（reset / compaction 之后的旧 entry 模型不再看见）。
+        // 不自己拼 model 数组：那份语义与 `pi.generation` 共用 `active_messages`，两处各写一遍
+        // 迟早会一边记住 head、一边忘。
+        let transcript_values: Vec<serde_json::Value> = transcript
+            .iter()
+            .filter_map(|entry| serde_json::to_value(entry).ok())
+            .collect();
+        for message in pi_durable::tasks::generation::active_messages(&transcript_values) {
+            if let Ok(message) = serde_json::from_value::<Message>(message) {
+                context.messages.push(message);
             }
         }
         // #113：半截回答作为 **assistant prefill** 交给 provider —— 让它「接着写」，

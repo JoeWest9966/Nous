@@ -268,6 +268,24 @@ impl TaskRuntime {
         self.scheduler.runtime_document(id).await
     }
 
+    /// 按 `kind` 取这条会话的**在世**文档（spec §6 的 `tx.doc(InboxDoc, conversation)` 读面）。
+    /// 地址 = `{kind, scope: conversation}`；缺文档返回 `None`。
+    pub async fn conversation_document(
+        &self,
+        kind: &str,
+    ) -> Result<Option<crate::StoredDocument>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_find_document(self.conversation_id, kind)
+            .await
+    }
+
+    /// 读一条已提交的 submission 记录（给边界上结算 queued write 用）。
+    pub async fn submission(&self, id: Id) -> Result<Option<Value>, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_submission(id).await
+    }
+
     /// 这条会话已提交的 entry（升序，最多 `limit` 条，`model` 字段是 JSON 数组）。
     pub async fn entries(&self, conversation_id: Id, limit: usize) -> Result<Vec<Value>, CommitError> {
         self.gate()?;

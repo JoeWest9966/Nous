@@ -3355,3 +3355,38 @@ A2 调度器接管后，`resume()` / `wake()` 应把「signal-ready 的睡眠」
 `turn.rs` 的工具环时，把 `ToolBackend` 换成 `nous-extend::call_tool_resumed` 的真实现，并给每个工具的
 `replay` 从清单/注册表解析（现在由 backend 的 `replay(tool)` 决定）。若某天 park 的 commit 拒绝与 abort
 handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt 去重键（现状按 spec 允许多次）。
+## 2026-12-13 · A4（#137）：Reset / Handoff 落在 `pi.generation` + 最小 `pi.inbox`
+
+**背景**：上游 README「Reset and Handoff」+ spec §6 / §8.3 / §8.5。`reset()` 开一个新上下文：
+模型不再看见旧 entry（head 标记下界），旧 entry 留在库里，rewind / fork 语义不变。工具也能用
+`control: { handoff }` 起新上下文并让 run 继续，用 `control: { terminate }` 结束 run。
+
+**决定**：
+
+1. **两条落点**：`session::commands::reset()` 负责**受理**（空闲直接写一条 `head="self"` 的
+   `pi.reset` + `write/done` submission；忙时写 `write/queued` 并排进 `pi.inbox`）；
+   `tasks::generation::phase_tools` 在工具轮边界负责**落地**（排队 reset 胜出：追加 reset entry、
+   当前 run 以 `unanswered` + reason `reset` 结算、旧 entry 不动）。
+2. **`ToolControl` 进 `GenerationBackend` 的 JSON 面**：`ToolExecution.control = { terminate?,
+   handoff?, addTools? }`。`ProviderBackend` 把 `AgentToolResult.terminate` 映射成
+   `control.terminate`；`handoff` 暂无生产工具来源（`AgentToolResult` 没有该字段），判据用假 backend
+   覆盖，等 C4 的扩展 `control` 通道。
+3. **上下文按 head 标记切**：新增 `tasks::generation::active_messages()` —— 最新一条带 `head` 的
+   entry 是区间下界，之前的模型不再看见；`edits` 同 target 取最新（omit/replace）。`turn.rs` 的
+   转录装配也改用它（**只换装配，不碰手写循环**，既有判据不退化）。这就是「下一次请求只见 handoff
+   文本 + 之后 entry」的实现。
+4. **`run.last`**：terminate+handoff 轮的终态 outcome 里带 `result.last = handoff 的 reset id`
+   （对应 spec §7.2 `RunSummary.last`）。`finish` 相位落 `RunSummary` 归 C4；本票先在 outcome 里
+   可观测，不去给 `LiveRun` 加字段（避免动一堆现有 struct literal）。
+5. **`pi.inbox` 是 A4 的最小形状**：只支持 `write`（reset）与 `input`（steer/followUp 形状占位）。
+   **完整三态 / admit / SubmissionSettled 归 D1 #150**。本票不接生产 `turn.rs`。
+
+**边界 / 已知偏离**：`turn.rs` 的手写循环**仍是生产路径**，它不读 `pi.inbox`，所以「忙时
+`reset()` 排队并落地」只在 `pi.generation` 驱动的路径上成立；生产的 `pi.live.run` 也还不由
+`turn.rs` 维护（它只写 `generation`），`reset()` 在真机上会误判空闲。这两条都随 A4+C4+D1 的
+薄壳接线（decisions 2026-12-13 A3 的反悔点）一并解决。不做压缩（D2 #151）。
+
+**反悔点**：D1 落真 inbox 时，把 `harness::inbox` 的两种 item 扩成上游三态（steer/followUp/
+write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
+改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
+`generation::start` 统一维护。

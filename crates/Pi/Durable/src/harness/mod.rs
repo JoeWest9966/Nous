@@ -6,6 +6,7 @@
 pub mod abort;
 pub mod clock;
 pub mod generation;
+pub mod inbox;
 pub mod json;
 pub mod live;
 pub mod partial;
