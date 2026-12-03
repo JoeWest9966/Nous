@@ -207,7 +207,6 @@ async fn p159_before_provider_request_reaches_the_real_provider_adapter() {
 
     let captured = captured.lock().unwrap();
     assert_eq!(captured.len(), 1, "模型请求恰好一次");
-    eprintln!("DEBUG captured: {captured:?}");
     let messages = captured[0]
         .as_array()
         .expect("消息数组");
