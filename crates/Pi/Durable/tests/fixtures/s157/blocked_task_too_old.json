@@ -1,0 +1,22 @@
+{
+  "scenario": "blocked_task_too_old",
+  "taskGraph": {
+    "tasks": {
+      "3": {
+        "id": 3,
+        "kind": "demo.worker",
+        "conversationId": 2,
+        "background": false,
+        "abortRequested": false,
+        "state": {
+          "status": "pending",
+          "phase": "run"
+        },
+        "conversations": [],
+        "blocked": "task_too_old"
+      }
+    }
+  },
+  "reports": [],
+  "terminal": []
+}

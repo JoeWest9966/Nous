@@ -40,11 +40,13 @@ pub mod defs;
 pub mod compaction;
 pub mod generation;
 pub mod generation_hooks;
+pub mod graph;
 pub mod hooks;
 pub mod limit;
 pub mod machine;
 pub mod signals;
 pub mod ownership;
+pub mod report;
 pub mod runtime;
 pub mod scheduler;
 pub mod sleep;
@@ -58,9 +60,13 @@ pub use effect::{
     Replay, ToolPhase, ToolResultEntry,
 };
 pub use defs::{
-    AbortHandler, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry,
-    TaskRegistry, TaskSpec,
+    AbortHandler, DefinitionIdentity, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler,
+    StaticRegistry, TaskRegistry, TaskSpec,
 };
+pub use report::{
+    NoReports, RecordingReports, ReportSink, ReportTask, TaskReport, TaskReportKind,
+};
+pub use graph::{TaskGraph, TaskGraphNode, TaskGraphState};
 pub use ownership::{has_intent, OwnershipIndex};
 pub use runtime::{Committed, EntryDraft, InvocationMode, InvocationSignal, TaskRuntime};
 pub use scheduler::{
@@ -77,8 +83,8 @@ pub use machine::{
     reserve_state, set_abort_mark, stamp_lifecycle, waiting_on, with_state,
 };
 pub use state::{
-    checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
-    BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
+    checkpoint, memo, memos, outcome, outcome_status, sleep_deadline, state_without_wake, status,
+    wake, BlockedReason, CommitError, JoinPolicy, NextState, OutcomeStatus, TaskError, TaskStatus,
 };
 pub use hooks::{
     approval_unavailable, hook_snapshot, run_after_chain, run_before_chain, BeforeOutcome,
@@ -101,6 +107,6 @@ pub use tool::{
     ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
 };
 pub use version::{
-    check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,
-    TaskMigrator,
+    check_migrated, missing_migration_message, reservable, resolve, MigratedTask, Resolution,
+    TaskDefinition, TaskMigrator,
 };
