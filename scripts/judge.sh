@@ -216,8 +216,11 @@ if [ ! -x "$PROBE" ]; then
     echo "SKIP: cargo 不在（$ID）" >&2
     exit 0
   fi
+  # `nous-app` 是 `nous-server` 里的 **bin**，不是包名：写成 `-p nous-app` 会让整条
+  # `cargo build` 以 101 退出，于是探针永远编不出来、所有场景判据静默 SKIP（2026-12-15 抓到）。
+  # 要它就用 `--bin nous-app`；这里 `nous-server` 已经带着它。
   cargo build --offline --quiet \
-    -p nous-ext-probe -p nous-server -p nous-app \
+    -p nous-ext-probe -p nous-server \
     -p exts-section -p exts-tool -p exts-nameplate -p exts-handle -p exts-combo -p exts-evil \
     -p exts-hooks \
     >/dev/null 2>&1
