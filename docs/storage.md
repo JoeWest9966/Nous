@@ -227,6 +227,11 @@ with the transaction.`
 `record_ids`，哪怕记录被删也永不再分配（`next_id` 只向前）。判据：分 5 个 → 删 3 条 →
 重开 → 下一个是 7，台账里 entry 仍是 5 条。
 
+`reserve_ids(n)`（`#159`）是同一句话的批量版：一次取一块连续号，**只写其中几个**的下一次提交
+也把水位推过整块 —— 这就是「准入时给整轮预留 id」的实现（`submit_message` 的 `SubmitIds`），
+不需要第二张 reservation 表。判据：`crates/Nous/Sessions/tests/submit_reservation.rs`
+（32 并发受理 → 水位推过整块、块里每个号都还能写）。
+
 ### 10.3 12c 落地的部分（文档修订与复制）
 
 | 文件 | 内容 | 判据 |

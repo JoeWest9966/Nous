@@ -451,6 +451,8 @@ cacheWrite / reasoning 分项和 cost。
   `sections.extensions`），值已按清单的 `tag` 包成 `<tag>\n…\n</tag>`（`tag` 为空则原样）。
   同名段由后写者就地替换；模板/技能段永远排最后（上游把 agent instructions 放最后是同一条规矩）。
   entry id = `entry_id + 4`；顺序变了要「先全删再全加」时是 `+4` / `+5` 两条。
+  （整块 `+0..+5` 由 `submit_message` 在**受理时一次取号并落库**，调用方不许自己算偏移，
+  见 `docs/decisions.md` 2026-12-19 / `#159`。）
   **内容与顺序都没变 = 零增量**：不新增 entry（`pi.system` 条数不随轮次涨）。
   扩展进程拿到的帧里 `input.extensions` 是**本会话选中的名字**（`skill:<名>` / `prompt:<名>`，
   顺序即选中顺序），不是装载名；帧顶层另有 `shown`（已生效段表，`key → text`）、

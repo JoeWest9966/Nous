@@ -113,9 +113,10 @@ async fn inject_system_sections(
     }
 
     // 4. 唯一写入口：同一份 shown / desired 交给 planner；空 = 零增量。
+    //    `pi.system` 的号是受理时**整块预留**的第一格（`#159`）：不再在这里算 `entry_id + 4`。
     let writes = pi_durable::session::system::writes(
         session_id,
-        submitted.entry_id + 4,
+        submitted.system_entry_id,
         &shown,
         &desired,
         "extensions",
