@@ -3429,3 +3429,141 @@ generation 的 attempt / retry / deferred、压缩的每次状态变化，**各�
 **反悔点**：B4 落嵌套调用时，`NestedToolSlot` 的写入点直接复用本票的 `tool_slot` /
 `finish_slot` 与 draft 形状；`turn.rs` 切成薄壳（generation 任务驱动）后，工具环的提交点
 从 `commit_live_change` 换成 `tasks::generation` 的相位提交，纪律不变。
+
+## 2026-12-14 · C3（#146）：`beforeTool` / `afterTool` 落在 `tasks::{hooks,tool}`，熔断 fail-closed
+
+**背景**：上游 §7.2 的 Hooks 表与 Gates 全节：hook 是任务在提交决策前问的一个 typed question，
+由任务在 phase 边界 commit；`beforeTool` 是参数替换链（第一个 block/sleep 短路），`afterTool` 是结果
+替换链。本仓把扩展进程外置后多出一个上游没有的维度：**hook 不可用但工具仍可用**。
+
+**决定**：
+
+1. **语义在 `pi-durable`、传输在 `library-extend`**。`tasks::hooks` 只放纯类型（`Decision` /
+   `GateSleep` / `ToolCall` / `HookClass` / `HookError`）与组合函数（`run_before_chain` /
+   `run_after_chain`）；`tasks::tool` 是 `pi.tool` 任务（`call` / `execute` 两相位 + abort），把
+   `resolve → repair → validate → beforeTool 链 → 再 validate → intent → execute → afterTool` 串起来。
+   hook 的真正来源是宿主侧的 `ToolHook` / `ToolHookRegistry` 接缝；进程外怎么把帧送到扩展是
+   `library-extend` 那一层的事（`ToolHook` 的进程外实现留待扩展 handshake 声明 hook 之后再接）。
+2. **gate park = 睡眠落库 + 每次 wake 从顶部重跑整个 `call` phase**。`sleep` 提交 `sleeping`、
+   checkpoint 仍 `{phase:"call"}`、槽位 `sleeping`；预留把 `wake` 写下来，`call` 重跑解析 / 校验 /
+   每条 `beforeTool` / 再校验。**intent 落库后 `beforeTool` 永不再跑**（checkpoint 换 `execute`，只由
+   恢复到达）。deadline 用 hook 自己的 `api.memo()` first-writer-wins 固定一次，跨 wake / 重启 / 注册表
+   变更都复用（判据 `c3_deadline_is_fixed_across_wakes_by_memo`）。
+3. **注册表说了算**：`Scheduler::publish_gates()`（注册表发布 / 快照替换）与 open 首轮把 parked 的
+   `pi.tool` gate 调用（`gatedCall`：`sleeping` + `{phase:"call"}`）放成可跑，让**现在装着的 gate**
+   重审；`until` 已过走 deadline 路径（`expired`）。这是 spec §7.2「The gates installed now decide」。
+4. **fail-open / fail-closed（本仓独有，上游没有）**：扩展熔断时 gate 不可用。**gate 类
+   （`HookClass::Gate`，能 block/sleep 的）fail-closed**，返回 `block("审批扩展不可用…")`——审批者缺席
+   时宁可不放行；**section / observer 类（`HookClass::Observer`）fail-open**，跳过、保留 `shown`
+   零增量、不影响别的段或工具。判据 `c3_gate_breaker_fails_closed` / `c3_observer_breaker_is_fail_open`。
+   反悔点：若将来能便宜地判断「这个 gate 本来会不会挡这条调用」，可收窄成「只挡它本来会挡的」，
+   避免熔断时连无害工具也挡。
+5. **审批绑定参数 + 参数修改类扩展排在审批类之前**：审批的 key 由它**看到的参数**派生；后面的 hook
+   改参数会让调用以没人批过的参数执行。所以**宿主的扩展编排**把「参数修改类」排在「审批类」之前，
+   让审批看到的是最终参数（判据 `c3_approval_sees_replaced_arguments`：用原参数 key 不解锁、用替换后
+   参数 key 解锁且工具按替换后参数执行）。这条组合策略是宿主的事，不是单个 hook 能自保的。
+6. **`afterTool` 吃每一个结果**：`call` 拒绝（`tool_unavailable` / `invalid` / `blocked` /
+   `invalid_park`）与 `execute` 的 `interrupted` / `restart_limit` / abort 都构造成带 diagnostic `code`
+   的 Harness 错误结果，**同样过 `afterTool` 链**；过了 `restartLimit` 链不再跑
+   （`limit::after_tool_runs`）；abort 在 abort handler 里跑链。harness 错误结果仍 `completed`
+   （isError 结果照 spec「An isError result still completes」），`execute()` 抛错才 `failed`。
+7. **hook 没有 commit 权**：hook 只回答 `Decision`，任务在 phase 边界 commit；hook 的外部副作用随
+   phase 重跑，必须按任务派生的键幂等，预留资源由 `afterTool` 在结果里释放。
+
+**边界**：只做 `beforeTool` / `afterTool`；其余 7 种 hook 归 C4 #147。`parked`（工具内部 park，`execute()`
+返回 `ToolPark`）归 B3 #140，本票的 gate park 用的是 `{phase:"call"}` 睡眠，不是 `parked`。
+**未接**：扩展进程的 `beforeTool` / `afterTool` 帧（需 handshake 先声明扩展提供哪些 hook；C0 的
+`HookRegistration` 目前只记任务名）。判据用 `StaticToolHooks` 注入进程内假实现。
+## 2026-12-16 · D1（#150）：Inbox 三态、`admit`、final 后继 run 与 `SubmissionSettled`
+
+**背景**：spec §6 全章 + §2.2 的 `SubmissionDraft` + README「Busy Conversations」+ 示例 `19-inbox`
+/ `34-submit-in-commit` / `43-subagent-waits`。A4 只落了 `pi.inbox` 的 write / reset 一半。
+
+**决定**：
+
+1. **准入是一批写，不是 `Tx`**：`harness::submissions::admit` / `admit_with(session, draft, extra)`
+   在存储锁内读快照（requestId 去重、`pi.live` busy、`pi.inbox`、活动范围 head），算好下一版后
+   与宿主的 `extra` **一次提交**。被拒（`Busy` / `Idle`）时宿主的写一条不落。上游要求「准入先于
+   提交的第一条表写」；本库把读快照与写放在同一个 `admit_with` 里，天然满足。
+2. **边界是纯函数 + 一次提交**：`harness::inbox::plan_boundary` 只算 appends / users / stale /
+   remaining。`apply_boundary`（准入内）与 `generation::finish_answer` / `apply_post_tools_boundary`
+   （run 内）各自 mint entry id、拼 placement / stale / notify 写，**一次 commit 落全批**。
+3. **final 边界在同一提交里起后继 generation**：答案 entry 先 mint，边界选中的 user entry 后 mint
+   （保证「答案在前、下一轮输入在后」），同时写后继 `TaskRecord`(pending) 与 `pi.live.run`。
+   `run_generation` 驱动完一条任务后读 `pi.live.run.taskId`，是未终态的新任务就继续驱动 ——
+   这就是「followUp 排到 run 之后」在本库的落点。`entry_id == 0` 表示调用方没预铸答案 entry，
+   在该提交里 mint（`TaskRuntime::mint_id`）。
+4. **`SubmissionSettled` 与结算同批**：结算一条带 `notify` 的 submission 时，用
+   `signals::deliver` 把**结算后的记录**投给 `notify.taskId` 的 `notify.key`，任务记录写与
+   submission 终态写在同一批；generation 的 `settle_run_inputs` 与准入 / 边界的 write 放置都走它。
+5. **abort**：`commands::cancel` 在 `reason == user_cancel` 且这条会话有活任务时，同一提交撤回排队
+   user 输入（`onAbort: "keep"` 留着、排队 write 留着）；超时 / 扩展死 / 孤儿只让失败那轮结算自己的
+   输入，inbox 原样留。`Submission.abort()`（`submissions::abort_submission`）连 keep 也撤。
+6. **`wait()` 是宿主侧轮询**：`submissions::wait` 读终态（done / unanswered+reason），丢掉 future
+   只取消等待；结算发生在别的提交里，不需要额外等待通道。
+7. **`drive_to_end` 跟 abort mark**：带 `abortRequested` 的任务用 `InvocationMode::Abort` 驱动；
+   否则 `run_loop` 规则 3 直接停，drive 会空转。
+8. **`TaskMigrator: Send + Sync`**：D1 的并发判据（忙时准入）要把 `run_generation` 放进
+   `tokio::spawn`，而 `run_task` 的 future 会持有 `Option<&dyn TaskMigrator>`；给 trait 加这两个
+   自动 trait 边界（实现者本来就都是纯值）。
+
+**边界 / 已知偏离**：
+
+- 不做 afterRun 任务与 `run.afterRun` 的 `[]` 阶段（C4 #147）；successor 是**普通后继 run**。
+- `runFailure.first`（continue 从失败 run 的 first 续起）未落；`start()` 不写 `pi.live.run.first`，
+  只有 final 后继 run 的 run 值带 `first`。
+- 生产 `turn.rs` 薄壳仍未接线（A3/A4 记过的同一条）；本票判据都走 `pi.generation` + `submissions`。
+- `rust` 侧没有 `Tx`，`admit_with` 的 `extra` 写只保证「同提交 / 被拒全不落」，不保证准入读不到
+  调用方在 `extra` 里的写（上游的 `ReadAfterWrite` 反例）；调用方应把读放在 `extra` 之前。
+
+**反悔点**：真需要「宿主读自己的写之后还能准入」时，给 `Session` 加事务对象（`#13` 的决定反过来）；
+afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun 任务，并让 `run.inputs=[]`
+的 busy 阶段走同一处结算；多写者争 `mint_id` 成为瓶颈时把 `TaskRuntime::mint_id` 并进提交点。
+
+## 2026-12-15 · C5（#148）：`pi.system` 收敛到一个写入口；会话内事实与全局生命周期分家
+
+**决定**：
+
+1. **记录形状与增量只有一处**：`pi_durable::session::system`（`replay_sections` / `plan_patches`
+   / `record` / `writes`）。端点层 `Nous/Server/src/routes.rs::inject_system_sections` 走
+   `Session::commit`；探针那条 `library_extend::audit::ensure_system` 改成调用同一个 planner，
+   只保留自己的 `Storage::commit` 传输。改之前是两条形状不同、互不可见的写路径
+   （`model[0].sections` 与 `data.{text, generation}`），于是「已提交的段文本」有两份真相，
+   扩展手里还有第三份（`Extension.shown`）。
+2. **段按 section key 进 `sections`**（wire 改了：合并的 `sections.extensions` → 每段一键，
+   值是按清单 `tag` 包好的 `<tag>\n…\n</tag>`）。理由：失败回退、零增量比较、顺序重排都得按段算；
+   一个合并键做不到。上游 `replaySections` 本来就是按名字合并、同名就地替换、`null` 删除。
+   模板/技能的 `prompts` 段永远排最后（上游把 agent instructions 放最后是同一条规矩）；
+   扩展也用 `prompts` 这个 key 时，内核那段就地覆盖它（内核是权威）。
+3. **内存 `Extension.shown` 删除**：失败轮「保留 shown、零增量」= 宿主从**已提交**的 `pi.system`
+   重放（`SectionRequest.shown`；探针不给就从自己的审计库读）。扩展与宿主都不持上一轮文本，
+   所以 `kill -9` 重开之后的段文本与崩溃前一致（判据
+   `crates/Nous/Server/tests/c5_sections_restart.rs`）。
+4. **分家**（本票只写清，不动存储位置）：
+   - **会话内**——hook 决策、`pi.ext` state、`pi.tool-result`、段文本 → 会话 commit 线，
+     随 rewind / fork；
+   - **全局生命周期**——装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计、崩溃计数、进程内注册表 →
+     自己的存储 / 进程内，**不属于会话回放域**。`pi.ext` rewind 不重放它们。
+   理由：上游 registry「process-local, not persisted」；把装/卸历史搬进会话文档，等于让
+   fork/rewind 重新定义「这个扩展装过没有」——那是两件不同的事实。
+5. **渲染侧兑现 C0 的 key 规矩**：key 不合 `^[a-z][a-z0-9_-]*$` 或用了保留字 `instructions`
+   的段**不渲染**（并落 `invalid-key` 诊断，不静默吞）；`tag` 非空 = 包 `<tag>\n…\n</tag>`，
+   空 = 不加标签；**空文本段不出现**（Rust 的 `Section::render` 返回 `String`，整不出上游的
+   `undefined`，「空串」就是它的等价物）。清单里的 `tag` 是标签名（字符串）；应答里的 `tag`
+   仍然不算数（EX-16）。标签名不合规时按「不加标签」处理，不把清单字符串原样拼进提示词。
+6. **`PromptInput` 的 `agent` / `env`**：段帧顶层带 `agent: {tools}`（本次请求解析出的工具表，
+   来自组装根的 `tool_names`）与 `env: {cwd}`（准备期环境投影）。`ExecutionEnv` 是 trait 对象、
+   过不了进程边界，所以今天只投影 cwd；段渲染真正需要的是「准备期环境是什么」。
+7. **帧形状**：`shown` / `agent` / `env` 走帧**顶层**（与 C2 的 `state` / `snapshot` / `memo` 同层），
+   `input` 仍是 EX-08 的三样（`conversationId` / `cwd` / `extensions`）—— 少改一条判据。
+   **判据改动**：EX-12 把 `shown` 移出禁入列表（进程外模型下它就是 `PromptInput.shown`），
+   `read` / `model` 仍禁；EX-08 的键集不变。
+
+**反悔点**：
+
+- 段数涨到几十个、或 `pi.system` 每轮都在重排（`writes` 返回两条）→ 该把段表换成 conversation
+  作用域的一份文档 + revision，而不是继续 append entry；动 `system::plan_patches` 一处。
+- `ExecutionEnv` 真需要过进程边界（段要读远端 / 容器描述）→ 给 `env` 加可序列化投影字段，
+  别把 trait 塞进帧。
+- `tests/system_sections.rs` 的扫描口径是「生产段（`#[cfg(test)]` 之前）+ 去掉 `tests/` 与 dev 层
+  `ExtendProbe`」。新增 dev 层 crate 时要一起加进排除名单；它红的时候先看是不是又有人造记录。

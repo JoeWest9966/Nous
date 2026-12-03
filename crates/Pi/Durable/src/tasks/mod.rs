@@ -38,6 +38,7 @@
 pub mod effect;
 pub mod defs;
 pub mod generation;
+pub mod hooks;
 pub mod limit;
 pub mod machine;
 pub mod signals;
@@ -50,7 +51,7 @@ pub mod tool;
 pub mod version;
 
 pub use effect::{
-    completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
+    aborted_outcome, completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
     tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
     ToolResultEntry,
 };
@@ -77,14 +78,20 @@ pub use state::{
     checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
     BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
 };
+pub use hooks::{
+    approval_unavailable, hook_snapshot, run_after_chain, run_before_chain, BeforeOutcome,
+    Decision, GateSleep, HookApi, HookClass, HookError, NoToolHooks, ParentCall, StaticToolHooks,
+    ToolCall, ToolHook, ToolHookRegistry, APPROVAL_UNAVAILABLE,
+};
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
     define_signal, deliver, signal_keys, SignalError, SignalKey, SignalResult, SignalState,
     SignalToken,
 };
 pub use tool::{
-    tool_registry, tool_spec, ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun,
-    ToolRunRequest, ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
+    tool_registry, tool_spec, drive_to_stable, outcome_of, start, EmptyBackend, ResolvedTool,
+    ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun, ToolRunRequest, ToolTaskInput,
+    ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
 };
 pub use version::{
     check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,

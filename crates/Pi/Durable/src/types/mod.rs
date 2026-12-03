@@ -15,7 +15,10 @@
 pub mod draft;
 pub mod records;
 
-pub use draft::{EntryDraft, EntryHead, SubmissionCreate, SubmissionSettlement};
+pub use draft::{
+    EntryDraft, EntryHead, OnAbort, SubmissionCreate, SubmissionDraft, SubmissionNotify,
+    SubmissionSettlement, WhenBusy, WhenIdle,
+};
 pub use records::{
     AbortReason, ContextEdit, ConversationOwner, ConversationOwnership, ConversationParent,
     ConversationRecord, DocumentFork, DocumentHistory, DocumentRecord, DocumentScope, EntryRecord,
