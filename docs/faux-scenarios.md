@@ -24,7 +24,7 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 | 7 | `steer-followup` | 状态 | `pi.inbox` 的 steer / followUp 顺序、`run.inputs`、`submissions` 的 `requestId` |
 | 8 | `reset-handoff` | 状态 | `context.startEntryId` 落在 `pi.reset`（handoff 正文在 entry 里），旧 entry 仍在 |
 | 9 | `compaction` | 状态 | `live.compactions` / `compactionFailure` / `pi.compaction` entry 与 `firstKept` 边界 |
-| 10 | `recovered` | 状态 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清 |
+| 10 | `recovered` | 状态 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清（扩展那一半看 `pi.ext` 文档 / `/v1/extensions`，本场景不伪造扩展进程） |
 | 11 | `slow-stream` | provider | 40 token/s 的长回答：多帧 `message_update`，客户端可自己验慢消费者 |
 
 **诚实边界**：`状态` 场景给的是**形状**，不是引擎把状态跑过去的过程（park / 审批 / 压缩 /
