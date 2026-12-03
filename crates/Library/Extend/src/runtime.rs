@@ -14,7 +14,8 @@ use nous_ext_sdk::frame::PROTOCOL;
 use nous_ext_sdk::manifest::Manifest;
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::registry::{
-    builtin_tasks, ExtensionSpec, PromptSection, Registry, ToolDecl,
+    builtin_tasks, ExtensionSpec, PromptSection, Registry, SectionAspect, ToolAspect, ToolDecl,
+    WrapDecl,
 };
 use serde_json::{json, Value};
 
@@ -69,9 +70,12 @@ impl Extension {
 
 /// 把一个已装载的扩展投影成注册表条目（C0 #143）。
 ///
-/// 进程外模型下，工具名来自握手的名牌（`nameplates`），段来自清单的 section key；
-/// hook / wrapper / 任务定义目前为空（C3 #146 / C6 #149 与 A3/A2 供应）。这是**纯函数**：
-/// 只读 `loaded` / `nameplates`，不碰进程。
+/// 进程外模型下，段来自清单的 section key；wrap 来自清单的 `wraps` 声明（#149 C6：
+/// aspect 已在清单装载时校验过枚举，这里只做字符串 → 枚举的映射）。工具束目前为空 ——
+/// 握手只自报内容派生的名牌（skill:<名>），**不广播工具名**；工具归属由调用方给
+/// （`call_tool_selected(extension, …)`），注册表的工具束留给 agent 侧解析
+/// （[`RegistrySnapshot::resolve_tool`]）接线时填。hook 目前为空（C3 #146 与 A3/A2 供应）。
+/// 这是**纯函数**：只读 `loaded` / `nameplates`，不碰进程。
 pub(crate) fn project_extension(
     loaded: &LoadedManifest,
     nameplates: &[String],
@@ -82,6 +86,32 @@ pub(crate) fn project_extension(
     }
     for section in &loaded.manifest.sections {
         spec = spec.with_section(PromptSection::new(section.key.clone()));
+    }
+    for wrap in &loaded.manifest.wraps {
+        // 清单装载时已校验：目标恰好一个、aspect 在枚举里、text 按 aspect 要求。
+        let decl = if let Some(tool) = &wrap.tool {
+            let aspect = match wrap.aspect.as_str() {
+                "timing" => ToolAspect::Timing,
+                "argvPrefix" => ToolAspect::ArgvPrefix(wrap.text.clone().unwrap_or_default()),
+                "deny" => ToolAspect::Deny(wrap.text.clone().unwrap_or_else(|| "declined by wrap".to_string())),
+                _ => unreachable!("清单装载时已校验 aspect 枚举"),
+            };
+            WrapDecl::Tool {
+                tool: tool.clone(),
+                aspect,
+            }
+        } else {
+            let aspect = match wrap.aspect.as_str() {
+                "prefix" => SectionAspect::Prefix(wrap.text.clone().unwrap_or_default()),
+                "suffix" => SectionAspect::Suffix(wrap.text.clone().unwrap_or_default()),
+                _ => unreachable!("清单装载时已校验 aspect 枚举"),
+            };
+            WrapDecl::Section {
+                section: wrap.section.clone().expect("清单校验过二选一"),
+                aspect,
+            }
+        };
+        spec = spec.with_wrap(decl);
     }
     spec
 }
@@ -112,6 +142,10 @@ pub struct ToolOutcome {
     /// park（B3 #140）：扩展返回了 `{kind:"park", park}` 而不是终帧。`Some` 时本次调用没有结果、
     /// 没有提交（checkpoint 由宿主的任务层落库），`receipt` / `result_text` 都空。
     pub park: Option<Value>,
+    /// #149 C6：`timing` wrap 量出的这次工具执行耗时（毫秒）。没有声明 timing wrap 时是
+    /// `None`。将来接 durable 结果时写进 `durationMs`；任务层自己的 `durationMs`（startedAt →
+    /// 结果提交，含 park 整段）是另一个数，两者不互相覆盖。
+    pub duration_ms: Option<u64>,
 }
 
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
@@ -628,6 +662,23 @@ impl Runtime {
         cwd: &str,
         selected: &[String],
     ) -> Turn {
+        // #149 C6：不传会话选中的扩展名 = 不应用段 wrap（行为同今天）。
+        self.render_turn_with_extensions(conversation, generation, cwd, selected, &[])
+    }
+
+    /// 同 [`render_turn_with`]，但带上**本会话选中的扩展名**（#149 C6 wrapSection 的入口）。
+    ///
+    /// 段 wrap 从选中的扩展按**选中序 → 声明序**应用：`prefix` / `suffix` 接到段 key 命中的
+    /// 那段渲染输出前后（宿主侧文本后处理，进程外扩展不执行代码）。同 key 跨扩展的段
+    /// 先定胜负（装载序里后渲染的替换先渲染的），wrap 装饰的是胜出的那份。
+    pub fn render_turn_with_extensions(
+        &self,
+        conversation: i64,
+        generation: i64,
+        cwd: &str,
+        selected: &[String],
+        extensions: &[String],
+    ) -> Turn {
         let _ = generation;
         let names = self.names();
         let deadline = Instant::now() + Duration::from_millis(self.config.limits.section_budget_ms);
@@ -672,20 +723,12 @@ impl Runtime {
         });
         drop(tx);
 
-        let mut turn = Turn {
-            calls,
-            ..Default::default()
-        };
+        let mut rendered: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
         for (name, result) in rx {
             match result {
                 Ok(sections) => {
-                    let text = self.render_sections(&name, &sections);
-                    if let Some(arc) = self.extension(&name) {
-                        if let Ok(mut ext) = arc.lock() {
-                            ext.shown = text.clone();
-                        }
-                    }
-                    turn.per_ext.push((name, text));
+                    rendered.insert(name.clone(), self.render_sections(&name, &sections));
                 }
                 Err(error) => {
                     let segment = self.segment_of(&name);
@@ -700,14 +743,74 @@ impl Runtime {
                         .extension(&name)
                         .and_then(|arc| arc.lock().ok().map(|ext| ext.shown.clone()))
                         .unwrap_or_default();
-                    turn.per_ext.push((name, shown));
+                    failed.insert(name, shown);
                 }
             }
+        }
+
+        // 同 key 跨扩展定胜负：装载序里后渲染的替换先渲染的（spec §7.1 的段解析在
+        // 装配时落地；上一轮「两个扩展的同 key 段都出现」是缺 wrap 语义时的旧行为）。
+        let mut winners: BTreeMap<String, (String, String)> = BTreeMap::new();
+        for name in &names {
+            if let Some(per_key) = rendered.get(name) {
+                for (key, text) in per_key {
+                    winners.insert(key.clone(), (name.clone(), text.clone()));
+                }
+            }
+        }
+
+        // #149 C6：段 wrap 从**选中的扩展**按选中序 → 声明序应用，装饰胜出的那份渲染输出。
+        // 没选中（`extensions` 空）= 不应用 —— 行为同今天。
+        let selected_extensions = self.registry.snapshot().resolve_selection(extensions);
+        for extension in &selected_extensions {
+            for wrap in extension.wraps() {
+                if let WrapDecl::Section { section: key, .. } = wrap {
+                    if let Some((_, text)) = winners.get_mut(key) {
+                        if let Some(decorated) = crate::wraps::apply_section_wrap(text, wrap) {
+                            *text = decorated;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut turn = Turn {
+            calls,
+            ..Default::default()
+        };
+        // 按装载序装配：每个扩展只交它**胜出**的段（被同 key 替换的不再出现），
+        // wrap 之后 —— per_ext 与 shown 拿的都是装饰过的最终文本。失败的那一轮不装配、
+        // 保留旧 shown，位置仍按装载序（不因为晚到就排到末尾）。
+        for name in &names {
+            if let Some(shown) = failed.get(name) {
+                turn.per_ext.push((name.clone(), shown.clone()));
+                continue;
+            }
+            let mut pieces: Vec<String> = Vec::new();
+            if let Some(per_key) = rendered.get(name) {
+                for (key, _) in per_key {
+                    if let Some((owner, text)) = winners.get(key) {
+                        if owner == name {
+                            pieces.push(text.clone());
+                        }
+                    }
+                }
+            }
+            // 段文本已各自带尾换行（`render_sections` 保证），直接拼接 —— 不能拿 `\n`
+            // 当分隔符，那会凭空多出空行（EX-13 的字节相等就靠这个）。
+            let text = pieces.join("");
+            if let Some(arc) = self.extension(name) {
+                if let Ok(mut ext) = arc.lock() {
+                    ext.shown = text.clone();
+                }
+            }
+            turn.per_ext.push((name.clone(), text));
         }
         turn.text = turn
             .per_ext
             .iter()
             .map(|(_, text)| text.as_str())
+            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
         turn
@@ -860,10 +963,11 @@ impl Runtime {
         result
     }
 
-    /// 按**清单**的顺序与 `tag` 渲染（应答里的顺序与 `tag` 一律不算数）。
-    fn render_sections(&self, name: &str, reply: &[Value]) -> String {
+    /// 按**清单**的顺序渲染应答里的段：返回 (key, text) 列表，顺序即清单顺序。
+    /// 应答里的顺序与 `tag` 一律不算数（EX-15 / EX-16）—— 所以顺序随清单走。
+    fn render_sections(&self, name: &str, reply: &[Value]) -> Vec<(String, String)> {
         let Some(arc) = self.extension(name) else {
-            return String::new();
+            return Vec::new();
         };
         let ext = arc.lock().expect("ext");
         let by_key: BTreeMap<&str, &Value> = reply
@@ -875,18 +979,19 @@ impl Runtime {
                     .map(|key| (key, section))
             })
             .collect();
-        let mut text = String::new();
+        let mut out = Vec::new();
         for section in &ext.loaded.manifest.sections {
             if let Some(value) = by_key.get(section.key.as_str()) {
                 if let Some(chunk) = value.get("text").and_then(Value::as_str) {
-                    text.push_str(chunk);
-                    if !chunk.ends_with('\n') {
+                    let mut text = chunk.to_string();
+                    if !text.ends_with('\n') {
                         text.push('\n');
                     }
+                    out.push((section.key.clone(), text));
                 }
             }
         }
-        text
+        out
     }
 
     fn next_call(&self) -> u64 {
@@ -920,6 +1025,85 @@ impl Runtime {
         conversation: i64,
     ) -> ExtResult<ToolOutcome> {
         self.call_tool_with_id(name, tool, args, conversation, None)
+    }
+
+    /// 按**会话选中的扩展**调一次工具（#149 C6 声明式 wrap 的应用入口）。
+    ///
+    /// `extension` 是提供这个工具的扩展名，由调用方解析（spec §7.1 的工具解析在 agent 侧：
+    /// 注册表 [`pi_durable::harness::registry::resolve_tool`] 按选中序定同名胜负；握手不广播
+    /// 工具名，运行时按调用方给的扩展名路由）。wrap 从**选中的扩展**按选中序 → 声明序收
+    /// （[`pi_durable::harness::registry::tool_wraps`]），宿主解释 aspect —— 进程外扩展
+    /// 不执行任何新代码：
+    /// - `deny` —— 直接拒掉这次调用，**不进扩展进程**，错误结果回给模型；
+    /// - `argvPrefix` —— 改写参数（前缀接到第一个字符串字段值前，见 [`crate::wraps`]）；
+    /// - `timing` —— 量出这次工具执行的耗时，写进 [`ToolOutcome::duration_ms`]。
+    ///
+    /// 纯（不改注册表、不产生新副作用面，官方第二条）。park 语义不动：wrap 不碰 park 路径，
+    /// base 的 park 原样回传（官方第三条）。
+    pub fn call_tool_selected(
+        &self,
+        extensions: &[String],
+        extension: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+    ) -> ExtResult<ToolOutcome> {
+        let wraps = {
+            let snapshot = self.registry.snapshot();
+            pi_durable::harness::registry::tool_wraps(&snapshot, extensions, tool)
+        };
+        let mut args = args;
+        let mut timing = false;
+        for (owner, wrap) in &wraps {
+            match wrap {
+                WrapDecl::Tool {
+                    aspect: ToolAspect::Deny(reason),
+                    ..
+                } => {
+                    // deny 在宿主拦下：调用不进扩展进程。诊断可见，不进熔断状态机
+                    // （拒绝是声明的行为，不是扩展的故障）。
+                    self.diagnostics.lock().expect("diag").record(
+                        owner,
+                        "wrap",
+                        "deny",
+                        &format!("tool={tool} reason={reason}"),
+                        now_ms(),
+                    );
+                    return Err(ExtError::ToolDenied {
+                        tool: tool.to_string(),
+                        reason: reason.clone(),
+                    });
+                }
+                WrapDecl::Tool {
+                    aspect: ToolAspect::ArgvPrefix(prefix),
+                    ..
+                } => match crate::wraps::apply_argv_prefix(&args, prefix) {
+                    Some(rewritten) => args = rewritten,
+                    None => {
+                        // 没有字符串可前缀：记诊断，不静默吞掉，也不拿没改的参数假装改过。
+                        self.diagnostics.lock().expect("diag").record(
+                            owner,
+                            "wrap",
+                            "argvPrefix",
+                            &format!("args 里没有字符串可前缀，args 未改（tool={tool}）"),
+                            now_ms(),
+                        );
+                    }
+                },
+                WrapDecl::Tool {
+                    aspect: ToolAspect::Timing,
+                    ..
+                } => timing = true,
+                WrapDecl::Section { .. } => {}
+            }
+        }
+        let started = Instant::now();
+        let mut outcome = self.call_tool(extension, tool, args, conversation)?;
+        if timing {
+            // timing 量的是这次工具执行的跨度（park 整段由任务层的 startedAt → 结果提交另算）。
+            outcome.duration_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        Ok(outcome)
     }
 
     /// 用**调用方给的 durable 调用身份**调一次扩展工具（C1 #144）。
@@ -1022,6 +1206,7 @@ impl Runtime {
             rejected_late_output: false,
             replayed: false,
             park: None,
+            duration_ms: None,
         };
         let mut bytes = 0usize;
         let mut final_frame: Option<Value> = None;
@@ -2236,6 +2421,7 @@ mod c0_registry_tests {
                 .map(|key| SectionDecl { key: (*key).to_string(), tag: (*key).to_string() })
                 .collect(),
             handles: Vec::new(),
+            wraps: Vec::new(),
             summary: None,
             category: None,
         };

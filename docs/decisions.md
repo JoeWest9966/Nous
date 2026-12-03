@@ -3434,3 +3434,58 @@ write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time
 返回 `ToolPark`）归 B3 #140，本票的 gate park 用的是 `{phase:"call"}` 睡眠，不是 `parked`。
 **未接**：扩展进程的 `beforeTool` / `afterTool` 帧（需 handshake 先声明扩展提供哪些 hook；C0 的
 `HookRegistration` 目前只记任务名）。判据用 `StaticToolHooks` 注入进程内假实现。
+## 2026-12-15 · C6（#149）：wraps 走**方案 1 声明式 wrap**（进程外置下唯一能落地的形态）
+
+**背景**：上游 `wrapTool(bash, b => ({ ...b, execute: timed(b.execute) }))` / `wrapSection(key, …)`
+同进程拿到工具 / 段对象、返回新对象；跨扩展同名工具后者替换前者，`wrapTool()` 装饰的是
+**胜出的那个**；wrapper 纯函数、永不 park、原样返回 base 的 park（spec §7.1 / §7.3）。
+进程外扩展两样都拿不到：宿主内存里的对象看不见，别的扩展注册了什么也看不见 —— 这是**信息面
+问题**，不是 IPC 预算问题（多贵的帧往返也换不来「看见 base 对象」）。票面三条出路里，
+方案 2（wrap 帧往返）仍只能包参数与结果、每次调用两跳 IPC；方案 3（放弃）把最常见的三类
+横切一起扔掉。
+
+**决定**：走**方案 1「声明式 wrap」**。
+
+1. **`nous.json` 增 `wraps` 声明，aspect 是枚举**：工具 `timing` / `argvPrefix` / `deny`；
+   段 `prefix` / `suffix`（文本后处理）。不接受任意代码 —— 清单无权声明预算（E7）的
+   哲学一致：能声明的只有「包什么」，不能声明「怎么包」。`PROTOCOL` 不变（纯清单层，
+   帧协议一字不动）。argvPrefix 的前缀文本 / deny 的理由 / 段的先后缀文本都是清单里的
+   **数据**（`text` 字段），不是代码。
+2. **能力窄但可审计**：枚举 aspect 覆盖最常见的三类横切（计时 / 参数或前缀改写 / 拒绝），
+   每个声明都能在清单里逐条读出来；宿主按枚举实现，进程外扩展不执行任何新代码。
+3. **解析在 registry、应用在宿主**：`pi-durable` 的 `RegistrySnapshot::resolve_tool` /
+   `resolve_section` 按 spec §7.1 落「选中的扩展按序 → 同名后者胜 → wrap 装饰胜出的那个」
+   （纯数据，可单测）；`library-extend` 在调用时解释 aspect：deny 直接拒（调用不进扩展
+   进程）、argvPrefix 改写 args、timing 量出耗时写进 `ToolOutcome.duration_ms`（将来
+   接 durable 结果时进 `durationMs`）、段 wrap 在渲染装配后做文本前后缀。
+   **工具归属的真相在调用方**：握手只自报内容派生的名牌（`skill:<名>`），**不广播工具名**
+   （C0 注释「工具名来自握手的名牌」与实现不符，#149 顺手纠正）——注册表的工具束为空，
+   `call_tool_selected` 收调用方解析好的扩展名（agent 侧解析时按注册表规则定胜负），
+   wrap 声明（清单里写的）走注册表按选中序收。agent 侧把 `resolve_tool` 接进工具解析
+   时，工具束要从 durable 侧的真值填（后续接线票）。
+4. **官方三条保留**：按选中扩展顺序应用（扩展序 → 声明序）；纯（声明式天然纯：数据进、
+   数据出，不改入参、不产生新副作用面）；永不改变 park 语义（wrap 层不碰 park 路径，
+   base park 原样回传）。
+
+**边界 / 已知偏离**：
+
+- **argvPrefix 的语义钉死**：args 是对象时前缀接到**第一个字符串字段值**前面（bash 的
+  `command` 就是它，venv 场景 `source .venv/bin/activate ls`）；args 是字符串时直接前缀；
+  数组取第一个字符串元素；其它（无字符串可前缀）不改参数并记一条诊断 —— 不静默吞掉。
+- **同名工具跨扩展在真机上的定胜负时机**：本运行时的名牌是全局唯一槽位（EX-59），两个
+  扩展声明同一工具名时**后装载的直接拒载**，到不了解析层；registry 的「后者胜」规则在
+  注册表层成立（重装、换序、将来若名牌放开时），真机演示用「wrap 扩展不占工具名」的
+  形态（timing / deny / venv 都不提供被包工具）。
+- **没有「wrapper 抛错 / 改名」这条路**：上游 wrapper 抛错或换了目标名会让目标在那次解析里消失
+  （`tool_unavailable`）；声明式 wrap 没有可执行体，自然也不会抛错、不会改名。`deny` 的语义
+  因此定在**调用**而不是解析：工具仍在清单 / 工具表里，宿主拒掉调用（`tool_denied`），
+  调用不进扩展进程 —— 这是「可见但不可用」，与上游「目标消失」是有意差别。
+- **wrap-only 扩展仍要有一件自足能力**：上游 `Timing` 只声明 `wraps`；本仓 EX-03 拒绝
+  空能力扩展（`Manifest::is_empty` 只看 sections / handles），所以 timing / deny / venv 这类
+  样例都带一个 `probe` 句柄才装得上。wrap 只装饰别人的工具 / 段，不算自足能力。
+- **会话选中的扩展名还没接线**：`pi.agent` 的 `extensions` 字段、宿主按会话解析选中项
+  归后续票；本票的运行时 API（`call_tool_selected` / `render_turn_with_extensions`）
+  收显式选中项列表，服务端现接线处传空 = 不应用 wrap（行为同今天）。
+
+**反悔点**：出现枚举覆盖不了的真实横切需求时，回到方案 2（wrap 帧往返）：每次调用两跳
+IPC、仍只能包参数与结果，且要新增往返帧 schema；届时在本文追加条目写清代价。
