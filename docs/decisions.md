@@ -4096,3 +4096,79 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 **反悔点**：若「按提交时间归桶」被证明不够（同一提交里有跨天的时间戳），把时间归属改成「entry
 自己的时间戳优先，缺了才用提交时间」—— 现在是提交内取最小 entry 时间戳，规则集中在
 `doc_usage::scan_entries`。
+
+## 2026-12-20 · review-standards（修复票）：三条硬违规收口 + 技术债登记
+
+本轮修独立评审在 20 票实现里查出的三条硬违规与三条坏味道。决定与反悔点：
+
+1. **真相层的时间全走注入参数**：`session::commands` 的 `submit_message` / `reset` /
+   `mark_read` / `purge_session` 与 `harness::submissions` 的 `admit` / `admit_with` 收
+   `now`（epoch 毫秒）参数，kernel 内 `SystemTime` 清零（判据
+   `record_times_follow_the_injected_now_not_the_wall_clock`：钟拨到不同毫秒，库里时间戳跟着变）。
+   挂钟留在 app 层（`nous-sessions` 的 `wall_now_ms`、Server 的 `SystemClock`）。
+   反悔点：若哪条命令被证明必须「不受调用方控制的现在」（目前没有），给它注入 `Clock` 而不是
+   读挂钟 —— `TaskHost::clock()` 已是现成接缝。
+2. **`whenBusy` 封闭清单单一来源**：`nous-device::agent::when_busy`（`ACCEPTED` / `ALIASES` /
+   `UNSUPPORTED` 三个常量）拼能力声明；Server 端点层那份手写 match **随 D1 #150 接线删除**
+   （另一条修复线负责），删掉后加值只改一处。ExtendSDK 的 `aspects_for_*` 是内核枚举的镜像
+   （SDK 不许依赖内核），一致由 `library-extend` 的跨 crate 判据钉住。
+3. **`generation.rs` 的相位拆分登记为技术债（本轮不做）**：3735 行装 20+ 相位 handler
+   （Divergent Change）。拆分方案：按相位拆成 `tasks/generation/` 子模块 ——
+   `prepare.rs`（系统提示词 / 段装配）、`request.rs`（模型请求与流）、`tools.rs`（工具轮）、
+   `hooks.rs`（hook 宿主现场）、`boundary.rs`（final / postTools 边界，已提 `settle_boundary`）、
+   `yield.rs`、`park.rs`（wait/sleep）、`usage.rs`（花费记账）；`generation.rs` 只剩相位调度表。
+   **触发条件**（满足其一再做，避免在语义未稳时大搬家）：(a) 再有 ≥3 张票要动不同相位 handler，
+   冲突开始出现在同一片区域；(b) clippy 的 `too_many_lines` / `type_complexity` 在本文件
+   转红；(c) 有人要为单个相位写超过 200 行的判据、而子 crate 的测试装载成本已付清。
+   同级技术债同批登记：`tool.rs` 2150、`session/tasks.rs` 2155、`scheduler.rs` 1603
+   （触发条件同 (a)：跨相位改动频率）。
+
+**边界**：不动 `routes.rs`（另一条修复线正在改它的 whenBusy 语义）；`pi-ai` 三个 provider 的
+`now_ms` 属 platform 层挂钟，不在「kernel 零时钟」范围（顺手收口是另一张票的活，本轮不动）。
+## 2026-12-19 · #159：`submit_message` 的 id 改成**准入时整块取号**（算术保留 → 真保留）
+
+**决定**：走票面 (a)。`submit_message` 一次从 `Storage::reserve_ids` 取一整块 6 个连续 id
+（`SubmitIds`：`+0` user entry / `+1` submission / `+2` 答案 entry / `+3` `pi.live` /
+`+4`+`+5` `pi.system`），只写前两个，**同一次提交把水位推过整块**。`SubmitOutcome` 按名字报出
+整块（`assistant_entry_id` / `live_id` / `system_entry_id`），端点层与触发器不再算偏移 ——
+`inject_system_sections` 用 `system_entry_id`，触发器起轮用 `live: 0`（「没给候选，由
+`resolve_live_document` 铸」）。
+
+**为什么不选 (b)「在 turn 的第一次提交里铸」**：
+
+1. **契约已经写着 (a) 这条路**。`docs/storage.md`「id 分配器」：`mint_id` 只在内存里推进，
+   随下一次提交落盘（判据：分 5 个 → 删 3 条 → 不复用）。整块取号是同一句话的批量版，
+   不需要 reservation 表、不需要新语义，只多一个 `reserve_ids(n)`。
+2. **偏移是既有契约**。`wire.md` 的 `pi.system` 那条写着 `entry id = entry_id + 4`，端点层
+   早按它写。选 (a) 只是让这些偏移**成真**；选 (b) 要把 `pi.system` 的写改成「自己铸 + 自己
+   提交」，等于在端点层开第二段提交语义，与 `#148`「`pi.system` 单一写入口」和「命令层才是
+   铸 id + 提交的地方」（`docs/spec-from-pi-durable.md` §5）两条都相反。`#158` 已经把
+   `turn.rs` 里的两个消费者换成 `resolve_live_document` + 边界 mint，选的正是 (b) 的方向；
+   留着 `+2`/`+4` 的调用方还按偏移读，所以本轮补的是「让偏移成真」而不是再搬一次。
+3. **正常路径零换号**：`resolve_live_document` 拿到的候选就是块里的号，库里保证是空的
+   （判据钉住「首轮建在保留的那一格上」），换号只剩「旧库 / 手工写了同号」这种异常。
+
+**代价与取舍**（都写进判据了）：
+
+- 一次受理占 6 个号；只有一次受理、之后不再有任何写时，最坏留 4 个空号。id 是 `i64` 单向前进，
+  **不复用是存储契约本身**，空号不是泄漏（`record_ids` 台账都不记它们）。
+- 「落库保留」靠同一次提交推水位：提交被**拒绝**时水位不落库（内存已推过），而本库是单写者，
+  重启后那块号随下一次提交再落库 —— 没有任何记录用过它们，所以安全。失败路径（`NotFound`）
+  一个号都不取，判据 `s159a_a_failed_accept_burns_no_ids…` 钉住。
+- 幂等命中两种：submission 已放置（有 `entry`）→ 回第一次那一块（id 不回收）；还没放置
+  （`input/queued` 的形状里没有 `entry`）→ 这一轮现取一块（它仍要写 `pi.system`）。升级前的旧
+  submission 命中时回的是老块：`pi.live` 由 `resolve_live_document` 换号，`pi.system` 那条会
+  被拒（端点层今天的写法是记诊断、不阻断），所以**旧库重放旧 requestId 可能丢一次系统段注入**。
+
+**判据**：`crates/Nous/Sessions/tests/submit_reservation.rs`（判据 1：32 并发受理 → 96 处保留位
+一格不失；判据 2：32 并发首轮全 `done`，`pi.live` 就在保留那一格；判据 3：失败不铸号、成功推过
+整块；判据 4：`SubmitIds` 的偏移与字面偏移一致、幂等命中不重发上一块）。修前 3 红 1 编译不过，
+修后 4 绿。
+
+**反悔点**：出现下面任一条就回来改成「谁写谁铸」（每个提交点自己 `mint_id`，回执里不再给块）：
+
+- 空号率被当成运维指标（`record_ids` 密度 / id 逼近 `i64` 上限的告警）；
+- 存储按 id 段计费或按 id 段分配（远端 store 的常见形状）；
+- `wire.md` 不再承诺 `entry_id + 4`（那时端点层自己 `mint_id` + `commit` 才是唯一形状）。
+
+## 2026-12-20 · review-standards（修复票）：三条硬违规收口 + 技术债登记

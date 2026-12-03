@@ -3,7 +3,7 @@
 use pi_chord::sqlite::SqliteExecutor;
 use pi_durable::actor::Actor;
 use pi_durable::session::commands::{
-    abort, fork, submit_message, CommandError, ForkRequest, SubmitRequest,
+    abort, fork, mark_read, submit_message, CommandError, ForkRequest, SubmitRequest,
 };
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::{Storage, StorageWrite};
@@ -41,6 +41,9 @@ fn request(content: Value, request_id: Option<&str>) -> SubmitRequest {
         request_id: request_id.map(str::to_string),
     }
 }
+
+/// 判据用的注入时刻（epoch 毫秒）。durable 的命令不读挂钟，时间全从这里进。
+const NOW: i64 = 1_700_000_000_000;
 
 #[tokio::test]
 async fn current_live_document_resolves_the_singleton_by_address() {
@@ -125,17 +128,17 @@ async fn the_same_request_id_yields_one_submission_not_two() {
     let (session, path) = seeded("idempotent").await;
 
     let actor = Actor::human("joe");
-    let first = submit_message(&session, request(json!("hello"), Some("req-1")), &actor)
+    let first = submit_message(&session, request(json!("hello"), Some("req-1")), &actor, NOW)
         .await
         .expect("第一次受理");
-    let second = submit_message(&session, request(json!("hello again"), Some("req-1")), &actor)
+    let second = submit_message(&session, request(json!("hello again"), Some("req-1")), &actor, NOW)
         .await
         .expect("第二次受理");
     assert_eq!(second.submission_id, first.submission_id, "同一个 requestId → 同一条 submission");
     assert_eq!(second.status, "queued");
 
     // 不同 requestId 才会再写一条。
-    let third = submit_message(&session, request(json!("third"), Some("req-2")), &actor)
+    let third = submit_message(&session, request(json!("third"), Some("req-2")), &actor, NOW)
         .await
         .expect("第三次受理");
     assert_ne!(third.submission_id, first.submission_id);
@@ -157,7 +160,7 @@ async fn the_same_request_id_yields_one_submission_not_two() {
 #[tokio::test]
 async fn content_that_is_neither_text_nor_parts_is_a_bad_request() {
     let (session, path) = seeded("bad-content").await;
-    let error = submit_message(&session, request(json!(42), None), &Actor::system("test"))
+    let error = submit_message(&session, request(json!(42), None), &Actor::system("test"), NOW)
         .await
         .expect_err("数字不是 content");
     assert!(matches!(error, CommandError::BadRequest(_)), "实测 {error:?}");
@@ -170,6 +173,7 @@ async fn content_that_is_neither_text_nor_parts_is_a_bad_request() {
             request_id: None,
         },
         &Actor::system("test"),
+        NOW,
     )
     .await
     .expect_err("会话不存在");
@@ -363,7 +367,9 @@ async fn archive_writes_the_tombstone_in_the_same_commit_as_the_generation() {
     assert!(archived_tombstone(&path, 1), "墓碑与 generation 一次提交可见");
     assert!(!before_tombstone, "归档前不该有墓碑");
     // 真删原件后走 restore（wire.md：原件还在时 restore 必须 500，这里只测打捞路径）。
-    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test")).await.unwrap();
+    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"), NOW)
+        .await
+        .unwrap();
     assert_eq!(count(&path, "entries"), 0, "purge 撕掉活库行");
 
     // 恢复同理：一行提交把闭包写回 + 抹墓碑。
@@ -492,7 +498,7 @@ async fn purge_keeps_every_other_key_of_the_session_document() {
     )
     .await
     .unwrap();
-    pi_durable::session::commands::mark_read(&session, 2)
+    pi_durable::session::commands::mark_read(&session, 2, NOW)
         .await
         .unwrap();
 
@@ -506,7 +512,7 @@ async fn purge_keeps_every_other_key_of_the_session_document() {
     pi_durable::session::commands::archive_conversation(&session, 1, 1_760_000_000_000, Some("20260202".into()))
         .await
         .unwrap();
-    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"))
+    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"), NOW)
         .await
         .unwrap();
 
@@ -556,7 +562,7 @@ async fn purge_does_not_rewrite_the_document_rows_created_at() {
     pi_durable::session::commands::archive_conversation(&session, 1, 1_760_000_000_000, Some("20260303".into()))
         .await
         .unwrap();
-    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"))
+    pi_durable::session::commands::purge_session(&session, 1, Actor::system("test"), NOW)
         .await
         .unwrap();
 
@@ -662,4 +668,46 @@ async fn fork_copies_pi_ext_state_as_of_the_fork_point() {
         .unwrap()
         .value;
     assert_eq!(child_value["state"]["n"], json!(1), "子从分叉点状态起走，父后续改动不泄漏");
+}
+
+/// 硬违规判据（review-standards）：真相层不读挂钟 —— `submit_message` / `mark_read` 的
+/// 时间戳全随**注入的 now** 走。同一口钟拨到不同毫秒，库里记的时间跟着变；要是读了
+/// `SystemTime`，这条在假环境下无法成立（挂钟只会往前走，且不受测试控制）。
+#[tokio::test]
+async fn record_times_follow_the_injected_now_not_the_wall_clock() {
+    let (session, path) = seeded("injected-clock").await;
+    let actor = Actor::human("joe");
+
+    let first = submit_message(&session, request(json!("first"), None), &actor, 1_000)
+        .await
+        .expect("第一次受理");
+    let second = submit_message(&session, request(json!("second"), None), &actor, 2_000)
+        .await
+        .expect("第二次受理");
+
+    let storage = Storage::open_read_only(&path).unwrap();
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 1,
+                min_entry_id: Some(first.entry_id),
+                max_entry_id: Some(second.entry_id),
+                order: Some(pi_durable::ScanOrder::Ascending),
+            },
+            10,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items;
+    let timestamps: Vec<i64> = entries
+        .iter()
+        .map(|entry| entry["model"][0]["timestamp"].as_i64().unwrap())
+        .collect();
+    assert_eq!(timestamps, vec![1_000, 2_000], "user entry 时间戳随注入的钟变");
+
+    // mark_read 的 readAt 同一条纪律：钟拨到 5_000 就记 5_000。
+    let read = mark_read(&session, 1, 5_000).await.unwrap();
+    assert_eq!(read.read_at, 5_000, "readAt 来自注入的钟");
+    let _ = std::fs::remove_file(&path);
 }

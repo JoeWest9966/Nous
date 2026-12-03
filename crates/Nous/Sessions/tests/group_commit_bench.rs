@@ -251,10 +251,9 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
     // （`turn.rs` 的 `commit_live_change` / 工具进度）。base + delta 是 `#25` 之后 O(1) 的那条。
     //
     // **负 id 是夹具手艺，不是语义**：`Storage::mint_id` 只向前走，负 id 永远不会被铸到，
-    // 于是下面 32 条并发会话各自拿的 id 不会互相偷。为什么不直接用生产那句
-    // `entry_id + 2`：`submit_message` 只铸 2 个 id，`+2/+3` 是**算术保留**（不落库），
-    // 而写进去发生在半秒之后 —— 32 条并发会话下一定会互相踩（本票的发现，见回报）。
-    // 夹具只关心**一次 run 提交几次**，不关心 id 从哪来，所以用负 id 绕开这个既有缺陷。
+    // 于是下面 32 条并发会话各自拿的号不会互相偷。探针只关心**一次 run 提交几次**，不关心
+    // id 从哪来。（真正的生产路径用的是受理时整块预留的号 —— `submit_message` 的 `live_id`；
+    // `#159` 之前那是算术保留、不落库，32 并发下会互相踩，夹具因此避开了它。）
     let probe_live = -1;
     session
         .commit(
@@ -344,7 +343,7 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
         handles.push(tokio::spawn(async move {
             let mut run_times = Vec::with_capacity(runs_per_conversation);
             let conversation_id = conversation as i64 + 1;
-            for run in 0..runs_per_conversation {
+            for _ in 0..runs_per_conversation {
                 // 生产节拍：真模型一次 run 要几秒，这里用 sleep 代替（不然量的就是
                 // 「32 条会话全都零延迟对话」这种不存在的负载）。
                 if model_latency_ms > 0 {
@@ -358,6 +357,7 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
                         request_id: None,
                     },
                     &pi_durable::actor::Actor::system("nous-app"),
+                    1_700_000_000_000,
                 )
                 .await
                 .expect("受理");
@@ -366,10 +366,10 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
                     .run(TurnRequest {
                         conversation: conversation_id,
                         submission: submitted.submission_id,
-                        // 负 id：见上面「负 id 是夹具手艺」。`live` 只在第一次生效，
-                        // 之后 `seed_live` 按地址解析到会话里那份在世文档。
-                        entry_id: -1_000_000 - (conversation as i64 * 100) - run as i64,
-                        live: -2_000_000 - (conversation as i64 * 100) - run as i64,
+                        // 跑的是生产形状：候选 live 用受理预留的那一格（`#159` 之前这里是
+                        // 负数/算术，因为预留不落库）；答案 entry 交给边界铸。
+                        entry_id: 0,
+                        live: submitted.live_id,
                         model: model.clone(),
                         context: AiContext::new(Vec::new()),
                         attempt: 1,

@@ -207,7 +207,7 @@ pub fn deliver(
     }
     let name = token.memo_name(key);
     match state::memo(record, &name) {
-        Some(entry) if entry_expired(entry) => {
+        Some(entry) if memo_expired(entry) => {
             return Ok(Delivery {
                 result: SignalResult::Closed,
                 record: None,
@@ -270,7 +270,7 @@ pub fn wake_sleeping(
     for sk in &keys {
         let name = memo_name(&sk.signal, &sk.key);
         if let Some(entry) = memos.get(&name).cloned() {
-            if entry_has_value(&entry) && !entry_consumed(&entry) {
+            if entry_has_value(&entry) && !memo_consumed(&entry) {
                 let mut marked = entry;
                 if let Some(obj) = marked.as_object_mut() {
                     obj.insert("consumed".to_string(), json!(true));
@@ -319,7 +319,7 @@ pub fn ready_signal(record: &TaskRecord) -> Option<SignalKey> {
     for sk in signal_keys(record) {
         let name = memo_name(&sk.signal, &sk.key);
         if let Some(entry) = state::memo(record, &name) {
-            if entry_has_value(entry) && !entry_consumed(entry) {
+            if entry_has_value(entry) && !memo_consumed(entry) {
                 return Some(sk);
             }
         }
@@ -352,15 +352,24 @@ pub fn has_value(record: &TaskRecord, signal: &str, key: &str) -> bool {
 /// 这条记录里某个 key 的 memo 是否已被消费。
 pub fn is_consumed(record: &TaskRecord, signal: &str, key: &str) -> bool {
     state::memo(record, &memo_name(signal, key))
-        .map(entry_consumed)
+        .map(memo_consumed)
         .unwrap_or(false)
 }
 
 /// 这条记录里某个 key 的 memo 是否已过期。
 pub fn is_expired(record: &TaskRecord, signal: &str, key: &str) -> bool {
     state::memo(record, &memo_name(signal, key))
-        .map(entry_expired)
+        .map(memo_expired)
         .unwrap_or(false)
+}
+
+/// memo 名 → `(signal 名, key)`。不以前缀开头或没有 `/` 分隔 → `None`。
+///
+/// [`memo_name`] 的逆；前缀与分隔规则只有这一处（快照投影等 JSON 面的调用方用它拆名，
+/// 不自己再抄一遍 `"pi.signal."`）。
+pub fn parse_memo_name(name: &str) -> Option<(&str, &str)> {
+    name.strip_prefix(SIGNAL_MEMO_PREFIX)
+        .and_then(|rest| rest.split_once('/'))
 }
 
 pub fn memo_name(signal: &str, key: &str) -> String {
@@ -384,18 +393,21 @@ fn with_memos(record: &TaskRecord, memos: Map<String, Value>) -> TaskRecord {
     next
 }
 
-fn entry_has_value(entry: &Value) -> bool {
+/// memo 里有值（`value` 键在）。
+pub fn entry_has_value(entry: &Value) -> bool {
     entry
         .as_object()
         .map(|obj| obj.contains_key("value"))
         .unwrap_or(false)
 }
 
-fn entry_consumed(entry: &Value) -> bool {
+/// memo 的 `consumed` 键（单一来源：写入与读取都用它）。
+pub fn memo_consumed(entry: &Value) -> bool {
     entry.get("consumed").and_then(Value::as_bool).unwrap_or(false)
 }
 
-fn entry_expired(entry: &Value) -> bool {
+/// memo 的 `expired` 键（单一来源：写入与读取都用它）。
+pub fn memo_expired(entry: &Value) -> bool {
     entry.get("expired").and_then(Value::as_bool).unwrap_or(false)
 }
 
