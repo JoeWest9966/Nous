@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use nous_sessions::turn::{HarnessTurnDriver, TurnRequest, TurnRuntime, TurnDriver};
 use pi_ai::provider::{Provider, SimpleStreamOptions};
-use pi_ai::tool::AgentTool;
 use pi_ai::{AssistantMessageEventStream, Context, Model};
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::tasks::generation_hooks::GenerationHookRegistry;
@@ -34,7 +33,7 @@ fn sample_bin() -> PathBuf {
         .expect("仓根");
     let built = Command::new("cargo")
         .args(["build", "--quiet", "-p", "exts-hooks", "--bin", "exts-hooks"])
-        .current_dir(&root)
+        .current_dir(root)
         .stdout(Stdio::null())
         .output()
         .expect("cargo build 样例扩展");
@@ -142,7 +141,7 @@ async fn p159_before_provider_request_reaches_the_real_provider_adapter() {
     let path = temp_db("body");
     let session = Arc::new(Session::open(&path).unwrap());
     // submission + user entry（prepare 要读提交；形状照 generation_task.rs 的 seed_base）。
-    let committed_seed = session
+    session
         .commit(
             vec![
                 StorageWrite::Conversation(json!({ "id": 1 })),
@@ -191,7 +190,7 @@ async fn p159_before_provider_request_reaches_the_real_provider_adapter() {
         },
     ));
 
-    let outcome = driver
+    driver
         .run(TurnRequest {
             conversation: 1,
             submission: 7,
