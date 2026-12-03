@@ -29,7 +29,7 @@
 | §4 / §4.1 事务 / deferred commit | 提交线、延后落库 | 提交线已落；**deferred 不做**（永久，见 §3） |
 | §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | 已落（A1 #133：`pi_durable::tasks` + `session::tasks::TaskHost`；调度循环仍在 A2） |
 | §5.2–5.3 Effect sandwich / Terminal | intent→副作用→outcome；终态原子四件事 | 已落（A5 #134：`pi_durable::tasks::effect` + `session::tasks::TaskHost` 的 `commit_intent` / `recover_tool` / `finish_tool` / `finalize_completing`；接线到 turn 工具环等 A2 调度器与 B3 park） |
-| §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership | **A2 #135** |
+| §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership；derived blocked 三原因 / abort → `orphaned` / 内置任务收尾 | 已落（A2 #135；#157 补派生 blocked、`orphaned` 与 `settle_builtin`） |
 | §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`） |
 | §5.7 Signals | 等外部世界、`harness.signal()` | 已落（B2 #139：`pi_durable::tasks::signals` + `TaskHost::signal` / `signal_writes` / `read_signal`，`NextState::Sleeping` 带 `signals`、预留写 `wake`，`/v1/tasks/:id/signal`；`migrate` 回调与 signal 注册表未做） |
 | §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | 已落（D1 #150：`harness::submissions` 准入 / wait / withdraw + `harness::inbox` 三态边界 + `pi.generation` postTools/final 边界与后继 run。判据 `inbox_submissions.rs`。**生产 `turn.rs` 已切成 `pi.generation` 薄壳**（#158；`TaskRuntime::admit` 让 hook 任务也能放输入，见 decisions 2026-12-17） |
@@ -38,7 +38,7 @@
 | §7.2 Hooks（9 种） | beforeTool / afterTool | 已落（C3 #146：`tasks::hooks` 链 + `tasks::tool` 的 `pi.tool`；gate park / fail-closed，见 decisions 2026-12-14） |
 | §7.2 其余七种 | beforeRequest / beforeProviderRequest / afterResponse / onYield / afterTools / afterRun | 已落（C4 #147：`tasks::generation_hooks` 的 7 种组合函数 + `pi.generation` 的 `afterTools` / `yield` 相位与 `finish` / `drain` 的 `afterRun`；`hookTask` 子任务与报告；见 decisions 2026-12-15） |
 | §7.2 `beforeCompact` | 范围选定后、摘要前的第一个决策 | 已落（D2 #151 接的线：`pi.compaction` 的 `select` 相位在范围选定后先问 `HookAsk::before_compact`，第一个决策获胜；没有 hook 表时退回 `GenerationBackend::before_compact` 接缝） |
-| §7.3 工具管道 | callers / modelTools / deferred / 嵌套 | 已落（B4 #141：`harness::agent` 把 `pi.agent` 的 `tools` / `modelTools` × 声明面（`ToolDecl.callers` / `deferred`）解成三张表 `enabled` / `tools` / `callable` / `deferred`；`tool_set::ToolSet` 配上声明面、`generation_backend` 读它，模型可见声明只留 pi-ai `Tool` 的字段；嵌套 `executeTool()` 落 `tasks::tool` 的 `NestedCallHost`——子任务 + `NestedCallDoc`（`pi.tool.nested-call`）+ `pi.live.nestedTools` 槽**一次提交**，回执 `{kind:"nested"}`、不追加 entry；子任务 faulted / 孤儿给合成错误结果。判据 `tasks_tool_nested.rs` / `tool_pipeline.rs` / `harness::agent` 单测）。**不采纳**：codemode / `tool_search` 本体 |
+| §7.3 工具管道 | callers / modelTools / deferred / 嵌套 / `tool_unavailable` 全分支 | 已落（B4 #141：`harness::agent` 把 `pi.agent` 的 `tools` / `modelTools` × 声明面（`ToolDecl.callers` / `deferred`）解成三张表 `enabled` / `tools` / `callable` / `deferred`；`tool_set::ToolSet` 配上声明面、`generation_backend` 读它，模型可见声明只留 pi-ai `Tool` 的字段；嵌套 `executeTool()` 落 `tasks::tool` 的 `NestedCallHost`——子任务 + `NestedCallDoc`（`pi.tool.nested-call`）+ `pi.live.nestedTools` 槽**一次提交**，回执 `{kind:"nested"}`、不追加 entry；子任务 faulted / 孤儿给合成错误结果。判据 `tasks_tool_nested.rs` / `tool_pipeline.rs` / `harness::agent` 单测；**#157** 补 `unoffered` / 解析消失 / park 醒来消失 / 崩在 execute 四分支，判据 `tasks_tool_unavailable.rs`）。**不采纳**：codemode / `tool_search` 本体 |
 | §7.3 park | 工具挂起、cancel、invalid_park | 已落（B3 #140：`tasks::tool` 的 `pi.tool` 三相位任务 `call` / `execute` / `parked` + `ToolBackend` 注入；park 的 checkpoint 由宿主落 `parked` checkpoint、唤醒注入 `wake`/`checkpoint`；`cancel` / `invalid_park` / replay 策略；判据 `tasks_tool_park.rs` + SDK `park_frame.rs`）。嵌套槽位已落（B4 #141：park 的 `sleeping` / `waiting` 状态、唤醒回 `running`）；**生产 `ToolBackend` 适配器（接 `nous-extend::call_tool_resumed`）仍待 A2 帷幕接线的薄壳**，那时一并把 `replay` 从清单/注册表解析 |
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23；C5 #148：段按 section key 进 `sections`、`shown` 由已提交 `pi.system` 重放、`tag` 包裹与 key 校验在渲染侧、`pi.system` 收敛到一个写入口；`instructions` 最后 / 段顺序重排 / `SystemMessage` 之外的 context 裁剪未做） |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
@@ -50,6 +50,7 @@
 | §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
 | §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | 已落（D2 #151：`harness::compaction` 纯半（四层取值 / `selectCut` / token 估算 / 摘要提示）+ `tasks::compaction` 的 `pi.compaction` 三相位任务；`compact(instructions?)` 手动、阈值阻塞 / 后台、溢出后重试一次；摘要放置走 D1 的 `admit`（忙则排队、切点过旧结算 `stale`）；`pi.live.compactions` / `compactionFailure`、摘要花费记 `pi.usage`。判据 `tests/compaction.rs` 的 `d2_*` 与上游 `24-compaction` 改写）。**摘要花费的记账口是临时实现，等 D3 #152 对齐** |
 | §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
+| §9.4 task graph | 活任务的结构值 | 已落（#157：`tasks::graph` 纯投影 + `Scheduler::task_graph()`；`blocked` 按当前 Registry 重算）。Desk 只消费它，不另推一份 |
 | §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |
 | Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | 已落（A4 #137：`reset()` 命令 + `pi.inbox` 最小队列；`pi.generation` 在工具轮边界落地 reset、`control.handoff` 继续 run、`control.terminate` 结束；`context` 按 head 标记切新上下文。判据 `generation_reset.rs`。**生产 `turn.rs` 已走同一条 `pi.generation` 路径**（#158） |
 | ExecutionEnv（§2.2 / §8.4） | 每会话执行环境 | **B5 #142** |

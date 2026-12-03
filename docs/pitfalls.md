@@ -1059,3 +1059,8 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 
 **解**：预铸 id 要么走 `mint_id()` 同一条线（生产路径），要么从 `Storage::next_id()` 留出足够
 距离（判据里用 `+50`）或干脆用负 id（`mint_id` 只向前走）。别手写「刚好下一个」的数。
+
+- 症状：调度器收尾内置任务时读 `record.state.checkpoint.phase` 判断「这一轮答过没有」，永远读到空。
+  根因：`completing` / `terminal` 的写入会**摘掉 checkpoint**（§5.1 / §5.3），收尾发生在拿终态
+  记录的时候，phase 已经不在记录里。解：判据只能来自 `pi.live.run`（`afterRun` / `yield`）与
+  submissions 的 `done` —— 那才是「答案是否已经落库」的真相（#157）。

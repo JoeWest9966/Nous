@@ -91,6 +91,11 @@ pub struct ToolCallSpec {
     pub call_id: String,
     /// 嵌套调用的身份；`None` = 模型发起的调用。
     pub nested: Option<NestedIdentity>,
+    /// 这次调用在请求的 `cutoff` 下**没有被提供**（`unoffered: true`，spec §8.2 / §8.4）。
+    ///
+    /// 它 settle `tool_unavailable` 且**不解析名字**：即使当前 Registry / 工具表里已经有同名
+    /// 实现，也不能执行（票 #157 §4 第 2 条）。
+    pub unoffered: bool,
 }
 
 /// 一次嵌套调用（`executeTool()`）在 input 上的身份（spec §7.3）。
@@ -117,7 +122,16 @@ impl ToolCallSpec {
             arguments,
             call_id: call_id.into(),
             nested: None,
+            unoffered: false,
         }
+    }
+
+    /// 这次调用**没有被提供**（`unoffered: true`）：`call` 只回 `tool_unavailable`，
+    /// 不解析名字、不执行。
+    #[must_use]
+    pub fn unoffered(mut self, unoffered: bool) -> Self {
+        self.unoffered = unoffered;
+        self
     }
 
     /// `input.kind == "nested"`：没有 entry，结果住调用方的 `NestedCallDoc` 里。
@@ -132,6 +146,9 @@ impl ToolCallSpec {
             "arguments": self.arguments,
             "callId": self.call_id,
         });
+        if self.unoffered {
+            value["unoffered"] = json!(true);
+        }
         if let Some(nested) = &self.nested {
             value["kind"] = json!("nested");
             value["parent"] = json!(nested.parent);
@@ -200,6 +217,7 @@ pub fn tool_input(task: &TaskRecord) -> Result<ToolCallSpec, String> {
         arguments,
         call_id,
         nested,
+        unoffered: input.get("unoffered").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
@@ -918,6 +936,7 @@ impl NestedCalls for NestedCallHost {
                 key: key.clone(),
                 progress: options.progress,
             }),
+            unoffered: false,
         };
         let child = NewTask {
             conversation_id: self.task.conversation_id,
@@ -1184,6 +1203,20 @@ async fn phase_call(
     let snapshot = snapshot_of(rt);
     let api = RuntimeHookApi { rt };
 
+    // 请求里没提供这次调用：`tool_unavailable`，**不解析名字、不执行** —— 即使当前表里已经有
+    // 同名实现（spec §8.4「A call flagged `unoffered` resolves no tool」）。
+    if parsed.unoffered {
+        let result = harness_error_result(
+            "tool_unavailable",
+            format!("Tool {} was not offered to this request", parsed.tool),
+        );
+        return settle(
+            rt, &backend, &hooks, task, &call, &snapshot, &api, result,
+            ToolOutcome::Completed,
+        )
+        .await;
+    }
+
     // 嵌套调用解析在 `agent.callable`（spec §7.3）：后端给了这张表、名字却不在里面 = `tool_unavailable`。
     // 照样建了任务、照样走完闸门链 —— 「不可用」是一次调用的错误结果，不是宿主异常。
     if parsed.nested.is_some() {
@@ -1366,6 +1399,23 @@ async fn phase_parked(
     let tool_checkpoint = cp.get("checkpoint").cloned();
     let details = cp.get("details").cloned();
     let diagnostics = cp.get("diagnostics").cloned();
+    // 唤醒时实现已经没了（卸载 / deselect / tools filter 收窄）：`tool_unavailable` 错误结果，
+    // **不跑 `cancel`** —— 这次调用已经不是「在跑的工作」了；它名下不再有人监督的工作按 aborted
+    // 处理（spec §8.4 `parked`）。这里不提交 intent：没有谁能执行它。
+    if backend.resolve(&parsed.tool).is_none() {
+        let hooks = hooks_reg.hooks_for(task.conversation_id);
+        let snapshot = snapshot_of(rt);
+        let api = RuntimeHookApi { rt };
+        let call = ToolCall::new(parsed.call_id, parsed.tool, arguments);
+        let result = harness_error_result(
+            "tool_unavailable",
+            format!("Tool {} is not available", call.name),
+        );
+        return settle(
+            rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Failed,
+        )
+        .await;
+    }
     let intent = woken_intent_checkpoint(
         arguments.clone(),
         replay,
@@ -1428,11 +1478,15 @@ async fn phase_execute(
     let current_replay = backend.replay(&parsed.tool);
     let wake = cp.get("wake").cloned();
     let tool_checkpoint = cp.get("checkpoint").cloned();
+    let resolves = backend.resolve(&parsed.tool).is_some();
     let call = ToolCall::new(parsed.call_id, parsed.tool, arguments);
     let hooks = hooks_reg.hooks_for(task.conversation_id);
     let snapshot = snapshot_of(rt);
     let api = RuntimeHookApi { rt };
-    if stored_replay.is_safe() && current_replay.is_safe() {
+    // 「当前策略」按 `call` 的解析面算：解析不到工具 = 当前策略不可知，**按 unsafe 处理**，
+    // 走 `interrupted`（崩溃在 execute 中途、重开时实现消失，spec §8.4 / 票 #157 §4 第 5 条）——
+    // 不能一律改写成 `tool_unavailable`：那次副作用可能已经发生了。
+    if resolves && stored_replay.is_safe() && current_replay.is_safe() {
         // park 前的崩溃：replay-safe 重跑（幂等键已落库，外部副作用靠它去重）。
         run_and_finish(
             &backend,

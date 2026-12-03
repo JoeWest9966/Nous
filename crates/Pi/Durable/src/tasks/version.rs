@@ -84,6 +84,25 @@ pub fn missing_migration_message(record: &TaskRecord, definition: &TaskDefinitio
     )
 }
 
+/// 定义**能不能接**这条记录，只看结构、**不跑迁移**（上游 `canReserve`）。
+///
+/// 调度器的 phase 边界用它判「换定义后能不能交接」：`Ok(())` = 版本相等，或者定义更新且
+/// 有 `migrate`；版本更旧 / 无迁移 = `Err(BlockedReason)`。这与 [`resolve`] 的区别是
+/// **不调用** 用户的 `migrate`：边界上的判断不能带副作用（spec §5.4 的 handover 条件）。
+pub fn reservable(record: &TaskRecord, definition: &TaskDefinition, has_migrator: bool) -> Result<(), BlockedReason> {
+    if definition.version == record.version {
+        return Ok(());
+    }
+    if definition.version < record.version {
+        return Err(BlockedReason::TaskTooOld);
+    }
+    if has_migrator {
+        Ok(())
+    } else {
+        Err(BlockedReason::MigrationFailed)
+    }
+}
+
 /// 解析定义能否接这条记录。等于 `#fit` + `#resolve` 的纯部分：版本相等直接 Ready；定义更新则
 /// 沿相邻链迁移；定义更旧 / 缺失 / 链路断掉 = Blocked。
 ///

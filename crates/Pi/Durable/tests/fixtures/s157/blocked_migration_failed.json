@@ -1,0 +1,33 @@
+{
+  "scenario": "blocked_migration_failed",
+  "taskGraph": {
+    "tasks": {
+      "3": {
+        "id": 3,
+        "kind": "demo.worker",
+        "conversationId": 2,
+        "background": false,
+        "abortRequested": false,
+        "state": {
+          "status": "pending",
+          "phase": "run"
+        },
+        "conversations": [],
+        "blocked": "migration_failed"
+      }
+    }
+  },
+  "reports": [
+    {
+      "kind": "migration_failed",
+      "task": {
+        "id": 3,
+        "kind": "demo.worker",
+        "conversationId": 2
+      },
+      "error": "Task demo.worker migration from version 1 failed: migrate threw",
+      "extension": "demo-ext"
+    }
+  ],
+  "terminal": []
+}
