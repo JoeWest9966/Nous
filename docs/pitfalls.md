@@ -958,3 +958,15 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 （`routes.rs` 的 `model[].sections` 与 `audit.rs` 的 `data.text`）形状不同，读者挑错了那一份。
 
 **解**：写与读都收敛到 `pi_durable::session::system`（`replay_sections` / `entry_text`）。
+## 2026-12-15 · C4：`onYield` 续跑的答案 entry 不能复用 `input.entry_id`
+
+**症状**：续跑之后第二轮 `prepare` 以 `nothing_to_answer` 结束，run failed；库里答案 entry 的 id
+比续跑 `pi.user` entry 的 id 大。
+
+**根因**：上下文顺序按 entry id（`active_messages` 按扫描序拼）。`input.entry_id` 是受理时铸的
+（比当时所有 entry 都大），而 `pi.user` 续跑 entry 是提交时铸的（更小），于是顺序变成
+user → 续跑 user → 答案，最后一条是 assistant。
+
+**解**：续跑段**总是**先 `rt.mint_id()` 铸答案 id、再在提交里铸续跑 `pi.user` entry（ids 天然
+递增）；第一段仍用 `input.entry_id`（A3 判据钉住）。
+

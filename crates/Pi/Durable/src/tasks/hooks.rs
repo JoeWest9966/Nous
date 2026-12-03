@@ -163,6 +163,26 @@ pub trait HookApi: Send + Sync {
     async fn read_memo(&self, name: &str) -> Result<Option<Value>, String>;
     /// 宿主投影给 hook 的快照（`{ now, taskId, conversationId }`；扩展状态经 C2 的 `pi.ext` 读）。
     async fn snapshot(&self) -> Result<Value, String>;
+
+    /// 读一条**会话域**文档（spec §7.2：`HookApi extends DocumentReader`；`plan-mode` 这类扩展
+    /// 把行为状态放在自己的文档里）。缺省 `None`。
+    async fn doc(&self, _kind: &str) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    /// 读一条已提交 entry（spec §7.2 `HookApi.entry`）。缺省 `None`：不给历史的装配方不必实现。
+    async fn entry(&self, _id: Id) -> Result<Option<Value>, String> {
+        Ok(None)
+    }
+
+    /// 读一段**按 entry id 界**的历史区间（升序，含两端，最多 `limit` 条）。
+    ///
+    /// spec §7.2：`HookApi` 没有 `context()` —— run 中途活跃转录会变；问「这轮干了什么」读历史。
+    /// entry 不可变、压缩不删 entry，所以同一个区间在压缩前后 / 重跑中读到的一样。区间里可能
+    /// 混着别人的 entry（展示用写入、压缩摘要、其它任务的），hook 按 `kind` 过滤。
+    async fn entries(&self, _min: Id, _max: Id, _limit: usize) -> Result<Vec<Value>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// 一个扩展的 `beforeTool` / `afterTool` 答案。宿主侧接缝；进程外实现见 `library-extend`。

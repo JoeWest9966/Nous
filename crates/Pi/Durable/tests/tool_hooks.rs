@@ -678,3 +678,100 @@ async fn c3_same_input_same_decision_across_reopen() {
     assert_eq!(text_a, text_b, "同输入同 Decision（同结果）");
     assert_eq!(text_a, "executed #1", "结果来自工具");
 }
+
+// ── 判据（C4 #147，example 26-plan-mode）：行为在扩展自己的文档里 ─────────
+
+/// `plan-mode`：会话文档 `app.plan-mode: {enabled}` 开着时挡住写工具（spec §7.2 的例子）。
+struct PlanMode;
+
+#[async_trait]
+impl ToolHook for PlanMode {
+    fn name(&self) -> &str {
+        "plan-mode"
+    }
+    fn class(&self) -> HookClass {
+        HookClass::Gate
+    }
+    async fn before_tool(
+        &self,
+        call: &ToolCall,
+        _snapshot: &Value,
+        api: &dyn HookApi,
+    ) -> Result<Decision, HookError> {
+        let enabled = api
+            .doc("app.plan-mode")
+            .await
+            .map_err(HookError::Ordinary)?
+            .and_then(|value| value.get("enabled").and_then(Value::as_bool))
+            .unwrap_or(false);
+        let writes = matches!(call.name.as_str(), "write" | "edit");
+        if enabled && writes {
+            Ok(Decision::Block("Plan mode: read-only".into()))
+        } else {
+            Ok(Decision::Pass)
+        }
+    }
+}
+
+/// 建 / 改 plan-mode 文档（`/plan` 这个命令在真机上做的事）。
+async fn seed_plan_mode(session: &Session, enabled: bool, version: i64) {
+    let content = pi_durable::DocumentContent::Base {
+        version,
+        value: json!({ "enabled": enabled }),
+    };
+    let write = if version == 0 {
+        StorageWrite::DocumentCreate {
+            id: 900,
+            record: json!({
+                "id": 900,
+                "kind": "app.plan-mode",
+                "scope": { "kind": "conversation", "conversationId": 2 },
+                "history": "latest",
+                "fork": "initial",
+            }),
+            content,
+        }
+    } else {
+        StorageWrite::DocumentChange { id: 900, content }
+    };
+    session
+        .commit(vec![write], CommitOptions::default())
+        .await
+        .expect("写 plan-mode 文档");
+}
+
+#[tokio::test]
+async fn c4_example_26_plan_mode_blocks_writes_before_the_tool_runs() {
+    let path = temp_db("planmode");
+    let clock = manual();
+    let backend = FakeTool::new("write", Replay::Safe);
+    let (session, scheduler) = open(
+        &path,
+        clock.clone(),
+        backend.clone(),
+        static_hooks(vec![Arc::new(PlanMode)]),
+    )
+    .await;
+    conversation(&session, 2).await;
+    seed_plan_mode(&session, true, 0).await;
+
+    let write = ToolTaskInput::new("call-1", "write", json!({ "path": "a.ts" }), Replay::Safe);
+    let id = create_tool(&scheduler, 2, &write).await;
+    step(&scheduler, id).await;
+    let done = record(&scheduler, id).await;
+    assert_eq!(status(&done).unwrap(), TaskStatus::Terminal);
+    assert_eq!(backend.execs(), 0, "计划模式下写工具不执行");
+    let text = tool_result_text(&session, &done).await;
+    assert!(
+        text.contains("Plan mode: read-only"),
+        "block 文案来自扩展：{text}"
+    );
+
+    // 关掉计划模式之后同一个工具能跑（行为状态在扩展自己的文档里）。
+    seed_plan_mode(&session, false, 1).await;
+    let id = create_tool(&scheduler, 2, &write).await;
+    step(&scheduler, id).await;
+    let done = record(&scheduler, id).await;
+    assert_eq!(backend.execs(), 1, "关掉之后写工具照跑");
+    assert!(tool_result_text(&session, &done).await.contains("executed #1"));
+}

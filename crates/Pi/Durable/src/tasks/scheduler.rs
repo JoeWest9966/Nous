@@ -1035,6 +1035,63 @@ impl Scheduler {
             .await
     }
 
+    /// 同 [`runtime_commit_with`](Self::runtime_commit_with)，但下一状态 / 额外写在那批 entry 的 id
+    /// 铸好之后才算（C4 #147）。
+    pub(crate) async fn runtime_commit_then<F, G>(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        entries: Vec<crate::tasks::runtime::EntryDraft>,
+        extra: Vec<StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<crate::tasks::runtime::Committed, CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+    {
+        self.host
+            .runtime_commit_then(
+                id,
+                entries,
+                extra,
+                mode == InvocationMode::Run,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
+    /// 同 [`runtime_commit_then`](Self::runtime_commit_then)，但这一批里还建若干子任务
+    /// （C4 #147 的 `hookTask`）。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn runtime_spawn_then<F, G>(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        children: Vec<crate::session::tasks::NewTask>,
+        entries: Vec<crate::tasks::runtime::EntryDraft>,
+        extra: Vec<StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(crate::tasks::runtime::Committed, crate::session::tasks::MintedIds), CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+    {
+        self.host
+            .runtime_spawn_then(
+                id,
+                children,
+                entries,
+                extra,
+                mode == InvocationMode::Run,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
     pub(crate) async fn runtime_outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {

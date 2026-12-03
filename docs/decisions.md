@@ -3626,3 +3626,70 @@ afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun
   别把 trait 塞进帧。
 - `tests/system_sections.rs` 的扫描口径是「生产段（`#[cfg(test)]` 之前）+ 去掉 `tests/` 与 dev 层
   `ExtendProbe`」。新增 dev 层 crate 时要一起加进排除名单；它红的时候先看是不是又有人造记录。
+## 2026-12-15 · C4（#147）：其余七种 hook 落在 `tasks::generation_hooks` + `pi.generation` 的 `afterTools` / `yield`
+
+**背景**：上游 §7.2 还剩七种 generation hook（`beforeRequest` / `beforeProviderRequest` /
+`afterResponse` / `onYield` / `afterTools` / `afterRun` / `beforeCompact`）。§8.3 把
+`afterTools` / `yield` 两个相位算在 `pi.generation` version 3 里，`finish` / `drain` 承载
+`afterRun`。C3 已经落过 `beforeTool` / `afterTool` 与 gate。
+
+**决定**：
+
+1. **语义在 `pi-durable`、传输在 `library-extend`（沿用 C3）**。`tasks::generation_hooks` 只放
+   纯类型（`HookTask` / `YieldAnswer` / `CompactDecision` / `HookReport`）、七个组合函数
+   （`HookAsk` 上的方法）与宿主接缝 `GenerationHook` / `GenerationHookRegistry`。进程外扩
+   展怎么把帧送到这里仍未接（与 C3 同一条偏离）；判据用 `StaticGenerationHooks` 注入。
+2. **组合语义逐条照抄 spec §7.2 的表**：`beforeRequest` / `beforeProviderRequest` 是替换链
+   （上一条的替换喂给下一条，只对那一次请求生效）；`afterResponse` 全观察者（延后响应不是终
+   态，不观察）；`onYield` 第一个结果获胜；`afterTools` / `afterRun` 全跑、任务按扩展序拼接；
+   `beforeCompact` 第一个决策获胜。普通 throw 经 `onReport` 记到 hook 所属扩展后继续，abort
+   错误传播。熔断的 hook 跳过（七种都是 observer，没有 gate 语义 → fail-open）。
+3. **`HookApi` 有 `doc` / `entry` / `entries`，没有 `context()`**：run 中途活跃转录会变（压缩
+   摘要 / handoff 的 reset 落地），hook 问「这轮干了什么」读**按 entry id 界**的历史区间 ——
+   entry 不可变、压缩不删 entry，所以同一区间在压缩前后 / 重跑中一样。`doc(kind)` 是
+   `DocumentReader` 那一半（`26-plan-mode` 把状态放在自己的会话文档里）。
+4. **`beforeProviderRequest` 的接缝在 `GenerationBackend`**：pi-durable 不依赖 provider 半，
+   所以 `build_provider_request(model, messages)`（默认 `{model, messages}`）+ `stream_body(model, body, prefill)`
+   （默认从 body 取 messages 后走 `stream`）。真适配器覆盖这两个方法即为「pi-ai 建好 body 之后」。
+5. **续跑用同一条 generation 任务，不新起 successor 任务**（偏离上游 §8.3「creates a successor
+   generation」）：checkpoint 加 `stretch`（续跑段数），`onYield` 的 `{continue}` 追加一条
+   `pi.user` entry、`run.turns` 归 0（每段一整份 `maxTurns` 预算）、回到 `prepare`；输入
+   （submission）保持打开，直到最后一段答完。**反悔点**：需要「旧 generation 完成、`pi.live.run`
+   交给新任务」这种归属（比如宿主按任务 id 展示进度 / 旧任务要独立 abort）时，改成真 successor。
+6. **`onYield` 续跑段的答案 entry 由提交点铸 id**：第一段沿用调用方铸的 `input.entry_id`
+   （A3 判据钉住），续跑段用 `TaskRuntime::mint_id()`（D1 #150 引入）**先铸答案、再铸续跑
+   `pi.user` entry**，两者在同一次提交里落库 —— 上下文的顺序按 entry id，续跑 entry 必须在
+   答案之后，否则下一次 `prepare` 看到最后一条是 assistant（`nothing_to_answer`）。见
+   `docs/pitfalls.md` 2026-12-15。
+7. **`hookTask` 与 fallback 面一起**：`GenerationHookRegistry` 同时给「这条会话问哪些 hook」与
+   「已安装的扩展任务定义」。校验 = 已安装 + 非内置（`pi.*`）+ `initial()` 成功且返回的
+   checkpoint 相位存在；坏请求经 `onReport` 记到 hook 所属扩展后跳过，run 照常结束。`TaskSpec`
+   因此多了一个可选的 `initial`（`with_initial`），built-in `pi.*` 任务不提供。
+8. **一次提交建子任务 + 记下它们 + `waiting`**：`TaskHost::runtime_spawn_then` 在锁内先铸
+   entry id 与子任务 id，再把「下一状态 / 额外写」交给闭包算 —— 于是 `run.afterRun.tasks`、
+   `run.yield`、`waiting.on` 都能与子任务同批落库。崩溃只会落在「建了」或「没建」两侧：
+   `finish` 崩溃重进会**再问一次 hook**（什么都没建）；建了之后只会续 `drain` 的等待。
+9. **`drain` / `yield` / `finish` 到重启上限时按已答收尾**：删 `run`、不记 `runFailure`、
+   `completed` + 答案（inputs `done`），与 spec §8.3 一致；`afterTools` 到限仍按 `tools` 那一
+   支结算 `restart_limit`。
+
+**与 D1 #150（Inbox）的合并**：final 边界不再自己写终态，而是走 D1 的 `apply_final_boundary`
+（答案 entry + 结算 `run.inputs` + 放排队项 + 有选中 user 时同提交起后继 generation）；postTools
+边界（write / steer / followUp 选择）放在 `end_round` 里、**afterTools 任务之后**（spec §8.3：
+afterTools「ends the round as the tools phase ends it」）；terminate 轮选中 `afterRun` 时先进
+`finish`（`run.inputs = []`、输入先结算），否则直接放边界（`RunSummary.last` 仍写进 outcome）。
+`onYield` 的续跑判据用 D1 的 `inbox::plan_boundary(Final)`：边界会选中任何项（user / write /
+reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor 分支换成 C4」这两条由本条接管。
+
+**边界 / 未接**：
+
+- **`beforeCompact` 只留接缝**（`GenerationHook::before_compact` + `HookAsk::before_compact`）。
+  D2 #151 落地后，压缩相位在「范围选定、摘要之前」调一次 `ask.before_compact(&hooks, &compaction)`，
+  `Decline` 就跳过、`Summary(text)` 就用它当摘要即可（判据 `c4_before_compact_first_decision_wins`）。
+- **`admit(tx, draft)` 从任务里够不到**（票据第 6 条）：D1 #150 落了
+  `harness::submissions::admit` / `admit_with`（**Session 级**），但 `TaskRuntime` 手里没有
+  `Session`，所以 `afterRun` / `afterTools` 任务能自己 `commit_with` 追加 entry（判据里就是这么做
+  的），却不能在终态 commit 里准入 write / follow-up / steer。接头接法：给 `TaskHost` /
+  `TaskRuntime` 加一个 `admit(draft, extra)` 投影（内部拿 `Session` 的锁），任务侧即可把
+  「失败起 fix run」「用 steer 改向」写成上游那样。
+- `pi.live.run.yield` 是 §8.2 的加法字段（`RunYield { answer, tasks }`），没有 SSE 投影变化。

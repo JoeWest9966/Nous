@@ -197,6 +197,61 @@ impl TaskRuntime {
         self.commit(Some(next), Vec::new()).await
     }
 
+    /// 同 [`commit_with`](Self::commit_with)，但下一状态与额外写在这一批 entry 的 id 铸好之后
+    /// 才算（C4 #147：答案 entry 的 id 要在同一批里写进 `outcome` / `pi.live.run`）。
+    pub async fn commit_then<F, G>(
+        &self,
+        entries: Vec<EntryDraft>,
+        extra: Vec<crate::StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<Committed, CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+    {
+        self.gate()?;
+        self.scheduler
+            .runtime_commit_then(
+                self.task_id,
+                self.mode,
+                entries,
+                extra,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
+    /// 在同一次提交里建若干**子任务**（C4 #147 的 `hookTask`）：子任务 id 由提交点铸，
+    /// `next_of` / `extra_of` 拿到两组 id（entry / children）之后才决定 `waiting.on` 与
+    /// `pi.live.run.afterRun.tasks`。
+    pub async fn spawn_children<F, G>(
+        &self,
+        children: Vec<crate::session::tasks::NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<crate::StorageWrite>,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, crate::session::tasks::MintedIds), CommitError>
+    where
+        F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+    {
+        self.gate()?;
+        self.scheduler
+            .runtime_spawn_then(
+                self.task_id,
+                self.mode,
+                children,
+                entries,
+                extra,
+                next_of,
+                extra_of,
+            )
+            .await
+    }
+
     /// 推进到下一个 checkpoint（`running`）。
     pub async fn advance(&self, checkpoint: Value) -> Result<TaskRecord, CommitError> {
         self.commit_state(NextState::Running { checkpoint }).await
