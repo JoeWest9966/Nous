@@ -487,7 +487,7 @@ async fn a_crash_mid_continuation_keeps_the_half_written_text() {
         session.clone(),
         nous_sessions::turn::TurnRuntime {
             providers: provider.clone(),
-            tools: Arc::new(BTreeMap::new()),
+            tools: Arc::new(nous_sessions::turn::ToolSet::new()),
             clock: nous_server::clock::system_clock(),
         },
     );

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pi_ai::providers::faux::{FauxProvider, FauxScript};
-use pi_ai::tool::AgentTool;
 use pi_ai::Context;
 use pi_durable::actor::Actor;
 use pi_durable::session::{CommitOptions, Session};
@@ -121,7 +120,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
     }) as Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>;
 
     let provider = FauxProvider::new(FauxScript::new().with_text("hi from the turn"));
-    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools = Arc::new(nous_sessions::turn::ToolSet::new());
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
@@ -220,7 +219,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
     tools.insert("read".to_string(), read);
     let runtime = TurnRuntime {
         providers: provider.clone(),
-        tools: Arc::new(tools),
+        tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: Arc::new(TickingClock),
     };
     let outcome = HarnessTurnDriver::new(session.clone(), runtime)
@@ -389,7 +388,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
     .unwrap();
 
     let provider = FauxProvider::new(FauxScript::new().with_text("agent reply"));
-    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools = Arc::new(nous_sessions::turn::ToolSet::new());
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,
@@ -530,7 +529,7 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
     // `with_partial_interval_ms` 是给判据用的旋钮，生产不调；时钟来自 `TurnRuntime`）。
     let runtime = TurnRuntime {
         providers: provider.clone(),
-        tools: Arc::new(BTreeMap::new()),
+        tools: Arc::new(nous_sessions::turn::ToolSet::new()),
         clock: Arc::new(TickingClock),
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
@@ -651,7 +650,7 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
 
     let script = FauxScript::new().with_text("first answer");
     let provider = FauxProvider::new(script.clone());
-    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools = Arc::new(nous_sessions::turn::ToolSet::new());
     let runtime = TurnRuntime {
         providers: provider.clone(),
         tools,

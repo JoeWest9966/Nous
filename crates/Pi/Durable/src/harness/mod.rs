@@ -4,6 +4,7 @@
 //! `watch` 那套事件流不要（事件走 `nous-wire`），`Session` 那层的回调也不进来。
 
 pub mod abort;
+pub mod agent;
 pub mod clock;
 pub mod generation;
 pub mod inbox;

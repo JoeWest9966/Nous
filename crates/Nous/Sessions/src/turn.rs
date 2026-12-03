@@ -17,9 +17,11 @@ use pi_durable::harness::generation::{
 use pi_durable::harness::live;
 use pi_durable::harness::live::{
     admit_tool_slots, append_tool_output, end_tool_slots, finish_tool_slot, set_tool_output,
-    start_tool_slot, SlotProgress, ToolSlot, ToolStatus,
+    start_tool_slot, unoffer_tool_slot, SlotProgress, ToolSlot, ToolStatus,
 };
+use pi_durable::harness::agent::{to_tool_declaration, Agent, AgentState};
 use pi_durable::harness::clock::Clock;
+use pi_durable::harness::registry::ToolDecl;
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::types::TerminalReason;
 
@@ -82,9 +84,102 @@ pub trait TurnDriver: Send + Sync {
 #[derive(Clone)]
 pub struct TurnRuntime {
     pub providers: Arc<dyn Provider>,
-    pub tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>>,
+    /// 工具目录：实现 + 声明（`callers` / `deferred`）。**每轮按会话的 `pi.agent` 再解析**
+    /// （`modelTools` 只收窄模型面，见 [`ToolSet::resolve`]）。
+    pub tools: Arc<ToolSet>,
     /// 这一轮用的时钟：partial 节拍闸与 `generation.startedAt` 都读它。
     pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
+}
+
+/// 宿主交给一轮的**工具目录**：工具实现 + 声明面（spec §7.3 的 `callers` / `deferred`）。
+///
+/// 为什么实现与声明分开放：`Arc<dyn AgentTool>` 只有 pi-ai 的 schema，`callers` / `deferred`
+/// 是应用元数据（`nous.json` / 扩展握手给的），模型永远不该看见它们。目录把它们配起来，
+/// [`resolve`](Self::resolve) 再把「这一轮给模型什么、嵌套调用能解析什么」算成三张表。
+#[derive(Clone, Default)]
+pub struct ToolSet {
+    tools: BTreeMap<String, Arc<dyn AgentTool>>,
+    declarations: BTreeMap<String, ToolDecl>,
+}
+
+impl ToolSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 装一个工具，声明取缺省（`callers` = 两者都行、不 `deferred`）。
+    pub fn insert(&mut self, name: impl Into<String>, tool: Arc<dyn AgentTool>) {
+        self.insert_declared(name, tool, ToolDecl::new(""));
+    }
+
+    /// 装一个工具，连同它的声明（`callers` / `deferred`）。声明里的 `name` 会被工具名覆盖。
+    pub fn insert_declared(
+        &mut self,
+        name: impl Into<String>,
+        tool: Arc<dyn AgentTool>,
+        mut decl: ToolDecl,
+    ) {
+        let name = name.into();
+        decl.name = name.clone();
+        self.declarations.insert(name.clone(), decl);
+        self.tools.insert(name, tool);
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
+        self.tools.get(name).cloned()
+    }
+
+    pub fn len(&self) -> usize {
+        self.tools.len()
+    }
+
+    /// 目录里的工具名（按名字序）。装配点用它填 `plugin` / `tool_names` 这类清单。
+    pub fn names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// 实现表的副本（没有每调用环境时，一轮直接用目录里的工具跑）。
+    pub fn to_map(&self) -> BTreeMap<String, Arc<dyn AgentTool>> {
+        self.tools.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tools.is_empty()
+    }
+
+    /// 目录里的全部声明，按名字序（缺省声明的补上 `ToolDecl::new`）。
+    pub fn declarations(&self) -> Vec<ToolDecl> {
+        self.tools
+            .keys()
+            .map(|name| {
+                self.declarations
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| ToolDecl::new(name.clone()))
+            })
+            .collect()
+    }
+
+    /// `conversation.agent()` 的工具面：存储选择 × 目录 → 三张表。
+    pub fn resolve(&self, state: &AgentState) -> Agent {
+        pi_durable::harness::agent::resolve_declarations(state, self.declarations())
+    }
+
+    /// 嵌套调用（`executeTool()`）的解析面（`agent.callable`）：生产 `ToolBackend::callable`
+    /// 就是拿它回答「这条会话里工具之间能调谁」。
+    pub fn callable_for(&self, state: &AgentState) -> Vec<ToolDecl> {
+        self.resolve(state).callable
+    }
+}
+
+impl From<BTreeMap<String, Arc<dyn AgentTool>>> for ToolSet {
+    fn from(tools: BTreeMap<String, Arc<dyn AgentTool>>) -> Self {
+        let mut set = Self::new();
+        for (name, tool) in tools {
+            set.insert(name, tool);
+        }
+        set
+    }
 }
 
 /// 一次工具调用的执行环境 + 绑定到它的工具表。
@@ -606,11 +701,23 @@ impl TurnDriver for HarnessTurnDriver {
         if let Some(message) = &prefill_message {
             context.messages.push(Message::Assistant(message.clone()));
         }
-        let tool_list: Vec<pi_ai::Tool> = self
-            .runtime
+        // `conversation.agent()` 的工具面（spec §2.2 / §7.3）：存储选择（`pi.agent` 的 `tools` /
+        // `modelTools`）× 目录声明 → 给模型的 `tools`（已启用、`callers` 含 model、被 `modelTools`
+        // 选中）与嵌套调用解析用的 `callable`。**`modelTools` 只收窄模型面**，不动 `callable`。
+        let agent_state = pi_durable::session::commands::agent_state(&self.session, conversation)
+            .await
+            .map_err(|error| error.to_string())?;
+        let agent = self.runtime.tools.resolve(&agent_state);
+        // 模型可见的声明只留 pi-ai `Tool` 的字段：`callers` / `deferred` 是应用元数据，不进转录。
+        let tool_list: Vec<pi_ai::Tool> = agent
             .tools
-            .values()
-            .map(|tool| tool.schema().clone())
+            .iter()
+            .filter_map(|decl| {
+                self.runtime
+                    .tools
+                    .get(&decl.name)
+                    .map(|tool| to_tool_declaration(decl, tool.schema()))
+            })
             .collect();
         context.tools = tool_list;
 
@@ -701,6 +808,34 @@ impl TurnDriver for HarnessTurnDriver {
         for call in tool_blocks.iter() {
             tool_calls.push(call.id.clone());
 
+            // 请求里没提供这个工具（spec §7.3）：任务不跑，槽标 `unoffered`，错误结果回给模型。
+            // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]`：模型点得到一个它没被给的
+            // 名字，也只能拿到 `tool_unavailable` —— 工具之间的调用不走这条门。
+            if !agent.offers(&call.name) {
+                commit_live_change(&self.session, live, |snapshot| {
+                    unoffer_tool_slot(live, snapshot, &call.id)
+                })
+                .await?;
+                context.messages.push(Message::ToolResult(Box::new(
+                    pi_ai::types::ToolResultMessage {
+                        role: Default::default(),
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: pi_ai::tool::AgentToolResult::text(format!(
+                            "Tool {} is not available",
+                            call.name
+                        ))
+                        .into_content(),
+                        details: None,
+                        usage: None,
+                        added_tool_names: Vec::new(),
+                        is_error: true,
+                        timestamp: chrono_millis() as i64,
+                    },
+                )));
+                continue;
+            }
+
             // spec §8.4：**每次执行前**用 `HarnessOptions.env` 造一次环境，并在它上面跑工具。
             // fresh per call 是允许的（`edit` / `write` 按 env 的 id + 路径串行化）。env 抛错
             // 或没有环境 → 这次调用收敛成错误结果（模型收到），run 不崩。
@@ -717,7 +852,7 @@ impl TurnDriver for HarnessTurnDriver {
                         BTreeMap::new()
                     }
                 },
-                None => (*self.runtime.tools).clone(),
+                None => self.runtime.tools.to_map(),
             };
             if let Some(error) = env_error {
                 // 槽没跑过（pending → done，不进 running）：状态转换照样自带一次提交。

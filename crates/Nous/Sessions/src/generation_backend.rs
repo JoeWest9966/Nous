@@ -66,16 +66,27 @@ impl ProviderBackend {
         }
     }
 
-    fn tools_schema(&self) -> Vec<pi_ai::Tool> {
-        self.runtime
+    /// 模型可见的工具表（spec §2.2 / §7.3）：存储选择（`pi.agent`）收窄之后的 `agent.tools`。
+    /// 声明只留 pi-ai `Tool` 的字段（`toToolDeclaration`），应用元数据不进转录。
+    async fn tools_schema(&self) -> Result<Vec<pi_ai::Tool>, String> {
+        let state = pi_durable::session::commands::agent_state(&self.session, self.conversation)
+            .await
+            .map_err(|error| error.to_string())?;
+        let agent = self.runtime.tools.resolve(&state);
+        Ok(agent
             .tools
-            .values()
-            .map(|tool| tool.schema().clone())
-            .collect()
+            .iter()
+            .filter_map(|decl| {
+                self.runtime
+                    .tools
+                    .get(&decl.name)
+                    .map(|tool| pi_durable::harness::agent::to_tool_declaration(decl, tool.schema()))
+            })
+            .collect())
     }
 
     fn tools(&self) -> BTreeMap<String, Arc<dyn AgentTool>> {
-        (*self.runtime.tools).clone()
+        self.runtime.tools.to_map()
     }
 }
 
@@ -97,7 +108,7 @@ impl GenerationBackend for ProviderBackend {
                 context.messages.push(message);
             }
         }
-        context.tools = self.tools_schema();
+        context.tools = self.tools_schema().await?;
         let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
         let stream = self
             .runtime

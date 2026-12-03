@@ -3693,3 +3693,64 @@ reset）就不续跑。D1 决策里「不做 afterRun 任务」与「successor �
   `TaskRuntime` 加一个 `admit(draft, extra)` 投影（内部拿 `Session` 的锁），任务侧即可把
   「失败起 fix run」「用 steer 改向」写成上游那样。
 - `pi.live.run.yield` 是 §8.2 的加法字段（`RunYield { answer, tasks }`），没有 SSE 投影变化。
+
+## 2026-12-17 · B4（#141）：工具管道四层 —— `callers` / `modelTools` / `deferred` / 嵌套 `executeTool`
+
+**拍板**：§7.3 的四层是**解析**（纯函数）+ **任务**（`pi.tool` 的嵌套路径）两件事，中间不夹第三套状态。
+
+1. **`agent` 解析是纯函数**（`harness::agent::resolve_declarations` / `resolve`）：输入是
+   `pi.agent` 的 `tools` / `modelTools` + 已启用声明（带 `callers` / `deferred`），输出四张表
+   `enabled` / `tools`（给模型）/ `callable`（嵌套解析面）/ `deferred`（模型可调但没装载）。
+   `modelTools` **只收窄 `tools`**，绝不进 `callable`；谁都不能加宽 `tools`（点到一个没启用的名字
+   无声消失）；`deferred` 只是「不给模型」，其它工具随时可调，`modelTools` 的数组或 `add` 点名
+   即装载。`AgentState` 从 `pi.agent` 文档读（`session::commands::agent_state`，只读、不建文档）。
+2. **声明面与实现面分开**：`ToolSet`（`turn.rs`）把 `Arc<dyn AgentTool>` 与 `ToolDecl` 配对，
+   `turn.rs` 与 `generation_backend` 都读 `resolve()`；模型可见的声明只经 `to_tool_declaration`
+   （pi-ai `Tool` 的字段），`callers` / `deferred` 是应用元数据，结构性不进转录。生产 5 个内置
+   工具没有声明来源（全部缺省 = 两者都行）；扩展清单给 `callers` / `deferred` 是后续票的事。
+3. **`callers` 的缺省与空数组不同**：不写 = 两者都行（`Callers::both`），写 `[]` = 谁都不能调。
+   内部用 `Option<Vec<Caller>>` 表达，别改成 `Vec`（否则缺省会变成「谁都不能调」）。
+4. **嵌套调用 = 一次普通 `pi.tool` 任务 + 三个同批写**：子任务（owner = 调用方）、
+   `NestedCallDoc` 成员（`pi.tool.nested-call`，task 作用域，key = 嵌套 key）、
+   `pi.live.nestedTools` 槽。三样缺一不可：只建任务不写槽，「有调用在跑」没人看得见、
+   `checkpoint_when` 也永远为假。重放（同一趟 / replay-safe 重跑 / 唤醒后）先找成员文档，
+   同工具同参数就复用任务，不同就 `Err`（spec：throws），**不重跑子调用**。
+5. **`wait: true` 在本库不是「阻塞 await」**：调度器串行，handler 里不能重入调度循环，所以
+   `NestedCalls::execute_tool` 只建任务/返回句柄；要等就 park 在 B3 的
+   `{kind:"wait", on:[taskId], policy}` 上，醒来带同一个 key 再 `result(key)`。`result()` 在子任务
+   还活着时返回 `None`（上游是 await）—— 这是**结构性偏离**，换来的是一条不会死锁的串行调度线。
+   缺省 key 是「这次 invocation 里的位置」（`1`,`2`,…）；唤醒后位置不稳定，必须显式 key；显式 key
+   的规则逐字对齐上游 `/^[1-9][0-9]*$/`（`0` / `007` 是合法 key）。
+6. **嵌套结果的落点**：回执恒为 `{kind:"nested"}`（不追加 entry，模型只看见调用方自己写的那条）；
+   终态提交把 `NestedToolExecutionResult`（无 `output`、无 `control`）写进调用方成员文档的
+   `result`，槽同批 `done` + `summary`。调用方结算时把名下（含更深）的嵌套槽**传递删掉**，并在
+   **同一批**给它还活着的嵌套调用打 abort 标记（spec §7.3「结算前先 abort 自己名下的活调用」）；
+   自有工作没排干时走 `completing` hold（spec §5.5 rule 4），成员文档因此还在，子调用的 aborted
+   结果仍能落进去，直到调用方终态才随任务域文档退役。
+7. **子任务 faulted / 孤儿时给合成错误**（`fallbackResult`）：`result()` 在成员文档没有 `result`
+   且子任务已终态时合一个 `isError` 结果（诊断码就是 outcome 的 `faulted` / `orphaned`），不让
+   调用方永远等一份不会落库的结果。没有它，调度器的「终态提交没跑成」会变成调用方的死等。
+8. **`pi.live` 槽的状态转换**：`nestedTools` 槽在 intent 提交里进 `running`（并换成实参）、park 时
+   换 `sleeping` / `waiting`、唤醒回 `running`、终态 `done` + `summary`。这条补上 D4 #153 留给
+   「工具 park 接线」的写入点（`ToolStatus::{Sleeping,Waiting}` 此前只有值、没有写入者）。
+9. **`unoffered` 走同一条门**：模型点到一个请求里没提供的名字（`modelTools` 收窄或
+   `callers:["tools"]`），`turn.rs` 不建任务，槽标 `unoffered` + `done`，回 `tool_unavailable`
+   错误结果。工具之间的调用不走这条门（它们解析在 `callable`）。
+
+**边界 / 未做**：
+
+- 不做 codemode、不做 `tool_search` 本体（合法不采纳项）；`deferred` 只立声明语义，装载动作
+  （`control.addTools` 写回 `modelTools`）等 §8.5 的真装配。
+- 生产 `ToolBackend` 适配器（把 `nous-extend::call_tool_resumed` 包成 `ToolBackend`、并按清单
+  解析每个工具的 `replay`）仍待 A2 的调度器薄壳接线（服务端还没有 `Scheduler` 实例），B4 的判据
+  用假 backend 钉语义。
+- `usage` 只**带在结果上**（`ToolExecutionResult.usage` → `NestedToolExecutionResult.usage` →
+  `summary.usage`），没有写 `pi.usage`：D3 #152 正在并行落，合并时在同一个结算口接上（先按现有
+  记账口写，别在这里自建第二个账）。
+- 嵌套调用的 `arguments` 结构比较走 `serde_json::Value` 的相等（对象键序无关），不另写 jsonEqual。
+
+**反悔点**：若将来并行调度落地（多个 tool invocation 真并发），把 `result()` 的「返回 None」改成
+真正的等待（或 `execute_tool` 的 `wait:true` 直接在调度器里等），并让结算前的 abort + 等待
+（wait children settle）落在 `settle` 之外的一次驱动里；那时 §7.3 的「调用方永远不早于自己的嵌套
+调用终态」可以用真等待表达，不必再靠 `completing` hold。若 `pi.agent` 的 `modelTools` 需要
+`control.addTools` 的写入口，加在 `tasks::generation` 的 `tools` 相位，不要加在 `turn.rs`。

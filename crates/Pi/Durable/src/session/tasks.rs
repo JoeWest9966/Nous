@@ -152,12 +152,28 @@ pub enum ToolOutcome {
     Aborted,
 }
 
+/// 一次工具任务的**回执形状**（spec §7.3 `ToolTaskResult`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolReceipt {
+    /// 模型发起的调用：追一条 `pi.tool-result` entry，回执带 `entryId`（版本 1 形状，控制器与
+    /// 现有判据都按 `outcome.result.entryId` 读）。
+    Model,
+    /// 嵌套调用（`executeTool()`）：**不追加 entry**，结果写进调用方的 `NestedCallDoc` 成员，
+    /// 回执是 `{ kind: "nested" }`。结果本身由调用方在边界（`extra`）里写好。
+    Nested { parent_task: Id, key: String },
+}
+
 /// 一次工具终态提交的输入。`submission` 是「由它 settle 的 submission」收口后的记录。
 #[derive(Clone, Debug)]
 pub struct ToolFinishPlan {
     pub result: ToolResultEntry,
     pub outcome: ToolOutcome,
     pub submission: Option<Value>,
+    /// 回执形状：默认模型发起的调用。
+    pub receipt: ToolReceipt,
+    /// 与终态**同一次提交**的额外写（嵌套调用的结果文档 + `pi.live.nestedTools` 槽）。
+    /// 放进这一批而不是写两次：崩溃后不会出现「任务终态了、结果没落文档」。
+    pub extra: Vec<StorageWrite>,
 }
 
 impl ToolFinishPlan {
@@ -167,7 +183,36 @@ impl ToolFinishPlan {
             result,
             outcome: ToolOutcome::Completed,
             submission: None,
+            receipt: ToolReceipt::Model,
+            extra: Vec::new(),
         }
+    }
+
+    /// 嵌套调用（spec §7.3）：不追加 entry，结果写进调用方的 `NestedCallDoc`。
+    pub fn nested(
+        result: ToolResultEntry,
+        outcome: ToolOutcome,
+        parent_task: Id,
+        key: impl Into<String>,
+        extra: Vec<StorageWrite>,
+    ) -> Self {
+        Self {
+            result,
+            outcome,
+            submission: None,
+            receipt: ToolReceipt::Nested {
+                parent_task,
+                key: key.into(),
+            },
+            extra,
+        }
+    }
+
+    /// 同一批里额外写的东西（嵌套调用的结果文档 / 槽）。
+    #[must_use]
+    pub fn with_extra(mut self, extra: Vec<StorageWrite>) -> Self {
+        self.extra = extra;
+        self
     }
 
     pub fn with_outcome(mut self, outcome: ToolOutcome) -> Self {
@@ -698,7 +743,7 @@ impl TaskHost {
             extra,
             abort_mark_rejects,
             move |_ids| next,
-            |_ids| Vec::new(),
+            |_ids| Ok(Vec::new()),
         )
         .await
     }
@@ -720,7 +765,7 @@ impl TaskHost {
     ) -> Result<Committed, CommitError>
     where
         F: FnOnce(&MintedIds) -> Option<NextState>,
-        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
     {
         let (committed, _ids) = self
             .runtime_ids_then(
@@ -755,7 +800,7 @@ impl TaskHost {
     ) -> Result<(Committed, MintedIds), CommitError>
     where
         F: FnOnce(&MintedIds) -> Option<NextState>,
-        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
     {
         self.runtime_ids_then(
             id,
@@ -782,7 +827,7 @@ impl TaskHost {
     ) -> Result<(Committed, MintedIds), CommitError>
     where
         F: FnOnce(&MintedIds) -> Option<NextState>,
-        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
     {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
@@ -839,7 +884,9 @@ impl TaskHost {
         writes.extend(child_writes);
         writes.extend(entry_writes);
         writes.extend(extra);
-        writes.extend(extra_of(&ids));
+        writes.extend(
+            extra_of(&ids).map_err(|message| CommitError::Task(TaskError::Shape(message)))?,
+        );
         if !writes.is_empty() {
             commit_and_publish(&self.session, &mut guard, writes)
                 .await
@@ -1219,6 +1266,8 @@ impl TaskHost {
                         result,
                         outcome: ToolOutcome::Interrupted,
                         submission: None,
+                        receipt: ToolReceipt::Model,
+                        extra: Vec::new(),
                     },
                 )
                 .await
@@ -1252,11 +1301,15 @@ impl TaskHost {
                 },
                 outcome: ToolOutcome::Completed,
                 submission: None,
+                receipt: ToolReceipt::Model,
+                extra: Vec::new(),
             },
             Err(message) => ToolFinishPlan {
                 result: ToolResultEntry::error(spec.tool_call_id, spec.tool_name, message),
                 outcome: ToolOutcome::Failed,
                 submission: None,
+                receipt: ToolReceipt::Model,
+                extra: Vec::new(),
             },
         };
         self.finish_tool(id, plan).await
@@ -1274,17 +1327,43 @@ impl TaskHost {
             return Err(TaskError::Shape(format!("task {id} is already terminal")).into());
         }
         let now = self.now_ms();
-        let entry_id = storage_mut(guard)?.mint_id()?;
-        let entry = effect::tool_result_entry(&record, entry_id, &plan.result, now);
-        let outcome = match plan.outcome {
-            ToolOutcome::Completed => effect::completed_outcome(entry_id),
-            ToolOutcome::Failed => {
-                effect::failed_outcome(entry_id, format!("Tool {} failed", plan.result.tool_name))
+        // 嵌套调用**不铸 entry**：结果住在调用方的 `NestedCallDoc` 里（spec §7.3），
+        // 模型永远不会看见它 —— 除非调用方自己写进自己的结果。
+        let entry_id = match &plan.receipt {
+            ToolReceipt::Model => Some(storage_mut(guard)?.mint_id()?),
+            ToolReceipt::Nested { .. } => None,
+        };
+        let entry = entry_id.map(|entry_id| {
+            effect::tool_result_entry(&record, entry_id, &plan.result, now)
+        });
+        let outcome = match (&plan.receipt, plan.outcome) {
+            (ToolReceipt::Nested { .. }, ToolOutcome::Completed) => effect::nested_outcome("completed", None),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Failed) => effect::nested_outcome(
+                "failed",
+                Some(format!("Tool {} failed", plan.result.tool_name)),
+            ),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Interrupted) => effect::nested_outcome(
+                "failed",
+                Some(format!(
+                    "Tool {} was interrupted and was not run again",
+                    plan.result.tool_name
+                )),
+            ),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Aborted) => effect::nested_outcome("aborted", None),
+            (ToolReceipt::Model, ToolOutcome::Completed) => {
+                effect::completed_outcome(entry_id.expect("model calls mint an entry"))
             }
-            ToolOutcome::Interrupted => {
-                effect::interrupted_outcome(entry_id, &plan.result.tool_name)
+            (ToolReceipt::Model, ToolOutcome::Failed) => effect::failed_outcome(
+                entry_id.expect("model calls mint an entry"),
+                format!("Tool {} failed", plan.result.tool_name),
+            ),
+            (ToolReceipt::Model, ToolOutcome::Interrupted) => effect::interrupted_outcome(
+                entry_id.expect("model calls mint an entry"),
+                &plan.result.tool_name,
+            ),
+            (ToolReceipt::Model, ToolOutcome::Aborted) => {
+                effect::aborted_outcome(entry_id.expect("model calls mint an entry"))
             }
-            ToolOutcome::Aborted => effect::aborted_outcome(entry_id),
         };
         // `completing` hold：任务自有普通工作还活着 → 先 hold（spec §5.5 rule 4）。
         let held = {
@@ -1309,8 +1388,13 @@ impl TaskHost {
             (record, retire)
         };
         let next_record = machine::stamp_lifecycle(&next_record, Some(&record), now);
-        let writes =
-            effect::tool_finish_batch(&next_record, &entry, &retire, plan.submission.as_ref())?;
+        let writes = effect::tool_finish_batch(
+            &next_record,
+            entry.as_ref(),
+            &retire,
+            plan.submission.as_ref(),
+            &plan.extra,
+        )?;
         Ok((next_record, held, writes))
     }
 

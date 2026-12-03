@@ -148,7 +148,7 @@ async fn env_error_becomes_an_error_result_and_the_run_finishes() {
     );
     let runtime = TurnRuntime {
         providers: provider.clone(),
-        tools: Arc::new(BTreeMap::new()),
+        tools: Arc::new(nous_sessions::turn::ToolSet::new()),
         clock: Arc::new(TickingClock),
     };
     let materials: Arc<dyn CallMaterials> = Arc::new(PerConversationMaterials {

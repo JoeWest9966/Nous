@@ -208,7 +208,7 @@ impl TaskRuntime {
     ) -> Result<Committed, CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>,
     {
         self.gate()?;
         self.scheduler
@@ -236,7 +236,7 @@ impl TaskRuntime {
     ) -> Result<(Committed, crate::session::tasks::MintedIds), CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<crate::StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>,
     {
         self.gate()?;
         self.scheduler
@@ -332,6 +332,20 @@ impl TaskRuntime {
         self.gate()?;
         self.scheduler
             .runtime_find_document(self.conversation_id, kind)
+            .await
+    }
+
+    /// 按 `(kind, key)` 取 `task_id` 作用域里**在世**的文档（B4 #141 的 `NestedCallDoc`：
+    /// 调用方的任务域文档族，key = 嵌套调用的 key）。缺文档返回 `None`。
+    pub async fn task_document(
+        &self,
+        task_id: Id,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<crate::StoredDocument>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_find_task_document(task_id, kind, key)
             .await
     }
 
