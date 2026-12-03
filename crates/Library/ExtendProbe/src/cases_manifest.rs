@@ -154,7 +154,7 @@ pub fn protocol_mismatch() -> i32 {
         manifest("evil", "exts-evil", "0.1.0", &[("evil", "evil")], &["prompts"]),
         "exts-evil",
     );
-    std::fs::write(sandbox.exts.join("evil/mode"), "protocol4").expect("mode");
+    std::fs::write(sandbox.exts.join("evil/mode"), "protocol3").expect("mode");
     chmod_world(&sandbox.exts);
     let runtime = sandbox.runtime();
     let results = runtime.start_all();
@@ -167,13 +167,13 @@ pub fn protocol_mismatch() -> i32 {
         .render_turn(7, 1, "/tmp")
         .text
         .contains("You are an agent inside Nous");
-    if !error.contains("protocol_host=3") || !error.contains("protocol_ext=4") {
+    if !error.contains("protocol_host=4") || !error.contains("protocol_ext=3") {
         eprintln!("nous-ext-probe: 协议不符的原因不对：{error}");
         return 1;
     }
     kv(&[
-        ("protocol_host", "3".to_string()),
-        ("protocol_ext", "4".to_string()),
+        ("protocol_host", "4".to_string()),
+        ("protocol_ext", "3".to_string()),
         ("old_still_serving", if old_still_serving { "1" } else { "0" }.to_string()),
     ]);
     0

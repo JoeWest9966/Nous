@@ -1,0 +1,12 @@
+name = "env-local"
+vendor = "Nous"
+version = "0.1.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                   # 0.1.0：B5 #142 首次落地（真实 FileSystem + Shell + 可选 listFiles）
+layer = "platform"         # 必须 == docs/plugins.md 的 layer 列
+crate = "nous-env-local"
+
+[requires]                 # cargo metadata 里的内部 workspace 依赖集合
+nous-env = "^0.1"
+
+[provides]
+capability = "env-local"

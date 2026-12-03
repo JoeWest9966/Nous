@@ -1,7 +1,7 @@
 {
   "name": "nameplate",
   "version": "0.1.0",
-  "protocol": 3,
+  "protocol": 4,
   "file": "exts-nameplate",
   "entry": "exts-nameplate",
   "sections": [],

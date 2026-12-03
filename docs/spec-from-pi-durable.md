@@ -26,30 +26,30 @@
 | §2 Core records / entries / submissions | 会话、entry、fork、submission | 已落 |
 | §3 Documents | 文档域、rewind、fork-asOf | 已落（`pi.ext` 是新增 kind，见 C2 #145） |
 | §4 / §4.1 事务 / deferred commit | 提交线、延后落库 | 提交线已落；**deferred 不做**（永久，见 §3） |
-| §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | **A1 #133** |
-| §5.2–5.3 Effect sandwich / Terminal | intent→副作用→outcome；终态原子四件事 | **A5 #134** |
+| §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | 已落（A1 #133：`pi_durable::tasks` + `session::tasks::TaskHost`；调度循环仍在 A2） |
+| §5.2–5.3 Effect sandwich / Terminal | intent→副作用→outcome；终态原子四件事 | 已落（A5 #134：`pi_durable::tasks::effect` + `session::tasks::TaskHost` 的 `commit_intent` / `recover_tool` / `finish_tool` / `finalize_completing`；接线到 turn 工具环等 A2 调度器与 B3 park） |
 | §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership | **A2 #135** |
-| §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | **B1 #138** |
-| §5.7 Signals | 等外部世界、`harness.signal()` | **B2 #139**（含 `/v1` 投递端点） |
+| §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`） |
+| §5.7 Signals | 等外部世界、`harness.signal()` | 已落（B2 #139：`pi_durable::tasks::signals` + `TaskHost::signal` / `signal_writes` / `read_signal`，`NextState::Sleeping` 带 `signals`、预留写 `wake`，`/v1/tasks/:id/signal`；`migrate` 回调与 signal 注册表未做） |
 | §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | **D1 #150** |
-| §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | **C0 #143** |
+| §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | 已落（C0 #143：`pi_durable::harness::registry`） |
 | §7.1 wraps | 工具 / 段装饰 | **C6 #149（先选边）** |
 | §7.2 Hooks（9 种） | beforeTool / afterTool | **C3 #146** |
 | §7.2 其余七种 | beforeRequest…afterRun | **C4 #147**（beforeCompact 挂 D2） |
 | §7.3 工具管道 | callers / modelTools / deferred / 嵌套 | **B4 #141** |
-| §7.3 park | 工具挂起、cancel、invalid_park | **B3 #140** |
+| §7.3 park | 工具挂起、cancel、invalid_park | 已落（B3 #140：`tasks::tool` 的 `pi.tool` 三相位任务 `call` / `execute` / `parked` + `ToolBackend` 注入；park 的 checkpoint 由宿主落 `parked` checkpoint、唤醒注入 `wake`/`checkpoint`；`cancel` / `invalid_park` / replay 策略；判据 `tasks_tool_park.rs` + SDK `park_frame.rs`）。生产 `ToolBackend` 适配器（接 `nous-extend::call_tool_resumed`）与嵌套槽位归 B4 |
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23）；吃文档与写路径合并在 **C5 #148** |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
 | §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
-| §8.3 Generation | 七相位任务 | **A3 #136**（`resume.rs` 行为保留、并入 prepare） |
-| §8.4 Tool 任务 | call / execute / parked 相位 | 随 A3 + B3；调用身份 **C1 #144** |
-| §8.5 工具轮 / maxTurns | 回合上限与结算 | 随 A3 |
+| §8.3 Generation | 七相位任务 | 已落骨架（A3 #136：`tasks::generation` 七相位 `TaskSpec` + 生产适配器 `nous_sessions::generation_backend`；判据 `generation_task.rs` / `generation_adapter.rs`）。**`turn.rs` 薄壳待接线**（等 A4/C4/D1，见 decisions 2026-12-13） |
+| §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 + abort handler；调用身份 **C1 #144**） |
+| §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |
 | §8.6 `pi.usage` | 用量入文档域 | **D3 #152**（现在 DataManager 是独立账，偏离） |
 | §8.7 Compaction | 手动 / 阈值 / 溢出、modelOverrides | **D2 #151** |
 | §9 watch / ConversationView | 状态视图 | **不采纳**（我们走 SSE 事件流），见 §3 |
 | §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |
-| Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | **A4 #137** |
+| Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | 已落（A4 #137：`reset()` 命令 + `pi.inbox` 最小队列；`pi.generation` 在工具轮边界落地 reset、`control.handoff` 继续 run、`control.terminate` 结束；`context` 按 head 标记切新上下文。判据 `generation_reset.rs`。**生产 `turn.rs` 接线仍待薄壳**，见 decisions 2026-12-13 A4） |
 | ExecutionEnv（§2.2 / §8.4） | 每会话执行环境 | **B5 #142** |
 | group-commit（`docs/group-commit.md`） | 提交合批 | **D6 #155**（最后，benchmark 先行） |
 

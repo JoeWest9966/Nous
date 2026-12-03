@@ -32,7 +32,7 @@
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `detaches retained writes and every returned record`（32 案里的一条，不是整个文件 —— 其余 20 条已在 `conformance/storage_conformance.rs`）：JS 的对象别名问题，同一个对象既能被调用方改、又能被后来的提交改。Rust 里记录以 `Value` 交出、行以 `Vec<SqliteRow>` 克隆，不存在共享引用，照抄只能写成恒真断言（决定：#21） | 2026-11-17 |
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `detaches prototype-like JSON keys without changing object prototypes`：同上的别名问题的另一半 —— `serde_json::Value` 是树，没有原型链，`__proto__` 只是一个普通键（决定：#21） | 2026-11-17 |
 | `packages/durable/src/testing/storage-conformance.ts` | pi@v1.5.2 | **案** `reserves ID 1 for the immutable root conversation`：**本库不种根会话**。上游迁移写死一条 id = 1 的根会话，本库迁移只建表、不写记录 —— 这是故意差别，不是漏了。证据：`fixtures/agent.sqlite` 里 `select count(*) from conversations where id=1` = **0**，`min(id)` = 2（决定：#21） | 2026-11-17 |
-| `packages/durable/src/testing/env-conformance.ts` | pi@v1.5.2 | 633 行 / 20 个 `createCase(` —— **是规范，但没有可测的真后端**：本库 `nous-env` 只有 trait（`FileSystem` / `Shell` / `ExecutionEnv`），一个实现都没有，而 conformance 测的正是真后端。造个假后端让它绿，什么也证明不了，那就是「绿得浅」。等本地 `FileSystem` + `Shell` 实现落地再抄（决定：#15）。**2026-12-10：兑现条件已排进 B5 #142**（ExecutionEnv 接入工具执行后，套件在真后端上跑；在那之前本行保持「不提货」） | 2026-11-17 |
+| `packages/durable/src/testing/env-conformance.ts` | pi@v1.5.2 | **案** 9 个 `watchCase`（`watch reports …` / `watch follows …` / `watch keeps …` / `watch skips …` / `watch stops …`）：`watch` 是可选能力，B5 #142 不实现原生文件监听（`not_supported`）。**其余 20 个 `createCase` 已在 `crates/Nous/EnvLocal/conformance/env_conformance.rs` 于真后端（`nous-env-local`）上跑绿**（B5 #142） | 2026-12-10 |
 | `packages/durable/src/testing/storage-benchmark.ts` | pi@v1.5.2 | 500 行 benchmark，`createCase(` 调用点 **0** —— 不是规范，与 `FLOOR.tsv` 的用例数下限无关。本库的性能基线是 `docs/bench-commit.md` 里那几条，按本库的写路径重写（1,000 次即时提交、每 100 次打一次 base、链长 200/400/800 的单次提交中位数）；照抄上游 benchmark 量的是上游实现（决定：#15） | 2026-11-17 |
 | `packages/durable/src/testing/{assertions,runner,types,index,commit-writes}.ts` | pi@v1.5.2 | 五个**工具**文件（共 169 行）：断言门面 / 用例注册器 / 用例类型 / 出口 / 提交写入辅助，`createCase(` 调用点 0。本库只有一张规范文件，夹具与断言就内联在 `conformance/storage_conformance.rs` 顶部（`backend` / `conversation` / `count` / `revision_count` / `delta` …），照抄注册器等于给不存在的东西造一层间接（决定：#15） | 2026-11-17 |
 
@@ -42,6 +42,7 @@
 | `packages/durable/src/tool-search/**` | pi@v1.5.2 | `tool_search` 工具本体（搜索并装载 deferred 工具）。注意：**`deferred` 声明语义在 B4 #141 要做**，不做的只是这个搜索工具（决定：#132） | 2026-12-10 |
 | `packages/durable/src/images/**` | pi@v1.5.2 | 图片适配（fit / resize / EXIF）。本库尚不支持图片输入，支持时再评（决定：#132） | 2026-12-10 |
 | `packages/durable/src/env/node.ts` | pi@v1.5.2 | Node 执行环境实现。本库环境是 Rust 的 `nous-env`，B5 #142 只接 trait 与一致性纪律，不搬 Node 实现（决定：#132） | 2026-12-10 |
+| `packages/durable/src/session/transaction.ts` | pi@v1.5.2 | §4.1 deferred commit 的 `plans` / `holds` 延后落库机制（`CommitPersistence.deferred`、`persistWithinMs` 默认 1,000 ms）：本库只做 immediate，`Session::commit` 对 deferred 报 `DeferredUnsupported`（有测试证明什么都没写），每次 partial 都真提交，节拍由 100 ms 闸 + 单飞决定。deferred **永久不做**（决定：#13；本票 #154；总票 #132）；数据见 `docs/bench-commit.md` | 2026-12-10 |
 
 ## 扩展的段进真会话（2026-11-23 发现，当天接上）
 

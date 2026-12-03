@@ -18,6 +18,7 @@ use pi_durable::session::{CommitOptions, Session};
 use pi_durable::types::TerminalReason;
 
 use pi_durable::{DocumentContent, Id, StorageWrite};
+use nous_env::ExecutionEnv;
 use tokio_util::sync::CancellationToken;
 
 /// 一轮的输入。
@@ -75,6 +76,25 @@ pub struct TurnRuntime {
     pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
 }
 
+/// 一次工具调用的执行环境 + 绑定到它的工具表。
+///
+/// `env` 就是 `HarnessOptions.env` 造出来的环境（spec §2.2）；`tools` 是绑定到这份 env 的
+/// 内置工具（read/bash/... 都通过 env 读写文件、跑命令）。一次调用现造一份，和「每会话一个
+/// 目录」或「每会话一个容器」是同一件事 —— 差别只在 `CallMaterials` 的实现怎么给 cwd。
+pub struct ToolCallEnv {
+    pub env: Arc<dyn ExecutionEnv>,
+    pub tools: BTreeMap<String, Arc<dyn AgentTool>>,
+}
+
+/// 工具任务执行前的环境工厂（上游 `HarnessOptions.env` 的接缝，spec §2.2 / §8.4）。
+///
+/// **每次工具执行前**（fresh per call 是允许的）`build` 一次：拿到 env 与绑定它的工具。
+/// 返回 `Err` → 这次调用收敛成**错误结果**（模型收到），run 不崩；`Ok(None)` = 没有环境，
+/// 内置工具同样按错误结果失败。
+pub trait CallMaterials: Send + Sync {
+    fn build(&self, conversation: i64, cwd: Option<&str>) -> Result<Option<ToolCallEnv>, String>;
+}
+
 /// 客户端 abort 走同一个 token：cancellation 停 provider，落库终态仍由 `cancel` 做。
 pub fn abort_token(session: &Session) -> CancellationToken {
     pi_durable::session::commands::cancel_token(&session)
@@ -125,6 +145,9 @@ pub struct HarnessTurnDriver {
     on_event: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>,
     /// partial 落库节拍。默认 [`PARTIAL_INTERVAL_MS`]；harness 判据可调短。
     interval_ms: u64,
+    /// 工具任务的每调用环境工厂（`HarnessOptions.env`）。`None` = 沿用装配时那张固定工具表
+    /// （向后兼容；老的调用点不设它）。
+    materials: Option<Arc<dyn CallMaterials>>,
 }
 
 impl HarnessTurnDriver {
@@ -135,6 +158,7 @@ impl HarnessTurnDriver {
             session,
             runtime,
             actor: Actor::system("nous-app"),
+            materials: None,
         }
     }
 
@@ -155,6 +179,12 @@ impl HarnessTurnDriver {
         sink: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>,
     ) -> Self {
         self.on_event = sink;
+        self
+    }
+
+    /// 装上「每调用环境 + 绑定工具」的工厂（`HarnessOptions.env`）。
+    pub fn with_materials(mut self, materials: Arc<dyn CallMaterials>) -> Self {
+        self.materials = Some(materials);
         self
     }
 
@@ -286,13 +316,16 @@ impl TurnDriver for HarnessTurnDriver {
         )
         .await
         .map_err(|error| error.to_string())?;
-        for entry in transcript {
-            if let Some(messages) = entry.model {
-                for message in messages {
-                    if let Ok(message) = serde_json::from_value::<Message>(message) {
-                        context.messages.push(message);
-                    }
-                }
+        // A4：按 head 标记折出**当前活动上下文**（reset / compaction 之后的旧 entry 模型不再看见）。
+        // 不自己拼 model 数组：那份语义与 `pi.generation` 共用 `active_messages`，两处各写一遍
+        // 迟早会一边记住 head、一边忘。
+        let transcript_values: Vec<serde_json::Value> = transcript
+            .iter()
+            .filter_map(|entry| serde_json::to_value(entry).ok())
+            .collect();
+        for message in pi_durable::tasks::generation::active_messages(&transcript_values) {
+            if let Ok(message) = serde_json::from_value::<Message>(message) {
+                context.messages.push(message);
             }
         }
         // #113：半截回答作为 **assistant prefill** 交给 provider —— 让它「接着写」，
@@ -392,9 +425,45 @@ impl TurnDriver for HarnessTurnDriver {
             .collect();
         for call in tool_blocks {
             tool_calls.push(call.id.clone());
-            let tool = self
-                .runtime
-                .tools
+
+            // spec §8.4：**每次执行前**用 `HarnessOptions.env` 造一次环境，并在它上面跑工具。
+            // fresh per call 是允许的（`edit` / `write` 按 env 的 id + 路径串行化）。env 抛错
+            // 或没有环境 → 这次调用收敛成错误结果（模型收到），run 不崩。
+            let mut env_error: Option<String> = None;
+            let tools: BTreeMap<String, Arc<dyn AgentTool>> = match &self.materials {
+                Some(materials) => match materials.build(conversation, None) {
+                    Ok(Some(setup)) => setup.tools,
+                    Ok(None) => {
+                        env_error = Some("没有执行环境（HarnessOptions.env 返回 None）".to_string());
+                        BTreeMap::new()
+                    }
+                    Err(error) => {
+                        env_error = Some(error);
+                        BTreeMap::new()
+                    }
+                },
+                None => (*self.runtime.tools).clone(),
+            };
+            if let Some(error) = env_error {
+                context.messages.push(Message::ToolResult(Box::new(
+                    pi_ai::types::ToolResultMessage {
+                        role: Default::default(),
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: pi_ai::tool::AgentToolResult::text(format!(
+                            "environment error: {error}"
+                        ))
+                        .into_content(),
+                        details: None,
+                        usage: None,
+                        added_tool_names: Vec::new(),
+                        is_error: true,
+                        timestamp: chrono_millis() as i64,
+                    },
+                )));
+                continue;
+            }
+            let tool = tools
                 .get(&call.name)
                 .ok_or_else(|| format!("unknown tool: {}", call.name))?;
             let result = tool

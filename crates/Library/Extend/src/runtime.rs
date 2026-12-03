@@ -12,9 +12,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use nous_ext_sdk::content::Handles;
 use nous_ext_sdk::frame::PROTOCOL;
 use nous_ext_sdk::manifest::Manifest;
+use pi_durable::harness::clock::Clock;
+use pi_durable::harness::registry::{
+    builtin_tasks, ExtensionSpec, PromptSection, Registry, ToolDecl,
+};
 use serde_json::{json, Value};
 
-use crate::audit::{Audit, AuditEvent, Provenance, ToolReceipt};
+use crate::audit::{Audit, AuditEvent, ExtensionState, Provenance, ToolReceipt};
+use crate::clock::SystemClock;
 use crate::config::RuntimeConfig;
 use crate::error::{ExtError, ExtResult, FailureClass};
 use crate::handle;
@@ -51,6 +56,8 @@ pub struct Extension {
     pub crash_count: u32,
     /// 装载的版本（重载后变）。
     pub version: String,
+    /// 扩展自报的状态 schema 版本（C2 #145；来自握手回复的 `stateVersion`）。
+    pub state_version: u32,
     pub uid: Option<u32>,
 }
 
@@ -58,6 +65,25 @@ impl Extension {
     pub fn name(&self) -> &str {
         &self.loaded.manifest.name
     }
+}
+
+/// 把一个已装载的扩展投影成注册表条目（C0 #143）。
+///
+/// 进程外模型下，工具名来自握手的名牌（`nameplates`），段来自清单的 section key；
+/// hook / wrapper / 任务定义目前为空（C3 #146 / C6 #149 与 A3/A2 供应）。这是**纯函数**：
+/// 只读 `loaded` / `nameplates`，不碰进程。
+pub(crate) fn project_extension(
+    loaded: &LoadedManifest,
+    nameplates: &[String],
+) -> ExtensionSpec {
+    let mut spec = ExtensionSpec::new(loaded.manifest.name.clone());
+    for name in nameplates {
+        spec = spec.with_tool(ToolDecl::new(name.clone()));
+    }
+    for section in &loaded.manifest.sections {
+        spec = spec.with_section(PromptSection::new(section.key.clone()));
+    }
+    spec
 }
 
 /// 一轮 section 装配的产物。
@@ -83,6 +109,9 @@ pub struct ToolOutcome {
     /// 被拒的晚期输出（EX-19）。
     pub rejected_late_output: bool,
     pub replayed: bool,
+    /// park（B3 #140）：扩展返回了 `{kind:"park", park}` 而不是终帧。`Some` 时本次调用没有结果、
+    /// 没有提交（checkpoint 由宿主的任务层落库），`receipt` / `result_text` 都空。
+    pub park: Option<Value>,
 }
 
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
@@ -149,6 +178,11 @@ pub struct Runtime {
     boot_id: u64,
     /// 审计 entry 住在哪个会话（push 时**不能**再锁审计库：调用方正拿着锁）。
     audit_conversation: i64,
+    /// 注入的 Harness 钟（C2 #145：`Snapshot.now` 必须来自它，不是 `SystemTime`）。
+    clock: Arc<dyn Clock>,
+    /// 进程内扩展注册表（C0 #143）：Runtime 只做**发布**，进程监管仍在上面那几个字段。
+    /// 观测仍从 `items()` 走 Runtime 自己的事实，不从注册表另造第二张表。
+    registry: Arc<Registry>,
 }
 
 impl Runtime {
@@ -185,6 +219,8 @@ impl Runtime {
             cancelled: Mutex::new(BTreeSet::new()),
             boot_id: now_ms(),
             audit_conversation,
+            clock: Arc::new(SystemClock),
+            registry: Arc::new(Registry::new(builtin_tasks())),
         })
     }
 
@@ -222,7 +258,22 @@ impl Runtime {
             cancelled: Mutex::new(BTreeSet::new()),
             boot_id: now_ms(),
             audit_conversation,
+            clock: Arc::new(SystemClock),
+            registry: Arc::new(Registry::new(builtin_tasks())),
         })
+    }
+
+    /// 带注入钟的构造（测试用 `ManualClock` 验 `Snapshot.now` 只跟注入钟走）。
+    pub fn new_with_clock(
+        config: RuntimeConfig,
+        push: Option<PushHook>,
+        clock: Arc<dyn Clock>,
+    ) -> Arc<Self> {
+        let mut runtime = Self::new_with_push(config, push);
+        // 只有唯一一处写这个字段：重建一份（Arc 已分配但还没交出去，安全）。
+        let inner = Arc::get_mut(&mut runtime).expect("fresh runtime is uniquely owned");
+        inner.clock = clock;
+        runtime
     }
 
     pub fn set_clock_dedup(&self, dedup_ms: u64) {
@@ -236,6 +287,11 @@ impl Runtime {
 
     pub fn extension(&self, name: &str) -> Option<Arc<Mutex<Extension>>> {
         self.exts.lock().expect("exts").get(name).cloned()
+    }
+
+    /// 进程内扩展注册表（C0 #143）。调度器 / hook 分发（A2 / C3）从这里取快照、订阅唤醒。
+    pub fn registry(&self) -> Arc<Registry> {
+        self.registry.clone()
     }
 
     pub fn state_of(&self, name: &str) -> Option<ExtState> {
@@ -331,7 +387,7 @@ impl Runtime {
         let process = self
             .spawn_one(&loaded, &artifact, &delivery.handles)
             .map_err(|error| (LoadStage::Spawn, error))?;
-        let names = process
+        let handshake = process
             .handshake(
                 PROTOCOL,
                 &loaded.hash,
@@ -342,6 +398,8 @@ impl Runtime {
                 process.kill();
                 (LoadStage::Handshake, error)
             })?;
+        let names = handshake.names;
+        let state_version = handshake.state_version;
 
         // 名牌冲突：后装载的拒载并指名双方，先装的照常工作（EX-59）。
         if let Err(conflict) = self
@@ -361,6 +419,9 @@ impl Runtime {
             ));
         }
 
+        // C0 #143：把装载好的扩展投影成注册表条目（工具=名牌，段=清单段）。发布失败只记诊断，
+        // 不影响进程监管（监管与注册表分家: 一个坏清单不许把已起来的进程拖死）。
+        let registry_spec = project_extension(&loaded, &names);
         let mut extension = Extension {
             version: loaded.manifest.version.clone(),
             uid: process.uid,
@@ -372,6 +433,7 @@ impl Runtime {
             nameplates: names,
             shown: String::new(),
             crash_count: 0,
+            state_version,
         };
         // 重启后状态来自提交（计数归零，状态仍在，EX-61）。
         if let Some(audit) = &self.audit {
@@ -399,6 +461,17 @@ impl Runtime {
             .expect("exts")
             .insert(name.clone(), Arc::new(Mutex::new(extension)));
         self.order.lock().expect("order").push(name.clone());
+
+        // C0 #143：装入注册表（同步发布、通知订阅者）。同名重装由 `reload` 走这里原位替换。
+        if let Err(error) = self.registry.install(registry_spec) {
+            self.diagnostics.lock().expect("diag").record(
+                &name,
+                "registry",
+                "reject",
+                &error.to_string(),
+                now_ms(),
+            );
+        }
 
         // 审计：装（含清单哈希、授予的句柄、来源三项）。
         if let Some(audit) = &self.audit {
@@ -685,16 +758,18 @@ impl Runtime {
             )
         };
         let process = self.spawn_one(&loaded, &artifact, &content)?;
-        let names = process.handshake(
+        let handshake = process.handshake(
             PROTOCOL,
             &loaded.hash,
             &content,
             Duration::from_millis(self.config.limits.handshake_timeout_ms),
         )?;
+        let names = handshake.names;
         let _ = self.nameplates.lock().expect("nameplates").install(name, &names, false);
         let mut ext = arc.lock().expect("ext");
         ext.process = Some(process.clone());
         ext.nameplates = names;
+        ext.state_version = handshake.state_version;
         Ok(process)
     }
 
@@ -731,6 +806,11 @@ impl Runtime {
     ) -> ExtResult<Vec<Value>> {
         let call = self.next_call();
         let rx = process.register(call);
+        // C2 #145：帧里带上已提交 state / 注入钟的 snapshot（section 只读，不返回新状态）。
+        let committed = self.committed_state(conversation, name);
+        self.check_state_version(name, committed.as_ref())?;
+        let state = committed.map(|state| state.to_json()).unwrap_or(Value::Null);
+        let snapshot = self.snapshot_for(conversation, name);
         let frame = json!({
             "call": call,
             "kind": "section",
@@ -739,7 +819,11 @@ impl Runtime {
                 "cwd": cwd,
                 // 本会话选中的名字，不是装载名（见 `render_turn_with`）。
                 "extensions": selected,
-            }
+            },
+            // C2 #145：状态搬进提交、进程留在外面 —— 扩展只读宿主喂的已提交 state。
+            "state": state,
+            "snapshot": snapshot,
+            "memo": {},
         });
         self.record_frame(&frame);
         process.send(&frame)?;
@@ -824,6 +908,10 @@ impl Runtime {
     }
 
     /// 调一次扩展工具（流式 + 取消 + 输出硬顶 + 并发闸）。
+    ///
+    /// 调用身份（写进 `pi.tool-result` 的 `data.call`）由运行时的**持久 id 序列**分配
+    /// （`Audit::next_call_id`），不是进程内原子计数器 —— 这是“一次性调用”的下限；要跨进程
+    /// 重放同一逻辑调用，用 [`Runtime::call_tool_with_id`] 显式给 durable 身份。
     pub fn call_tool(
         &self,
         name: &str,
@@ -831,8 +919,49 @@ impl Runtime {
         args: Value,
         conversation: i64,
     ) -> ExtResult<ToolOutcome> {
+        self.call_tool_with_id(name, tool, args, conversation, None)
+    }
+
+    /// 用**调用方给的 durable 调用身份**调一次扩展工具（C1 #144）。
+    ///
+    /// `durable_call_id = Some(id)`：`id` 由调用方从 durable 事实派生（任务 id + attempt +
+    /// 调用序号，或直接 entry id）。同一 `id` 重放 → `commit_tool` 扫库命中既有 result，
+    /// 复用回执、`entry_id` 不涨、`replayed: true`、不重复写 mutation（spec §5.2 first-writer-wins）。
+    /// `None`：见 [`Runtime::call_tool`]。
+    pub fn call_tool_with_id(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+        durable_call_id: Option<u64>,
+    ) -> ExtResult<ToolOutcome> {
+        self.call_tool_resumed(name, tool, args, conversation, durable_call_id, None, None)
+    }
+
+    /// 同 [`call_tool_with_id`](Self::call_tool_with_id)，但带上唤醒原因与上次 park 的 checkpoint
+    /// 进帧（B3 #140）：工具从 `ToolCtx::wake()` / `ToolCtx::checkpoint()` 读到它们，读完后可能
+    /// 返回 result，也可能再次 park。`wake` / `checkpoint` 为 `None` 时帧里是 `null`（全新调用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_tool_resumed(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+        durable_call_id: Option<u64>,
+        wake: Option<Value>,
+        checkpoint: Option<Value>,
+    ) -> ExtResult<ToolOutcome> {
         let mut guard = self.enter_gate(name);
-        let result = self.call_tool_inner(name, tool, args, conversation);
+        let resume = match (wake, checkpoint) {
+            (None, None) => None,
+            (wake, checkpoint) => Some((
+                wake.unwrap_or(Value::Null),
+                checkpoint.unwrap_or(Value::Null),
+            )),
+        };
+        let result = self.call_tool_inner(name, tool, args, conversation, durable_call_id, resume);
         guard.release();
         result
     }
@@ -843,6 +972,8 @@ impl Runtime {
         tool: &str,
         args: Value,
         conversation: i64,
+        durable_call_id: Option<u64>,
+        resume: Option<(Value, Value)>,
     ) -> ExtResult<ToolOutcome> {
         let arc = self
             .extension(name)
@@ -850,18 +981,34 @@ impl Runtime {
         let process = self.ensure_process(name)?;
         let _ = &arc;
 
+        // 传输用 id：进程内帧路由（`register` / `cancel` / 帧里的 `call`），不是 durable 身份。
         let call_id = self.next_call();
         let rx = process.register(call_id);
         let cwd = self
             .extension(name)
             .and_then(|arc| arc.lock().ok().map(|ext| ext.loaded.dir.display().to_string()))
             .unwrap_or_default();
+        // C2 #145：已提交 state + 注入钟 snapshot 进帧；版本不符先拒（不把新状态喂旧代码）。
+        let committed = self.committed_state(conversation, name);
+        self.check_state_version(name, committed.as_ref())?;
+        let state = committed.map(|state| state.to_json()).unwrap_or(Value::Null);
+        let snapshot = self.snapshot_for(conversation, name);
+        let (wake, checkpoint) = match &resume {
+            Some((wake, checkpoint)) => (wake.clone(), checkpoint.clone()),
+            None => (Value::Null, Value::Null),
+        };
         let frame = json!({
             "call": call_id,
             "kind": "tool",
             "tool": tool,
             "args": args,
             "cwd": cwd,
+            "state": state,
+            "snapshot": snapshot,
+            "memo": {},
+            // B3 #140：唤醒原因 / 上次 park 的 checkpoint 注入给工具。
+            "wake": wake,
+            "checkpoint": checkpoint,
         });
         self.record_frame(&frame);
         process.send(&frame)?;
@@ -874,6 +1021,7 @@ impl Runtime {
             cancelled: false,
             rejected_late_output: false,
             replayed: false,
+            park: None,
         };
         let mut bytes = 0usize;
         let mut final_frame: Option<Value> = None;
@@ -907,6 +1055,13 @@ impl Runtime {
                         }
                         "final" => {
                             final_frame = Some(frame);
+                            break;
+                        }
+                        // B3 #140：工具 park 了。没有结果、没有提交，把 park 描述交回去。
+                        "park" => {
+                            outcome.park = Some(
+                                frame.get("park").cloned().unwrap_or_else(|| json!({})),
+                            );
                             break;
                         }
                         _ => {}
@@ -969,6 +1124,12 @@ impl Runtime {
         }
         process.unregister(call_id);
 
+        // park：没有终帧正常路径、没有提交，直接把 park 描述交给调用方（checkpoint 由任务层落库）。
+        if outcome.park.is_some() {
+            self.clear_cancelled(call_id);
+            return Ok(outcome);
+        }
+
         let Some(final_frame) = final_frame else {
             self.note_failure(name, tool, FailureClass::Crash);
             return Err(ExtError::HardLimit {
@@ -1002,11 +1163,36 @@ impl Runtime {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        // C2 #145：扩展返回的新全量状态（`result.state`）。`version` 用扩展自报的
+        // state schema 版本；新状态与本次 entry 在同一个 commit（见 `commit_tool`）。
+        let new_state = result.get("state").map(|value| {
+            let version = result
+                .get("stateVersion")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(|| {
+                    self.extension(name)
+                        .and_then(|arc| arc.lock().ok().map(|ext| ext.state_version as i64))
+                        .unwrap_or(1)
+                });
+            ExtensionState::new(version, value.clone())
+        });
 
         if !outcome.cancelled {
             if let Some(audit) = &self.audit {
                 let mut audit = audit.lock().expect("audit");
-                match audit.commit_tool(conversation, call_id, &text, &mutations) {
+                // durable 调用身份：调用方给（C2/C3 从任务派生），否则用库的持久 id 序列
+                // 分配（C1 #144：禁止拿进程内原子计数器当调用身份）。
+                let commit_id = match durable_call_id {
+                    Some(id) => id,
+                    None => match audit.next_call_id() {
+                        Ok(id) => id,
+                        Err(error) => {
+                            self.note_failure(name, tool, FailureClass::Error);
+                            return Err(error);
+                        }
+                    },
+                };
+                match audit.commit_tool(conversation, commit_id, name, &text, &mutations, new_state.as_ref()) {
                     Ok(receipt) => {
                         outcome.replayed = receipt.replayed;
                         outcome.receipt = Some(receipt);
@@ -1275,6 +1461,9 @@ impl Runtime {
         };
         self.order.lock().expect("order").retain(|item| item != name);
         self.nameplates.lock().expect("nameplates").remove_extension(name);
+        // C0 #143：注册表同步移除（同名再装 = 追加到末尾）。卸载后会话里存的名字不动，
+        // 只是按名解析时「不再得到」，不报错（见 registry 的 resolve_selection 判据）。
+        self.registry.uninstall(name);
         let (hash, handles) = {
             let mut ext = arc.lock().expect("ext");
             if let Some(process) = ext.process.take() {
@@ -1342,13 +1531,13 @@ impl Runtime {
                     .record(name, "reload", "error", &error.to_string(), now_ms());
                 ExtError::ReloadFailed(error.to_string())
             })?;
-        let names = match process.handshake(
+        let handshake = match process.handshake(
             PROTOCOL,
             &loaded.hash,
             &delivery.handles,
             Duration::from_millis(self.config.limits.handshake_timeout_ms),
         ) {
-            Ok(names) => names,
+            Ok(handshake) => handshake,
             Err(error) => {
                 process.kill();
                 self.diagnostics
@@ -1358,6 +1547,7 @@ impl Runtime {
                 return Err(ExtError::ReloadFailed(error.to_string()));
             }
         };
+        let names = handshake.names;
         // 名牌冲突同样拒载；旧进程继续服务。
         if let Err(conflict) = self
             .nameplates
@@ -1397,6 +1587,8 @@ impl Runtime {
                 .expect("nameplates")
                 .install(name, std::slice::from_ref(nameplate), false);
         }
+        // C0 #143：重载成功 → 在同一次发布里原位替换注册表条目（同名扩展不挪位置）。
+        let registry_spec = project_extension(&loaded, &names);
         ext.loaded = loaded;
         ext.artifact = artifact;
         ext.content = delivery.handles;
@@ -1404,11 +1596,24 @@ impl Runtime {
         ext.state = ExtState::Normal;
         ext.crash_count = 0;
         ext.version = ext.loaded.manifest.version.clone();
+        ext.state_version = handshake.state_version;
         let hash = ext.loaded.hash.clone();
         let handles = ext.loaded.manifest.handles.clone();
         drop(ext);
 
         self.diagnostics.lock().expect("diag").clear();
+
+        // C0 #143：同步发布新定义，通知订阅者（叫醒调度器重审被卡的任务）。放在
+        // `clear()` 之后，失败时的 `registry/reject` 诊断才不会被这次重载清掉。
+        if let Err(error) = self.registry.install(registry_spec) {
+            self.diagnostics.lock().expect("diag").record(
+                name,
+                "registry",
+                "reject",
+                &error.to_string(),
+                now_ms(),
+            );
+        }
         {
             let mut reloads = self.reloads.lock().expect("reloads");
             *reloads.entry(name.to_string()).or_insert(0) += 1;
@@ -1560,6 +1765,44 @@ impl Runtime {
         self.audit.clone()
     }
 
+    /// 注入钟此刻的毫秒（C2 #145：`Snapshot.now` 的唯一来源）。
+    pub fn clock_ms(&self) -> u64 {
+        self.clock.now_ms()
+    }
+
+    /// 宿主从**已提交文档**投影的 `Snapshot`（C2 #145）。
+    ///
+    /// 没有审计库（精简装配 / 探针）时给一个空 agent + 空 state，`now` 仍来自注入钟。
+    pub fn snapshot_for(&self, conversation: i64, name: &str) -> Value {
+        let now = self.clock.now_ms();
+        match &self.audit {
+            Some(audit) => {
+                let audit = audit.lock().expect("audit");
+                audit
+                    .snapshot_json(conversation, name, now)
+                    .unwrap_or_else(|_| json!({ "now": now, "agent": { "selected": [] }, "state": null }))
+            }
+            None => json!({ "now": now, "agent": { "selected": [] }, "state": null }),
+        }
+    }
+
+    /// 已提交的扩展状态（C2 #145；喂给扩展前先投影）。
+    pub fn committed_state(&self, conversation: i64, name: &str) -> Option<ExtensionState> {
+        let audit = self.audit.as_ref()?;
+        let audit = audit.lock().expect("audit");
+        audit.ext_state(conversation, name).ok().flatten()
+    }
+
+    /// schema 版本闸：已提交状态的 `version` 比扩展自报的还新 → 拒（`task_too_old` 同构）。
+    fn check_state_version(&self, name: &str, committed: Option<&ExtensionState>) -> ExtResult<()> {
+        let Some(state) = committed else { return Ok(()) };
+        let supported = self
+            .extension(name)
+            .and_then(|arc| arc.lock().ok().map(|ext| ext.state_version as i64))
+            .unwrap_or(state.version);
+        state_version_gate(state.version, supported)
+    }
+
     /// 某个扩展的（计数, 段, 错误类）列表。
     pub fn diagnostics_for(&self, name: &str) -> Vec<(u32, String, String)> {
         self.diagnostics
@@ -1705,6 +1948,16 @@ fn walk_signature(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<S
     }
 }
 
+/// 扩展状态 schema 版本闸（C2 #145）：存的版本比扩展支持的还新 → 拒绝。
+/// 与任务的 `task_too_old` 同构：不静默降级，不拿新状态喂旧代码。
+pub fn state_version_gate(stored: i64, supported: i64) -> ExtResult<()> {
+    if stored > supported {
+        Err(ExtError::TaskTooOld { stored, supported })
+    } else {
+        Ok(())
+    }
+}
+
 /// 墙上时钟（毫秒）。**内核层零时钟**；这是应用层，可以读。
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -1826,5 +2079,203 @@ mod items_tests {
         assert_eq!(mine["core"], false);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod c1_durable_tests {
+    use super::*;
+
+    fn scratch_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "nous-ext-c1-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("exts")).expect("mkdir exts");
+        std::fs::create_dir_all(dir.join("artifacts")).expect("mkdir artifacts");
+        dir.join("nous.db")
+    }
+
+    fn config_with_db(db: &std::path::Path) -> RuntimeConfig {
+        let root = db.parent().expect("root");
+        let mut config = RuntimeConfig::new(root.join("exts"), root.join("artifacts"));
+        config.db = Some(db.to_path_buf());
+        config
+    }
+
+    /// #144 判据（runtime 层）：同一 storage 上先后建两个 Runtime（模拟接管），
+    /// 用同一 durable call id 重放同一提交 → 第二次只拿到第一次的回执，不重复写 mutation。
+    #[test]
+    fn c1_commit_replay_across_runtime_restart() {
+        let db = scratch_db("commit");
+        let mutations = vec![serde_json::json!({
+            "kind": "entry",
+            "entry": { "kind": "pi.tool-result", "data": { "text": "m" } }
+        })];
+
+        let (first, before) = {
+            let runtime = Runtime::new(config_with_db(&db));
+            let mut audit = runtime.audit().expect("audit");
+            let receipt = audit
+                .commit_tool(7, 900, "tool", "done", &mutations, None)
+                .expect("first commit");
+            let count = audit.entries_of(7).expect("entries").len();
+            assert!(!receipt.replayed);
+            (receipt, count)
+        };
+
+        // 模拟进程接管：新 Runtime 的进程内状态（计数器 / 内存集合）全清零，只剩 storage。
+        let runtime = Runtime::new(config_with_db(&db));
+        let mut audit = runtime.audit().expect("audit");
+        let second = audit
+            .commit_tool(7, 900, "tool", "done", &mutations, None)
+            .expect("second commit");
+        let after = audit.entries_of(7).expect("entries").len();
+
+        assert!(second.replayed, "接管后重放必须复用回执");
+        assert_eq!(second.entry_id, first.entry_id, "entry_id 不许涨");
+        assert_eq!(second.commit_seq, first.commit_seq, "commit_seq 不许变");
+        assert_eq!(before, after, "不重复写 mutation");
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod c2_state_tests {
+    use super::*;
+    use pi_durable::harness::clock::ManualClock;
+
+    fn scratch_db(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nous-ext-c2-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("exts")).expect("mkdir exts");
+        std::fs::create_dir_all(dir.join("artifacts")).expect("mkdir artifacts");
+        dir.join("nous.db")
+    }
+
+    fn config_with_db(db: &std::path::Path) -> RuntimeConfig {
+        let root = db.parent().expect("root");
+        let mut config = RuntimeConfig::new(root.join("exts"), root.join("artifacts"));
+        config.db = Some(db.to_path_buf());
+        config
+    }
+
+    /// #145 C2：`Snapshot.now` 只跟**注入的 Harness 钟**走，不跟进程时钟走。
+    #[test]
+    fn c2_snapshot_now_comes_from_injected_clock() {
+        let db = scratch_db("now");
+        let clock = Arc::new(ManualClock::new(1_000));
+        let runtime = Runtime::new_with_clock(
+            config_with_db(&db),
+            None,
+            clock.clone() as Arc<dyn Clock>,
+        );
+        // 先提交一份状态。
+        {
+            let mut audit = runtime.audit().expect("audit");
+            audit
+                .commit_tool(
+                    7,
+                    1,
+                    "todo",
+                    "x",
+                    &[],
+                    Some(&ExtensionState::new(1, serde_json::json!({ "n": 1 }))),
+                )
+                .expect("commit");
+        }
+
+        let snapshot = runtime.snapshot_for(7, "todo");
+        assert_eq!(snapshot["now"], serde_json::json!(1_000), "now 来自注入钟");
+        assert_eq!(snapshot["state"]["state"]["n"], serde_json::json!(1), "state 来自已提交文档");
+
+        // 只推进注入钟：now 变，其他不变。
+        clock.advance(500);
+        let snapshot2 = runtime.snapshot_for(7, "todo");
+        assert_eq!(snapshot2["now"], serde_json::json!(1_500));
+        assert_eq!(snapshot2["state"], snapshot["state"], "now 之外不许因进程时钟而变");
+
+        let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// #145 C2：schema 版本闸 —— 存的比支持的新就拒（`task_too_old` 同构），旧的不拒。
+    #[test]
+    fn c2_state_version_gate_rejects_newer_stored() {
+        assert!(state_version_gate(1, 1).is_ok());
+        assert!(state_version_gate(1, 2).is_ok(), "扩展比状态新：允许（迁移/重写）");
+        let error = state_version_gate(2, 1).expect_err("存的比支持的新必须拒");
+        let text = error.to_string();
+        assert!(text.contains("task_too_old"), "错误要同构 task_too_old：{text}");
+        assert!(text.contains("stored=2") && text.contains("supported=1"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod c0_registry_tests {
+    use super::*;
+    use nous_ext_sdk::manifest::{Manifest, SectionDecl};
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nous-ext-c0-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn loaded(name: &str, sections: &[&str]) -> LoadedManifest {
+        let manifest = Manifest {
+            name: name.to_string(),
+            version: "0.1.0".to_string(),
+            protocol: 4,
+            file: name.to_string(),
+            entry: name.to_string(),
+            sections: sections
+                .iter()
+                .map(|key| SectionDecl { key: (*key).to_string(), tag: (*key).to_string() })
+                .collect(),
+            handles: Vec::new(),
+            summary: None,
+            category: None,
+        };
+        LoadedManifest {
+            manifest,
+            raw: json!({}),
+            dir: PathBuf::from(format!("/tmp/{name}")),
+            hash: "h".to_string(),
+        }
+    }
+
+    /// C0 #143：Runtime 持有注册表，且启动时就有 §8 三条内置任务（永远在场）。
+    #[test]
+    fn c0_runtime_holds_registry_with_builtin_tasks() {
+        let root = scratch("holds");
+        let runtime = Runtime::new(RuntimeConfig::new(root.clone(), root.join("artifacts")));
+        let snapshot = runtime.registry().snapshot();
+        for name in pi_durable::harness::registry::BUILTIN_TASK_NAMES {
+            assert!(snapshot.task(name).is_some(), "内置任务 {name} 必须在 Runtime 的注册表里");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// C0 #143：进程扩展 → 注册表条目的投影是纯函数：工具=名牌、段=清单 section key。
+    #[test]
+    fn c0_project_extension_maps_nameplates_and_sections() {
+        let spec = project_extension(
+            &loaded("demo", &["preamble", "skills"]),
+            &["echo".to_string(), "tool:foo".to_string()],
+        );
+        assert_eq!(spec.name(), "demo");
+        assert_eq!(
+            spec.tools().iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+            vec!["echo", "tool:foo"],
+            "工具来自握手名牌"
+        );
+        assert_eq!(
+            spec.sections().iter().map(|s| s.key.clone()).collect::<Vec<_>>(),
+            vec!["preamble", "skills"],
+            "段来自清单 section key"
+        );
     }
 }

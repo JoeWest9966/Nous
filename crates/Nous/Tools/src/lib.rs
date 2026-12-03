@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod compat;
+pub mod env_bridge;
 pub mod error_compat;
 
 pub mod file_io;
@@ -37,6 +38,7 @@ pub use tools::{
     BashToolOptions, ExecutionToolContext, ProcessedImage, ReadImageProcessor, ReadToolOptions,
 };
 
+pub use env_bridge::EnvBridge;
 pub use in_memory::{InMemoryExecutionEnv, ShellScript};
 pub use crate::compat::{
     LegacyExecutionEnv as ExecutionEnv, LegacyFileSystem as FileSystem, LegacyShell as Shell,

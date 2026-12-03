@@ -28,9 +28,9 @@ use serde_json::{json, Value};
 
 use crate::actor::Actor;
 use crate::harness::generation::LIVE_KIND;
-use crate::storage::writes::StorageWrite;
+use crate::storage::writes::{CopySource, StorageWrite};
 use crate::types::{EntryRecord, TerminalReason};
-use crate::{DocumentContent, DocumentPoint, Id, Storage, StorageError};
+use crate::{DocumentContent, DocumentPoint, DocumentQuery, Id, Storage, StorageError};
 
 use super::session_document::{merge_session_document, session_scope_document, upsert_session_document};
 use super::{publication_of, CommitPublication, Session, SessionEnd, SessionError};
@@ -169,6 +169,187 @@ pub async fn submit_message(
     Ok(SubmitOutcome {
         submission_id,
         entry_id,
+        status: "queued".to_string(),
+    })
+}
+
+/// `reset()` 的入参。
+#[derive(Debug, Clone)]
+pub struct ResetRequest {
+    pub conversation: Id,
+    /// 交接文本：`None` = 从零开始；`Some` = 带一段用户消息起新上下文。
+    pub handoff: Option<String>,
+    pub request_id: Option<String>,
+}
+
+/// `reset()` 的结果。空闲时直接落地（`done`），忙时排队（`queued`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetOutcome {
+    pub submission_id: Id,
+    /// 空闲落地时是新建的 `pi.reset` entry；排队时为 `None`。
+    pub entry_id: Option<Id>,
+    pub status: String,
+}
+
+/// `reset(handoff)`：开一个新上下文（spec §6 / README「Reset and Handoff」）。
+///
+/// - 空闲且没有排队项：直接追加一条 `head="self"` 的 `pi.reset` entry，submission 结算 `done`。
+/// - 忙（`pi.live.run` 在）或已有排队项：写一条 `write/queued` submission 并把它排进 `pi.inbox`；
+///   真正落地由 `pi.generation` 在工具轮的边界上做（当前 run 以 `reset` 结算）。
+///
+/// reset 是**一条 write**，不是一次生成：它本身不触发 run。
+pub async fn reset(
+    session: &Session,
+    request: ResetRequest,
+    actor: &Actor,
+) -> Result<ResetOutcome, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let (entry_id, submission_id) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+        (storage.mint_id()?, storage.mint_id()?)
+    };
+
+    // 文档 / run 的读取都在锁内、在第一次表写之前。
+    let busy = {
+        let storage = storage_mut(&mut guard)?;
+        let live_address = json!({
+            "kind": LIVE_KIND,
+            "scope": { "kind": "conversation", "conversationId": request.conversation },
+        });
+        let live_id = storage
+            .find_document(&live_address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(Value::as_i64));
+        match live_id {
+            Some(id) => storage
+                .materialize(id, DocumentPoint::Current)?
+                .is_some_and(|doc| doc.value.get("run").is_some_and(|run| !run.is_null())),
+            None => false,
+        }
+    };
+
+    // 空闲且没有排队项：直接落地。
+    let inbox_address = json!({
+        "kind": crate::harness::inbox::INBOX_KIND,
+        "scope": { "kind": "conversation", "conversationId": request.conversation },
+    });
+    let inbox_snapshot = {
+        let storage = storage_mut(&mut guard)?;
+        let inbox_id = storage
+            .find_document(&inbox_address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(Value::as_i64));
+        match inbox_id {
+            Some(id) => storage.materialize(id, DocumentPoint::Current)?,
+            None => None,
+        }
+    };
+    let queued_items = inbox_snapshot
+        .as_ref()
+        .map(|doc| crate::harness::inbox::items_of(&doc.value))
+        .unwrap_or_default();
+
+    if !busy && queued_items.is_empty() {
+        let mut entry = json!({
+            "id": entry_id,
+            "conversationId": request.conversation,
+            "kind": "pi.reset",
+            "head": entry_id,
+            "actor": actor,
+        });
+        if let Some(handoff) = request.handoff.as_deref() {
+            entry["model"] = json!([{
+                "role": "user",
+                "content": handoff,
+                "timestamp": now_ms(),
+            }]);
+        }
+        let mut submission = json!({
+            "id": submission_id,
+            "conversationId": request.conversation,
+            "type": "write",
+            "status": "done",
+            "entry": entry_id,
+            "actor": actor,
+        });
+        if let Some(request_id) = request.request_id {
+            submission["requestId"] = Value::String(request_id);
+        }
+        commit_and_publish(
+            session,
+            &mut guard,
+            vec![StorageWrite::Entry(entry), StorageWrite::Submission(submission)],
+        )
+        .await?;
+        return Ok(ResetOutcome {
+            submission_id,
+            entry_id: Some(entry_id),
+            status: "done".to_string(),
+        });
+    }
+
+    // 忙 / 有排队项：排进 inbox，等 generation 在边界上落地。
+    let mut entry_draft = json!({
+        "kind": "pi.reset",
+        "head": "self",
+    });
+    if let Some(handoff) = request.handoff.as_deref() {
+        entry_draft["model"] = json!([{
+            "role": "user",
+            "content": handoff,
+            "timestamp": now_ms(),
+        }]);
+    }
+    let mut items = queued_items;
+    items.push(crate::harness::inbox::InboxItem::Write {
+        id: submission_id,
+        entry: entry_draft,
+    });
+    let items_value = serde_json::to_value(&items)
+        .map_err(|error| CommandError::BadRequest(format!("inbox items: {error}")))?;
+    let mut writes = Vec::new();
+    match &inbox_snapshot {
+        Some(doc) => {
+            let id = doc
+                .record
+                .get("id")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| CommandError::BadRequest("pi.inbox record has no id".to_string()))?;
+            writes.push(
+                crate::harness::generation::live_fields_change(id, doc, &[("items", Some(items_value))])
+                    .map_err(|error| CommandError::BadRequest(error.to_string()))?,
+            );
+        }
+        None => {
+            writes.push(StorageWrite::DocumentCreate {
+                id: entry_id,
+                record: crate::harness::inbox::inbox_record(entry_id, request.conversation),
+                content: DocumentContent::Base {
+                    version: 0,
+                    value: json!({ "items": items_value }),
+                },
+            });
+        }
+    }
+    let mut submission = json!({
+        "id": submission_id,
+        "conversationId": request.conversation,
+        "type": "write",
+        "status": "queued",
+        "actor": actor,
+    });
+    if let Some(request_id) = request.request_id {
+        submission["requestId"] = Value::String(request_id);
+    }
+    writes.push(StorageWrite::Submission(submission));
+    commit_and_publish(session, &mut guard, writes).await?;
+    Ok(ResetOutcome {
+        submission_id,
+        entry_id: None,
         status: "queued".to_string(),
     })
 }
@@ -846,6 +1027,12 @@ pub async fn fork(session: &Session, request: ForkRequest) -> Result<ForkOutcome
         });
 
         let mut writes = vec![StorageWrite::Conversation(record)];
+        // #145（C2）：父会话的 conversation 文档按各自的 fork 策略复制到子会话。
+        // `asOf` 拿分叉点那条 entry 所属提交处的值（spec §3.7），`current` 拿父当前值，
+        // `initial` 不复制（子会话首次访问时才由定义造）。`pi.ext`（扩展状态）就是靠这条
+        // 让子会话从分叉点的状态起走、父后续改动不泄漏。
+        let mut document_copies = fork_document_writes(storage, request.conversation, id, at)?;
+        writes.append(&mut document_copies);
         let name = request.name.unwrap_or_default();
         if !name.is_empty() {
             // 同 create/rename：改单例文档的 names 一个键，pins / origins 等别的键原样留着。
@@ -860,6 +1047,80 @@ pub async fn fork(session: &Session, request: ForkRequest) -> Result<ForkOutcome
 
     commit_and_publish(session, &mut guard, writes).await?;
     Ok(ForkOutcome { id, at })
+}
+
+/// 分叉时的文档复制写（spec §3.7）。
+///
+/// 只碰父会话**当前在世**的 conversation 作用域文档；每份按记录里的 `fork` 策略：
+/// - `asOf`：复制父在该 `at` entry 所属提交处（`DocumentPoint::At(seq)`）的值；
+/// - `current`：复制父当前的值；
+/// - `initial`：不复制（子会话首次访问时由定义造）。
+///
+/// 源在该点读不到（已退役 / 尚无历史）就跳过 —— 不拿一个读不到的值硬塞进复制批次，
+/// 那会让整批被 `resolve_copies` 拒掉。子记录保留 `kind` / `key` / `history` / `fork`，
+/// 只换 `id` 与 `scope`，`createdAt` / `retiredAt` 交给提交盖章。
+fn fork_document_writes(
+    storage: &mut Storage,
+    parent: Id,
+    child: Id,
+    at: Id,
+) -> Result<Vec<StorageWrite>, CommandError> {
+    let query = DocumentQuery {
+        scope: json!({ "kind": "conversation", "conversationId": parent }),
+        kind: None,
+        at: DocumentPoint::Current,
+    };
+    let page = storage
+        .scan_documents(&query, 100_000, None)?
+        .map_err(|refusal| CommandError::Conflict(format!("scan refused: {refusal:?}")))?;
+
+    // `asOf` 的点是 `at` 那条 entry 所属提交的 seq（文档状态在“包含 E 的提交”末尾）。
+    let at_seq = if at > 0 {
+        storage.entry(at)?.map(|(_, seq)| seq)
+    } else {
+        None
+    };
+
+    let mut writes = Vec::new();
+    for record in page.items {
+        let Some(fork) = record.get("fork").and_then(Value::as_str) else {
+            continue;
+        };
+        let point = match fork {
+            "initial" => continue,
+            "current" => DocumentPoint::Current,
+            "asOf" => {
+                let Some(seq) = at_seq else { continue };
+                DocumentPoint::At(seq)
+            }
+            _ => continue,
+        };
+        let Some(source_id) = record.get("id").and_then(Value::as_i64) else {
+            continue;
+        };
+        // 源在该点读不到就不复制（退役 / 尚无 base）。读不到硬复制会让整批被拒。
+        if storage.materialize(source_id, point)?.is_none()
+        {
+            continue;
+        }
+        let new_id = storage.mint_id()?;
+        let mut child_record = record.clone();
+        child_record["id"] = json!(new_id);
+        child_record["scope"] = json!({ "kind": "conversation", "conversationId": child });
+        if let Some(object) = child_record.as_object_mut() {
+            object.remove("createdAt");
+            object.remove("retiredAt");
+        }
+        writes.push(StorageWrite::DocumentCopy {
+            id: new_id,
+            record: child_record,
+            source: CopySource {
+                id: source_id,
+                at: point,
+            },
+        });
+    }
+    Ok(writes)
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,7 +1550,7 @@ async fn commit_and_publish_with_new_guard(
     commit_and_publish(session, &mut guard, batch).await
 }
 
-async fn commit_and_publish(
+pub(crate) async fn commit_and_publish(
     session: &Session,
     guard: &mut Option<Storage>,
     batch: Vec<StorageWrite>,

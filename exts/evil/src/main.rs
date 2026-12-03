@@ -96,6 +96,7 @@ fn main() {
     let mode = mode(&dir);
     let mut behavior = Behavior::default();
     match mode.as_str() {
+        "protocol3" => behavior.protocol = 3,
         "protocol4" => behavior.protocol = 4,
         "exit-after-hello" => behavior.exit_after_hello = true,
         "rss" => behavior.rss_bytes = 300 * 1024 * 1024,

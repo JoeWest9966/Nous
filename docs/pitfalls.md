@@ -846,3 +846,70 @@ git 把 `HEAD:...` 当子命令名报错，`git_ok` 的 `Err` 又被 `unwrap_or_
 `provider/modelId` 过滤元素组投影（字段与 `/v1/models/elements` 同源，两条数据面不分叉），
 一条都没绑上时回诚实空表（不许拿离线 faux provider 的 `models()` 顶上）；
 `current_catalog` 里装配优先于元素组投影（`#129`）。
+
+## 2026-12-10 · 内存 `HashSet` 当工具调用幂等键，重启后失效
+
+**症状**：同一组工具结果重放本该只落一次（EX-21），但进程重启后重放又写了一遍——
+`entry_id` 涨、mutation 翻倍；`audit.rs` 的 `committed_calls: BTreeSet<u64>` 在，但重启后是空的。
+
+**根因**：幂等集合只在内存；调用身份又是 `next_call()` 的进程内 `AtomicU64`（重启归零），
+同一逻辑调用拿不到同一身份。
+
+**解**：`commit_tool` 改成扫库判重（同 `commit_event`，按 `pi.tool-result` 的 `data.call`），
+调用身份改由 durable 事实给（`Audit::next_call_id` / `Runtime::call_tool_with_id`）。见 `docs/decisions.md` 2026-12-10。
+
+## 2026-12-11 · memo 的 first-writer-wins：先读、放锁、再提交，就成了 last-writer-wins
+
+**症状**：两个并发候选写同一个 memo 名，各自都写成功；重开后读到的是后写的那个。
+
+**根因**：「读已提交（没有赢家）→ 释放存储锁 → 再提候选」之间有窗口，两个候选都看到「没有」。
+
+**解**：读改写必须在同一把 `Session` 存储锁里（`TaskHost::memo`）。判据 `a1_two_concurrent_memo_candidates_share_the_first_durable_winner_across_reopen`。
+
+## 2026-12-12 · 终态「四件事」分四次写，崩溃后留下半套
+
+**症状**：kill -9 落在终态转移中间，重开后见到「task 已 terminal 但结果 entry 不在」或
+「文档已退役、submission 还 queued」这种半套状态。
+
+**根因**：写终态 record、结果 entry、任务域文档退役、submission 结算各自 `commit` 一次；
+进程在任一次之后死掉，前面已落、后面没落。
+
+**解**：四件事拼成**一批** `StorageWrite`，`TaskHost::finish_tool` 一次 `commit_and_publish`
+提交（判据 `a5_terminal_transition_*_in_one_commit` / `..._rolls_back_all_four_when_one_write_throws`）。
+
+## 2026-12-12 · A2 调度器：没有 `Tx` 时「决策区」退化成「读一遍、放锁、再提交」
+
+**症状**：scheduler 每次决策扫一遍库、放锁、再逐条提交；写者只有一个时看不出问题，写者一多就会
+出现「mark 落了、在飞的 run 还没看到又提交了一次」。
+
+**根因**：本库 `Session::commit(batch)` 只有批量写，没有「带读的事务回调」，上游 `#region` 的
+「读到未发布的写就等它发布再重跑」无法表达。
+
+**解**：A2 用「串行驱动 + 每次决策重建 ownership」把窗口压到观察不到；`TaskHost::runtime_commit`
+的 gate（run 模式带 abort mark → 拒绝）是结构性兜底。写者变多时补 `pub(crate) commit_with`，见
+`docs/decisions.md` 2026-12-12 反悔点。
+
+## 2026-12-12 · A2：`completing` hold 的判据必须看「候选记录」，不能只看已提交记录
+
+**症状**：任务提交 `Terminal` 的同一次事务里创建的子任务（例如 generation 在自己拥有的会话里
+建任务）如果只看提交前的库，`has_owned_live` 会说「没有」，于是直接终态、子任务反而成了孤儿。
+
+**根因**：hold 的判据「下面还有没有活着的普通自有工作」要在**这次提交的候选**上判，而不是提交前
+快照上判（spec §5.5 rule 1「judged on the commit's candidate records」）。
+
+**解**：A2 的最小实现里 `TaskHost::runtime_commit` 在处理 `Terminal` 前重读一次、用
+`OwnershipIndex` 判；**同一批里创建的子任务**这条（候选 overlay）还没做，留 TODO——A3 的
+`finish`/`drain` 在同一提交里建 afterRun 任务时要补。
+
+## 2026-12-13 · A3：`pi.assistant` entry 的 `reason` 只能是 TerminalReason 五值
+
+**症状**：generation 相位给工具调用那条 assistant entry 写 `reason:"tool_use"`，提交报
+`stored entry record does not fit its type: unknown variant tool_use`；存储失败会**关掉 Session**，
+于是下一次提交只报 `session is closed`，把真正的原因盖住了。
+
+**根因**：`pi.assistant` 的 `reason` 反序列化到 `TerminalReason`（done/user_cancel/timeout/
+extension_crash/abandoned 五值），中途的工具调用轮不是终态，不该带 `reason`。且 `Session::commit`
+一旦存储失败就 `guard.take()` 收场，后续调用一律 `Closed`，故障信息只剩最后一句。
+
+**解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
+`session is closed` 误导。

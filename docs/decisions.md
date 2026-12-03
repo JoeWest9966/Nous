@@ -2932,3 +2932,461 @@ delta 链不跨轮累积；退役方案还要重对孤儿扫描、`fork:"initial
 **反悔点**：若哪天要给 live 加「多代并存」（例如会话级并行轮次、每轮一份 live 的
 世界），这里的单例假设就破了 —— 那时地址要带 key（family），本条连同
 `current_live_document` 一起重写，不要在单例上打补丁。
+
+## 2026-12-10 · #144 C1：工具调用身份 durable 化 + 幂等去内存化
+
+**背景**：`crates/Library/Extend/src/runtime.rs` 的 `call_tool` 用进程内 `AtomicU64`
+（`next_call()`）当调用身份，`audit.rs` 的 `commit_tool` 幂等靠内存里的
+`committed_calls: BTreeSet<u64>`。重启后计数器归零、集合清空 —— 同一逻辑调用拿到全新 id，
+EX-21「同一组重放只落一次」从「内存成立」退回「重启后失效」。上游对应物：调用身份来自
+durable 任务（`taskId` + `callId`），幂等来自 memo 的 first-writer-wins（spec §5.2 / §8.4）。
+
+**决定**：
+
+1. **幂等改成读库**：`commit_tool` 不再用内存集合，改为扫已有 entry 判重（与 `commit_event`
+   同一路子）：按会话找 `kind == "pi.tool-result"` 且 `data.call == call_id` 的那条 result，
+   命中就复用它的回执（`entry_id` / `commit_seq` 不变、`replayed: true`），**不写第二次**。
+   这就是 spec §5.2 的 first-writer-wins：先写的赢，后来的候选只拿到先写的值。
+2. **调用身份 durable 化**：写进 `pi.tool-result.data.call` 的值不再取自 `next_call()`。
+   - 一次性调用（`Runtime::call_tool`）：由 `Audit::next_call_id()` 分配 —— 取自库的**持久
+     id 序列**（`Storage::mint_id`），跨重启不归零，不是进程内计数器。
+   - 需要跨进程重放同一逻辑调用（C2/C3 的工具任务）：用 `Runtime::call_tool_with_id`
+     显式传 `durable_call_id`，由调用方从 durable 事实派生（任务 id + attempt + 调用序号，
+     或直接 assistant entry id）。
+3. **传输 id 与提交身份解耦**：帧路由（`register` / 帧里的 `call` / `cancel`）仍用进程内
+   `next_call()`，它只保证**进程内**唯一（EX-18/19/39 依赖这个语义），**不再**当幂等键。
+
+**`data.call` 形状为什么不变（wire.md 不改）**：`wire.md` 的 `/v1/sessions/:id/entries` 只暴露
+`{id, kind, text, parent}`，`data.call` 是库内字段、不进客户端契约。改成字符串会波及尚未对齐的
+C2/C3 与既有 EX-21 载体（用 `u64` 101），收益为零。这里只换**值的来源**，不换形状。
+
+**为什么 `next_call_id` 用 `mint_id` 而不是「每会话 max(data.call)+1」**：并发调用下 `max+1`
+会撞号把不同调用并成一条（EX-34 的 20 并发直接翻车）；`mint_id` 是单写者下的持久原子序列，
+唯一且跨重启单调。
+
+**反悔点**：当前单写者假设下扫库判重够用；若将来出现跨进程并发写同一会话，扫库判重会退化，
+届时按调用身份建唯一索引 `(conversation, data.call)`，并把 `mint` 换成事务内分配。C2/C3 真正
+把工具任务接上时，`call_tool_with_id` 是唯一入口，**别绕过它用 counter 当身份**。
+
+---
+
+## 2026-12-10 · deferred commit 不采纳（#154 正式登记，锚定 #13 决定）
+
+**决定**：不采纳上游 §4.1 的 deferred commit（`PROGRESS_COMMIT = { persistence: deferred }`，
+`persistWithinMs` 默认 1,000 ms）。`#13` 的 `CommitPersistence::Deferred` 继续报
+`SessionError::DeferredUnsupported`，有测试证明它什么都没写；每次 partial 都是真提交，节拍
+只由 100 ms 时间闸与单飞决定。本票（#154）**只补文档、不动代码**，把 `2026-11-17 · deferred
+持久化：不做（永久）` 那条正式登记到对齐总票 #132 的台账里，两条一起读。
+
+**理由**：提交线简单、崩溃窗口为零 —— 没有「延迟落库」那层，任何时刻 `kill -9` 都最多丢一个
+尚无提交的 partial（语义上等于没发生），不会丢「已接受但延后写盘」的约 1 秒流式内容。
+
+**代价**：写盘次数由 100 ms 时间闸与单飞扛，长回答的存储事务数从 ~1/秒升到 ~10/秒（上游注释
+给的量级 5.7x 事务、2.9x 磁盘写），语义不变只是贵。实测见 `docs/bench-commit.md`：真实节流
+（100 ms/次、16 秒流式）**160 次提交 = 110 ms**；`#25` 缓存落定后，链长 200 / 400 / 800 的
+**单次提交中位数约 0.18–0.27 ms，与链长无关**（1,000 次不断长链总额 292–328 ms）。
+
+**反悔点**：写盘成为实测瓶颈时回到上游 §4.1。具体触发同 `2026-11-17` 条目：① 提交节奏从
+100 ms 提到 16 ms（例如 `#22` 决定 partial 也按 SSE 合帧节拍落库）；② 单次提交固定开销从
+~0.7 ms 涨到 >5 ms；③ 需要「一次事务里落多条 partial」。翻的时候先量 `docs/bench-commit.md`
+的三条测试，别凭印象。
+
+**引用**：决定票 `#13`（`DeferredUnsupported` 的行为与测试）· 本票 `#154`（D5/6，文档闭环）
+· 总票 `#132`（agent 对齐 pi-durable）。数据指向 `docs/bench-commit.md`。
+
+---
+
+## 2026-12-05 · 扩展状态搬进提交 + 帧协议 v3 → v4（#145 C2）
+
+**决定**：`pi.ext` 文档成为扩展私有状态的唯一落点（每会话每扩展一份，`key` = 扩展名，
+`history: "rewindable"`、`fork: "asOf"`、值是全量 `{version, state}`）；新状态与本次
+`pi.tool-result` 在**同一个 commit**（禁止先写 entry 后补 state）。帧协议 `PROTOCOL` 从 3 升到 4：
+host→ext 的 `section` / `tool` 帧多带 `state` / `snapshot`（`now` 来自注入的 Harness 钟）/
+`memo` 三条通道，握手回复多带 `stateVersion`。
+
+**为什么不是沿用旧的 `pi.extension.<key>` latest/current**：那是 side channel —— 扩展状态落在
+Harness 的提交序列之外，违反「nothing is shown before its commit is stored」。`pi.ext` 与
+`pi.agent` 同级（都是 conversation 作用域文档），但用 `rewindable` / `asOf` 让 fork 拿到分叉
+点的状态；`latest` / `current` 做不到 as-of 读，也留不住历史。
+
+**为什么全量值不是 delta**：delta 需要宿主能执行一个 apply 函数，那是第二层解释器；全量值是
+`f(已提交状态, 事件) -> (决定, 新状态)` 的直接产物，宿主只负责原子写。状态没变就不重写文档
+（连 revision 都不涨），所以「同输入连调两次」是幂等查询。
+
+**升级路径（已装扩展要重编）**：协议版本是帧握手两侧比对的硬闸。旧扩展二进制（SDK 编进 v3）
+在 v4 宿主上握手即拒，报 `reason=protocol_host=4 protocol_ext=3`，不静默降级。现场升级 =
+用 v4 SDK 重编扩展产物、`POST /v1/extensions/reload`（或重启）。`nous.json` 的 `protocol` 是
+清单元数据、不当帧协议用；真闸在握手帧。
+
+**schema 版本闸**：已提交 `pi.ext.version` 比扩展自报 `stateVersion` 新 → 拒绝（
+`reason=task_too_old stored=… supported=…`，与任务定义比记录旧时的 `task_too_old` 同构）。
+不拿新状态喂旧代码，也不静默丢字段。
+
+**fork 复制**：`session::commands::fork` 现在按每份 conversation 文档的 `fork` 策略复制
+（`asOf` = 分叉点 entry 所属提交处的值、`current` = 父当前值、`initial` = 不复制）。读不到源的
+跳过，不硬塞进复制批次（否则整批被 `DocumentCopy` 的源校验拒掉）。
+
+**反悔点**：① 若扩展状态普遍很大、全量重写成本成问题，再评估在 `pi.ext` 上叠 delta（需要宿主
+内建 apply 或让扩展声明一个纯 apply 函数）；② 若出现跨进程并发写同一会话，`commit_tool` 的
+扫库判重会退化，届时按 `(conversation, 扩展名)` 建唯一索引并在事务内判重；③ proto 加字段的
+纪律不变：先改 `wire.md` 再改类型。
+
+**引用**：总票 `#132` · 本票 `#145`（C2）· 依赖 `#144`（C1：工具调用身份 durable 化）·
+`docs/spec-from-pi-durable.md` §3 / §5.2 / §7.2。
+## 2026-12-11 · A1（#133）：任务记录的机器住在 `pi_durable::tasks`，钟在 `TaskHost`
+
+**背景**：上游 §2/§5.1/§5.3/§5.4 的任务记录语义（状态机 / memos / restarts / 生命周期章 /
+版本闸）在 A1 落地；调度循环仍是 A2（#135）。`TaskRecord.state` 在存储层是不透明 JSON
+（§12.5），语义得有个新家。
+
+**决定**：
+
+1. **纯机器放 `pi_durable::tasks`**（`state` / `machine` / `version` / `limit`），全是纯函数：
+   输入一条已提交记录（加「同事务里被替换的那条」），输出下一版。提交点放
+   `session::tasks::TaskHost`（异步、拿 `Session` 的存储锁）。分层理由是可判性：
+   语义判据不需要库，提交判据（打开 / 关闭 / 预留 / memo）才碰 SQLite。
+2. **生命周期章的口袋钟在 `TaskHost`，不放 `Session` 构造器**。`Session` 的同步公开面被
+   `tests/session.rs` 钉成 `open` / `with_observers` 两条（#13/#42 签字）；往里加第三个构造器
+   会破那条判据。`TaskHost::new(session, clock)` 就是「这条会话打开时的那口钟」，A2 的
+   scheduler 把 harness 钟原样传进来，纪律仍是「一个会话一个钟」，且**不读 `SystemTime`**。
+3. **memo 的读改写必须在同一把存储锁里**。先读、放锁、再提交，会让两个并发候选都写，
+   first-writer-wins 退化成 last-writer-wins。`TaskHost::memo` 与 `Session::commit` 共用
+   `storage` 的 async 锁，所以并发候选拿到的是同一个 durable 赢家。
+4. **迁移只走相邻链**（`TaskMigrator::step(from)`）。上游是一个回调自己 `match from`，
+   Rust 里拆成一步一次，跳版直接 `migration_failed`；定义比记录旧一律 `task_too_old`，
+   不静默降级、不把记录版本改小。
+5. **restartLimit 落成 `RestartLimit::At(n) | Unlimited`**（默认 `At(5)`）；`afterTool` 的
+   例外用上游 `salvageable`（`restarts <= limit`）：正好在上限还跑，超过上限不跑。
+
+**不做什么**（票面边界）：预留循环 / ownership / abort 级联 / wake 的写入归 A2；effect
+sandwich 归 A5；sleep / signal 归 B1/B2。`NextState` 里因此没有 `pending` 与 `sleeping`。
+
+**反悔点**：A2 把 `TaskHost` 搬进 scheduler 之后，若发现需要「读改写横跨多个任务」
+（例如 ownership 图上的级联标记），那把锁的粒度要重议 —— 现在假设一次读改写只动一条任务
+记录。若宿主需要「每个会话不同的钟」，把钟从 `TaskHost` 提到 `HarnessOptions` 即可，
+`Session` 公开面仍不必动。
+
+## 2026-12-11 · B1（#138）：睡眠落库、注入钟的 deadline、`onWake` 宿主接缝
+
+**背景**：上游 spec §5.6 用「睡着」结束一个 phase 来等时间：睡眠落库、跨重启存活、Harness
+钟到点即从 checkpoint 恢复。B1 只做「等时间」（signal 属 B2、工具 park 属 B3）。
+
+**决定**：
+
+1. **`sleeping` 进 `NextState`，且只能从 `running` 提交**。`machine::commit_state` 对
+   `NextState::Sleeping` 要求当前状态是 `running`（`pending` / `waiting` / `sleeping` /
+   `completing` 一律 `Shape` 报错）。这把「phase 中间不许睡」落成记录面判据：phase 在
+   `running` 下跑，重开后 phase 从顶部重跑，等待之后的活进下一个 phase，需要的东西进
+   checkpoint。`sleeping` 只带 `until`（B2 才带 `signals`）。
+2. **deadline 存注入钟的值**。`TaskHost::sleep_until(id, until, checkpoint)` 原样落
+   `{status:"sleeping", until, checkpoint}`；`sleep_for(id, ms, checkpoint)` 用
+   `now_ms()+ms` 算 `until`。`TaskHost` 的钟就是打开会话时的 `Clock`（A1 落的口袋钟），
+   全库不读 `SystemTime`。所有打开同一存储的进程必须用同一个钟 —— 这是上游「sleep
+   deadlines are stored on `now`」的同一条纪律。
+3. **`Wake` 与定时器是纯函数 + 一条驱动接缝**。`tasks::sleep` 给 `Wake{active, at}` /
+   `wake_of` / `due_sleeps` / `wakeup_at`（宿主的 `min(now+heartbeat, at)`），全从**已提交
+   记录**算，不碰库、不读墙钟。`session::harness::Harness` 包 `TaskHost` + 钟 + 宿主选项：
+   `wake()` 给唤醒点，`next_alarm()` 给 Harness 该上的定时器，`resume()` 把到点的睡眠列给
+   调度。
+4. **`onWake` 是可驱逐宿主的接缝**：`HarnessOptions::evictable(on_wake)` 一旦给了回调，
+   `next_alarm()` 恒 `None`（Harness **自己不上定时器**），`wake()` 变化时回调宿主；宿主
+   自己保持 alarm、到点调 `resume()`。`polling()`（无 `onWake`）下 `next_alarm()` 给最早
+   睡眠点。判据 `b1_under_onwake_the_harness_arms_no_timer_...` 钉这条。
+5. **sleeping 可与同一批其它写一起提交**：`TaskHost::commit_state_with(id, next, extra)`
+   把任务记录与 `extra` 写放进同一个 `commit_and_publish` 事务（对应 `runtime.commit()`
+   返回 `sleeping` 时「与其它写一批」）。`commit_state` 是它的空 `extra` 退化。
+
+**边界**：不做 signal（`signals` 字段、`wake` 的写入归 B2 #139）、不做工具 park（B3 #140）、
+不做调度循环（A2 #135）。`resume()` 只列出到点的睡眠，真正的预留 / 跑 phase 由 A2 接手；
+B1 判据用 `TaskHost::reserve` 续跑证明「到点从 checkpoint 恢复」。
+
+**反悔点**：A2 落调度器后，`Harness::wake()` 应从内存（invocations / registry / 对账 pass）
+算、而不是每次扫库；`wake_of` 的「`pending` 一律 active」也要收窄成「没被定义挡住才算」。
+届时 `Wake` / `due_sleeps` / `wakeup_at` 三条纯函数照用，只是喂进来的记录来源从扫描换成
+内存视图。若某天要求「睡眠用墙钟而非会话钟」，先推翻的是本条第 2 点（并要重议跨进程一致）。
+
+## 2026-12-10 · B5 #142：ExecutionEnv 接入工具执行（每会话环境 + env-conformance）
+
+**拍了什么**
+
+1. **真后端落成独立 crate `nous-env-local`**（`crates/Nous/EnvLocal`），实现
+   `nous_env::FileSystem` + `nous_env::Shell`：真实 `std::fs` + `tokio::process`，含
+   `open_binary_reader`（字节区间 / `scan_lines` 的 BOM 口径）、`open_dir_reader`（分页）、
+   `exec`（`Line` 走 `sh -c`、`Argv` 直接 exec，逐块标流）、可选 `list_files`（任意深度、
+   跳 git ignore、到界 `truncated`）。`watch` 仍 `not_supported`（可选能力）。
+2. **每次工具执行前用 `CallMaterials` 现造环境**（上游 `HarnessOptions.env` 的接缝，
+   spec §2.2 / §8.4）。`HarnessTurnDriver::with_materials` 装上后，工具循环对每个 tool call
+   先 `build` 一次；`Err` 或 `Ok(None)` → **该调用收敛成错误结果**（模型收到），run 不崩。
+   没装 `materials` 时沿用装配时那张固定工具表（老调用点零改动）。
+3. **`id` 语义靠 `EnvBridge` + 进程内按 id 共享的写队列**：内置工具收的是旧的
+   `LegacyExecutionEnv`/`MutatingEnv`，`EnvBridge` 把 `nous_env::ExecutionEnv` 翻译过去；
+   `edit`/`write` 的写队列按 `env.id()`（本地 = 绝对 cwd）共享，于是 fresh-per-call 也串行化
+   同一文件的修改。
+4. **组装根默认行为不变**：`LocalMaterials` 的 cwd = 装配时的 cwd；「每会话一个目录 /
+   容器」只需改这一处（按 `conversation` 派生 dir），是 28-sandbox 的形态。
+5. **env-conformance 兑现**：上游 20 个 `createCase` 改写进
+   `crates/Nous/EnvLocal/conformance/env_conformance.rs`，在 `nous-env-local` 真后端上跑绿。
+
+**边界 / 偏离**
+
+- 9 个 `watchCase` 不搬：`watch` 是可选能力，本票不做原生文件监听（`not-ported.md` 记一条）。
+- `exec` 的 `window`（只留尾巴、按速率限速）本票未做真实丢弃：`on_output` 逐块全量送出
+  （`skipped` 恒 `None`）。一致性套件对总量的断言通过，但「内存有界地丢中段」留后续。
+- “section 渲染与 `runtime.env()` 同一个函数”只落了**接缝**：本仓的段渲染器尚未存在
+  （吃文档与写路径合并归 C5 #148），故先只统一了工具执行侧的 env 构造。
+
+**反悔点**：若某天 `nous-env-local` 需要和 `os_env.rs` 合流（后者仍服务旧工具路径），
+把两个真后端合成一处、`os_env` 改为 `LocalExecutionEnv` 的实现体；在那之前两套并存是
+「新旧契约各一份」的过渡，不是长期形态。`window` 的真实丢弃一旦被下游需要，回到上游
+`env-conformance` 的 `windowed exec` 语义实现采样与 `skipped` 计数。
+## 2026-12-12 · A5（#134）：effect sandwich 与终态原子四件事落在 `tasks::effect` + `TaskHost`
+
+**背景**：上游 §5.2 的 effect sandwich（commit intent → 外部副作用 → commit outcome）与 §5.3 的
+终态原子四件事（写终态 task record + 追加 result entry + 退役任务域文档 + 结算 submission）在
+A5 落地；调度循环仍是 A2（#135）、park 仍是 B3（#140）。
+
+**决定**：
+
+1. **纯层放 `pi_durable::tasks::effect`**：`Replay` / `ToolPhase` / `Recovery` 与 intent
+   checkpoint、结果 entry、终态 outcome、**一次提交的批次**都是纯函数。提交点与存储扫描放
+   `session::tasks::TaskHost`，与 A1 同一条分层（语义可单测、提交才碰 SQLite）。
+2. **intent / outcome 分离用同一份任务写路径**：`commit_intent` 走 `machine::commit_state` 把
+   checkpoint 换成 `{ phase: execute, arguments, replay, idempotencyKey }`；`finish_tool` 复用
+   `machine::with_state` + `stamp_lifecycle` + `commit_and_publish`，不另造第二条任务写路径。
+3. **终态四件事一次事务**：`tool_finish_batch` 把 task / entry / 文档退役 / submission 拼成**一批**
+   写，`finish_tool` 一次 `commit_and_publish` 提交。判据用 `CommitObserver` 断言「只多一份
+   publication，且它同时带四类改动」，用失败注入（非法 status 让 tasks 表 CHECK 在 flush 抛错）
+   断言整批回滚——四者要么都在、要么都不在。
+4. **`completing` hold 的拆分点按 spec §5.5 rule 4**：任务自有普通工作还活着时，hold 提交
+   结果 entry + submission（`completing` 记录带 outcome）；终态记录、任务域文档退役留到
+   `finalize_completing`。`owned_work_live` 沿 owner 边 + 自有会话普通遍历（`background` 是边界）。
+5. **`durationMs` 取工具任务 `startedAt` 到结果提交的跨度**（`effect::tool_result_entry`），含
+   park / 睡眠整段；没有 `startedAt` 记 0。章来自注入的钟，不读 `SystemTime`。
+6. **recovery 的决定在库里**：`recover_tool` 读 checkpoint 的阶段与 replay——`call` → 重来，
+   `execute`+safe → 重跑（幂等键去重），`execute`+unsafe → `interrupted` 且不重跑。`unsafe`
+   的重跑禁止由 `resume_tool_task` 保证（它根本不在该分支调用 exec）。
+
+**不做什么**（票面边界）：调度循环 / ownership 图 / abort 级联归 A2；park 本身归 B3；sleep /
+signal 归 B1/B2。**接线到 `turn.rs` 工具环、`library-extend::Runtime::call_tool_with_id` 等 A2
+调度器与 B3 park 就位**——现在没有 durable 工具任务在跑那两处，提前接线只会造出一套没人驱动的
+相位。C1 的 durable 调用身份（`call_tool_with_id`）届时从工具任务 id + attempt + 调用序号派生。
+
+**反悔点**：若 A2 发现 `finish_tool` 需要在同一事务里同时写别的东西（例如 generation 的 live
+文档），把 `tool_finish_batch` 扩成接受额外写即可，事务边界不变。若 park 需要把 `parked`
+checkpoint 的 wake 也参与恢复判定，`effect::recover` 里补一条分支，别把 park 逻辑塞进 `finish_tool`。
+
+## 2026-12-03 #143 C0：进程内扩展注册表落在 `pi-durable`，与进程监管分家
+
+**背景**：上游 spec §7.1 的 registry 是「应用持有的进程内值」——命名的一束工具 / 段 / hook /
+wrapper / 任务，进程本地、可比 Harness 长寿、不持久化。我们原来的 `library-extend::Runtime`
+是半个 registry，但把清单、进程、状态机、`shown` 缓存焊在同一个 `HashMap<name, Arc<Mutex<Extension>>>`，
+六条 Rules 一条都没有显式成立。
+
+**决定**：
+
+1. **纯 registry 落 `pi_durable::harness::registry`（kernel）**，不是 `library-extend`。理由：
+   §7.1 是 pi-durable 的语义；任务定义与调度器（A2）也在 kernel；registry 是纯数据（Mutex +
+   Arc，无进程 / 网络 / 时钟），符合 kernel「零 IO」；`library-extend`（app 层）依赖 pi-durable，
+   `Runtime` 能以 `Arc<Registry>` 持有它，反向不行。这样 A2 的 `TaskRegistry` 能**直接**接上：
+   快照 `task(name) -> Arc<dyn AnyTask>`，真实任务定义只要实现 `TaskName` 即可下转回具体类型。
+2. **`Runtime` 只做发布，不改进程监管**：`start_one` / `reload` / `uninstall` 把进程扩展**投影**成
+   `ExtensionSpec`（工具=握手名牌、段=清单 section key）后 `install` / `uninstall` 注册表。发布失败
+   **只记诊断、不失败装载**——一个坏清单不许把已起来的进程拖死（监管与注册表分家）。
+3. **观测仍从 Runtime 投影**（#81 不变）：`GET /v1/extensions` 走 `Runtime::items()` 扫源码根 + 读
+   进程事实，**不从注册表另造第二张表**；注册表是调度器 / hook 分发（A2 / C3）读的那一份。
+4. **`BUILTIN_TASK_NAMES` + `NamedTask` 占位**：C0 先把 §8 三条内置任务（`pi.generation` /
+   `pi.tool` / `pi.compaction`）以名字占位钉进 `Registry::new`，让「内置永远在场、不可卸载 / 替换」
+   在 Runtime 里也真成立；真实任务定义由 A2/A3 实现 `TaskName` 后替换实现，注册表语义不变。
+
+**边界**：不做 wraps 本体（C6 #149，C0 只先立 `ToolWrap`/`SectionWrap` 的纯函数类型约束）；
+不改进程监管语义（隔离 / 预算 / 熔断全部保留）；hook 分发本体归 C3 #146。
+
+**反悔点**：若 A2 发现需要的不只是任务的「名字」而是按 kind 之外的东西（例如按 phase 预取），
+在 `AnyTask` 上加默认方法，别把调度器类型塞进 registry。若将来注册表需要跨 Harness 持久化
+（与上游「不持久化」相反），那是重新评估整个 §7.1 的时刻，不是给 registry 加一张表。
+## 2026-12-12 · A2（#135）：调度器 / abort 级联 / 结构化并发落在 `tasks::{ownership,scheduler,runtime,defs}`
+
+**背景**：上游 `scheduler.ts`（3,401 行）是任务机器的驱动。A1 落了记录机器（`TaskHost`），A5 落了
+effect sandwich；缺的是**驱动**：预留循环、phase 边界、abort 四步、ownership 遍历、结构化并发。
+票 #135 把这一层补上；总票 #132 已推翻「不取 checkpoint 机器」。
+
+**决定**：
+
+1. **不新建 crate**：四个文件放 `crates/Pi/Durable/src/tasks/`（A1 已开的目录）。`ownership` 只读
+   一批记录，`scheduler` 只持 `Session` + `TaskHost` + 注入 `Clock` + `TaskRegistry`，`runtime` 是
+   handler 手里带 gate 的运行时，`defs` 是 `TaskSpec` / `TaskRegistry`（C0 #143 来替换实现）。
+2. **驱动是串行的（本票的已知弱化）**：`run_once` 一次跑一轮，同一时刻至多一个写者；invocation
+   在 `run_task` 里「同步跑到停」。**不**用常驻 tokio task + `signal/join`。这样做的代价是
+   「上游决策区读到未发布写就等它重跑」与「abort 时 join 一个真并发的 run」在本库退化成「串行，
+   窗口观察不到」。**四步 abort 协议仍然成立**：mark 先落 → run 循环每个 phase 前重读、见 mark 就
+   `signal.end()` 不再提交 → owned 工作排干后才起 abort invocation；结构性 gate 在
+   `TaskHost::runtime_commit`（run 模式带 mark → `CommitError::AbortMarked`），不靠调用方自觉。
+3. **ownership 每次决策重建**（扫全部任务 + 全部会话），不抄上游的惰性装载 / overlay / sweep /
+   group commit。判据不看性能（笔记 §4.1 明说「最小实现可以每次决策重建」）。
+4. **`completing` hold 复用 A5 的判据**：`TaskHost::runtime_commit` 收到 `Terminal` 而
+   `OwnershipIndex::has_owned_live` 为真时改写成 `Completing`；`reconcile` 每次都重评、排干后
+   `finalize_completing`。scheduler 自写的 `faulted` / `orphaned` 走 `commit_outcome`，同样 hold。
+5. **`abandonOnRestart` 由第一次调度 pass 标 `restart`**（`open` 只对账、不标任何任务）；定义在时
+   abort handler 才跑（restart 标记等定义），定义缺失时保持 blocked / `orphaned`。owner 是 `pi.tool`
+   且 checkpoint 在 `call` / `parked` 时保住子任务（不标）。
+6. **`wake()` 收窄 blocked**：`Scheduler::wake` 从记录 + registry 算，`pending` 但被定义挡住的
+   不算 active（B1 的 `wake_of` 一律算 active）。**尚未**把 B1 `Harness::wake` 改成读这个内存视图
+   ——Harness 仍是旧扫库版；接线留给「B1 / A2 合并后收口」或后续票。
+
+**不做什么**（票面边界）：不做 sleep / signal 的驱动（B1 已落睡眠，B2 做 signal；本层只让到点的
+sleeping 可跑），不驱动生成（A3 把 generation 落成任务定义）。`turn.rs` 的生成循环仍归 A3。
+
+**反悔点**：写者变多（C0 registry 订阅、A3 的 `pi.live` 写者、D4 的投影提交）后，「串行 + 每次
+重建」会开始丢语义（mark 与在飞 checkpoint 提交之间的窗口可见）。那时要补
+`Session::commit_with`（`pub(crate)`，决策与写同一把锁），并把 `Scheduler` 的决策函数改成决策区；
+`tests/session.rs` 的公开面判据保持不变（`pub(crate)` 不动公开面）。
+
+## 2026-12-13 · A3：`pi.generation` 落在 pi-durable（backend 注入），生产接线暂留 turn.rs
+
+**背景**：票 #136 要把 `turn.rs` 的手写循环降级成 `pi.generation` 七相位任务。约束是
+`pi-durable` 的生产代码**不依赖 provider 半**（AGENTS.md：kernel 只拿 `nous-ai-types` 的纯半）。
+
+**决定**：
+
+1. **任务定义放 `crates/Pi/Durable/src/tasks/generation.rs`**，模型/工具经 `GenerationBackend`
+   trait 注入（JSON 面）。真 provider 适配器 `ProviderBackend` 在
+   `crates/Nous/Sessions/src/generation_backend.rs`，用 `generation::stream_response` 复用既有
+   partial 节流落 `pi.live`。判据用假 backend 数请求次数；另有一条真 `FauxProvider` 走适配器的
+   判据（`crates/Nous/Sessions/tests/generation_adapter.rs`）。
+2. **7 个相位 + abort**：`prepare` / `request` / `retry` / `poll` / `tools` / `finish` / `drain`。
+   `afterTools` / `yield` 是 spec v3 的第 8/9 变体，属 C4 #147，本票**不落 handler**（checkpoint
+   形状留给 C4），与笔记风险 2 一致。
+3. **相位跑在 A2 调度器的单任务子上**：`Scheduler::open_scoped` + `run_task_now` 只驱动「这一条」
+   generation 任务（不扫全库），复用 `run_loop` 的相位边界 / gate / 「同 checkpoint 无进度 → fault」。
+   这样 A3 是 A2 的第一个生产消费者，又不把一个常驻调度器塞进 AppState（那是 C2 / 后续票的形态）。
+4. **entry id 在提交锁内 mint**：新增 `EntryDraft` + `TaskRuntime::commit_with` / `TaskHost::
+   runtime_commit_with`，把 assistant / tool-result entry 与那次状态转换写成**同一事务**（撞 id
+   的结构性问题一处解决）。
+5. **工具轮就地执行**（工具任务相位属 A4 #137）：`tools` 相位按调用顺序跑 backend.execute_tool、
+   落 `pi.tool-result` entry，再回 `request`；`run.turns` 在开轮那次提交 +1，到 `maxTurns` 那轮
+   工具照跑、run 以 `unanswered` + `turn_limit` 结束。
+
+**不做什么（票面边界）**：不实现压缩本身（D2 #151，只在 `prepare` 留 overflow 检查与等待点）、
+不实现 hook（C3/C4）、不做 inbox steer（D1）。
+
+**已知偏离 / 待接**：`HarnessTurnDriver::run`（turn.rs）**仍是手写循环**作为生产路径——本票交付的是
+`pi.generation` 任务定义 + 真 provider 适配器 + 判据，但**尚未把 `run` 切成薄壳**。原因：手写循环还
+同时拥有 SSE 事件投影（`message_end` / `partial`）、actor 盖章、以及 `commands::abort` 这条独立的
+中止路径，这些与 A4（工具任务）/ C4（hook）/ D1（inbox）耦合；在没有那些相位时强行替换会让既有
+`turn_end_to_end` / `turn_resume_orphans` / `turn_real_provider` 判据退化。**反悔点**：A4 + C4 + D1
+落齐后，把 `run` 改成「建 `GenerationInput` → `generation::run_generation` → 把 outcome 映射回
+`TurnOutcome` 并补发事件」，`resume.rs` 的半截基线逻辑随之并入 `prepare`（判据已在
+`generation_task.rs::a3_half_text_*` 先钉住）。
+
+## 2026-12-13 · B2（#139）：Signals 落在 `tasks::signals` + `TaskHost::signal` + `/v1/tasks/:id/signal`
+
+**背景**：上游 §5.7 Signals（等外部世界的唯一通道）+ §5.6 Wakes 的 signal/expired 两支 + §2.2
+`SubmissionNotify` 都指向同一个原语：值先落库、睡在该 key 上的人被唤醒、key 只等一次。B2 立原语
+与 `/v1` 接缝；工具 park（B3 #140）与 hook gate（C3 #146）不碰。
+
+**决定**：
+
+1. **值住任务 record 的 memos**：`pi.signal.<signal 名>/<key>` = `{version, value}`，唤醒消费后加
+   `consumed: true`，过期则 `{expired: true}`。signal 名不含 `/`，所以名字不撞；`pi.` 前缀归
+   Harness。值与 memos 同寿命（跨 checkpoint / 对账 / 交接 / 迁移都在，终态/`completing` 才丢）。
+   这直接复用了 A1 的 `TaskRecord.memos`，不新增表、不新增列。
+2. **纯判定在 `tasks::signals`**：`define_signal` / `SignalToken` / `SignalKey` / `deliver` /
+   `wake_sleeping` / `ready_signal`。schema 用仓里已有的 `jsonschema`（与 pi-ai / nous-tools 同一份，
+   不新引校验器）。投递结果域逐字对齐：`delivered` / `duplicate` / `invalid` / `closed` / `not_found`。
+   `deliver` 的顺序完全照 spec：终态/abort → invalid → duplicate/expired → deadline 到 → delivered。
+3. **`NextState::Sleeping` 带 `signals` + 可选 `until`**：`signals` 为空且 `until` 为 `None` 的睡眠由
+   `commit_state` 拒；睡在**已消费 / 已过期**的 key 也拒（一个 key 只等一次；同种 signal 第二次等
+   用新 key `ci-1` / `ci-2`）。这条拒绝放在 `machine::commit_state`，与「phase 中间不许睡」同一个口。
+4. **唤醒由预留写 `wake`**：`TaskHost::reserve` 对 `sleeping` 调 `signals::wake_sleeping`（signal /
+   expired / time），对 `waiting` 按 `on` 的终态算 `{reason:"tasks",ended}`；`machine::reserve_parked`
+   把 `wake` 与 consumed/expired 标记**一次提交**落库。这是 spec §5.6「reservation commit writes wake」。
+5. **`tx.signal()` 与 `harness.signal()` 分开**：`TaskHost::signal` 在自己的 commit 落一条任务写
+   （Harness 调它 + `refresh()`）；`TaskHost::signal_writes` 只构造那条写、交回给调用点放在该 commit
+   的**第一个表写之前**（对应上游 `tx.signal()` 与 `ReadAfterWrite`）。本票没有「同事务投递」的调用点，
+   这一条留给 D1 的 submission settle 复用。
+6. **`/v1` 接缝**：`POST /v1/tasks/:id/signal`（归 `Sessions` 模块），Bearer token 鉴权与其它 `/v1/*`
+   一样走 `auth.rs`；`pi-durable` 的 `Harness.signal()` 只认 task id、**不检查谁在发**（鉴权是宿主的事）。
+   回包 `{ "result": <五值之一> }`；HTTP 码是这张表的镜像（delivered/duplicate=200、invalid=400、
+   closed=409、not_found=404），请求体本身不合法才走 `{error}`。
+   **本票没有进程内 signal 注册表**（扩展在进程外，signal 由宿主转投），所以 `schema` 由已鉴权的宿主
+   随请求给出；注册表落地后改为按 `signal` 名查表、不再从请求取 schema。
+7. **`readSignal` 只做同版本**：值版本 != token 版本时抛（这一票没有 `migrate` 回调，spec 的跨版本
+   迁移留给后续），合 schema 才返回。值在唤醒后仍可读到任务结束。
+
+**边界**：不做工具 park（B3）、不做 hook gate（C3）、不做 submission settle 的同事务投递（D1）。
+migrate 回调与 signal 注册表不在本票。
+
+**反悔点**：signal 注册表落地时，第 6 点的「schema 从请求取」要改成「按名字查表」，`/v1` 请求体
+去掉 `schema`（或忽略它）。若某天要限制「一个任务最多存多少 signal」，加在 `deliver` 的 memos 写入前。
+A2 调度器接管后，`resume()` / `wake()` 应把「signal-ready 的睡眠」与「到点的睡眠」一视同仁地列给
+预留，别再靠调用点手算。
+
+## 2026-12-13 · B3（#140）：工具 park 落在 `tasks::tool` 的三相位 `pi.tool`，checkpoint 由宿主落库
+
+1. **park 是任务相位，不是进程内循环**：`pi.tool` version 4 三个相位 `call` / `execute` / `parked`
+   加 abort handler，全走 A2 的 `Scheduler`。`execute()` 返回 park 后，本模块把 park 转成
+   `NextState::Sleeping` / `Waiting`，`parked` checkpoint（参数 + replay + 幂等键 + park 自己的
+   checkpoint + 累积的 details/diagnostics）写进**任务 record**——扩展本身不存任何 checkpoint。
+   唤醒那次预留写 `wake`，`parked` 相位把它与上次的 checkpoint 注入 `ToolRunRequest`。
+2. **工具经 `ToolBackend` 注入**（与 A3 的 `GenerationBackend` 同构）：`pi-durable` 不认识帧协议，
+   只认识一张 JSON 面（`execute` → result 或 raw park，`cancel`，`after_tool`）。生产适配器
+   （把 `nous-extend::call_tool_resumed` 包成 `ToolBackend`）与嵌套槽位归 **B4 #141**；本票判据用
+   假 backend 钉 park / cancel / invalid_park / replay 语义。
+3. **park 的形状校验与语义校验分开**：形状（`kind` 是 sleep/wait、不带 result 字段、不同时 sleep+wait）
+   在 `tasks::tool` 里做；睡眠规则（`until`/`signals` 至少一个、一个 key 只等一次）复用
+   `machine::commit_state`；`wait.on` 的归属在本层用 `get_task` 判。任一不过 = `invalid_park` 错误结果，
+   **过 `after_tool` 链**、任务 `failed`（spec §7.3）。
+4. **`after_tool` 只留注入点**：C3 #146 才落真正的 hook 链；本票给 `ToolBackend::after_tool` 一个缝，
+   让 `invalid_park` / `tool_error` 能「被链看到」（判据断言的就是它）。
+5. **cancel 的触发点**：abort handler 在 `parked`（或 `execute`+`wake`）时跑一次 `cancel`，带上次
+   park 的 checkpoint、`api.wake` 为 `Null`；第一次跑在 park 前被掐断（`call` / `execute` 无 wake）不跑。
+   park 的 commit 因期间被 abort 标记而拒绝时，用**那份从未存储的** park checkpoint 先跑一次 `cancel`
+   （spec §8.4 尾段）；这一次可能和随后 abort handler 的 cancel 叠加（规范允许 cancel 幂等多次），
+   但「park 期间 Stop」这条只有 abort handler 一次。
+6. **SDK / 帧协议**：扩展工具调 `ToolCtx::finish_park` 发 `kind:"park"` 帧后返回 `Parked` 哨兵；宿主帧
+   里多带 `wake` / `checkpoint`，工具用 `ToolCtx::wake()` / `checkpoint()` 读。`Runtime::call_tool_resumed`
+   返回的 `ToolOutcome.park` 为 `Some` 时表示这一跑 park 了、没有 result、没有提交。
+
+**边界**：不做 hook 本体（C3）、不做嵌套 `executeTool` / `NestedCallDoc` / `pi.live` 槽位（B4）。
+`cancel` 里禁止起嵌套调用或任务：本票没有嵌套调用的入口，天然满足；B4 落 `execute_tool` 时要显式拒绝。
+
+**反悔点**：B4 落嵌套调用时，`parked` checkpoint 要加 `NestedCallDoc` 成员与 `pi.live.nestedTools` 槽位，
+`ToolBackend` 要让工具拿到 `TaskRuntime`（现在的 `ToolRunRequest` 只有 JSON 面）。生产适配器接进
+`turn.rs` 的工具环时，把 `ToolBackend` 换成 `nous-extend::call_tool_resumed` 的真实现，并给每个工具的
+`replay` 从清单/注册表解析（现在由 backend 的 `replay(tool)` 决定）。若某天 park 的 commit 拒绝与 abort
+handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt 去重键（现状按 spec 允许多次）。
+## 2026-12-13 · A4（#137）：Reset / Handoff 落在 `pi.generation` + 最小 `pi.inbox`
+
+**背景**：上游 README「Reset and Handoff」+ spec §6 / §8.3 / §8.5。`reset()` 开一个新上下文：
+模型不再看见旧 entry（head 标记下界），旧 entry 留在库里，rewind / fork 语义不变。工具也能用
+`control: { handoff }` 起新上下文并让 run 继续，用 `control: { terminate }` 结束 run。
+
+**决定**：
+
+1. **两条落点**：`session::commands::reset()` 负责**受理**（空闲直接写一条 `head="self"` 的
+   `pi.reset` + `write/done` submission；忙时写 `write/queued` 并排进 `pi.inbox`）；
+   `tasks::generation::phase_tools` 在工具轮边界负责**落地**（排队 reset 胜出：追加 reset entry、
+   当前 run 以 `unanswered` + reason `reset` 结算、旧 entry 不动）。
+2. **`ToolControl` 进 `GenerationBackend` 的 JSON 面**：`ToolExecution.control = { terminate?,
+   handoff?, addTools? }`。`ProviderBackend` 把 `AgentToolResult.terminate` 映射成
+   `control.terminate`；`handoff` 暂无生产工具来源（`AgentToolResult` 没有该字段），判据用假 backend
+   覆盖，等 C4 的扩展 `control` 通道。
+3. **上下文按 head 标记切**：新增 `tasks::generation::active_messages()` —— 最新一条带 `head` 的
+   entry 是区间下界，之前的模型不再看见；`edits` 同 target 取最新（omit/replace）。`turn.rs` 的
+   转录装配也改用它（**只换装配，不碰手写循环**，既有判据不退化）。这就是「下一次请求只见 handoff
+   文本 + 之后 entry」的实现。
+4. **`run.last`**：terminate+handoff 轮的终态 outcome 里带 `result.last = handoff 的 reset id`
+   （对应 spec §7.2 `RunSummary.last`）。`finish` 相位落 `RunSummary` 归 C4；本票先在 outcome 里
+   可观测，不去给 `LiveRun` 加字段（避免动一堆现有 struct literal）。
+5. **`pi.inbox` 是 A4 的最小形状**：只支持 `write`（reset）与 `input`（steer/followUp 形状占位）。
+   **完整三态 / admit / SubmissionSettled 归 D1 #150**。本票不接生产 `turn.rs`。
+
+**边界 / 已知偏离**：`turn.rs` 的手写循环**仍是生产路径**，它不读 `pi.inbox`，所以「忙时
+`reset()` 排队并落地」只在 `pi.generation` 驱动的路径上成立；生产的 `pi.live.run` 也还不由
+`turn.rs` 维护（它只写 `generation`），`reset()` 在真机上会误判空闲。这两条都随 A4+C4+D1 的
+薄壳接线（decisions 2026-12-13 A3 的反悔点）一并解决。不做压缩（D2 #151）。
+
+**反悔点**：D1 落真 inbox 时，把 `harness::inbox` 的两种 item 扩成上游三态（steer/followUp/
+write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
+改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
+`generation::start` 统一维护。

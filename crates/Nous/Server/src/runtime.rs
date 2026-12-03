@@ -11,9 +11,11 @@ use pi_ai::tool::AgentTool;
 use pi_ai::{Api, Model};
 use pi_durable::actor::Actor;
 use nous_runtime::{ProviderRegistry, ValueSource};
-use nous_sessions::turn::{AbortWatcher, HarnessTurnDriver, TurnDriver, TurnRuntime};
+use nous_sessions::turn::{
+    AbortWatcher, CallMaterials, HarnessTurnDriver, ToolCallEnv, TurnDriver, TurnRuntime,
+};
 use nous_tools::tools::tool_context::ExecutionToolContext as ToolsExecutionToolContext;
-use nous_tools::OsExecutionEnv;
+use nous_tools::{EnvBridge, OsExecutionEnv};
 
 use crate::error::Result;
 use nous_device::{ModelItem, ModelRef, ModelsResponse};
@@ -214,7 +216,8 @@ fn assemble_in(
     for note in diagnostics {
         eprintln!("nous-server: model catalog: {note}");
     }
-    let env = Arc::new(OsExecutionEnv::with_cwd(cwd.as_ref().to_path_buf()));
+    let base_cwd = cwd.as_ref().to_path_buf();
+    let env = Arc::new(OsExecutionEnv::with_cwd(base_cwd.clone()));
     let tool_ctx = ToolsExecutionToolContext::new(
         env.clone(),
         Some(env.clone() as Arc<dyn nous_tools::file_mutation_queue::MutatingEnv>),
@@ -310,9 +313,13 @@ fn assemble_in(
     // 生产时钟**唯一**的实现（`crates/Nous/Server/src/clock.rs`）；sessions 只消费注入的
     // `Clock`，自己不实现（`scripts/check-dispatcher-clock.sh` 钉着这一点）。
     let driver_clock = crate::clock::system_clock();
+    // B5 #142：工具任务每次执行前用 `CallMaterials` 现造环境（`HarnessOptions.env` 的接缝）。
+    // 默认 agent cwd 就是装配时的 cwd（行为不变）；换成「每会话一个目录 / 容器」只改这一处。
+    let materials: Arc<dyn CallMaterials> = Arc::new(LocalMaterials { cwd: base_cwd.clone() });
     let make_driver = Arc::new({
         let providers = faux_or_offline.clone();
         let clock = driver_clock.clone();
+        let materials = materials.clone();
         move |sink: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>| {
             Arc::new(
                 HarnessTurnDriver::new(
@@ -324,7 +331,8 @@ fn assemble_in(
                     },
                 )
                 .with_actor(driver_actor.clone())
-                .with_event_sink(sink),
+                .with_event_sink(sink)
+                .with_materials(materials.clone()),
             ) as Arc<dyn TurnDriver>
         }
     }) as Arc<dyn Fn(Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>) -> Arc<dyn TurnDriver> + Send + Sync>;
@@ -340,6 +348,40 @@ fn assemble_in(
         provider_kind: kind,
         completions: tokio::sync::broadcast::channel(64).0,
     })
+}
+
+/// 默认的每调用环境工厂：本地执行环境 + 内置工具，cwd 固定为装配时的 cwd。
+///
+/// 「每会话一个目录 / 容器」= 换掉这个 `build` 里 `dir` 的来源（按 `conversation` 派生），
+/// 其余（每次现造、`id` 串行化、env 抛错成错误结果）在轮次驱动器里已固定。
+struct LocalMaterials {
+    cwd: PathBuf,
+}
+
+impl CallMaterials for LocalMaterials {
+    fn build(
+        &self,
+        _conversation: i64,
+        cwd: Option<&str>,
+    ) -> std::result::Result<Option<ToolCallEnv>, String> {
+        let dir = match cwd {
+            Some(agent_cwd) => PathBuf::from(agent_cwd),
+            None => self.cwd.clone(),
+        };
+        // 会话目录可能还不存在（每会话一个目录时）；环境只在它存在时才能跑命令。
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let env: Arc<dyn nous_env::ExecutionEnv> =
+            Arc::new(nous_env_local::LocalExecutionEnv::new(dir));
+        let bridge = Arc::new(EnvBridge::new(env.clone()));
+        let tool_ctx = ToolsExecutionToolContext::new(bridge.clone(), Some(bridge.clone()));
+        let mut tools: BTreeMap<String, Arc<dyn AgentTool>> = BTreeMap::new();
+        tools.insert("read".into(), nous_tools::tools::create_read_tool(&tool_ctx, None));
+        tools.insert("bash".into(), nous_tools::tools::create_bash_tool(&tool_ctx, None));
+        tools.insert("grep".into(), nous_tools::tools::create_grep_tool(&tool_ctx, None));
+        tools.insert("find".into(), nous_tools::tools::create_find_tool(&tool_ctx, None));
+        tools.insert("ls".into(), nous_tools::tools::create_ls_tool(&tool_ctx, None));
+        Ok(Some(ToolCallEnv { env, tools }))
+    }
 }
 
 /// 用一个 faux provider 组装一套可跑的轮次（测试/离线用）。

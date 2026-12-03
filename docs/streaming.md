@@ -17,7 +17,8 @@
 - 上游 `generation.ts`（1,197 行）**不是一个模块**：它是一个 `defineTask` 状态机，7 个
   checkpoint phase（`prepare` / `request` / `retry` / `poll` / `tools` / `finish` / `drain`），
   跑在 `scheduler.ts`（3,193 行）+ `task-graph.ts`（313）之上。当时只取三段（节流单飞 /
-  abort 落库 / 分类），**不取 checkpoint 机器** —— 这条已由 A3 #136 推翻。
+  abort 落库 / 分类），**不取 checkpoint 机器** —— 这条已被总票 #132 推翻：调度器（预留循环 /
+  ownership / abort 级联 / 结构化并发）由 A2 #135 补齐，七相位 generation 由 A3 #136 补齐。
 - 上游没有 `harness/abort.ts`：abort 是三处（`runtime.signal`、`generation.ts` 的 abort 钩子、
   `convertPartial`）。本库的 `harness/abort.rs` 是自写，只做 `convertPartial`。
 - `MessageChange` 在 `pi@v1.5.1` 已被上游删除（`durable/CHANGELOG.md:76`，理由是「渲染器渲染
@@ -61,9 +62,9 @@
 
 ## 3. 三条要拍的（已全部拍完，留档）
 
-1. **deferred：已定 (b) 只做 immediate，永久不做。** 代价是长回答的存储事务数从 ~1/秒变
-   ~10/秒（上游注释给的量级 5.7x 事务、2.9x 磁盘写），语义不变只是贵。数字见
-   `docs/bench-commit.md`。早期「我倾向 (b)」是拍板前措辞，别再当悬案读。
+1. **deferred：已拍：不做 deferred，见 `docs/decisions.md` 该条（只做 immediate，永久不做）。**
+   代价是长回答的存储事务数从 ~1/秒变 ~10/秒（上游注释给的量级 5.7x 事务、2.9x 磁盘写），
+   语义不变只是贵。数字见 `docs/bench-commit.md`。早期「我倾向 (b)」是拍板前措辞，别再当悬案读。
 2. **`streaming-json.ts`：已定提货**，落点 `pi-ai/src/utils/streaming_json.rs`，只取四个导出
    `JsonPath` / `JsonChange` / `StreamingJsonParser` / `ToolCallArgumentsStream`。
    两条当时写错的更正：①「上游零命中」不对——真话是**有实现、无测试**（6 个 provider +

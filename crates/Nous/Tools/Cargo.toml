@@ -50,4 +50,5 @@ nix = { version = "0.29", features = ["process", "signal"] }
 
 [dev-dependencies]
 base64 = { workspace = true }
+nous-env-local = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

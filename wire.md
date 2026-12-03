@@ -474,6 +474,39 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 返回 `{ status: "aborted" }`。当前这轮生成停下。
 
+### POST /v1/tasks/:id/signal —— 投递 signal（#139 B2）
+
+把一个 typed JSON 值投给一条活任务，任务在某个 key 上睡着等它（upstream spec §5.7）。这是
+「外围工具 ↔ agent」的正式接缝：触发器插件、桌面审批都走这里。**发送方鉴权归宿主** —— 这条端点
+与其他 `/v1/*` 一样受 Bearer token 保护（`auth.rs`），而 `pi-durable` 的 `Harness.signal()` 只认
+任务 id、不检查谁在发（鉴权是宿主的事，不是 durable 的事）。
+
+请求体：
+
+```json
+{ "signal": "app.answer", "version": 1, "key": "answer", "value": { "text": "..." }, "schema": { "type": "object" } }
+```
+
+- `signal`：signal 名，非空且不含 `/`。`version`：正整数，缺省 `1`。
+- `key`：一次等待的键（空串 → `invalid`）。
+- `value`：任意 JSON。`schema`：可选 JSON Schema，给了就按它校验 `value`（不符 → `invalid`）。
+  **本票没有进程内 signal 注册表**（扩展住在进程外，signal 由宿主转投），所以 schema 由已鉴权的
+  宿主随请求给出；注册表落地后改为按 `signal` 名查表，不再从请求取 schema。
+
+回包 `{ "result": <结果> }`，`result` **逐字**是 upstream `SignalResult` 的五个值之一（HTTP 状态码
+只是这张表的镜像，客户端以 `result` 为准）：
+
+| result | HTTP | 含义 |
+|---|---|---|
+| `delivered` | 200 | durable 已落库（值先到也保留，稍后睡在该 key 上立即唤醒） |
+| `duplicate` | 200 | 该 key 已有值（webhook 重试即此），不重复唤醒 |
+| `invalid` | 400 | key 为空，或值不符 schema |
+| `closed` | 409 | 任务已终态 / `completing` / 已标 abort，或该 sleep 的 `until` 先到（同一次提交把 key 标 expired） |
+| `not_found` | 404 | 没有这条任务 |
+
+`duplicate` 与 `closed` 是**最终答复**：宿主原样回给发送方，不重试。请求体本身不合法（缺字段 /
+`signal` 带 `/` / `version` 非正整数）回 400 `{ error }`（与其它端点的错误形状一致）。
+
 ### GET /v1/device
 
 `{ self, origin, node, startedAt, model, faux, data, catalog, available }`。
@@ -1023,6 +1056,41 @@ dev 的 `nous-ext-probe` 是场景判据，复用同一批真动作（manifest �
 探针进程独立、不进会话记录、不写任何库（`db: None`），teardown 必须
 退干净；teardown 失败本身就是一步红。同名探针进行中 → `409`。
 **30s 硬上限**（握手与调用预算被压到这个上限内）；超时按失败回，不挂死。
+
+### 扩展状态文档 `pi.ext` 与帧协议 v4（#145 C2）
+
+**「状态搬进提交，进程留在外面」**：扩展私有状态不再落在扩展进程自己的存储里，而是落成
+会话里的 `pi.ext` 文档，与本次 tool-result **同一个 commit**。扩展进程只读宿主投影的已提交状态、
+只返回新状态，不持跨调用可变状态。
+
+文档 kind：`pi.ext`，与 `pi.agent` **同级**（都是 conversation 作用域文档）。
+
+| 字段 | 值 |
+|---|---|
+| `kind` | `pi.ext` |
+| `key` | 扩展名（每会话每扩展一份） |
+| `scope` | `{kind: "conversation", conversationId}` |
+| `history` | `rewindable` |
+| `fork` | `asOf`（子会话从分叉点的状态起走，父后续改动不泄漏） |
+| 值 | 全量 `{version, state}`（不是 delta；`version` 是扩展声明的状态 schema 版本） |
+
+**帧协议 v4**（`PROTOCOL` 3 → 4）：host→ext 的 `section` / `tool` 帧多了三样通道：
+`state`（本会话本扩展已提交的 `{version,state}`，没有就是 `null`）、
+`snapshot`（等价 `api.snapshot()`：`{now, agent:{selected}, state}`，其中 `now` 是**注入的
+Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；hook memo 与任务 memo
+共享一个命名空间，hook 作者给名字加前缀）。tool 的终帧 `result` 可带 `state`（新全量状态）
+与 `stateVersion`（扩展 schema 版本），宿主把它们与 `pi.tool-result` 放进同一次提交。
+握手回复带 `stateVersion`，宿主拿它与已提交文档的 `version` 比：**存的比支持的新就拒**
+（`task_too_old` 同构，不静默降级）。
+
+- **升级路径**：已装扩展要用 v4 SDK **重编**（旧二进制自报 v3，宿主 v4 握手即拒，
+  `reason=protocol_host=4 protocol_ext=3`）。决定见 `docs/decisions.md` 2026-12-05 条。
+- **fork**：`POST /v1/sessions/:id/fork` 现在会按每份 conversation 文档的 `fork` 策略复制
+  （`asOf` 拿分叉点 entry 所属提交处的值、`current` 拿当前值、`initial` 不复制）；`pi.ext`
+  用 `asOf`。
+- **纯度纪律**：扩展只允许读宿主喂的已提交状态与注入的 `now`；**不许**持跨调用可变状态、
+  取进程时钟 / 随机 / 环境变量。写在 SDK 的 `Section` / `Tool` 文档与探针判据里
+  （`nous-ext-probe state-purity` / `state-resume` / `state-idempotent`）。
 
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 
