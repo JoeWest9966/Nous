@@ -3390,3 +3390,42 @@ handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt
 write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
 改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
 `generation::start` 统一维护。
+
+## 2026-12-13 · D4（#153）：`pi.live` 提交纪律 —— 每状态转换一次提交
+
+**拍板**：工具槽 `pending → running → done`、nested slot、`sleeping` / `waiting` 状态、
+generation 的 attempt / retry / deferred、压缩的每次状态变化，**各自带一次提交**，不许攒到
+下一次别的事件（`live.rs` 模块注释那条纪律，`turn.rs` 此前没兑现）。`checkpoint_when`
+照抄不改，不加 delta 计数上限。节流（100 ms 时间闸 + 单飞 + 100 KiB/s 配速）**只管进度、
+不管状态**。
+
+**落地**：
+
+1. `harness/live.rs` 补六个 draft 变更形状（提交点在调用方）：`admit_tool_slots`（一轮全部
+   `pending` 槽一次入场）、`start_tool_slot` / `finish_tool_slot` / `append_tool_output` /
+   `set_tool_output` / `end_tool_slots`；`ToolStatus` 补齐上游五值（`sleeping` / `waiting`
+   随工具 park 接线落写入点）；`output_pause_ms` 把上游 `PROGRESS_BYTES_PER_SECOND`
+   （100 KiB/s）+ 100 ms 最小间隔的配速公式落在 durable 层。
+2. `turn.rs` 工具环按纪律逐次提交：入场一次 → 每调用 running 一次 → 节流进度若干次 →
+   done 一次 → 轮结束删 `tools` 一次。进度发布器（`ToolSlotPublisher`）吃 `on_update`
+   全量输出，追加配准、配不上整段覆盖；`stop_and_flush` 在 `execute` 返回后等在飞的那次、
+   再终局 flush（上游：终态提交前的最后一次 flush）。
+3. `harness/project.rs` 的工具投影认批量入场两种形状（整数组 `Set` / `Splice`），且
+   `Start` **只在 `running`**：入场那批是 `pending`，卡片在进 running 的那次提交里开
+   （否则每个 pending 槽都开一张空卡片）。
+
+**边界 / 已知偏离**：
+
+- 最小轮次**没有每调用结果 entry**（一轮一条终态 entry，工具结果在它的 `data` 里），
+  所以 `ToolSlot.entry` 恒缺席（同 faulted / 孤儿那样不写这个键）。
+- `sleeping` / `waiting` 只补了类型面与 `checkpoint_when` 断言；写入点随 B4 #141（嵌套
+  槽）与工具 park 接线落，B3 的 `pi.tool` 相位按票面边界不碰 `pi.live`。
+- 配速**对齐规则、不对齐类型**：`pi_chord::output::Progress` 的同步定时器 API 接不进
+  `turn.rs` 的异步发布路径，节流在发布器里按同一公式实现（100 ms 闸 + 单飞 + 100 KiB/s）。
+- 未知工具仍按既有行为**报错结束这一轮**（不改成 `tool_unavailable` 错误结果），但槽先
+  收尾成 `done`，不把 `tools` 留在 live 里。
+- 压缩的状态提交点（`add/remove/fail_compaction_status` 的调用方）随 D2 #151 落。
+
+**反悔点**：B4 落嵌套调用时，`NestedToolSlot` 的写入点直接复用本票的 `tool_slot` /
+`finish_slot` 与 draft 形状；`turn.rs` 切成薄壳（generation 任务驱动）后，工具环的提交点
+从 `commit_live_change` 换成 `tasks::generation` 的相位提交，纪律不变。
