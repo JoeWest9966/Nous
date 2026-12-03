@@ -20,7 +20,7 @@
 //!
 //! `history: "rewindable"` · `fork: "initial"`：fork 时子会话从零起算（spec §8.6「A fork starts
 //! at zero」），`rewindable` 让「用量随文档回到该点」这条判据能用 as-of 读验证（见
-//! `docs/decisions.md` 2026-12-14 D3 那条，含与 §8.6 `latest` 的偏离和反悔点）。
+//! `docs/decisions.md` 2026-12-19 D3 那条，含与 §8.6 `latest` 的偏离和反悔点）。
 //! 每次变更写**整份 base**（spec §8.6 `checkpointWhen: () => true`）。
 
 use serde_json::{json, Value};

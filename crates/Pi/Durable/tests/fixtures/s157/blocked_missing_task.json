@@ -1,0 +1,22 @@
+{
+  "scenario": "blocked_missing_task",
+  "taskGraph": {
+    "tasks": {
+      "3": {
+        "id": 3,
+        "kind": "demo.worker",
+        "conversationId": 2,
+        "background": false,
+        "abortRequested": false,
+        "state": {
+          "status": "pending",
+          "phase": "run"
+        },
+        "conversations": [],
+        "blocked": "missing_task"
+      }
+    }
+  },
+  "reports": [],
+  "terminal": []
+}

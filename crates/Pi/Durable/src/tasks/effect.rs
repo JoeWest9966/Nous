@@ -317,6 +317,11 @@ pub fn failed_outcome(entry_id: Id, message: impl Into<String>) -> Value {
     })
 }
 
+/// 被 abort 时的终态（spec §8.4 abort handler）：`{ status: "aborted", result: { entryId } }`。
+pub fn aborted_outcome(entry_id: Id) -> Value {
+    json!({ "status": "aborted", "result": { "entryId": entry_id } })
+}
+
 /// `replay = unsafe` 恢复时的终态：失败 + 一条说明为什么没重跑。
 pub fn interrupted_outcome(entry_id: Id, tool_name: &str) -> Value {
     failed_outcome(
@@ -327,18 +332,33 @@ pub fn interrupted_outcome(entry_id: Id, tool_name: &str) -> Value {
     )
 }
 
-/// 把一次工具终态落库的**一批写**拼好：终态 / `completing` task record + 结果 entry +
-/// 任务作用域文档退役 + 结算的 submission。**调用方必须一次事务提交这一整批**
-/// （spec §5.3 的原子四件事；`TaskHost::finish_tool` 就是这么做的）。
+/// 嵌套调用（`executeTool()`）的终态 outcome（spec §7.3 `ToolTaskResult`）：**结果不进回执**，
+/// 回执永远只是 `{ kind: "nested" }`；失败带 error 文本，与模型发起的调用同一条错误面。
+pub fn nested_outcome(status: &str, error: Option<String>) -> Value {
+    let mut value = json!({ "status": status, "result": { "kind": "nested" } });
+    if let Some(error) = error {
+        value["error"] = json!({ "message": error });
+    }
+    value
+}
+
+/// 把一次工具终态落库的**一批写**拼好：终态 / `completing` task record + 结果 entry（模型发起的
+/// 调用才有）+ 任务作用域文档退役 + 结算的 submission + 同一批的额外写。**调用方必须一次事务
+/// 提交这一整批**（spec §5.3 的原子四件事；`TaskHost::finish_tool` 就是这么做的）。
 pub fn tool_finish_batch(
     record: &TaskRecord,
-    entry: &Value,
+    entry: Option<&Value>,
     retire: &[Id],
     submission: Option<&Value>,
+    extra: &[StorageWrite],
 ) -> Result<Vec<StorageWrite>, EffectError> {
     let task = serde_json::to_value(record)
         .map_err(|error| EffectError(format!("task record cannot be encoded: {error}")))?;
-    let mut writes = vec![StorageWrite::Task(task), StorageWrite::Entry(entry.clone())];
+    let mut writes = vec![StorageWrite::Task(task)];
+    if let Some(entry) = entry {
+        writes.push(StorageWrite::Entry(entry.clone()));
+    }
+    writes.extend(extra.iter().cloned());
     for id in retire {
         writes.push(StorageWrite::DocumentRetire { id: *id });
     }

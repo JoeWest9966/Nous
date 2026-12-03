@@ -27,6 +27,7 @@ use pi_chord::watch::WatchEnd;
 use serde_json::{json, Value};
 
 use crate::actor::Actor;
+use crate::harness::agent::AgentState;
 use crate::harness::generation::LIVE_KIND;
 use crate::storage::writes::{CopySource, StorageWrite};
 use crate::types::{EntryRecord, TerminalReason};
@@ -203,155 +204,54 @@ pub async fn reset(
     request: ResetRequest,
     actor: &Actor,
 ) -> Result<ResetOutcome, CommandError> {
-    let mut guard = session.storage.lock().await;
-    let (entry_id, submission_id) = {
-        let storage = storage_mut(&mut guard)?;
-        if storage.conversation(request.conversation)?.is_none() {
-            return Err(CommandError::NotFound(format!(
-                "session {} not found",
-                request.conversation
-            )));
-        }
-        (storage.mint_id()?, storage.mint_id()?)
-    };
-
-    // 文档 / run 的读取都在锁内、在第一次表写之前。
-    let busy = {
-        let storage = storage_mut(&mut guard)?;
-        let live_address = json!({
-            "kind": LIVE_KIND,
-            "scope": { "kind": "conversation", "conversationId": request.conversation },
-        });
-        let live_id = storage
-            .find_document(&live_address, DocumentPoint::Current)?
-            .and_then(|record| record.get("id").and_then(Value::as_i64));
-        match live_id {
-            Some(id) => storage
-                .materialize(id, DocumentPoint::Current)?
-                .is_some_and(|doc| doc.value.get("run").is_some_and(|run| !run.is_null())),
-            None => false,
-        }
-    };
-
-    // 空闲且没有排队项：直接落地。
-    let inbox_address = json!({
-        "kind": crate::harness::inbox::INBOX_KIND,
-        "scope": { "kind": "conversation", "conversationId": request.conversation },
-    });
-    let inbox_snapshot = {
-        let storage = storage_mut(&mut guard)?;
-        let inbox_id = storage
-            .find_document(&inbox_address, DocumentPoint::Current)?
-            .and_then(|record| record.get("id").and_then(Value::as_i64));
-        match inbox_id {
-            Some(id) => storage.materialize(id, DocumentPoint::Current)?,
-            None => None,
-        }
-    };
-    let queued_items = inbox_snapshot
-        .as_ref()
-        .map(|doc| crate::harness::inbox::items_of(&doc.value))
-        .unwrap_or_default();
-
-    if !busy && queued_items.is_empty() {
-        let mut entry = json!({
-            "id": entry_id,
-            "conversationId": request.conversation,
-            "kind": "pi.reset",
-            "head": entry_id,
-            "actor": actor,
-        });
-        if let Some(handoff) = request.handoff.as_deref() {
-            entry["model"] = json!([{
-                "role": "user",
-                "content": handoff,
-                "timestamp": now_ms(),
-            }]);
-        }
-        let mut submission = json!({
-            "id": submission_id,
-            "conversationId": request.conversation,
-            "type": "write",
-            "status": "done",
-            "entry": entry_id,
-            "actor": actor,
-        });
-        if let Some(request_id) = request.request_id {
-            submission["requestId"] = Value::String(request_id);
-        }
-        commit_and_publish(
-            session,
-            &mut guard,
-            vec![StorageWrite::Entry(entry), StorageWrite::Submission(submission)],
-        )
-        .await?;
-        return Ok(ResetOutcome {
-            submission_id,
-            entry_id: Some(entry_id),
-            status: "done".to_string(),
-        });
-    }
-
-    // 忙 / 有排队项：排进 inbox，等 generation 在边界上落地。
-    let mut entry_draft = json!({
+    // reset 是**一条 write**（`head: "self"`），不是一次生成：走统一的 `admit` 准入。空闲且
+    // 没有排队项时直接落地（`done`）；忙、或已有排队项时排进 `pi.inbox`，真正落地由
+    // `pi.generation` 在工具轮 / final 边界上做（当前 run 以 `reset` 结算）。这条路径 A4 已经
+    // 走通过，D1 把它的落地逻辑统一到 `admit` / `plan_boundary` 上，不再自开一套。
+    let mut entry = json!({
         "kind": "pi.reset",
         "head": "self",
+        "actor": actor,
     });
     if let Some(handoff) = request.handoff.as_deref() {
-        entry_draft["model"] = json!([{
+        entry["model"] = json!([{
             "role": "user",
             "content": handoff,
             "timestamp": now_ms(),
         }]);
     }
-    let mut items = queued_items;
-    items.push(crate::harness::inbox::InboxItem::Write {
-        id: submission_id,
-        entry: entry_draft,
-    });
-    let items_value = serde_json::to_value(&items)
-        .map_err(|error| CommandError::BadRequest(format!("inbox items: {error}")))?;
-    let mut writes = Vec::new();
-    match &inbox_snapshot {
-        Some(doc) => {
-            let id = doc
-                .record
-                .get("id")
-                .and_then(Value::as_i64)
-                .ok_or_else(|| CommandError::BadRequest("pi.inbox record has no id".to_string()))?;
-            writes.push(
-                crate::harness::generation::live_fields_change(id, doc, &[("items", Some(items_value))])
-                    .map_err(|error| CommandError::BadRequest(error.to_string()))?,
-            );
-        }
-        None => {
-            writes.push(StorageWrite::DocumentCreate {
-                id: entry_id,
-                record: crate::harness::inbox::inbox_record(entry_id, request.conversation),
-                content: DocumentContent::Base {
-                    version: 0,
-                    value: json!({ "items": items_value }),
-                },
-            });
-        }
-    }
-    let mut submission = json!({
-        "id": submission_id,
-        "conversationId": request.conversation,
-        "type": "write",
-        "status": "queued",
-        "actor": actor,
-    });
-    if let Some(request_id) = request.request_id {
-        submission["requestId"] = Value::String(request_id);
-    }
-    writes.push(StorageWrite::Submission(submission));
-    commit_and_publish(session, &mut guard, writes).await?;
+    let draft = crate::types::SubmissionDraft::Write {
+        entry,
+        request_id: request.request_id,
+        notify: None,
+    };
+    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft)
+        .await
+        .map_err(reset_admission_error)?;
     Ok(ResetOutcome {
-        submission_id,
-        entry_id: None,
-        status: "queued".to_string(),
+        submission_id: outcome.id,
+        entry_id: outcome.entry,
+        status: match outcome.status {
+            crate::types::SubmissionStatus::Done => "done",
+            crate::types::SubmissionStatus::Queued => "queued",
+            crate::types::SubmissionStatus::Placed => "placed",
+            crate::types::SubmissionStatus::Unanswered => "unanswered",
+        }
+        .to_string(),
     })
+}
+
+/// 把准入失败翻译成命令层的错误码（HTTP 映射在端点层）。
+fn reset_admission_error(error: crate::harness::submissions::AdmissionError) -> CommandError {
+    use crate::harness::submissions::AdmissionError;
+    match error {
+        AdmissionError::NotFound(id) => CommandError::NotFound(format!("session {id} not found")),
+        AdmissionError::Busy(id) | AdmissionError::Idle(id) => {
+            CommandError::Conflict(format!("conversation {id} is busy or idle"))
+        }
+        AdmissionError::BadRequest(message) => CommandError::BadRequest(message),
+        AdmissionError::Session(error) => CommandError::Session(error),
+    }
 }
 
 /// 按**地址**取这个会话当前在世的 `pi.live` 文档 id；没有在世的返回 `None`。
@@ -359,8 +259,9 @@ pub async fn reset(
 /// live 是会话级**单例**（上游 `tx.doc(LiveDoc, conversation)` 的语义）：每轮收尾只清
 /// `generation`，**从不退役**，所以从第二轮起必须复用同一份文档 —— 再拿新 id 去
 /// `DocumentCreate` 会被 `AddressAlreadyCurrent` 拒（那是「一个会话只能成功跑一轮」的根因）。
-/// 这条读就是 get-or-create 的「get」半边，起轮方（`turn.rs` 的 `seed_live`）先问这里，
-/// 问不到才用自己手里的候选 id 新建。只读，不写库、不锁写者之外的任何状态。
+/// 这条读就是 get-or-create 的「get」半边，只读、不锁写者之外的任何状态。生产起轮走
+/// [`resolve_live_document`]（get-or-create 一整跳、同一次提交里建），这里是诊断 / 只读视图用的
+/// 同一个地址读，两条读的是同一份 `pi.live`。
 pub async fn current_live_document(
     session: &Session,
     conversation: Id,
@@ -378,6 +279,112 @@ pub async fn current_live_document(
         .as_ref()
         .and_then(|record| record.get("id"))
         .and_then(serde_json::Value::as_i64))
+}
+
+/// 取（或建）这条会话的 `pi.live` 文档 id：地址里有在世化身就复用；没有就在**同一次提交**里
+/// 建一份，候选 id 已被占用时铸一个新 id。
+///
+/// 为什么不是「调用方拿 `entry_id + 3` 当候选、轮次自己建」：起轮前还可能写系统段
+/// （`pi.system`）和 generation 任务，它们会占掉候选 id；`DocumentCreate` 撞上已有记录会
+/// 直接拒绝并把会话关掉。这里先把地址与 id 分配收敛到一个入口。
+pub async fn resolve_live_document(
+    session: &Session,
+    conversation: Id,
+    candidate: Id,
+) -> Result<Id, CommandError> {
+    let mut guard = session.storage.lock().await;
+    let address = serde_json::json!({
+        "kind": LIVE_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let existing = {
+        let storage = storage_mut(&mut guard)?;
+        storage
+            .find_document(&address, DocumentPoint::Current)?
+            .and_then(|record| record.get("id").and_then(serde_json::Value::as_i64))
+    };
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let id = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.id_in_use(candidate)? {
+            storage.mint_id()?
+        } else {
+            candidate
+        }
+    };
+    let record = crate::harness::generation::live_record(id, conversation);
+    commit_and_publish(
+        session,
+        &mut guard,
+        vec![StorageWrite::DocumentCreate {
+            id,
+            record,
+            content: crate::DocumentContent::Base {
+                version: 0,
+                value: serde_json::json!({}),
+            },
+        }],
+    )
+    .await?;
+    Ok(id)
+}
+
+/// 读一条会话的 `pi.agent` 工具选择（`tools` / `modelTools`），spec §2.2 的工具面。
+///
+/// 这是 `conversation.agent()` 解出 `tools` / `callable` 的前半：存储选择读这里，注册表在
+/// 调用方（`ToolSet` / `harness::agent::resolve`）。没有文档 = 全缺省（不是错）。
+/// 只读：不建文档、不改任何东西。
+pub async fn agent_state(session: &Session, conversation: Id) -> Result<AgentState, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard
+        .as_ref()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))?;
+    let address = json!({
+        "kind": crate::harness::agent::AGENT_DOC_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let Some(record) = storage.find_document(&address, DocumentPoint::Current)? else {
+        return Ok(AgentState::default());
+    };
+    let Some(id) = record.get("id").and_then(Value::as_i64) else {
+        return Ok(AgentState::default());
+    };
+    let Some(stored) = storage.materialize(id, DocumentPoint::Current)? else {
+        return Ok(AgentState::default());
+    };
+    AgentState::from_json(&stored.value).map_err(CommandError::BadRequest)
+}
+
+/// 按 `(kind, key)` 取一个任务作用域里**在世**的文档（B4 #141 的 `NestedCallDoc` 读面）。
+///
+/// 只读。任务一终态它的任务域文档就退役了，所以调用方要在结算前读；`None` = 没有这份文档
+/// （还没建 / 已经退役 / 这个任务没发过这次嵌套调用）。
+pub async fn task_document(
+    session: &Session,
+    task: Id,
+    kind: &str,
+    key: &str,
+) -> Result<Option<crate::StoredDocument>, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard
+        .as_ref()
+        .ok_or_else(|| CommandError::Conflict("session is closed".to_string()))?;
+    let address = json!({
+        "kind": kind,
+        "scope": { "kind": "task", "taskId": task },
+        "key": key,
+    });
+    let Some(record) = storage.find_document(&address, DocumentPoint::Current)? else {
+        return Ok(None);
+    };
+    let Some(id) = record.get("id").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    storage
+        .materialize(id, DocumentPoint::Current)
+        .map_err(CommandError::from)
 }
 
 /// 取消结果。`tasks` 是这次被打上 `abortRequested` 的任务；`terminal_entry` 是终态那条 entry。
@@ -484,6 +491,25 @@ pub async fn cancel(
             record["status"] = Value::String("unanswered".to_string());
             record["reason"] = Value::String(request.reason.as_str().to_string());
             writes.push(StorageWrite::Submission(record));
+        }
+        // D1 #150：会话 abort（Stop）撤回排队的用户输入 —— `onAbort: "keep"` 的留着，
+        // 排队 write 一律留着等之后的边界（spec §6）。超时 / 扩展死 / 孤儿不是会话 abort，
+        // 只让失败的那一轮结算自己的输入，inbox 原样留着。
+        if request.reason == TerminalReason::UserCancel && !tasks.is_empty() {
+            let (_, inbox_withdrawn) = crate::harness::submissions::withdraw_locked(
+                storage,
+                request.conversation,
+                "aborted",
+                true,
+                0,
+            )
+            .map_err(|error| match error {
+                crate::harness::submissions::AdmissionError::Session(error) => {
+                    CommandError::Session(error)
+                }
+                other => CommandError::BadRequest(other.to_string()),
+            })?;
+            writes.extend(inbox_withdrawn);
         }
         (
             CancelOutcome {
@@ -1702,6 +1728,12 @@ pub async fn configure_session(
     if !value.is_object() {
         value = json!({});
     }
+    // `compaction` 的 token 数在这里 fail-fast：上游 `configure()` 对非整数 / 负数抛 `RangeError`，
+    // 对应物就是 400（`BadRequest`）。不是整数的 JSON 在反序列化那一步就挂，不会静默变 0。
+    if let Some(next) = patch.get("compaction") {
+        crate::harness::compaction::CompactionSettings::from_value(next.clone())
+            .map_err(|error| CommandError::BadRequest(error.to_string()))?;
+    }
     for key in [
         "readOnly",
         "model",
@@ -1712,6 +1744,7 @@ pub async fn configure_session(
         "template",
         "machine",
         "cwd",
+        "compaction",
     ] {
         // #83：`skills` / `extensions` 的请求值是 {add,remove} patch，不是生效值本身；
         // 必须在下面单独做相对增删，不能被这一段整份覆盖掉（否则第二次 config 只剩 add 项）。

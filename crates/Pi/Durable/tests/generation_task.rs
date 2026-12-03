@@ -191,11 +191,13 @@ fn input_at(entry_id: i64, prefill: Option<Value>) -> GenerationInput {
     GenerationInput {
         conversation: 2,
         live: 100,
+        inputs: vec![],
         submission: 200,
         entry_id,
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill,
+        actor: None,
     }
 }
 

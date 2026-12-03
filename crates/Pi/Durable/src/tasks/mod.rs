@@ -37,11 +37,16 @@
 
 pub mod effect;
 pub mod defs;
+pub mod compaction;
 pub mod generation;
+pub mod generation_hooks;
+pub mod graph;
+pub mod hooks;
 pub mod limit;
 pub mod machine;
 pub mod signals;
 pub mod ownership;
+pub mod report;
 pub mod runtime;
 pub mod scheduler;
 pub mod sleep;
@@ -50,14 +55,18 @@ pub mod tool;
 pub mod version;
 
 pub use effect::{
-    completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome, recover,
-    tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery, Replay, ToolPhase,
-    ToolResultEntry,
+    aborted_outcome, completed_outcome, execute_checkpoint, failed_outcome, interrupted_outcome,
+    nested_outcome, recover, tool_finish_batch, tool_phase, tool_result_entry, EffectError, Recovery,
+    Replay, ToolPhase, ToolResultEntry,
 };
 pub use defs::{
-    AbortHandler, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler, StaticRegistry,
-    TaskRegistry, TaskSpec,
+    AbortHandler, DefinitionIdentity, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler,
+    StaticRegistry, TaskRegistry, TaskSpec,
 };
+pub use report::{
+    NoReports, RecordingReports, ReportSink, ReportTask, TaskReport, TaskReportKind,
+};
+pub use graph::{TaskGraph, TaskGraphNode, TaskGraphState};
 pub use ownership::{has_intent, OwnershipIndex};
 pub use runtime::{Committed, EntryDraft, InvocationMode, InvocationSignal, TaskRuntime};
 pub use scheduler::{
@@ -74,8 +83,18 @@ pub use machine::{
     reserve_state, set_abort_mark, stamp_lifecycle, waiting_on, with_state,
 };
 pub use state::{
-    checkpoint, memo, memos, outcome, sleep_deadline, state_without_wake, status, wake,
-    BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
+    checkpoint, memo, memos, outcome, outcome_status, sleep_deadline, state_without_wake, status,
+    wake, BlockedReason, CommitError, JoinPolicy, NextState, OutcomeStatus, TaskError, TaskStatus,
+};
+pub use hooks::{
+    approval_unavailable, hook_snapshot, run_after_chain, run_before_chain, BeforeOutcome,
+    Decision, GateSleep, HookApi, HookClass, HookError, NoToolHooks, ParentCall, StaticToolHooks,
+    ToolCall, ToolHook, ToolHookRegistry, APPROVAL_UNAVAILABLE,
+};
+pub use generation_hooks::{
+    after_tools_terminate, hook_task, CompactDecision, GenerationHook, GenerationHookRegistry,
+    HookAsk, HookName, HookReport, HookTask, HookTaskRequest, NoGenerationHooks,
+    StaticGenerationHooks, YieldAnswer,
 };
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
@@ -83,10 +102,11 @@ pub use signals::{
     SignalToken,
 };
 pub use tool::{
-    tool_registry, tool_spec, ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun,
-    ToolRunRequest, ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
+    tool_registry, tool_spec, drive_to_stable, outcome_of, start, EmptyBackend, ResolvedTool,
+    ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun, ToolRunRequest, ToolTaskInput,
+    ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
 };
 pub use version::{
-    check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,
-    TaskMigrator,
+    check_migrated, missing_migration_message, reservable, resolve, MigratedTask, Resolution,
+    TaskDefinition, TaskMigrator,
 };

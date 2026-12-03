@@ -18,8 +18,8 @@
 //! 4. **发布同步、不调扩展回调、通知订阅者；没有批量**：扩展是重载单位，重装同名扩展是
 //!    **一次发布**里在原安装位置原位替换它的工具 / 段 / hook / wrapper / 任务。
 //! 5. **不可变**：[`ExtensionSpec`] / [`ToolDecl`] / 任务定义一旦发布就只读；wrapper 是
-//!    **纯函数**（[`ToolWrap`] / [`SectionWrap`] 的签名 `Fn(&T) -> T` 只交还新对象，不改入参）。
-//!    wrapper 的**本体**归 C6 #149，C0 只先立这个类型约束。
+//!    **纯函数**（声明式 wrap：数据进、数据出，[`WrapDecl`] 不带可执行体，只带目标 + aspect
+//!    枚举）。wrapper 的**解释**在宿主（#149 C6 已落：timing / argvPrefix / deny / 段前后缀）。
 //! 6. **按名解析**：拿一个**旧扩展对象**当选择或 wrapper 目标，解析为当前同名的那份已装扩展
 //!    （[`RegistrySnapshot::resolve_extension`]）；选择里**没装的名字被静默跳过**
 //!    （[`RegistrySnapshot::resolve_selection`]）—— 名字比代码长寿，卸载只是「不再得到」。
@@ -110,15 +110,156 @@ pub fn builtin_tasks() -> Vec<Arc<dyn AnyTask>> {
         .collect()
 }
 
-/// 一个工具声明。C0 只要名字（工具本体在进程里，名字来自握手）。
+/// 谁可以调这个工具（spec §7.3 `callers`）：模型，或别的工具（`executeTool()`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Caller {
+    /// 模型发起的调用（请求里提供的工具表）。
+    Model,
+    /// 工具内部发起的嵌套调用（`executeTool()`）。
+    Tools,
+}
+
+impl Caller {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Tools => "tools",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "tools" => Some(Self::Tools),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个工具的「谁能调它」集合（spec §7.3）。
+///
+/// 上游把「不写」与「空数组」分开：不写 = 两者都行（默认），写 `["model"]` = 只有模型，
+/// 写 `[]` 则**谁都不能调**。所以内部用 `Option<Vec<Caller>>`，`None` 才是缺省。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Callers(Option<Vec<Caller>>);
+
+impl Callers {
+    /// 缺省：模型与工具都能调。
+    pub fn both() -> Self {
+        Self(None)
+    }
+
+    pub fn model_only() -> Self {
+        Self(Some(vec![Caller::Model]))
+    }
+
+    pub fn tools_only() -> Self {
+        Self(Some(vec![Caller::Tools]))
+    }
+
+    pub fn from_list(list: impl IntoIterator<Item = Caller>) -> Self {
+        Self(Some(list.into_iter().collect()))
+    }
+
+    /// 从声明面（`nous.json` / 扩展握手）的名字串解析。未知名字 = 错（声明面 fail-fast，
+    /// 与「协议是哑的」不冲突：这是本地配置）。
+    pub fn parse_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let mut out = Vec::new();
+        for name in names {
+            let caller = Caller::parse(name)
+                .ok_or_else(|| format!("unknown tool caller {name:?}: only `model` and `tools`"))?;
+            if !out.contains(&caller) {
+                out.push(caller);
+            }
+        }
+        Ok(Self(Some(out)))
+    }
+
+    /// 从 JSON 解析：缺席 = 缺省（两者都行）；数组原样解析。
+    pub fn parse(value: Option<&serde_json::Value>) -> Result<Self, String> {
+        let Some(value) = value else {
+            return Ok(Self::both());
+        };
+        let Some(items) = value.as_array() else {
+            return Err(format!("tool callers must be an array, got {value}"));
+        };
+        let mut names = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item
+                .as_str()
+                .ok_or_else(|| format!("tool caller is not a string: {item}"))?;
+            names.push(name);
+        }
+        Self::parse_names(names)
+    }
+
+    /// 这个调用者能不能调它。
+    pub fn allows(&self, caller: Caller) -> bool {
+        match &self.0 {
+            None => true,
+            Some(list) => list.contains(&caller),
+        }
+    }
+
+    /// 声明面的 JSON：缺省（两者都行）写成 `null`，由调用方决定省不省这个键。
+    pub fn as_json(&self) -> serde_json::Value {
+        match &self.0 {
+            None => serde_json::Value::Null,
+            Some(list) => serde_json::Value::Array(
+                list.iter()
+                    .map(|caller| serde_json::Value::String(caller.as_str().to_string()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// 一个工具声明。C0 只要名字（工具本体在进程里，名字来自握手）；B4 #141 加上应用元数据面：
+/// `callers`（谁能调）与 `deferred`（装载前不给模型）。**这两样都不进转录** —— 模型只看见
+/// pi-ai `Tool` 的字段（`toToolDeclaration`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolDecl {
     pub name: String,
+    pub callers: Callers,
+    pub deferred: bool,
 }
 
 impl ToolDecl {
+    /// 缺省声明：两者都能调、不延后。
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            callers: Callers::both(),
+            deferred: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_callers(mut self, callers: Callers) -> Self {
+        self.callers = callers;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
+    }
+
+    /// 模型能不能调它（`tools` 表的一半）。
+    pub fn model_callable(&self) -> bool {
+        self.callers.allows(Caller::Model)
+    }
+
+    /// 别的工具能不能调它（`callable` 表的一半）。
+    pub fn tools_callable(&self) -> bool {
+        self.callers.allows(Caller::Tools)
     }
 }
 
@@ -146,27 +287,54 @@ impl HookRegistration {
     }
 }
 
-/// 工具 wrapper 的**纯函数**约束：吃一个声明，还一个**新**声明，绝不改入参。
-/// wrapper 本体归 C6 #149；C0 先把类型钉住，让扩展定义能声明目标而不绑定实现。
-pub type ToolWrap = Arc<dyn Fn(&ToolDecl) -> ToolDecl + Send + Sync>;
+/// 工具 wrap 的 aspect（#149 C6 声明式 wrap）。本体由宿主按枚举实现，进程外扩展不执行代码。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolAspect {
+    /// 计时：宿主量出这次调用的耗时，写进结果的 `durationMs`。
+    Timing,
+    /// 参数前缀改写：前缀接到 args 第一个字符串字段值前（bash 的 `command` 就是它）。
+    ArgvPrefix(String),
+    /// 拒绝：宿主直接拒掉这次调用，不进扩展进程。理由文本来自清单（可省，有默认）。
+    Deny(String),
+}
 
-/// 段 wrapper 的纯函数约束（同 [`ToolWrap`]）。
-pub type SectionWrap = Arc<dyn Fn(&PromptSection) -> PromptSection + Send + Sync>;
+/// 段 wrap 的 aspect：渲染输出的文本后处理（宿主侧）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SectionAspect {
+    Prefix(String),
+    Suffix(String),
+}
 
-/// 一条 wrapper 声明：目标（工具名或段 key）+ 纯函数本体。
+/// 一条 wrapper 声明：目标（工具名或段 key）+ aspect 枚举。纯数据，无可执行体。
 #[derive(Clone)]
 pub enum WrapDecl {
-    Tool { tool: String, wrap: ToolWrap },
-    Section { section: String, wrap: SectionWrap },
+    Tool { tool: String, aspect: ToolAspect },
+    Section { section: String, aspect: SectionAspect },
+}
+
+impl WrapDecl {
+    /// 目标名（工具名或段 key）。
+    pub fn target(&self) -> &str {
+        match self {
+            WrapDecl::Tool { tool, .. } => tool,
+            WrapDecl::Section { section, .. } => section,
+        }
+    }
 }
 
 impl std::fmt::Debug for WrapDecl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WrapDecl::Tool { tool, .. } => f.debug_struct("WrapDecl::Tool").field("tool", tool).finish(),
-            WrapDecl::Section { section, .. } => {
-                f.debug_struct("WrapDecl::Section").field("section", section).finish()
-            }
+            WrapDecl::Tool { tool, aspect } => f
+                .debug_struct("WrapDecl::Tool")
+                .field("tool", tool)
+                .field("aspect", aspect)
+                .finish(),
+            WrapDecl::Section { section, aspect } => f
+                .debug_struct("WrapDecl::Section")
+                .field("section", section)
+                .field("aspect", aspect)
+                .finish(),
         }
     }
 }
@@ -389,6 +557,29 @@ impl RegistrySnapshot {
             .collect()
     }
 
+    /// 选中的扩展按选中序解析出**已启用的工具声明**（spec §7.1 + §7.3）：同名后者替换前者，
+    /// 位置留在**首次出现**处（上游 `composed.set` 的 Map 语义 —— 替换不挪位置）。
+    ///
+    /// 这是 `agent.tools` / `agent.callable` 的输入面：`callers` / `deferred` 随声明走，
+    /// 所以「谁被启用」在解析前是确定的，与模型看见什么（`modelTools`）分开。
+    pub fn tool_declarations(&self, selection: &[String]) -> Vec<ToolDecl> {
+        let selected = self.resolve_selection(selection);
+        let mut order: Vec<String> = Vec::new();
+        let mut by_name: BTreeMap<String, ToolDecl> = BTreeMap::new();
+        for extension in &selected {
+            for tool in extension.tools() {
+                if !by_name.contains_key(&tool.name) {
+                    order.push(tool.name.clone());
+                }
+                by_name.insert(tool.name.clone(), tool.clone());
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|name| by_name.remove(&name))
+            .collect()
+    }
+
     /// 所有已装段，连同它的扩展，按安装顺序。
     pub fn sections(&self) -> Vec<(Arc<ExtensionSpec>, PromptSection)> {
         self.extensions
@@ -416,6 +607,68 @@ impl RegistrySnapshot {
         self.tasks.get(name).cloned()
     }
 
+    /// spec §7.1 的工具解析（#149 C6）：**选中的扩展**按序 → 同名后者胜（替换在原位）→
+    /// 每个选中扩展的 tool wrap 按**扩展序 → 声明序**装饰胜出的那个。
+    /// 没选中任何提供该工具的扩展 → `None`（工具不出现）；**wrapper 找不到目标时什么都不做**
+    /// （Timing 可以被选中而那里没有 bash）。
+    pub fn resolve_tool(&self, selection: &[String], name: &str) -> Option<ResolvedTool> {
+        let selected = self.resolve_selection(selection);
+        let mut winner: Option<(&Arc<ExtensionSpec>, &ToolDecl)> = None;
+        for extension in &selected {
+            for tool in extension.tools() {
+                if tool.name == name {
+                    // 后选中的同名工具替换先选中的（Rule 2 允许跨扩展重名）。
+                    winner = Some((extension, tool));
+                }
+            }
+        }
+        let (extension, tool) = winner?;
+        let mut wraps = Vec::new();
+        for extension in &selected {
+            for wrap in extension.wraps() {
+                if let WrapDecl::Tool { tool: target, .. } = wrap {
+                    if target == name {
+                        wraps.push(wrap.clone());
+                    }
+                }
+            }
+        }
+        Some(ResolvedTool {
+            extension: extension.clone(),
+            tool: tool.clone(),
+            wraps,
+        })
+    }
+
+    /// spec §7.1 的段解析（#149 C6）：同 [`resolve_tool`] 的规则，目标是段 key。
+    pub fn resolve_section(&self, selection: &[String], key: &str) -> Option<ResolvedSection> {
+        let selected = self.resolve_selection(selection);
+        let mut winner: Option<(&Arc<ExtensionSpec>, &PromptSection)> = None;
+        for extension in &selected {
+            for section in extension.sections() {
+                if section.key == key {
+                    winner = Some((extension, section));
+                }
+            }
+        }
+        let (extension, section) = winner?;
+        let mut wraps = Vec::new();
+        for extension in &selected {
+            for wrap in extension.wraps() {
+                if let WrapDecl::Section { section: target, .. } = wrap {
+                    if target == key {
+                        wraps.push(wrap.clone());
+                    }
+                }
+            }
+        }
+        Some(ResolvedSection {
+            extension: extension.clone(),
+            section: section.clone(),
+            wraps,
+        })
+    }
+
     /// Rule 6：拿一个**扩展对象**（可能是旧对象）当选择 / wrapper 目标，解析为当前同名的那份。
     /// 没装同名扩展 → `None`。
     pub fn resolve_extension(&self, extension: &ExtensionSpec) -> Option<Arc<ExtensionSpec>> {
@@ -430,6 +683,47 @@ impl RegistrySnapshot {
             .filter_map(|name| self.extension(name))
             .collect()
     }
+}
+
+/// 一次工具解析的结果：胜出声明 + 按序适用的 wrap（#149 C6）。纯值。
+#[derive(Clone, Debug)]
+pub struct ResolvedTool {
+    /// 提供胜出的那个工具的扩展。
+    pub extension: Arc<ExtensionSpec>,
+    pub tool: ToolDecl,
+    /// 按扩展序 → 声明序排列的、适用于该工具的 wrap。
+    pub wraps: Vec<WrapDecl>,
+}
+
+/// 只收 wrap、不判胜负（#149 C6 运行时的应用入口）：工具束的真值在调用方（握手不广播
+/// 工具名，运行时按调用方给的扩展名路由），wrap 声明在注册表里 —— 选中扩展里针对
+/// 该工具名的 wrap 按选中序 → 声明序收出来，连**声明它的扩展名**一起（诊断要能指名）。
+pub fn tool_wraps(
+    registry: &RegistrySnapshot,
+    selection: &[String],
+    name: &str,
+) -> Vec<(String, WrapDecl)> {
+    let selected = registry.resolve_selection(selection);
+    selected
+        .iter()
+        .flat_map(|extension| {
+            extension
+                .wraps()
+                .iter()
+                .map(move |wrap| (extension.name().to_string(), wrap.clone()))
+        })
+        .filter(|(_, wrap)| matches!(wrap, WrapDecl::Tool { tool, .. } if tool == name))
+        .collect()
+}
+
+/// 一次段解析的结果（同 [`ResolvedTool`]，目标是段 key）。
+#[derive(Clone, Debug)]
+pub struct ResolvedSection {
+    /// 提供胜出段的扩展。
+    pub extension: Arc<ExtensionSpec>,
+    pub section: PromptSection,
+    /// 按扩展序 → 声明序排列的、适用于该段的 wrap。
+    pub wraps: Vec<WrapDecl>,
 }
 
 /// 一个发布后回调的订阅者。
@@ -794,18 +1088,31 @@ mod tests {
 
     #[test]
     fn c0_wrapper_is_a_pure_function() {
-        // 纯函数：返回新对象，不改入参。
-        let wrap: ToolWrap = Arc::new(|input: &ToolDecl| ToolDecl::new(format!("wrapped-{}", input.name)));
-        let original = ToolDecl::new("echo");
-        let wrapped = wrap(&original);
-        assert_eq!(original, ToolDecl::new("echo"), "入参一个字节都没变");
-        assert_eq!(wrapped, ToolDecl::new("wrapped-echo"), "返回的是新对象");
-        // 类型上就能声明 wrap：装在扩展里不报错（本体归 C6）。
-        let spec = ext("a").with_wrap(WrapDecl::Tool {
+        // 声明式 wrap（#149 C6）：WrapDecl 是纯数据 —— 目标 + aspect 枚举，无可执行体；
+        // 解析产出新结构，不改任何入参。
+        let provider = ext("tool").with_tool(ToolDecl::new("echo"));
+        let wrapper = ext("timing").with_wrap(WrapDecl::Tool {
             tool: "echo".to_string(),
-            wrap,
+            aspect: ToolAspect::Timing,
         });
-        assert_eq!(spec.wraps().len(), 1);
+        let registry = registry();
+        registry.install(provider).expect("tool");
+        registry.install(wrapper).expect("timing");
+
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "timing".to_string()], "echo")
+            .expect("echo");
+        // 解析不改注册表：扩展 spec 原样；两次解析结果相等。
+        assert_eq!(registry.snapshot().extension("timing").unwrap().tools(), &[]);
+        let again = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "timing".to_string()], "echo")
+            .expect("echo");
+        assert_eq!(resolved.extension.name(), "tool", "wrap 装饰的是胜出的那个");
+        assert_eq!(resolved.tool, ToolDecl::new("echo"));
+        assert_eq!(resolved.wraps.len(), 1, "timing 的 wrap 适用");
+        assert_eq!(format!("{:?}", resolved.wraps), format!("{:?}", again.wraps), "纯函数：同输入同输出");
     }
 
     // ---- Rule 6：按名解析 ----
@@ -877,5 +1184,213 @@ mod tests {
         registry.install(ext("beta")).expect("装回");
         let resolved = registry.snapshot().resolve_selection(&stored_selection);
         assert_eq!(resolved.iter().map(|e| e.name().to_string()).collect::<Vec<_>>(), vec!["alpha", "beta"]);
+    }
+    // ---- #149 C6：声明式 wrap 的解析（spec §7.1 官方三条）----
+
+    fn provider(name: &str) -> ExtensionSpec {
+        ext(name).with_tool(ToolDecl::new("echo"))
+    }
+
+    /// 判据：同名工具跨扩展**后者胜出**（spec §7.1「a later same-name tool replaces an
+    /// earlier one in place」）。胜负由选中顺序定，不是安装顺序。
+    #[test]
+    fn c6_same_name_tool_later_extension_wins() {
+        let registry = registry();
+        registry.install(provider("alpha")).expect("alpha");
+        registry.install(provider("beta")).expect("beta");
+
+        let winner = |selection: Vec<&str>| {
+            registry
+                .snapshot()
+                .resolve_tool(&selection.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "echo")
+                .expect("echo")
+                .extension
+                .name()
+                .to_string()
+        };
+        assert_eq!(winner(vec!["alpha", "beta"]), "beta", "后选中的胜出");
+        assert_eq!(winner(vec!["beta", "alpha"]), "alpha", "选中顺序定胜负");
+        assert_eq!(winner(vec!["alpha"]), "alpha", "只选一个就是它");
+        // 都没选中 → 不提供。
+        assert!(registry
+            .snapshot()
+            .resolve_tool(&["gamma".to_string()], "echo")
+            .is_none());
+    }
+
+    /// 判据：声明 timing 的扩展给**胜出的那个**加计时；wrap 按选中扩展序 → 声明序应用。
+    #[test]
+    fn c6_timing_wrap_decorates_winner_in_order() {
+        let registry = registry();
+        registry.install(provider("tool")).expect("tool");
+        registry.install(ext("timing").with_wrap(WrapDecl::Tool {
+            tool: "echo".to_string(),
+            aspect: ToolAspect::Timing,
+        }))
+        .expect("timing");
+        registry.install(ext("venv").with_wrap(WrapDecl::Tool {
+            tool: "echo".to_string(),
+            aspect: ToolAspect::ArgvPrefix("source .venv/bin/activate".to_string()),
+        }))
+        .expect("venv");
+
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "timing".to_string(), "venv".to_string()], "echo")
+            .expect("echo");
+        assert_eq!(resolved.extension.name(), "tool", "wrap 装饰胜出的那个");
+        let aspects: Vec<String> = resolved
+            .wraps
+            .iter()
+            .map(|wrap| format!("{:?}", wrap))
+            .collect();
+        assert_eq!(
+            aspects,
+            vec![
+                "WrapDecl::Tool { tool: \"echo\", aspect: Timing }".to_string(),
+                "WrapDecl::Tool { tool: \"echo\", aspect: ArgvPrefix(\"source .venv/bin/activate\") }".to_string(),
+            ],
+            "按选中扩展序应用：timing 在前"
+        );
+
+        // 选中顺序反过来 → wrap 顺序跟着反过来（官方第一条：按选中扩展顺序应用）。
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "venv".to_string(), "timing".to_string()], "echo")
+            .expect("echo");
+        let aspects: Vec<String> = resolved
+            .wraps
+            .iter()
+            .map(|wrap| format!("{:?}", wrap))
+            .collect();
+        assert_eq!(
+            aspects[0],
+            "WrapDecl::Tool { tool: \"echo\", aspect: ArgvPrefix(\"source .venv/bin/activate\") }".to_string(),
+            "venv 先选中 → argvPrefix 在前"
+        );
+    }
+
+    /// 判据：声明 deny 的扩展**只在其被选中的会话生效** —— 装上了但没选中，wrap 不适用。
+    #[test]
+    fn c6_deny_wrap_only_applies_when_selected() {
+        let registry = registry();
+        registry.install(provider("tool")).expect("tool");
+        registry.install(ext("guard").with_wrap(WrapDecl::Tool {
+            tool: "echo".to_string(),
+            aspect: ToolAspect::Deny("needs approval".to_string()),
+        }))
+        .expect("guard");
+
+        // 没选中 guard：deny 不适用，echo 可用。
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string()], "echo")
+            .expect("echo");
+        assert!(resolved.wraps.is_empty(), "没选中的扩展的 wrap 不生效");
+
+        // 选中 guard：deny 适用（宿主据此拒掉调用）。
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "guard".to_string()], "echo")
+            .expect("echo");
+        assert_eq!(resolved.wraps.len(), 1);
+        assert!(matches!(resolved.wraps[0], WrapDecl::Tool { aspect: ToolAspect::Deny(_), .. }));
+
+        // guard 被卸载：选择里的名字仍在，但按名解析时跳过 → deny 不再生效。
+        assert!(registry.uninstall("guard"));
+        let resolved = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "guard".to_string()], "echo")
+            .expect("echo");
+        assert!(resolved.wraps.is_empty(), "卸载 = 不再得到");
+    }
+
+    /// spec §7.1：wrapper 找不到目标时什么都不做（工具不出现，不报错）。
+    /// Timing 可以被选中而那里没有 bash。
+    #[test]
+    fn c6_wrapper_finding_no_target_does_nothing() {
+        let registry = registry();
+        registry.install(ext("timing").with_wrap(WrapDecl::Tool {
+            tool: "bash".to_string(),
+            aspect: ToolAspect::Timing,
+        }))
+        .expect("timing");
+
+        // 没人提供 bash → bash 不出现，timing 的 wrap 不产生任何效果。
+        assert!(registry
+            .snapshot()
+            .resolve_tool(&["timing".to_string()], "bash")
+            .is_none());
+        // echo 也没人提供。
+        assert!(registry
+            .snapshot()
+            .resolve_tool(&["timing".to_string()], "echo")
+            .is_none());
+    }
+
+    /// wrapSection 同理：段 key 命中即装饰胜出的那个；按选中扩展序应用。
+    #[test]
+    fn c6_section_wrap_decorates_winner_in_order() {
+        let registry = registry();
+        registry.install(ext("base").with_section(PromptSection::new("preamble"))).expect("base");
+        registry.install(ext("decor").with_wrap(WrapDecl::Section {
+            section: "preamble".to_string(),
+            aspect: SectionAspect::Prefix("[ROLE] ".to_string()),
+        }))
+        .expect("decor");
+        registry.install(ext("decor2").with_wrap(WrapDecl::Section {
+            section: "preamble".to_string(),
+            aspect: SectionAspect::Suffix(" [/ROLE]".to_string()),
+        }))
+        .expect("decor2");
+
+        let resolved = registry
+            .snapshot()
+            .resolve_section(&["base".to_string(), "decor".to_string(), "decor2".to_string()], "preamble")
+            .expect("preamble");
+        assert_eq!(resolved.extension.name(), "base", "装饰胜出的段");
+        assert_eq!(resolved.section, PromptSection::new("preamble"));
+        assert_eq!(resolved.wraps.len(), 2, "prefix 在前 suffix 在后（选中序）");
+
+        // 段 key 没命中 → 不提供。
+        assert!(registry
+            .snapshot()
+            .resolve_section(&["base".to_string()], "missing")
+            .is_none());
+    }
+
+    /// wrap 是纯数据：解析不排序、不去重、不改注册表 —— 重装 wraps 的扩展后，
+    /// 旧解析结果仍是旧值（快照是普通值，Rule 5）。
+    #[test]
+    fn c6_wrap_declarations_are_immutable_data() {
+        let registry = registry();
+        registry.install(provider("tool")).expect("tool");
+        registry.install(ext("timing").with_wrap(WrapDecl::Tool {
+            tool: "echo".to_string(),
+            aspect: ToolAspect::Timing,
+        }))
+        .expect("timing");
+        let before = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "timing".to_string()], "echo")
+            .expect("echo");
+
+        // 重装 timing（多一条 wrap）：旧解析结果原样（不可变），新解析看到两条。
+        registry
+            .install(ext("timing").with_wrap(WrapDecl::Tool {
+                tool: "echo".to_string(),
+                aspect: ToolAspect::Timing,
+            })
+            .with_wrap(WrapDecl::Tool {
+                tool: "echo".to_string(),
+                aspect: ToolAspect::Deny("declined".to_string()),
+            }))
+            .expect("reinstall");
+        assert_eq!(before.wraps.len(), 1, "旧解析结果不受重装影响");
+        let after = registry
+            .snapshot()
+            .resolve_tool(&["tool".to_string(), "timing".to_string()], "echo")
+            .expect("echo");
+        assert_eq!(after.wraps.len(), 2, "新解析看到重装后的声明");
     }
 }

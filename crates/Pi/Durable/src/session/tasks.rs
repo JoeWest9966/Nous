@@ -23,6 +23,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::harness::clock::Clock;
+use crate::harness::submissions::{self, AdmissionOutcome, RuntimeAdmissionError};
 use crate::session::commands::{commit_and_publish, CommandError};
 use crate::session::{Session, SessionError};
 use crate::storage::commit::ConversationQuery;
@@ -40,7 +41,7 @@ use crate::tasks::state::{
     self, BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
 };
 use crate::tasks::version::{self, Resolution, TaskDefinition, TaskMigrator};
-use crate::types::{AbortReason, TaskRecord};
+use crate::types::{AbortReason, SubmissionDraft, TaskRecord};
 use crate::{Id, ScanOrder, Storage, StorageError};
 
 /// 一条新任务的输入。上游 `Tx.createTask()` 的入参在记录面上的那部分。
@@ -147,8 +148,20 @@ pub enum ToolOutcome {
     Completed,
     Failed,
     Interrupted,
-    /// 被 abort（park 期间被停 / 醒来后被掐断）：终态 `aborted`（spec §8.4 abort handler）。
+    /// 被 abort（park 期间被停 / 醒来后被掐断 / abort handler 跑完 `afterTool` 链）：终态 `aborted`
+    /// （spec §8.4 abort handler，B3 #140 + C3 #146）。
     Aborted,
+}
+
+/// 一次工具任务的**回执形状**（spec §7.3 `ToolTaskResult`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolReceipt {
+    /// 模型发起的调用：追一条 `pi.tool-result` entry，回执带 `entryId`（版本 1 形状，控制器与
+    /// 现有判据都按 `outcome.result.entryId` 读）。
+    Model,
+    /// 嵌套调用（`executeTool()`）：**不追加 entry**，结果写进调用方的 `NestedCallDoc` 成员，
+    /// 回执是 `{ kind: "nested" }`。结果本身由调用方在边界（`extra`）里写好。
+    Nested { parent_task: Id, key: String },
 }
 
 /// 一次工具终态提交的输入。`submission` 是「由它 settle 的 submission」收口后的记录。
@@ -157,6 +170,11 @@ pub struct ToolFinishPlan {
     pub result: ToolResultEntry,
     pub outcome: ToolOutcome,
     pub submission: Option<Value>,
+    /// 回执形状：默认模型发起的调用。
+    pub receipt: ToolReceipt,
+    /// 与终态**同一次提交**的额外写（嵌套调用的结果文档 + `pi.live.nestedTools` 槽）。
+    /// 放进这一批而不是写两次：崩溃后不会出现「任务终态了、结果没落文档」。
+    pub extra: Vec<StorageWrite>,
 }
 
 impl ToolFinishPlan {
@@ -166,7 +184,36 @@ impl ToolFinishPlan {
             result,
             outcome: ToolOutcome::Completed,
             submission: None,
+            receipt: ToolReceipt::Model,
+            extra: Vec::new(),
         }
+    }
+
+    /// 嵌套调用（spec §7.3）：不追加 entry，结果写进调用方的 `NestedCallDoc`。
+    pub fn nested(
+        result: ToolResultEntry,
+        outcome: ToolOutcome,
+        parent_task: Id,
+        key: impl Into<String>,
+        extra: Vec<StorageWrite>,
+    ) -> Self {
+        Self {
+            result,
+            outcome,
+            submission: None,
+            receipt: ToolReceipt::Nested {
+                parent_task,
+                key: key.into(),
+            },
+            extra,
+        }
+    }
+
+    /// 同一批里额外写的东西（嵌套调用的结果文档 / 槽）。
+    #[must_use]
+    pub fn with_extra(mut self, extra: Vec<StorageWrite>) -> Self {
+        self.extra = extra;
+        self
     }
 
     pub fn with_outcome(mut self, outcome: ToolOutcome) -> Self {
@@ -285,24 +332,7 @@ impl TaskHost {
             }
             storage.mint_id()?
         };
-        let record = TaskRecord {
-            id,
-            conversation_id: new.conversation_id,
-            kind: new.kind,
-            version: new.version,
-            input: new.input,
-            owner: new.owner,
-            background: new.background,
-            abort_requested: false,
-            abort_reason: None,
-            abandon_on_restart: new.abandon_on_restart.then_some(true),
-            started_at: None,
-            ended_at: None,
-            restarts: None,
-            state: json!({ "status": "pending", "checkpoint": new.checkpoint }),
-            memos: None,
-        };
-        let record = machine::stamp_lifecycle(&record, None, self.now_ms());
+        let record = new_record(&new, id, self.now_ms());
         self.write_record(&mut guard, &record).await?;
         Ok(record)
     }
@@ -584,6 +614,44 @@ impl TaskHost {
         self.commit_state(id, NextState::Terminal { outcome }).await
     }
 
+    /// **在任务自己的提交锁里准入一条 submission**（#158；上游 `admit(tx, draft)` 的投影）。
+    ///
+    /// `extra` 与准入写在同一批提交里：被拒（`Busy` / `Idle`）时**一条也不落**。任务记录本身
+    /// 不在这里改（仍 `running`）—— hook 任务可以用它放 write / follow-up / steer，再用自己的
+    /// 下一次提交结束自己。`abort_mark_rejects` 与 [`runtime_commit`](Self::runtime_commit)
+    /// 同一条 gate：run invocation 见到 durable abort mark 之后不得再写。
+    pub async fn runtime_admit(
+        &self,
+        id: Id,
+        draft: &SubmissionDraft,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+    ) -> Result<(AdmissionOutcome, TaskRecord), RuntimeAdmissionError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        let current_status = state::status(&current).map_err(CommitError::Task)?;
+        if current_status.is_terminal() {
+            return Err(CommitError::Terminal.into());
+        }
+        if abort_mark_rejects && current.abort_requested {
+            return Err(CommitError::AbortMarked.into());
+        }
+        let now = self.now_ms().max(0) as u64;
+        let conversation = current.conversation_id;
+        let (outcome, mut writes) = {
+            let storage = storage_mut(&mut guard).map_err(host_commit)?;
+            submissions::admit_locked(storage, conversation, draft, now)
+                .map_err(RuntimeAdmissionError::Admission)?
+        };
+        writes.extend(extra);
+        if !writes.is_empty() {
+            commit_and_publish(&self.session, &mut guard, writes)
+                .await
+                .map_err(|error| RuntimeAdmissionError::Commit(host_commit(TaskHostError::Command(error))))?;
+        }
+        Ok((outcome, current))
+    }
+
     /// **一次 invocation 内的 gated 提交**（spec §5.1 `runtime.commit()`，票 #135 / A2）。
     ///
     /// 先重读 + gate，再写：
@@ -701,7 +769,6 @@ impl TaskHost {
         }
         Ok(next)
     }
-
     /// 同 [`runtime_commit`](Self::runtime_commit)，但**在同一次事务里**追加若干 entry：
     /// entry id 在存储锁内 mint，与任务记录同批落库（不会与别的写者撞 id）。
     pub async fn runtime_commit_with(
@@ -712,6 +779,98 @@ impl TaskHost {
         extra: Vec<StorageWrite>,
         abort_mark_rejects: bool,
     ) -> Result<Committed, CommitError> {
+        self.runtime_commit_then(
+            id,
+            entries,
+            extra,
+            abort_mark_rejects,
+            move |_ids| next,
+            |_ids| Ok(Vec::new()),
+        )
+        .await
+    }
+
+    /// 同 [`runtime_commit_with`](Self::runtime_commit_with)，但**下一状态与额外写在这一批 entry 的
+    /// id 铸好之后才算**（票 #147 / C4）。
+    ///
+    /// 为什么需要：`onYield` 的任务从 `pi.live.run.yield.answer` 读答案，答案 entry 的 id 要在
+    /// **同一次**提交里写进去；而 id 是锁内 mint 的。于是把「算下一状态 / 额外写」推迟到 mint
+    /// 之后 —— 一次提交落齐答案 entry、run 的 `yield` 字段、`waiting` 的 checkpoint 与子任务。
+    pub async fn runtime_commit_then<F, G>(
+        &self,
+        id: Id,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<Committed, CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
+    {
+        let (committed, _ids) = self
+            .runtime_ids_then(
+                id,
+                Vec::new(),
+                entries,
+                extra,
+                abort_mark_rejects,
+                next_of,
+                extra_of,
+            )
+            .await?;
+        Ok(committed)
+    }
+
+    /// 同 [`runtime_commit_then`](Self::runtime_commit_then)，但这一批里还**建若干子任务**
+    /// （C4 #147 的 `hookTask`）。
+    ///
+    /// 子任务的 id 与 entry 的 id 都在锁内 mint，`next_of` / `extra_of` 拿到两组 id 之后才决定
+    /// 下一状态（`waiting` 的 `on`）与额外写（`pi.live.run.afterRun.tasks`）。所以「建子任务 +
+    /// 记下它们 + 提交 `waiting`」是**一次**提交 —— 崩溃只会落在「建了」或「没建」两侧。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn runtime_spawn_then<F, G>(
+        &self,
+        id: Id,
+        children: Vec<NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, MintedIds), CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
+    {
+        self.runtime_ids_then(
+            id,
+            children,
+            entries,
+            extra,
+            abort_mark_rejects,
+            next_of,
+            extra_of,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn runtime_ids_then<F, G>(
+        &self,
+        id: Id,
+        children: Vec<NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, MintedIds), CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Result<Vec<StorageWrite>, String>,
+    {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
         let current_status = state::status(&current).map_err(CommitError::Task)?;
@@ -721,77 +880,15 @@ impl TaskHost {
         if abort_mark_rejects && current.abort_requested {
             return Err(CommitError::AbortMarked);
         }
-        let mut writes = Vec::new();
-        let mut staged = current.clone();
-        if let Some(next) = next {
-            if current_status != TaskStatus::Running {
-                return Err(CommitError::NotRunning(current_status));
-            }
-            if let NextState::Waiting { on, policy, .. } = &next {
-                let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                for member in on {
-                    if storage
-                        .task(*member)
-                        .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
-                        .is_none()
-                    {
-                        return Err(CommitError::Task(TaskError::Shape(format!(
-                            "task {id} wait names a missing task: {member}"
-                        ))));
-                    }
-                }
-                if matches!(policy, JoinPolicy::FailFast) {
-                    for member in on {
-                        let value = storage
-                            .task(*member)
-                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
-                            .expect("checked above");
-                        let owner = value.get("owner").and_then(Value::as_i64);
-                        if owner != Some(id) {
-                            return Err(CommitError::Task(TaskError::Shape(format!(
-                                "task {id} can wait failFast only on tasks it owns; {member} is not one"
-                            ))));
-                        }
-                    }
-                }
-            }
-            let next = match next {
-                NextState::Terminal { outcome } => {
-                    let held = {
-                        let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                        let index = OwnershipIndex::load(storage)
-                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
-                        index.has_owned_live(id)
-                    };
-                    if held {
-                        NextState::Completing { outcome }
-                    } else {
-                        NextState::Terminal { outcome }
-                    }
-                }
-                other => other,
-            };
-            staged = machine::commit_state(&current, &next).map_err(CommitError::Task)?;
-            staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
-            writes.push(StorageWrite::Task(
-                to_value(&staged).map_err(CommitError::Task)?,
-            ));
-            if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
-                let docs = {
-                    let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                    task_scoped_documents(storage, id).map_err(host_commit)?
-                };
-                for doc in docs {
-                    writes.push(StorageWrite::DocumentRetire { id: doc });
-                }
-            }
-        }
-        // entry 草稿：在锁内 mint id，与任务记录同批写。
-        let mut entry_ids = Vec::with_capacity(entries.len());
+        // entry 草稿：先在锁内 mint id（`ids.entries` 的顺序与 `entries` 一致）。
+        let mut ids = MintedIds::default();
+        let mut entry_writes = Vec::with_capacity(entries.len());
         for draft in entries {
             let entry_id = {
                 let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                storage.mint_id().map_err(|error| host_commit(TaskHostError::Command(CommandError::from(error))))?
+                storage.mint_id().map_err(|error| {
+                    host_commit(TaskHostError::Command(CommandError::from(error)))
+                })?
             };
             let mut entry = serde_json::Map::new();
             entry.insert("id".to_string(), json!(entry_id));
@@ -806,61 +903,135 @@ impl TaskHost {
                     entry.insert(key, value);
                 }
             }
-            writes.push(StorageWrite::Entry(Value::Object(entry)));
-            entry_ids.push(entry_id);
+            entry_writes.push(StorageWrite::Entry(Value::Object(entry)));
+            ids.entries.push(entry_id);
         }
+        // 子任务：id 与记录在同一把锁里铸好，只是先放在这批写里。
+        let now = self.now_ms();
+        let mut child_writes = Vec::with_capacity(children.len());
+        for new in children {
+            let child_id = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                storage.mint_id().map_err(|error| {
+                    host_commit(TaskHostError::Command(CommandError::from(error)))
+                })?
+            };
+            let record = new_record(&new, child_id, now);
+            child_writes.push(StorageWrite::Task(to_value(&record).map_err(CommitError::Task)?));
+            ids.children.push(child_id);
+        }
+        let next = next_of(&ids);
+        let (staged, mut writes) =
+            stage_commit(&mut guard, id, &current, current_status, next, &ids.children, now)?;
+        writes.extend(child_writes);
+        writes.extend(entry_writes);
         writes.extend(extra);
+        writes.extend(
+            extra_of(&ids).map_err(|message| CommitError::Task(TaskError::Shape(message)))?,
+        );
         if !writes.is_empty() {
             commit_and_publish(&self.session, &mut guard, writes)
                 .await
                 .map_err(|error| host_commit(TaskHostError::Command(error)))?;
         }
-        Ok(Committed {
-            record: staged,
-            entry_ids,
-        })
+        Ok((
+            Committed {
+                record: staged,
+                entry_ids: ids.entries.clone(),
+            },
+            ids,
+        ))
     }
-
     /// 写一条**调度器定的** outcome（`faulted` / `orphaned`）或收尾一条 `completing`。
     ///
     /// 与 [`runtime_commit`](Self::runtime_commit) 的差别：接受任意非终态状态（`pending` /
     /// `waiting` / `sleeping` 也能被 orphan），且不跑 gate。下面还有活的普通自有工作就先 hold
-    /// 成 `completing`；真的终态则同一次事务退役任务域文档。
+    /// 成 `completing`；真的终态则同一次事务退役任务域文档，并给内置任务做调度器该做的结算
+    /// （spec §5.4 末段，票 #157）：`pi.generation` 的 run/输入、`pi.tool` 的槽、
+    /// `pi.compaction` 的压缩状态 —— 任务自己的 abort handler 不会跑，这些不能留在 `pi.live`。
     pub async fn commit_outcome(&self, id: Id, outcome: Value) -> Result<TaskRecord, CommitError> {
+        self.commit_outcome_full(id, outcome, true, false).await
+    }
+
+    /// 写终态 `orphaned`：**永不进 `completing` hold**，并在**同一次提交**里打上 abort 标记
+    /// （spec §5.4「the marking commit settles it directly」）。
+    pub async fn commit_orphaned(
+        &self,
+        id: Id,
+        reason: BlockedReason,
+    ) -> Result<TaskRecord, CommitError> {
+        self.commit_outcome_full(
+            id,
+            json!({ "status": "orphaned", "reason": reason.as_str() }),
+            false,
+            true,
+        )
+        .await
+    }
+
+    async fn commit_outcome_full(
+        &self,
+        id: Id,
+        outcome: Value,
+        hold: bool,
+        mark_abort: bool,
+    ) -> Result<TaskRecord, CommitError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
         if matches!(state::status(&current), Ok(TaskStatus::Terminal)) {
             return Ok(current);
         }
-        let held = {
+        let now = self.now_ms();
+        let marked = if mark_abort {
+            machine::set_abort_mark(&current, None).map_err(CommitError::Task)?
+        } else {
+            current.clone()
+        };
+        let held = hold && {
             let storage = storage_mut(&mut guard).map_err(host_commit)?;
-            let index = OwnershipIndex::load(storage)
-                .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
-            index.has_owned_live(id)
+            OwnershipIndex::load(storage)
+                .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                .has_owned_live(id)
         };
         let state_value = if held {
             json!({ "status": "completing", "outcome": outcome })
         } else {
             json!({ "status": "terminal", "outcome": outcome })
         };
-        let staged = machine::with_state(&current, state_value).map_err(CommitError::Task)?;
-        let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+        let staged = machine::with_state(&marked, state_value).map_err(CommitError::Task)?;
+        let staged = machine::stamp_lifecycle(&staged, Some(&current), now);
         let mut writes = vec![StorageWrite::Task(
             to_value(&staged).map_err(CommitError::Task)?,
         )];
         if !held {
-            let docs = {
+            let (docs, settlement) = {
                 let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                task_scoped_documents(storage, id).map_err(host_commit)?
+                let docs = task_scoped_documents(storage, id).map_err(host_commit)?;
+                let outcome = staged
+                    .state
+                    .get("outcome")
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                let settlement =
+                    settle_builtin(storage, &staged, &outcome, now).map_err(CommitError::Task)?;
+                (docs, settlement)
             };
             for doc in docs {
                 writes.push(StorageWrite::DocumentRetire { id: doc });
             }
+            writes.extend(settlement);
         }
         commit_and_publish(&self.session, &mut guard, writes)
             .await
             .map_err(|error| host_commit(TaskHostError::Command(error)))?;
         Ok(staged)
+    }
+
+    /// 读一条 submission 记录（判据 / 投影用；`pi.live` 的输入结算靠它看当前状态）。
+    pub async fn submission(&self, id: Id) -> Result<Option<Value>, TaskHostError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or_else(closed)?;
+        storage.submission(id).map_err(Into::into)
     }
 
     /// 读一个 memo。**只认自有键**，终态记录上什么都不剩。
@@ -1005,6 +1176,24 @@ impl TaskHost {
                 Ok(ReserveOutcome::Running(staged))
             }
         }
+    }
+
+    /// **定义交接**（spec §5.4）：运行中的调用发现注册表解析出了另一份能接这条记录的定义时，
+    /// 把任务写回 `pending`（checkpoint / memos / abort 标记原样留着）、由下一次预留按新定义
+    /// 重新开始。**不加** `restarts`（这不是崩溃）。
+    pub async fn hand_over(&self, id: Id) -> Result<TaskRecord, TaskHostError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id)?;
+        if state::status(&current)?.is_terminal() {
+            return Err(TaskError::Shape(format!(
+                "task {id} is terminal and cannot hand over"
+            ))
+            .into());
+        }
+        let staged = machine::close_stopped(&current)?;
+        let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+        self.write_record(&mut guard, &staged).await?;
+        Ok(staged)
     }
 
     /// 写一条已经算好的记录（对账 / 关闭之外的一条捷径，留给 A2 的交接）。
@@ -1187,6 +1376,8 @@ impl TaskHost {
                         result,
                         outcome: ToolOutcome::Interrupted,
                         submission: None,
+                        receipt: ToolReceipt::Model,
+                        extra: Vec::new(),
                     },
                 )
                 .await
@@ -1221,11 +1412,15 @@ impl TaskHost {
                 },
                 outcome: ToolOutcome::Completed,
                 submission: None,
+                receipt: ToolReceipt::Model,
+                extra: Vec::new(),
             },
             Err(message) => ToolFinishPlan {
                 result: ToolResultEntry::error(spec.tool_call_id, spec.tool_name, message),
                 outcome: ToolOutcome::Failed,
                 submission: None,
+                receipt: ToolReceipt::Model,
+                extra: Vec::new(),
             },
         };
         self.finish_tool(id, plan).await
@@ -1243,17 +1438,43 @@ impl TaskHost {
             return Err(TaskError::Shape(format!("task {id} is already terminal")).into());
         }
         let now = self.now_ms();
-        let entry_id = storage_mut(guard)?.mint_id()?;
-        let entry = effect::tool_result_entry(&record, entry_id, &plan.result, now);
-        let outcome = match plan.outcome {
-            ToolOutcome::Completed => effect::completed_outcome(entry_id),
-            ToolOutcome::Failed => {
-                effect::failed_outcome(entry_id, format!("Tool {} failed", plan.result.tool_name))
+        // 嵌套调用**不铸 entry**：结果住在调用方的 `NestedCallDoc` 里（spec §7.3），
+        // 模型永远不会看见它 —— 除非调用方自己写进自己的结果。
+        let entry_id = match &plan.receipt {
+            ToolReceipt::Model => Some(storage_mut(guard)?.mint_id()?),
+            ToolReceipt::Nested { .. } => None,
+        };
+        let entry = entry_id.map(|entry_id| {
+            effect::tool_result_entry(&record, entry_id, &plan.result, now)
+        });
+        let outcome = match (&plan.receipt, plan.outcome) {
+            (ToolReceipt::Nested { .. }, ToolOutcome::Completed) => effect::nested_outcome("completed", None),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Failed) => effect::nested_outcome(
+                "failed",
+                Some(format!("Tool {} failed", plan.result.tool_name)),
+            ),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Interrupted) => effect::nested_outcome(
+                "failed",
+                Some(format!(
+                    "Tool {} was interrupted and was not run again",
+                    plan.result.tool_name
+                )),
+            ),
+            (ToolReceipt::Nested { .. }, ToolOutcome::Aborted) => effect::nested_outcome("aborted", None),
+            (ToolReceipt::Model, ToolOutcome::Completed) => {
+                effect::completed_outcome(entry_id.expect("model calls mint an entry"))
             }
-            ToolOutcome::Interrupted => {
-                effect::interrupted_outcome(entry_id, &plan.result.tool_name)
+            (ToolReceipt::Model, ToolOutcome::Failed) => effect::failed_outcome(
+                entry_id.expect("model calls mint an entry"),
+                format!("Tool {} failed", plan.result.tool_name),
+            ),
+            (ToolReceipt::Model, ToolOutcome::Interrupted) => effect::interrupted_outcome(
+                entry_id.expect("model calls mint an entry"),
+                &plan.result.tool_name,
+            ),
+            (ToolReceipt::Model, ToolOutcome::Aborted) => {
+                effect::aborted_outcome(entry_id.expect("model calls mint an entry"))
             }
-            ToolOutcome::Aborted => json!({ "status": "aborted" }),
         };
         // `completing` hold：任务自有普通工作还活着 → 先 hold（spec §5.5 rule 4）。
         let held = {
@@ -1278,10 +1499,16 @@ impl TaskHost {
             (record, retire)
         };
         let next_record = machine::stamp_lifecycle(&next_record, Some(&record), now);
-        let mut writes =
-            effect::tool_finish_batch(&next_record, &entry, &retire, plan.submission.as_ref())?;
-        // 工具自报的 usage（spec §8.4 / §8.6，含嵌套调用结果）与这条 tool-result entry
-        // **同一个提交**：在同一把存储锁里找到（或铸出）会话的 `pi.usage`、累加、产写。
+        let mut writes = effect::tool_finish_batch(
+            &next_record,
+            entry.as_ref(),
+            &retire,
+            plan.submission.as_ref(),
+            &plan.extra,
+        )?;
+        // 工具自报的 usage（spec §8.4 / §8.6，含嵌套调用的结果提交）与这次结算**同一个提交**：
+        // 在同一把存储锁里找到（或铸出）会话的 `pi.usage`、累加、产写。记账取 `plan.result`，
+        // 也就是过了 afterTool 链之后的最终结果；嵌套调用按它自己的工具名归桶。
         if let Some(usage) = &plan.result.usage {
             let storage = storage_mut(guard)?;
             let contributions = vec![crate::UsageContribution::tool(
@@ -1308,6 +1535,132 @@ impl TaskHost {
     }
 }
 
+/// 一次提交里 mint 出来的两组 id（票 #147 / C4）：这批 entry 的、这批子任务的。
+///
+/// `runtime_commit_then` / `runtime_spawn_then` 把 `next_of` / `extra_of` 推迟到 mint 之后，
+/// 让「答案 entry 的 id 写进 `pi.live.run.yield`」「子任务的 id 写进 `waiting.on`」都能落在
+/// **同一次**提交里。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MintedIds {
+    pub entries: Vec<Id>,
+    pub children: Vec<Id>,
+}
+
+/// 一条新任务记录的记录面（`create` 与同批 spawn 共用）。
+fn new_record(new: &NewTask, id: Id, now_ms: i64) -> TaskRecord {
+    let record = TaskRecord {
+        id,
+        conversation_id: new.conversation_id,
+        kind: new.kind.clone(),
+        version: new.version,
+        input: new.input.clone(),
+        owner: new.owner,
+        background: new.background,
+        abort_requested: false,
+        abort_reason: None,
+        abandon_on_restart: new.abandon_on_restart.then_some(true),
+        started_at: None,
+        ended_at: None,
+        restarts: None,
+        state: json!({ "status": "pending", "checkpoint": new.checkpoint }),
+        memos: None,
+    };
+    machine::stamp_lifecycle(&record, None, now_ms)
+}
+
+/// 把「下一状态」算成这一批写：任务记录（+ 终态退役任务域文档）。
+///
+/// `known` 是这批写里**同时新建**的子任务 id —— `waiting` 的 `on` 命名它们时，存储里还查不到，
+/// 所以先拿 `known` 放行；别的一律仍按「引用的任务必须存在」校验。
+fn stage_commit(
+    guard: &mut Option<Storage>,
+    id: Id,
+    current: &TaskRecord,
+    current_status: TaskStatus,
+    next: Option<NextState>,
+    known: &[Id],
+    now_ms: i64,
+) -> Result<(TaskRecord, Vec<StorageWrite>), CommitError> {
+    let mut writes = Vec::new();
+    let mut staged = current.clone();
+    let Some(next) = next else {
+        return Ok((staged, writes));
+    };
+    if current_status != TaskStatus::Running {
+        return Err(CommitError::NotRunning(current_status));
+    }
+    if let NextState::Waiting { on, policy, .. } = &next {
+        for member in on {
+            if known.contains(member) {
+                continue;
+            }
+            let present = {
+                let storage = storage_mut(guard).map_err(host_commit)?;
+                storage
+                    .task(*member)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                    .is_some()
+            };
+            if !present {
+                return Err(CommitError::Task(TaskError::Shape(format!(
+                    "task {id} wait names a missing task: {member}"
+                ))));
+            }
+        }
+        if matches!(policy, JoinPolicy::FailFast) {
+            for member in on {
+                if known.contains(member) {
+                    // 同批新建的子任务：owner 就是这条任务。
+                    continue;
+                }
+                let owner = {
+                    let storage = storage_mut(guard).map_err(host_commit)?;
+                    storage
+                        .task(*member)
+                        .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                        .and_then(|value| value.get("owner").and_then(Value::as_i64))
+                };
+                if owner != Some(id) {
+                    return Err(CommitError::Task(TaskError::Shape(format!(
+                        "task {id} can wait failFast only on tasks it owns; {member} is not one"
+                    ))));
+                }
+            }
+        }
+    }
+    let next = match next {
+        NextState::Terminal { outcome } => {
+            let held = {
+                let storage = storage_mut(guard).map_err(host_commit)?;
+                let index = OwnershipIndex::load(storage)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+                index.has_owned_live(id)
+            };
+            if held {
+                NextState::Completing { outcome }
+            } else {
+                NextState::Terminal { outcome }
+            }
+        }
+        other => other,
+    };
+    staged = machine::commit_state(current, &next).map_err(CommitError::Task)?;
+    staged = machine::stamp_lifecycle(&staged, Some(current), now_ms);
+    writes.push(StorageWrite::Task(
+        to_value(&staged).map_err(CommitError::Task)?,
+    ));
+    if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
+        let docs = {
+            let storage = storage_mut(guard).map_err(host_commit)?;
+            task_scoped_documents(storage, id).map_err(host_commit)?
+        };
+        for doc in docs {
+            writes.push(StorageWrite::DocumentRetire { id: doc });
+        }
+    }
+    Ok((staged, writes))
+}
+
 fn closed() -> TaskHostError {
     CommandError::Conflict("session is closed".to_string()).into()
 }
@@ -1317,7 +1670,11 @@ fn closed() -> TaskHostError {
 fn host_commit(error: TaskHostError) -> CommitError {
     match error {
         TaskHostError::Task(error) => CommitError::Task(error),
-        TaskHostError::Command(_) => CommitError::Closed,
+        // 会话真关了才是 `Closed`；其它命令错误带上原消息（否则排查时只看到「session is closed」）。
+        TaskHostError::Command(crate::session::commands::CommandError::Session(
+            crate::session::SessionError::Closed,
+        )) => CommitError::Closed,
+        TaskHostError::Command(error) => CommitError::Task(TaskError::Shape(error.to_string())),
     }
 }
 
@@ -1550,4 +1907,249 @@ fn owned_work_live(storage: &Storage, root: Id) -> Result<bool, TaskHostError> {
         }
     }
     Ok(false)
+}
+
+// ── 调度器自写结局的内置任务结算（spec §5.4 末段，票 #157）─────────────────────────
+//
+// 调度器写 `faulted` / `orphaned` 时，任务的 abort handler 不会跑（faulted 是任务自己的错、
+// orphaned 是定义缺失/接不下），所以它必须把内置任务在 `pi.live` 上的那一半**在同一次提交里**
+// 收掉。三条边界：
+//
+// 1. **只动内置任务**（`pi.generation` / `pi.tool` / `pi.compaction`）：别的 kind 不碰 `pi.live`；
+// 2. **已回答的 run 不被 retroactively 改成失败**：`finish` / `drain` / `yield` /
+//    `run.afterRun` 说明答案已经在转录里、输入已经 `done`，这一次只删 `run`；
+// 3. **不伪造结果**：`pi.tool` 的槽只标 `done`，不写 `entry`（生成侧按 §2.1 合成缺失结果）。
+
+/// 这个任务结局是「调度器自己写的」时，要在**同一次提交**里带上的内置任务结算写。
+///
+/// 读 `pi.live` / submissions / 任务记录都走传入的 [`Storage`]（调用点已持有会话写锁）。
+fn settle_builtin(
+    storage: &Storage,
+    record: &TaskRecord,
+    outcome: &Value,
+    now: i64,
+) -> Result<Vec<StorageWrite>, TaskError> {
+    use crate::harness::live::{self, LiveState};
+
+    if !matches!(
+        record.kind.as_str(),
+        "pi.generation" | "pi.tool" | "pi.compaction"
+    ) {
+        return Ok(Vec::new());
+    }
+    let Some(live_id) = live_document(storage, record.conversation_id)? else {
+        return Ok(Vec::new());
+    };
+    let Some(snapshot) = storage
+        .materialize(live_id, DocumentPoint::Current)
+        .map_err(|error| TaskError::Shape(error.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut state: LiveState = serde_json::from_value(snapshot.value.clone()).map_err(|error| {
+        TaskError::Shape(format!("pi.live {live_id} is not a LiveState: {error}"))
+    })?;
+    let mut writes = Vec::new();
+    let mut changed = false;
+    let status = outcome
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("faulted");
+
+    match record.kind.as_str() {
+        "pi.generation" => {
+            let Some(run) = state.run.clone() else {
+                return Ok(Vec::new());
+            };
+            if run.task_id != record.id {
+                return Ok(Vec::new());
+            }
+            // 答案已经进转录（`run.afterRun` / `run.yield`），或这一轮的输入已经按答案结算
+            // （全部 `done`）：不把已答的 submission retroactively 改成失败（票 #157 §3）。
+            //
+            // 记录本身在这里已经**不是**活状态（`terminal` / `completing` 都把 checkpoint 摘掉），
+            // 所以判据只能来自 `pi.live` + submissions —— 那也正是「答案是否已经落库」的真相。
+            let mut answered = run.after_run.is_some() || run.yield_.is_some();
+            if !answered && !run.inputs.is_empty() {
+                answered = true;
+                for id in &run.inputs {
+                    let settled_done = storage
+                        .submission(*id)
+                        .map_err(|error| TaskError::Shape(error.to_string()))?
+                        .and_then(|record| {
+                            record
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .map(|status| status == "done")
+                        })
+                        .unwrap_or(false);
+                    if !settled_done {
+                        answered = false;
+                        break;
+                    }
+                }
+            }
+            if !answered {
+                let (reason, detail, failure_reason) = if status == "orphaned" {
+                    let reason = outcome
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("missing_task")
+                        .to_string();
+                    (
+                        reason.clone(),
+                        Some(reason),
+                        crate::harness::live::RunFailureReason::Orphaned,
+                    )
+                } else {
+                    let message = outcome
+                        .get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    (
+                        "faulted".to_string(),
+                        message,
+                        crate::harness::live::RunFailureReason::Faulted,
+                    )
+                };
+                writes.extend(settle_run_inputs(
+                    storage,
+                    &run,
+                    &reason,
+                    detail.clone(),
+                    now,
+                )?);
+                state.run_failure = Some(crate::harness::live::RunFailure {
+                    task_id: record.id,
+                    inputs: run.inputs.clone(),
+                    reason: failure_reason,
+                    detail,
+                    first: run.first,
+                });
+            }
+            state.run = None;
+            state.generation = None;
+            state.tools = None;
+            changed = true;
+        }
+        "pi.tool" => {
+            // 槽标 `done`、清掉跑动时公布的东西；**不**写 `entry`（不伪造结果）。
+            if let Some(slot) = live::tool_slot(&mut state, record.id) {
+                live::finish_slot(slot);
+                changed = true;
+            }
+        }
+        "pi.compaction" if live::compaction_status(&state, record.id).is_some() => {
+            // spec §8.7「Failure」：调度器 faulted / orphaned 的压缩要留一条失败展示
+            // （fault 的 message / orphan 的 reason），不能只把状态悄悄删掉。
+            let error = if status == "orphaned" {
+                outcome
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("missing_task")
+                    .to_string()
+            } else {
+                outcome
+                    .get("error")
+                    .and_then(|error| error.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("compaction was faulted")
+                    .to_string()
+            };
+            live::fail_compaction_status(&mut state, record.id, error);
+            changed = true;
+        }
+        _ => {}
+    }
+
+    if changed {
+        writes.push(StorageWrite::DocumentChange {
+            id: live_id,
+            content: crate::storage::writes::DocumentContent::Base {
+                version: snapshot.version,
+                value: serde_json::to_value(&state).map_err(|error| {
+                    TaskError::Shape(format!("pi.live {live_id} cannot be encoded: {error}"))
+                })?,
+            },
+        });
+    }
+    Ok(writes)
+}
+
+/// 这条会话当前的 `pi.live` 文档 id（没有就是没有）。
+fn live_document(storage: &Storage, conversation_id: Id) -> Result<Option<Id>, TaskError> {
+    let address = json!({
+        "kind": "pi.live",
+        "scope": { "kind": "conversation", "conversationId": conversation_id },
+    });
+    Ok(storage
+        .find_document(&address, DocumentPoint::Current)
+        .map_err(|error| TaskError::Shape(error.to_string()))?
+        .and_then(|record| record.get("id").and_then(Value::as_i64)))
+}
+
+/// 把这一轮列出的输入按 `unanswered` + `reason` 结算（已 `done` / `unanswered` 的跳过 ——
+/// 已答的 submission 不许被 retroactively 改成失败）。带 `notify` 的同一批投 `SubmissionSettled`。
+fn settle_run_inputs(
+    storage: &Storage,
+    run: &crate::harness::live::LiveRun,
+    reason: &str,
+    detail: Option<String>,
+    now: i64,
+) -> Result<Vec<StorageWrite>, TaskError> {
+    let mut writes = Vec::new();
+    for id in &run.inputs {
+        let Some(mut record) = storage
+            .submission(*id)
+            .map_err(|error| TaskError::Shape(error.to_string()))?
+        else {
+            continue;
+        };
+        let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+        if status == "done" || status == "unanswered" {
+            continue;
+        }
+        record["status"] = json!("unanswered");
+        record["reason"] = json!(reason);
+        if let Some(detail) = &detail {
+            record["detail"] = json!(detail);
+        }
+        if let Some(notify) = record.get("notify").cloned() {
+            if let Some(write) = settled_notify_write(storage, &notify, &record, now)? {
+                writes.push(write);
+            }
+        }
+        writes.push(StorageWrite::Submission(record));
+    }
+    Ok(writes)
+}
+
+/// 内建 `SubmissionSettled` 投给 `notify` 指定的任务/key（与 `pi.generation` 的同一规则）。
+fn settled_notify_write(
+    storage: &Storage,
+    notify: &Value,
+    settled: &Value,
+    now: i64,
+) -> Result<Option<StorageWrite>, TaskError> {
+    let Some(task_id) = notify.get("taskId").and_then(Value::as_i64) else {
+        return Ok(None);
+    };
+    let Some(key) = notify.get("key").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(value) = storage
+        .task(task_id)
+        .map_err(|error| TaskError::Shape(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let record = record_of(value, task_id)?;
+    let token = crate::harness::submissions::submission_settled();
+    let delivery = crate::tasks::signals::deliver(&record, &token, key, settled, now.max(0) as u64)
+        .map_err(|error| TaskError::Shape(error.to_string()))?;
+    match delivery.record {
+        Some(record) => Ok(Some(StorageWrite::Task(to_value(&record)?))),
+        None => Ok(None),
+    }
 }

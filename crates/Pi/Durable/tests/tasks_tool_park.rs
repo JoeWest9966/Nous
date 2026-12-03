@@ -174,7 +174,10 @@ async fn open_scheduler(
     let scheduler = Scheduler::open_scoped(
         session.clone(),
         clock,
-        tool::tool_registry(backend as Arc<dyn ToolBackend>),
+        tool::tool_registry(
+            backend as Arc<dyn ToolBackend>,
+            Arc::new(pi_durable::tasks::NoToolHooks),
+        ),
         pi_durable::tasks::limit::RestartLimit::default(),
     )
     .await

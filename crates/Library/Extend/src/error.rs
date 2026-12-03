@@ -79,6 +79,9 @@ pub enum ExtError {
     /// 已提交的扩展状态 schema 版本比当前扩展支持的还新（C2 #145）。与任务的
     /// `task_too_old` 同构：不静默降级，不拿新状态喂旧代码。
     TaskTooOld { stored: i64, supported: i64 },
+    /// 声明式 wrap 的 deny（#149 C6）：本会话选中了声明 deny 的扩展，宿主拒掉这次调用，
+    /// 调用不进扩展进程。错误结果回给模型。
+    ToolDenied { tool: String, reason: String },
     /// 装载失败但旧的继续服务（EX-41）。
     ReloadFailed(String),
     /// 清单是 TS 时代（`qrd3wh`）JS 插件的形状（`index.js` + `defineExtension`）。
@@ -134,6 +137,7 @@ impl fmt::Display for ExtError {
             ExtError::TaskTooOld { stored, supported } => {
                 write!(f, "reason=task_too_old stored={stored} supported={supported}")
             }
+            ExtError::ToolDenied { tool, reason } => write!(f, "tool_denied={tool} reason={reason}"),
             ExtError::ReloadFailed(message) => write!(f, "reason=重载失败 {message}"),
         }
     }

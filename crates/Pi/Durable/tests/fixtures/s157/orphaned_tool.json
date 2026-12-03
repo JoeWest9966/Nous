@@ -1,0 +1,32 @@
+{
+  "scenario": "orphaned_tool",
+  "taskGraph": {
+    "tasks": {}
+  },
+  "reports": [],
+  "terminal": [
+    {
+      "id": 101,
+      "kind": "pi.tool",
+      "conversationId": 2,
+      "abortRequested": true,
+      "state": {
+        "status": "terminal",
+        "outcome": {
+          "status": "orphaned",
+          "reason": "missing_task"
+        }
+      }
+    }
+  ],
+  "live": {
+    "tools": [
+      {
+        "callId": "call-1",
+        "name": "demo",
+        "status": "done",
+        "taskId": 101
+      }
+    ]
+  }
+}

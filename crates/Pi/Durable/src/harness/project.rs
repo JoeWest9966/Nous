@@ -118,6 +118,26 @@ pub fn tool_changes(change: &CommitChange) -> Result<Vec<ToolChange>, HarnessErr
     let mut changes = Vec::new();
     for op in &decoded {
         let Some(path) = op.path() else { continue };
+        // 批量入场两种形状：`Set` 整个 `tools` 数组（数组刚建出来）与 `Splice` 往数组里插
+        // 槽（D4 #153 的 admit 形状）。**只在槽是 `running` 时开卡片** —— 入场那批是
+        // `pending`（上游：卡片在槽进 running 的那次提交里开出来），整数组一条 `Set` 若不
+        // 过滤，会给每个 pending 槽都开一张空卡片。
+        if path.as_slice() == [Seg::key("tools")].as_slice() {
+            match op {
+                Op::Set(_, Value::Array(items)) => {
+                    for item in items {
+                        push_start(&mut changes, item);
+                    }
+                }
+                Op::Splice(_, _start, _delete, items) => {
+                    for item in items {
+                        push_start(&mut changes, item);
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
         let Some(rest) = path.strip_prefix([Seg::key("tools")].as_slice()) else {
             continue;
         };
@@ -130,13 +150,20 @@ pub fn tool_changes(change: &CommitChange) -> Result<Vec<ToolChange>, HarnessErr
         let call_id = slot.get("callId").and_then(Value::as_str);
         let name = slot.get("name").and_then(Value::as_str);
         match (op, tail) {
-            // 新槽 / 整槽重写：开卡片。
+            // 新槽 / 整槽重写：开（刷新）卡片 —— **只在 running**：入场那批是
+            // `pending`，卡片在进 running 的那次提交里开（上游同一条）。
             (Op::Set(_, _), []) => {
-                if let (Some(call_id), Some(name)) = (call_id, name) {
-                    changes.push(ToolChange::Start {
-                        tool_call_id: call_id.to_string(),
-                        tool_name: name.to_string(),
-                    });
+                if slot
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|status| status == "running")
+                {
+                    if let (Some(call_id), Some(name)) = (call_id, name) {
+                        changes.push(ToolChange::Start {
+                            tool_call_id: call_id.to_string(),
+                            tool_name: name.to_string(),
+                        });
+                    }
                 }
             }
             // `status` 被设成 `running`：从「排着」变「在跑」，也要开（或刷新）卡片。
@@ -183,6 +210,27 @@ pub fn tool_changes(change: &CommitChange) -> Result<Vec<ToolChange>, HarnessErr
         }
     }
     Ok(changes)
+}
+
+/// 一个槽对象 → 一条 `Start`（只在 `running`：卡片在开跑那一刻开；认不出
+/// `callId` / `name` 就不发：投影不编形状）。
+fn push_start(changes: &mut Vec<ToolChange>, slot: &Value) {
+    let running = slot
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|status| status == "running");
+    if !running {
+        return;
+    }
+    if let (Some(call_id), Some(name)) = (
+        slot.get("callId").and_then(Value::as_str),
+        slot.get("name").and_then(Value::as_str),
+    ) {
+        changes.push(ToolChange::Start {
+            tool_call_id: call_id.to_string(),
+            tool_name: name.to_string(),
+        });
+    }
 }
 
 /// 解码后的 op 批次 + 批后的完整值 → 帧。分开暴露是因为判据要直接喂 op 批次。

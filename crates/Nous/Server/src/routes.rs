@@ -70,55 +70,129 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state.clone())
 }
 
-/// 把会话 template 正文 + 选中的技能正文写进一条 `pi.system` entry，并回一条 message 给本轮
-/// provider。
+/// 起轮前把这一段系统提示词写进会话的 commit 线。
 ///
-/// 正文进 `sections.prompts`（不是 `content`）：#74 的 `?system=1` 回放按 sections 合并，
-/// 后续系统消息能按名字覆盖这一段；名字本身就是诊断位（`template: missing` /
-/// `skill: missing` / `skill: problem`）。
+/// **这是全仓唯一写 `pi.system` 的地方**（C5 #148）：记录形状与增量都在
+/// `pi_durable::session::system`，这里只做三件应用层的事：
+///
+/// 1. 拼出**期望段表**：扩展的段（按扩展顺序，同名就地覆盖）+ 模板/技能正文（`prompts`，
+///    排在最后 —— 上游把 agent instructions 放最后是同一条规矩）；
+/// 2. 从**已提交**的 `pi.system` 重放出 `shown`（同一个重放函数也喂给扩展的 `input.shown`）；
+/// 3. 算增量：内容与顺序都没变 → **零增量**，不新增 entry；变了 → 一条（重排时两条）。
+///
+/// 正文进 `sections.<key>`（不是 `content`）：`?system=1` 回放按 sections 合并，后续系统
+/// 消息能按名字覆盖这一段；名字本身就是诊断位（`template: missing` / `skill: problem`）。
 /// #83：技能是提示词不是工具，所以这里不查 `readOnly` —— 只读会话照样注入技能。
-async fn inject_prompt_section(
+///
+/// 什么时候什么都不做：期望段表为空（没装扩展运行时、也没模板/技能）。
+/// **不因为「没选任何东西」就跳过扩展** —— `nous` 那条扩展产出的正是基础 preamble。
+async fn inject_system_sections(
     state: &Arc<AppState>,
     session_id: i64,
     submitted: &crate::commands::SubmitResult,
 ) -> Option<pi_ai::Message> {
-    let template_name = state.commands().template(session_id).await.ok().flatten();
+    // 1. 已提交的段表（宿主投影：扩展与增量算都读这一份）。
+    let entries = state.source().entries(session_id).ok()?;
+    let shown = pi_durable::session::system::replay_sections(&entries);
+    let skills = state.commands().skills(session_id).await.ok().unwrap_or_default();
+    let template = state.commands().template(session_id).await.ok().flatten();
+    let selected = session_selection(skills.clone(), template.clone());
+
+    // 2. 扩展渲染（`shown` / `agent.tools` / `env` 全由宿主投影，扩展不持历史）。
+    let mut desired = extension_sections(state, session_id, shown.clone(), selected).await;
+
+    // 3. 模板 / 技能正文（#72 / #83）。同名段就地替换（内核这段是权威，扩展的同名段让位）。
+    if let Some(text) = prompts_text(template, &skills) {
+        match desired.iter_mut().find(|(key, _)| key == "prompts") {
+            Some(slot) => slot.1 = text,
+            None => desired.push(("prompts".to_string(), text)),
+        }
+    }
+    if desired.is_empty() {
+        return None;
+    }
+
+    // 4. 唯一写入口：同一份 shown / desired 交给 planner；空 = 零增量。
+    let writes = pi_durable::session::system::writes(
+        session_id,
+        submitted.entry_id + 4,
+        &shown,
+        &desired,
+        "extensions",
+    );
+    if !writes.is_empty() {
+        let durable = state.durable_session()?;
+        let _ = durable
+            .commit(writes, pi_durable::session::CommitOptions::default())
+            .await;
+    }
+
+    // 5. 本轮的 context 用**完整期望段表**（不是增量）：模型看到的永远是生效值。
+    let pairs: Vec<(&str, Option<&str>)> = desired
+        .iter()
+        .map(|(key, text)| (key.as_str(), Some(text.as_str())))
+        .collect();
+    Some(pi_ai::Message::System(Box::new(
+        pi_ai::transform::system::section_patch(&pairs, 0),
+    )))
+}
+
+/// 扩展的段（EX-08 那一侧的落地）：`render_turn_for`，1s 总预算。
+///
+/// 宿主把**已提交的 `shown`**、本次请求的工具表（B4 的 `agent.tools`）与准备期环境
+/// （B5 的 `CallMaterials` 投影）一起递进帧。没装运行时（测试 / 精简装配）就是空表。
+async fn extension_sections(
+    state: &Arc<AppState>,
+    session_id: i64,
+    shown: Vec<(String, String)>,
+    selected: Vec<String>,
+) -> Vec<(String, String)> {
+    let Some(runtime) = state.ext().cloned() else {
+        return Vec::new();
+    };
+    // cwd 取进程 cwd（跟工具执行环境同一个）—— 扩展不许碰盘，但要能说「你在哪个目录」。
+    let cwd = std::env::current_dir()
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let tools = state
+        .runtime()
+        .map(|runtime| runtime.tool_names.clone())
+        .unwrap_or_default();
+    let request = library_extend::SectionRequest {
+        conversation: session_id,
+        generation: 0,
+        cwd: cwd.clone(),
+        selected,
+        // #149 C6：会话选中的扩展名还没接线（`pi.agent` 的 extensions 归后续票）；空 = 不应用 wrap。
+        extensions: Vec::new(),
+        shown: Some(shown),
+        tools,
+        env: serde_json::json!({ "cwd": cwd }),
+    };
+    // `render_turn_for` 会起线程等子进程（最多 1s），不许占着异步执行器。
+    tokio::task::spawn_blocking(move || runtime.render_turn_for(request))
+        .await
+        .map(|turn| turn.sections)
+        .unwrap_or_default()
+}
+
+/// 会话 template 正文 + 选中的技能正文（合成一段 `prompts`）。
+fn prompts_text(template: Option<String>, skills: &[String]) -> Option<String> {
     let prompts_root = nous_env::PROMPTS.resolve();
-    let template_text = template_name.map(|template_name| {
+    let template_text = template.map(|template_name| {
         if let Some(template) = nous_prompts::read_template(&prompts_root, &template_name) {
             nous_prompts::render(&template.body, &Default::default())
         } else {
             format!("template: missing ({template_name})")
         }
     });
-    let selected = state.commands().skills(session_id).await.ok().unwrap_or_default();
-    let skills_text = library_skill::assemble_prompts(&nous_env::SKILLS.resolve(), &selected);
-    let text = match (template_text, skills_text.is_empty()) {
-        (Some(head), false) => format!("{head}\n\n{skills_text}"),
-        (Some(head), true) => head,
-        (None, skills) if !skills => skills_text,
-        _ => return None,
-    };
-    let actor = "prompts".to_string();
-    let message_value = serde_json::to_value(pi_ai::transform::system::section_patch(
-        &[("prompts", Some(text.as_str()))], 0,
-    )).ok()?;
-    let durable = state.durable_session()?;
-    let entry = serde_json::json!({
-        // +4 让给扩展（它先合并，preamble 排在技能正文前）；模板/技能用 +5。
-        "id": submitted.entry_id + 5,
-        "conversationId": session_id,
-        "kind": "pi.system",
-        "model": [message_value],
-        "actor": { "kind": "system", "id": actor },
-    });
-    let _ = durable.commit(
-        vec![pi_durable::StorageWrite::Entry(entry)],
-        pi_durable::session::CommitOptions::default(),
-    ).await;
-    Some(pi_ai::Message::System(Box::new(
-        pi_ai::transform::system::section_patch(&[("prompts", Some(text.as_str()))], 0),
-    )))
+    let skills_text = library_skill::assemble_prompts(&nous_env::SKILLS.resolve(), skills);
+    match (template_text, skills_text.is_empty()) {
+        (Some(head), false) => Some(format!("{head}\n\n{skills_text}")),
+        (Some(head), true) => Some(head),
+        (None, false) => Some(skills_text),
+        (None, true) => None,
+    }
 }
 
 /// 本会话的选中项 → 帧里的名字（`skill:<名>` / `prompt:<名>`，顺序即选中顺序）。
@@ -133,63 +207,6 @@ fn session_selection(skills: Vec<String>, template: Option<String>) -> Vec<Strin
     }
     selected
 }
-
-/// 扩展的段进系统提示词（EX-08 那一侧的落地）。
-///
-/// 三件事：拼出本会话的选中项 → 问运行时渲染每一段（`render_turn_with`，1s 总预算）→
-/// 落一条 `pi.system`（`sections.extensions`）并塞进本轮 context。
-///
-/// 什么时候什么都不做：没装扩展运行时（测试 / 精简装配）、所有扩展都渲染出空串
-/// （比如只装了不产出段的扩展）。**不因为「没选任何东西」就跳过** —— `nous` 那条
-/// 扩展产出的正是基础 preamble，它跟选中项无关。
-async fn inject_extension_section(
-    state: &Arc<AppState>,
-    session_id: i64,
-    submitted: &crate::commands::SubmitResult,
-) -> Option<pi_ai::Message> {
-    let runtime = state.ext()?.clone();
-    let skills = state.commands().skills(session_id).await.ok().unwrap_or_default();
-    let template = state.commands().template(session_id).await.ok().flatten();
-    let selected = session_selection(skills, template);
-    // cwd 取进程 cwd（跟工具执行环境同一个）—— 扩展不许碰盘，但要能说「你在哪个目录」。
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
-    // `render_turn` 会起线程等子进程（最多 1s），不许占着异步执行器。
-    let turn = tokio::task::spawn_blocking(move || {
-        // generation 目前不进帧（`render_turn_with` 里丢掉），留给将来的历史裁剪。
-        runtime.render_turn_with(session_id, 0, &cwd, &selected)
-    })
-    .await
-    .ok()?;
-    let text = turn.text.trim_end().to_string();
-    if text.trim().is_empty() {
-        return None;
-    }
-    let message_value = serde_json::to_value(pi_ai::transform::system::section_patch(
-        &[("extensions", Some(text.as_str()))],
-        0,
-    ))
-    .ok()?;
-    let durable = state.durable_session()?;
-    let entry = serde_json::json!({
-        // 与 inject_prompt_section 同一段 id 区间：+2 assistant、+3 live、+4 扩展、+5 模板/技能。
-        // 扩展排在前：段是按 entry 顺序合并的，preamble 必须在技能正文之前。
-        "id": submitted.entry_id + 4,
-        "conversationId": session_id,
-        "kind": "pi.system",
-        "model": [message_value],
-        "actor": { "kind": "system", "id": "extensions" },
-    });
-    let _ = durable.commit(
-        vec![pi_durable::StorageWrite::Entry(entry)],
-        pi_durable::session::CommitOptions::default(),
-    ).await;
-    Some(pi_ai::Message::System(Box::new(
-        pi_ai::transform::system::section_patch(&[("extensions", Some(text.as_str()))], 0),
-    )))
-}
-
 
 /// 这一轮用哪个模型：请求体指定 → 会话的 `model` → 编目默认。
 ///
@@ -253,15 +270,9 @@ pub(crate) async fn start_turn(
     let commands = state.commands().clone();
     let mut turn_context = pi_ai::Context::new(Vec::new());
     if let Some(submitted) = inject {
-        // #72：会话 template 的单值投影，在起轮前落一条 pi.system（与 #74 回放同一条线）。
+        // #72 / #83 / #148：模板、技能、扩展的段合成**一条** `pi.system`（唯一写入口）。
         // 缺模板只记诊断，不阻断轮次。注入失败也照跑（诊断可查，不让用户卡住）。
-        let system_message = inject_prompt_section(state, session, submitted).await;
-        // 扩展的段排在模板/技能之后：preamble 在最前，条目细节在后。
-        let extension_message = inject_extension_section(state, session, submitted).await;
-        if let Some(message) = extension_message {
-            turn_context.messages.push(message);
-        }
-        if let Some(message) = system_message {
+        if let Some(message) = inject_system_sections(state, session, submitted).await {
             turn_context.messages.push(message);
         }
     }

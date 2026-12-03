@@ -24,6 +24,11 @@ pub const DEFAULT_RESTART_LIMIT: i64 = 5;
 /// 内置任务里**自己结束**（而不是被调度器 faulted）的那三种 kind。上游 `LIMITS_RESTARTS`。
 pub const LIMITS_RESTARTS: [&str; 3] = ["pi.compaction", "pi.generation", "pi.tool"];
 
+/// 这个 kind 是内置任务吗（spec §7.2：`pi.*` 是内置，`hookTask` 一律拒绝它们）。
+pub fn is_builtin(kind: &str) -> bool {
+    kind.starts_with("pi.")
+}
+
 /// 上限。上游 `number`，`Infinity` 表示永不因此结束任务。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestartLimit {

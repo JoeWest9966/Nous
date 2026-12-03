@@ -14,7 +14,8 @@ use nous_ext_sdk::frame::PROTOCOL;
 use nous_ext_sdk::manifest::Manifest;
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::registry::{
-    builtin_tasks, ExtensionSpec, PromptSection, Registry, ToolDecl,
+    builtin_tasks, ExtensionSpec, PromptSection, Registry, SectionAspect, ToolAspect, ToolDecl,
+    WrapDecl,
 };
 use serde_json::{json, Value};
 
@@ -51,8 +52,6 @@ pub struct Extension {
     /// 装载时代读的内容。
     pub content: Handles,
     pub nameplates: Vec<String>,
-    /// 上一轮渲染出来的段文本（崩溃时保留，零增量）。
-    pub shown: String,
     pub crash_count: u32,
     /// 装载的版本（重载后变）。
     pub version: String,
@@ -69,9 +68,12 @@ impl Extension {
 
 /// 把一个已装载的扩展投影成注册表条目（C0 #143）。
 ///
-/// 进程外模型下，工具名来自握手的名牌（`nameplates`），段来自清单的 section key；
-/// hook / wrapper / 任务定义目前为空（C3 #146 / C6 #149 与 A3/A2 供应）。这是**纯函数**：
-/// 只读 `loaded` / `nameplates`，不碰进程。
+/// 进程外模型下，段来自清单的 section key；wrap 来自清单的 `wraps` 声明（#149 C6：
+/// aspect 已在清单装载时校验过枚举，这里只做字符串 → 枚举的映射）。工具束目前为空 ——
+/// 握手只自报内容派生的名牌（skill:<名>），**不广播工具名**；工具归属由调用方给
+/// （`call_tool_selected(extension, …)`），注册表的工具束留给 agent 侧解析
+/// （[`RegistrySnapshot::resolve_tool`]）接线时填。hook 目前为空（C3 #146 与 A3/A2 供应）。
+/// 这是**纯函数**：只读 `loaded` / `nameplates`，不碰进程。
 pub(crate) fn project_extension(
     loaded: &LoadedManifest,
     nameplates: &[String],
@@ -83,18 +85,85 @@ pub(crate) fn project_extension(
     for section in &loaded.manifest.sections {
         spec = spec.with_section(PromptSection::new(section.key.clone()));
     }
+    for wrap in &loaded.manifest.wraps {
+        // 清单装载时已校验：目标恰好一个、aspect 在枚举里、text 按 aspect 要求。
+        let decl = if let Some(tool) = &wrap.tool {
+            let aspect = match wrap.aspect.as_str() {
+                "timing" => ToolAspect::Timing,
+                "argvPrefix" => ToolAspect::ArgvPrefix(wrap.text.clone().unwrap_or_default()),
+                "deny" => ToolAspect::Deny(wrap.text.clone().unwrap_or_else(|| "declined by wrap".to_string())),
+                _ => unreachable!("清单装载时已校验 aspect 枚举"),
+            };
+            WrapDecl::Tool {
+                tool: tool.clone(),
+                aspect,
+            }
+        } else {
+            let aspect = match wrap.aspect.as_str() {
+                "prefix" => SectionAspect::Prefix(wrap.text.clone().unwrap_or_default()),
+                "suffix" => SectionAspect::Suffix(wrap.text.clone().unwrap_or_default()),
+                _ => unreachable!("清单装载时已校验 aspect 枚举"),
+            };
+            WrapDecl::Section {
+                section: wrap.section.clone().expect("清单校验过二选一"),
+                aspect,
+            }
+        };
+        spec = spec.with_wrap(decl);
+    }
     spec
 }
 
 /// 一轮 section 装配的产物。
 #[derive(Debug, Clone, Default)]
 pub struct Turn {
-    /// 拼好的系统提示词（按清单顺序）。
+    /// 拼好的系统提示词（按期望段序）。
     pub text: String,
     /// 每个扩展贡献的文本（按装载顺序）。
     pub per_ext: Vec<(String, String)>,
+    /// 本轮**期望生效**的段表（有序 `key → text`）。同名段由后装的扩展就地替换。
+    /// 宿主拿它算 `pi.system` 增量（C5 #148）；段文本本身不存进程内。
+    pub sections: Vec<(String, String)>,
     /// 每个扩展这一轮被调了几次（EX-09）。
     pub calls: BTreeMap<String, u32>,
+}
+
+/// 一次段装配的入参：**全部由宿主投影**（C5 #148 / spec §7.1 的 `PromptInput`）。
+///
+/// 这里**没有**「上一轮渲染出来的文本」：失败时保留的那份段文本由宿主从**已提交**
+/// `pi.system` 重放得到（[`SectionRequest::shown`]），不从进程内读。
+#[derive(Debug, Clone)]
+pub struct SectionRequest {
+    pub conversation: i64,
+    pub generation: i64,
+    pub cwd: String,
+    /// 本会话选中的名字（`skill:<名>` / `prompt:<名>`）。
+    pub selected: Vec<String>,
+    /// 本会话选中的**扩展名**（#149 C6）：段 wrap 按它生效。空 = 不应用 wrap。
+    pub extensions: Vec<String>,
+    /// 已生效段表（宿主从已提交 `pi.system` 重放）。`None` = 从自己的审计库读；
+    /// 没有审计库 = 空表。
+    pub shown: Option<Vec<(String, String)>>,
+    /// 本次请求解析出的工具表（`agent.tools`）。
+    pub tools: Vec<String>,
+    /// 本次准备构建的环境投影（`env`）；今天只有 `{cwd}`。
+    pub env: Value,
+}
+
+impl SectionRequest {
+    /// 最小入参：什么都不选、没有已提交段（探针 / 测试用）。
+    pub fn new(conversation: i64, generation: i64, cwd: &str) -> Self {
+        Self {
+            conversation,
+            generation,
+            cwd: cwd.to_string(),
+            selected: Vec::new(),
+            extensions: Vec::new(),
+            shown: None,
+            tools: Vec::new(),
+            env: json!({ "cwd": cwd }),
+        }
+    }
 }
 
 /// 一次工具调用的产物。
@@ -112,6 +181,10 @@ pub struct ToolOutcome {
     /// park（B3 #140）：扩展返回了 `{kind:"park", park}` 而不是终帧。`Some` 时本次调用没有结果、
     /// 没有提交（checkpoint 由宿主的任务层落库），`receipt` / `result_text` 都空。
     pub park: Option<Value>,
+    /// #149 C6：`timing` wrap 量出的这次工具执行耗时（毫秒）。没有声明 timing wrap 时是
+    /// `None`。将来接 durable 结果时写进 `durationMs`；任务层自己的 `durationMs`（startedAt →
+    /// 结果提交，含 park 整段）是另一个数，两者不互相覆盖。
+    pub duration_ms: Option<u64>,
 }
 
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
@@ -431,7 +504,6 @@ impl Runtime {
             state: ExtState::Normal,
             content: delivery.handles,
             nameplates: names,
-            shown: String::new(),
             crash_count: 0,
             state_version,
         };
@@ -612,7 +684,7 @@ impl Runtime {
     ///
     /// 不知道本会话选了什么（探测 / 判据）时用它 —— 帧里的 `extensions` 是空的。
     pub fn render_turn(&self, conversation: i64, generation: i64, cwd: &str) -> Turn {
-        self.render_turn_with(conversation, generation, cwd, &[])
+        self.render_turn_for(SectionRequest::new(conversation, generation, cwd))
     }
 
     /// 同上，但把**本会话选中的名字**（`skill:<名>` / `prompt:<名>`）原样递进帧的
@@ -628,8 +700,45 @@ impl Runtime {
         cwd: &str,
         selected: &[String],
     ) -> Turn {
-        let _ = generation;
+        let mut request = SectionRequest::new(conversation, generation, cwd);
+        request.selected = selected.to_vec();
+        self.render_turn_for(request)
+    }
+
+    /// 同 [`render_turn_with`]，但带上**本会话选中的扩展名**（#149 C6 的 wrap 入口）。
+    ///
+    /// 段 wrap 从选中的扩展按**选中序 → 声明序**应用：`prefix` / `suffix` 在渲染装配后
+    /// 做文本后处理（宿主侧，进程外扩展不执行代码）；工具 wrap 走
+    /// [`Runtime::call_tool_selected`]。同 key 跨扩展的段先定胜负（装载序里后者替换前者），
+    /// wrap 装饰的是胜出的那份。空 = 不应用 wrap（行为同 C5）。
+    pub fn render_turn_with_extensions(
+        &self,
+        conversation: i64,
+        generation: i64,
+        cwd: &str,
+        selected: &[String],
+        extensions: &[String],
+    ) -> Turn {
+        let mut request = SectionRequest::new(conversation, generation, cwd);
+        request.selected = selected.to_vec();
+        request.extensions = extensions.to_vec();
+        self.render_turn_for(request)
+    }
+
+    /// 真正的段装配入口（C5 #148）：`shown` / `tools` / `env` 全由宿主投影，
+    /// 扩展与宿主都**不持**上一轮的段文本。
+    ///
+    /// 失败轮的「保留 shown、零增量」是这里落地的：某扩展这一段调不通 → 它声明的每个段
+    /// 用宿主给的 `shown`（已提交 `pi.system` 重放出来的那份）顶上，一个字节都不编。
+    pub fn render_turn_for(&self, request: SectionRequest) -> Turn {
+        let _ = request.generation;
         let names = self.names();
+        let shown = request
+            .shown
+            .clone()
+            .unwrap_or_else(|| self.committed_sections(request.conversation));
+        let shown = Arc::new(shown);
+        let request = Arc::new(request);
         let deadline = Instant::now() + Duration::from_millis(self.config.limits.section_budget_ms);
         let (tx, rx) = std::sync::mpsc::channel::<(String, ExtResult<Vec<Value>>)>();
         let mut calls = BTreeMap::new();
@@ -659,11 +768,10 @@ impl Runtime {
                 let _ = process;
                 let sender = tx.clone();
                 let name = name.clone();
+                let request = request.clone();
                 scope.spawn(move || {
                     let result = match self.ensure_process(&name) {
-                        Ok(process) => {
-                            self.call_section(&name, &process, conversation, cwd, selected, deadline)
-                        }
+                        Ok(process) => self.call_section(&name, &process, &request, deadline),
                         Err(error) => Err(error),
                     };
                     let _ = sender.send((name, result));
@@ -672,21 +780,23 @@ impl Runtime {
         });
         drop(tx);
 
+        // 收包顺序 = 完成顺序，**不是**扩展顺序：先把结果按名字收下，再按装载顺序装配。
+        // 拿 mpsc 的迭代序直接拼段，会让提示词的段序随调度抖动（EX-13「两次同字节」就会间歇红）。
         let mut turn = Turn {
             calls,
             ..Default::default()
         };
-        for (name, result) in rx {
-            match result {
-                Ok(sections) => {
-                    let text = self.render_sections(&name, &sections);
-                    if let Some(arc) = self.extension(&name) {
-                        if let Ok(mut ext) = arc.lock() {
-                            ext.shown = text.clone();
-                        }
-                    }
-                    turn.per_ext.push((name, text));
-                }
+        let mut results: BTreeMap<String, ExtResult<Vec<Value>>> = rx.into_iter().collect();
+        let mut rendered: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        // 这一轮没调通的扩展：它的段文本来自**已提交**的 shown，不再二次装饰。
+        let mut failed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for name in &names {
+            let Some(result) = results.remove(name) else {
+                continue;
+            };
+            let name = name.clone();
+            let sections = match result {
+                Ok(sections) => self.render_sections(&name, &sections),
                 Err(error) => {
                     let segment = self.segment_of(&name);
                     let class = match error {
@@ -695,22 +805,103 @@ impl Runtime {
                         _ => FailureClass::Timeout,
                     };
                     self.note_failure(&name, &segment, class);
-                    // 失败的那一轮：保留 shown，零增量。
-                    let shown = self
-                        .extension(&name)
-                        .and_then(|arc| arc.lock().ok().map(|ext| ext.shown.clone()))
-                        .unwrap_or_default();
-                    turn.per_ext.push((name, shown));
+                    // 失败的那一轮：保留 shown（已提交的那份），零增量。
+                    failed.insert(name.clone());
+                    self.shown_fallback(&name, &shown)
+                }
+            };
+            rendered.insert(name, sections);
+        }
+
+        // #149 C6：同 key 跨扩展定胜负 —— 装载序里后渲染的替换先渲染的（spec §7.1 的段
+        // 解析在装配时落地）。wrap 装饰**胜出的那份**；失败轮拿的是已提交文本（上一轮已经
+        // 装饰过），跳过，避免二次装饰。
+        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        for name in &names {
+            if let Some(sections) = rendered.get(name) {
+                for (key, _) in sections {
+                    owners.insert(key.clone(), name.clone());
                 }
             }
         }
+        let selected_extensions = self.registry.snapshot().resolve_selection(&request.extensions);
+        for extension in &selected_extensions {
+            for wrap in extension.wraps() {
+                let WrapDecl::Section { section: key, .. } = wrap else {
+                    continue;
+                };
+                let Some(owner) = owners.get(key) else {
+                    // wrap 找不到目标时什么都不做（Timing 可以被选中而那里没有 bash）。
+                    continue;
+                };
+                if failed.contains(owner) {
+                    continue;
+                }
+                let Some(sections) = rendered.get_mut(owner) else {
+                    continue;
+                };
+                let Some(slot) = sections.iter_mut().find(|(name, _)| name == key) else {
+                    continue;
+                };
+                if let Some(decorated) = crate::wraps::apply_section_wrap(&slot.1, wrap) {
+                    slot.1 = decorated;
+                }
+            }
+        }
+
+        // 按装载序装配：每个扩展只交它这一轮的段；同 key 的后来者经 `merge_sections` 就地替换。
+        for name in &names {
+            let Some(sections) = rendered.remove(name) else {
+                continue;
+            };
+            let text = sections
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            merge_sections(&mut turn.sections, &sections);
+            turn.per_ext.push((name.clone(), text));
+        }
         turn.text = turn
-            .per_ext
+            .sections
             .iter()
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
         turn
+    }
+    /// 这次调不通的扩展：它声明的每个段都拿**已提交**的 shown 顶上（没有就不出现）。
+    fn shown_fallback(
+        &self,
+        name: &str,
+        shown: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let decls = self
+            .extension(name)
+            .and_then(|arc| arc.lock().ok().map(|ext| ext.loaded.manifest.sections.clone()))
+            .unwrap_or_default();
+        decls
+            .into_iter()
+            .filter(|decl| section_key_allowed(&decl.key))
+            .filter_map(|decl| {
+                shown
+                    .iter()
+                    .find(|(key, _)| key == &decl.key)
+                    .map(|(key, text)| (key.clone(), text.clone()))
+            })
+            .collect()
+    }
+
+    /// 已提交的段表（审计库在时有值；精简装配 / 探针没库时是空表）。
+    pub fn committed_sections(&self, conversation: i64) -> Vec<(String, String)> {
+        let Some(audit) = &self.audit else {
+            return Vec::new();
+        };
+        let audit = audit.lock().expect("audit");
+        audit
+            .entries_of(conversation)
+            .map(|entries| pi_durable::session::system::replay_sections(&entries))
+            .unwrap_or_default()
     }
 
     fn segment_of(&self, name: &str) -> String {
@@ -792,34 +983,47 @@ impl Runtime {
             })?;
         let _ = section;
         let process = self.ensure_process(name)?;
-        self.call_section(name, &process, 0, cwd, &[], deadline)
+        let request = SectionRequest::new(0, 0, cwd);
+        self.call_section(name, &process, &request, deadline)
     }
 
     fn call_section(
         &self,
         name: &str,
         process: &Arc<ProcExt>,
-        conversation: i64,
-        cwd: &str,
-        selected: &[String],
+        request: &SectionRequest,
         deadline: Instant,
     ) -> ExtResult<Vec<Value>> {
         let call = self.next_call();
         let rx = process.register(call);
         // C2 #145：帧里带上已提交 state / 注入钟的 snapshot（section 只读，不返回新状态）。
-        let committed = self.committed_state(conversation, name);
+        let committed = self.committed_state(request.conversation, name);
         self.check_state_version(name, committed.as_ref())?;
         let state = committed.map(|state| state.to_json()).unwrap_or(Value::Null);
-        let snapshot = self.snapshot_for(conversation, name);
+        let snapshot = self.snapshot_for(request.conversation, name);
+        // C5 #148：已生效段表由宿主投影进帧（`shown`）—— `null` 不出现，扩展读到的就是文本。
+        let shown: serde_json::Map<String, Value> = request
+            .shown
+            .clone()
+            .unwrap_or_else(|| self.committed_sections(request.conversation))
+            .into_iter()
+            .map(|(key, text)| (key, Value::String(text)))
+            .collect();
         let frame = json!({
             "call": call,
             "kind": "section",
+            // EX-08 的三样就是这三样（`input` 只装它们）—— 别的东西不往这里塞。
             "input": {
-                "conversationId": conversation,
-                "cwd": cwd,
+                "conversationId": request.conversation,
+                "cwd": request.cwd,
                 // 本会话选中的名字，不是装载名（见 `render_turn_with`）。
-                "extensions": selected,
+                "extensions": request.selected,
             },
+            // spec §7.1 的 `PromptInput.agent` / `.env` / `.shown`：本次请求的工具表、
+            // 准备期环境投影、宿主从已提交 `pi.system` 重放出来的段表（有序）。
+            "agent": { "tools": request.tools },
+            "env": request.env,
+            "shown": Value::Object(shown),
             // C2 #145：状态搬进提交、进程留在外面 —— 扩展只读宿主喂的已提交 state。
             "state": state,
             "snapshot": snapshot,
@@ -861,11 +1065,19 @@ impl Runtime {
     }
 
     /// 按**清单**的顺序与 `tag` 渲染（应答里的顺序与 `tag` 一律不算数）。
-    fn render_sections(&self, name: &str, reply: &[Value]) -> String {
+    ///
+    /// C5 #148 在渲染侧儿现 C0 的两条规矩：
+    /// - key 必须匹配 `^[a-z][a-z0-9_-]*$`，`instructions` 保留 —— 不合规的段**不渲染**
+    ///   （注册表已经会在装载时拒；这里是第二道，且是真正拼字符串的那一道）。
+    /// - `tag` 非空 = 包成 `<tag>\n…\n</tag>`（上游 `tag: true` 的默认行为）；空 = 不加标签。
+    ///   标签名不合规的当不标签（不把清单里的字符串原样拼进提示词）。
+    /// - 空文本的段不出现：Rust 的 `Section::render` 返回 `String`，整不出上游的 `undefined`，
+    ///   所以「空串」就是「这一段没有」的等价物。
+    fn render_sections(&self, name: &str, reply: &[Value]) -> Vec<(String, String)> {
         let Some(arc) = self.extension(name) else {
-            return String::new();
+            return Vec::new();
         };
-        let ext = arc.lock().expect("ext");
+        let decls = arc.lock().expect("ext").loaded.manifest.sections.clone();
         let by_key: BTreeMap<&str, &Value> = reply
             .iter()
             .filter_map(|section| {
@@ -875,18 +1087,37 @@ impl Runtime {
                     .map(|key| (key, section))
             })
             .collect();
-        let mut text = String::new();
-        for section in &ext.loaded.manifest.sections {
-            if let Some(value) = by_key.get(section.key.as_str()) {
-                if let Some(chunk) = value.get("text").and_then(Value::as_str) {
-                    text.push_str(chunk);
-                    if !chunk.ends_with('\n') {
-                        text.push('\n');
-                    }
-                }
+        let mut sections = Vec::new();
+        for decl in decls {
+            if !section_key_allowed(&decl.key) {
+                self.diagnostics.lock().expect("diag").record(
+                    name,
+                    &decl.key,
+                    "invalid-key",
+                    "段 key 必须匹配 ^[a-z][a-z0-9_-]*$，且不许用保留 key instructions",
+                    now_ms(),
+                );
+                continue;
             }
+            let Some(chunk) = by_key
+                .get(decl.key.as_str())
+                .and_then(|value| value.get("text"))
+                .and_then(Value::as_str)
+            else {
+                continue;
+            };
+            let chunk = chunk.trim_end();
+            if chunk.is_empty() {
+                continue;
+            }
+            let text = if !decl.tag.is_empty() && section_key_allowed(&decl.tag) {
+                format!("<{}>\n{}\n</{}>", decl.tag, chunk, decl.tag)
+            } else {
+                chunk.to_string()
+            };
+            sections.push((decl.key.clone(), text));
         }
-        text
+        sections
     }
 
     fn next_call(&self) -> u64 {
@@ -920,6 +1151,85 @@ impl Runtime {
         conversation: i64,
     ) -> ExtResult<ToolOutcome> {
         self.call_tool_with_id(name, tool, args, conversation, None)
+    }
+
+    /// 按**会话选中的扩展**调一次工具（#149 C6 声明式 wrap 的应用入口）。
+    ///
+    /// `extension` 是提供这个工具的扩展名，由调用方解析（spec §7.1 的工具解析在 agent 侧：
+    /// 注册表 [`pi_durable::harness::registry::resolve_tool`] 按选中序定同名胜负；握手不广播
+    /// 工具名，运行时按调用方给的扩展名路由）。wrap 从**选中的扩展**按选中序 → 声明序收
+    /// （[`pi_durable::harness::registry::tool_wraps`]），宿主解释 aspect —— 进程外扩展
+    /// 不执行任何新代码：
+    /// - `deny` —— 直接拒掉这次调用，**不进扩展进程**，错误结果回给模型；
+    /// - `argvPrefix` —— 改写参数（前缀接到第一个字符串字段值前，见 [`crate::wraps`]）；
+    /// - `timing` —— 量出这次工具执行的耗时，写进 [`ToolOutcome::duration_ms`]。
+    ///
+    /// 纯（不改注册表、不产生新副作用面，官方第二条）。park 语义不动：wrap 不碰 park 路径，
+    /// base 的 park 原样回传（官方第三条）。
+    pub fn call_tool_selected(
+        &self,
+        extensions: &[String],
+        extension: &str,
+        tool: &str,
+        args: Value,
+        conversation: i64,
+    ) -> ExtResult<ToolOutcome> {
+        let wraps = {
+            let snapshot = self.registry.snapshot();
+            pi_durable::harness::registry::tool_wraps(&snapshot, extensions, tool)
+        };
+        let mut args = args;
+        let mut timing = false;
+        for (owner, wrap) in &wraps {
+            match wrap {
+                WrapDecl::Tool {
+                    aspect: ToolAspect::Deny(reason),
+                    ..
+                } => {
+                    // deny 在宿主拦下：调用不进扩展进程。诊断可见，不进熔断状态机
+                    // （拒绝是声明的行为，不是扩展的故障）。
+                    self.diagnostics.lock().expect("diag").record(
+                        owner,
+                        "wrap",
+                        "deny",
+                        &format!("tool={tool} reason={reason}"),
+                        now_ms(),
+                    );
+                    return Err(ExtError::ToolDenied {
+                        tool: tool.to_string(),
+                        reason: reason.clone(),
+                    });
+                }
+                WrapDecl::Tool {
+                    aspect: ToolAspect::ArgvPrefix(prefix),
+                    ..
+                } => match crate::wraps::apply_argv_prefix(&args, prefix) {
+                    Some(rewritten) => args = rewritten,
+                    None => {
+                        // 没有字符串可前缀：记诊断，不静默吞掉，也不拿没改的参数假装改过。
+                        self.diagnostics.lock().expect("diag").record(
+                            owner,
+                            "wrap",
+                            "argvPrefix",
+                            &format!("args 里没有字符串可前缀，args 未改（tool={tool}）"),
+                            now_ms(),
+                        );
+                    }
+                },
+                WrapDecl::Tool {
+                    aspect: ToolAspect::Timing,
+                    ..
+                } => timing = true,
+                WrapDecl::Section { .. } => {}
+            }
+        }
+        let started = Instant::now();
+        let mut outcome = self.call_tool(extension, tool, args, conversation)?;
+        if timing {
+            // timing 量的是这次工具执行的跨度（park 整段由任务层的 startedAt → 结果提交另算）。
+            outcome.duration_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        Ok(outcome)
     }
 
     /// 用**调用方给的 durable 调用身份**调一次扩展工具（C1 #144）。
@@ -1022,6 +1332,7 @@ impl Runtime {
             rejected_late_output: false,
             replayed: false,
             park: None,
+            duration_ms: None,
         };
         let mut bytes = 0usize;
         let mut final_frame: Option<Value> = None;
@@ -1749,11 +2060,20 @@ impl Runtime {
         })
     }
 
-    /// 写系统提示词：内容没变 = 零增量（EX-14）。
-    pub fn ensure_system(&self, conversation: i64, generation: i64, text: &str) -> Option<(i64, bool)> {
+    /// 写系统提示词的段：**唯一入口**（C5 #148）。
+    ///
+    /// 与端点层走的是**同一个** planner（`pi_durable::session::system`）：内容与顺序都没变
+    /// = 零增量，不新增 `pi.system`（EX-14）。以前这里直写 `data.text`，与
+    /// `Nous/Server/src/routes.rs:175` 形成两个形状不同的写入口 —— 现在只剩一个。
+    pub fn ensure_system(
+        &self,
+        conversation: i64,
+        generation: i64,
+        sections: &[(String, String)],
+    ) -> Option<(i64, bool)> {
         let audit = self.audit.as_ref()?;
         let mut audit = audit.lock().expect("audit");
-        audit.ensure_system(conversation, generation, text).ok()
+        audit.ensure_system(conversation, generation, sections).ok()
     }
 
     pub fn audit(&self) -> Option<std::sync::MutexGuard<'_, Audit>> {
@@ -1899,17 +2219,32 @@ impl Runtime {
         self.extension(name).and_then(|arc| arc.lock().ok().map(|ext| ext.loaded.manifest.clone()))
     }
 
-    /// 上一次写的系统提示词（场景读回）。
+    /// 最后一次写的系统提示词（场景读回）。**从已提交的 `pi.system` 重放**，不读内存。
     pub fn system_text(&self, conversation: i64) -> Option<String> {
-        let audit = self.audit.as_ref()?;
-        let audit = audit.lock().expect("audit");
-        let entries = audit.entries_of(conversation).ok()?;
-        entries
-            .iter()
-            .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("pi.system"))
-            .next_back()
-            .and_then(|entry| entry.get("data")?.get("text")?.as_str().map(str::to_string))
+        let shown = self.committed_sections(conversation);
+        if shown.is_empty() {
+            return None;
+        }
+        Some(pi_durable::session::system::sections_text(&shown))
     }
+}
+
+/// 同名段就地替换（后装的扩展赢）、新 key 追加到末尾 —— spec §7.4 的重放在渲染侧同构。
+fn merge_sections(target: &mut Vec<(String, String)>, incoming: &[(String, String)]) {
+    for (key, text) in incoming {
+        match target.iter_mut().find(|(name, _)| name == key) {
+            Some(slot) => slot.1 = text.clone(),
+            None => target.push((key.clone(), text.clone())),
+        }
+    }
+}
+
+/// C0 的段 key 规矩（spec §7.1 Rule 2）：`^[a-z][a-z0-9_-]*$`，`instructions` 保留。
+///
+/// 注册表在装载时就验；真正的拼接在 [`Runtime::render_sections`]，所以那里再验一道。
+pub fn section_key_allowed(key: &str) -> bool {
+    pi_durable::harness::registry::section_key_valid(key)
+        && key != pi_durable::harness::registry::INSTRUCTIONS_KEY
 }
 
 /// 目录签名：排序后的 (相对路径, 大小, mtime)。够判"变了没有"，且确定性。
@@ -2236,6 +2571,7 @@ mod c0_registry_tests {
                 .map(|key| SectionDecl { key: (*key).to_string(), tag: (*key).to_string() })
                 .collect(),
             handles: Vec::new(),
+            wraps: Vec::new(),
             summary: None,
             category: None,
         };

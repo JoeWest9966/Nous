@@ -205,10 +205,12 @@ fn input_at(entry_id: i64, submission: i64, conversation: i64) -> GenerationInpu
         conversation,
         live: LIVE,
         submission,
+        inputs: Vec::new(),
         entry_id,
         model: json!({ "provider": "fake", "modelId": "m" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     }
 }
 
@@ -378,9 +380,12 @@ async fn d3_nested_tool_usage_goes_to_the_tools_bucket_by_name() {
     assert_eq!(value["tools"]["subagent"]["cost"]["total"], json!(0.5));
 }
 
-/// 判据 3b（压缩摘要，§8.7）：摘要响应的 usage 在**分类它的那次提交**里进 `models`
-/// 桶（没有 entry 也算 —— 失败 / 中止的尝试同样计）。本分支压缩任务在 D2（#151），
-/// 这里钉住记账原语与提交纪律：D2 的 classify 提交直接调 `record_usage` 即可对齐。
+/// 判据 3b（压缩摘要，§8.7）：摘要响应的 usage 在**分类它的那次提交**里进 `models` 桶
+/// （没有 entry 也算 —— 失败 / 中止 / 放不进去的尝试同样计）。
+///
+/// 端到端那条在 D2 的 `tests/compaction.rs::d2_summary_usage_goes_into_pi_usage`（#151 落地时
+/// 自己写了个临时记账口，D3 把它收进 `usage_ledger`）；这里钉住原语 + 提交纪律这一层：
+/// 一笔花费与一次状态转换同批落库。
 #[tokio::test]
 async fn d3_summary_usage_contributes_to_models_without_an_entry() {
     let path = temp_db("summary");
