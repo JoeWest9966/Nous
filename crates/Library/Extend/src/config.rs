@@ -58,6 +58,9 @@ pub struct Limits {
     pub diag_dedup_ms: u64,
     /// 同一扩展在窗口内多次写，合并成一次装载。
     pub reload_debounce_ms: u64,
+    /// 一次 hook 询问的等回包上限（毫秒，#159）。超时按 HookClass 分流：
+    /// gate fail-closed / observer fail-open，并记一次失败（连续到阈值进段熔断）。
+    pub hook_timeout_ms: u64,
 }
 
 impl Default for Limits {
@@ -74,6 +77,7 @@ impl Default for Limits {
             failure_threshold: 3,
             diag_dedup_ms: 60_000,
             reload_debounce_ms: 200,
+            hook_timeout_ms: 2_000,
         }
     }
 }

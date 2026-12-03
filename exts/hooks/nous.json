@@ -1,0 +1,12 @@
+{
+  "name": "hooks",
+  "version": "0.1.0",
+  "protocol": 4,
+  "file": "exts-hooks",
+  "entry": "exts-hooks",
+  "sections": [{ "key": "hooks", "tag": "hooks" }],
+  "handles": ["probe"],
+  "hooks": ["beforeTool", "afterTool", "beforeRequest", "beforeProviderRequest"],
+  "summary": "进程外 hook 样例：beforeTool 改参数 / block / gate sleep，beforeProviderRequest 改请求体",
+  "category": "sample"
+}

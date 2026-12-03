@@ -219,6 +219,7 @@ if [ ! -x "$PROBE" ]; then
   cargo build --offline --quiet \
     -p nous-ext-probe -p nous-server -p nous-app \
     -p exts-section -p exts-tool -p exts-nameplate -p exts-handle -p exts-combo -p exts-evil \
+    -p exts-hooks \
     >/dev/null 2>&1
 fi
 

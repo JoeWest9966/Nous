@@ -43,6 +43,8 @@ pub type FrameMsg = Result<Value, String>;
 pub struct Handshake {
     pub names: Vec<String>,
     pub state_version: u32,
+    /// #159：扩展自报实现了哪些 hook（清单 `hooks` 是路由依据；两边不一致宿主记诊断）。
+    pub hooks: Vec<String>,
 }
 
 /// 进程级观测（判据要读）。
@@ -297,6 +299,18 @@ impl ProcExt {
             .get("stateVersion")
             .and_then(Value::as_u64)
             .unwrap_or(1) as u32;
+        // #159：扩展自报实现了哪些 hook（九个声明名之一；未知名字当没实现，不猜）。
+        let hooks = reply
+            .get("hooks")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         self.send(&json!({ "kind": "content", "handles": handles }))?;
         let reply = self.control(timeout)?;
@@ -317,6 +331,7 @@ impl ProcExt {
         Ok(Handshake {
             names,
             state_version,
+            hooks,
         })
     }
 

@@ -12,6 +12,7 @@
 //! | [`nameplate`] | 具名槽位与冲突 |
 //! | [`state`] | 五个状态 + 诊断去重 |
 //! | [`runtime`] | 监管：装配、调用、熔断、重载、禁用 |
+//! | [`hooks`] | 进程外 hook 帧：ToolHook / GenerationHook 的「发帧 + 等回包」适配（#159） |
 //! | [`audit`] | 四种事件落提交、结果与 mutation 同一次提交 |
 //! | [`install`] | 原子切换与产物来源 |
 //! | [`admin`] | 扩展源码的管理动作（create / duplicate / trash / 类别词表，#84） |
@@ -22,6 +23,7 @@ pub mod clock;
 pub mod config;
 pub mod error;
 pub mod handle;
+pub mod hooks;
 pub mod install;
 pub mod manifest;
 pub mod nameplate;
@@ -43,4 +45,5 @@ pub use manifest::{Artifact, ArtifactMeta, LoadedManifest};
 pub use runtime::{
     LoadStage, PushHook, Runtime, SectionRequest, StateCommit, ToolOutcome, Turn,
 };
+pub use hooks::{HookAsk, RuntimeGenerationHooks, RuntimeToolHooks};
 pub use state::ExtState;
