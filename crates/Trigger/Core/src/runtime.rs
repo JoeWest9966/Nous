@@ -37,7 +37,8 @@ pub enum FireOutcome {
     Fired {
         session: i64,
         submission: i64,
-        /// `submit_message` 同批铸的 user entry id（assistant 从它 +2 起）。
+        /// `submit_message` 同批铸的 user entry id（只是回执：答案 entry 与 `pi.live` 的号
+        /// 不由它推导 —— 一个由 generation 边界铸，一个由 `resolve_live_document` 取，`#159`）。
         entry: i64,
     },
     /// 模板缺失：账本 `orphaned` + note，没有 entry。
@@ -168,6 +169,7 @@ impl TriggerRuntime {
                 request_id: Some(nous_store::request_id(code, now_ms)),
             },
             &trigger_actor,
+            now_ms,
         )
         .await
         .map_err(|error| internal(format!("submit_message: {error}")))?;
@@ -469,8 +471,9 @@ impl TriggerRuntime {
     ) -> Result<FireOutcome> {
         // 每一步单独取/放锁：rusqlite 的 Connection 不是 Sync，MutexGuard 不许跨 await。
         let outcome = self.fire_steps(code, fired_by, now_ms, input).await?;
-        if let FireOutcome::Fired { session, submission, entry } = &outcome {
-            let submitted = submission_to_turn(&self.durable_db, *session, *submission, *entry).await?;
+        if let FireOutcome::Fired { session, submission, .. } = &outcome {
+            let submitted =
+                submission_to_turn(&self.durable_db, *session, *submission).await?;
             let trigger_actor = Actor::system(format!("trigger:{code}"));
             let driver = self
                 .driver_with_actor
@@ -487,28 +490,29 @@ impl TriggerRuntime {
     }
 }
 
-/// 刚 submit 的 user entry → 一轮 faux 需要的 ids。
+/// 刚 submit 的 submission → 一轮 faux 需要的请求。
+///
+/// `entry_id: 0` / `live: 0` 都是「**没给候选**」：答案 entry 由 generation 的边界铸（`#158`），
+/// `pi.live` 由 `resolve_live_document` 按地址取或现铸。从前这里按 `entry_id + 2 / +3` 推候选，
+/// 那是「没人认账的算术保留」，并发下会被别的受理铸走（`#159`）。
 async fn submission_to_turn(
     path: &std::path::Path,
     conversation: i64,
     submission: i64,
-    entry_id: i64,
 ) -> Result<nous_sessions::turn::TurnRequest> {
     let storage = pi_durable::Storage::open_read_only(path)
         .map_err(|error| internal(format!("read durable: {error}")))?;
-    let _record = storage
+    storage
         .submissions(conversation)
         .map_err(internal)?
         .into_iter()
         .find(|item| item.get("id").and_then(Value::as_i64) == Some(submission))
         .ok_or_else(|| internal("submission not found".to_string()))?;
-    // `submit_message` 同批铸 entry_id、submission_id 两个 id；assistant/live 从 entry_id+2 起
-    // （与 `DurableCommands::submit` 的派生同一条规矩，别从 submission id 反推 —— 中间可能夹别的写）。
     Ok(nous_sessions::turn::TurnRequest {
         conversation,
         submission,
-        entry_id: entry_id + 2,
-        live: entry_id + 3,
+        entry_id: 0,
+        live: 0,
         model: pi_ai::Model::new(
             pi_ai::FAUX_MODEL_ID,
             "Faux Echo",

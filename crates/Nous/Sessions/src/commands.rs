@@ -28,16 +28,27 @@ use serde_json::{json, Value};
 use crate::error::{self, Result, SessionError};
 use crate::records::{CreateSessionRequest, CreatedSession};
 
+/// 挂钟毫秒（app 层允许 IO；kernel 不许，见 `pi_durable::harness::clock`）。
+/// durable 的命令只收 `now` 不读钟，所以时间从这一处进。
+fn wall_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or_default()
+}
+
 /// 受理结果（`POST /messages` 的 202 体）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitResult {
     pub submission_id: i64,
     pub status: String,
-    /// durable 的 `submit_message` 同批分配的 id：user entry、submission。
-    /// 轮次需要的辅助 id 由这两个推出来（submit 同批铸两个 id，下一个从 entry_id+2 起）。
+    /// durable 的 `submit_message` 同批分配的整块：user entry、submission。
+    /// 一轮要用的其余 id（答案 entry / `pi.live` / `pi.system`）由同一块**预留**（`#159`），
+    /// 下面三个字段直接取它们，调用方与端点层都不再做 `entry_id + 2` 那种算术。
     pub entry_id: i64,
     pub assistant_entry_id: i64,
     pub live_id: i64,
+    pub system_entry_id: i64,
 }
 
 /// fork 结果（`POST /fork` 的 201 体）。
@@ -281,6 +292,7 @@ impl CommandSource for DurableCommands {
                 request_id,
             },
             &self.actor,
+            wall_now_ms(),
         )
         .await
         .map_err(command_error)?;
@@ -288,9 +300,10 @@ impl CommandSource for DurableCommands {
             submission_id: outcome.submission_id,
             status: outcome.status,
             entry_id: outcome.entry_id,
-            // submit 同批铸了 entry_id、submission_id 两个 id；下一个可用 id 从 entry_id+2 起。
-            assistant_entry_id: outcome.entry_id + 2,
-            live_id: outcome.entry_id + 3,
+            // 整块是受理时取的号（`#159`）：不在这里推导偏移，偏移属于 durable 的 `SubmitIds`。
+            assistant_entry_id: outcome.assistant_entry_id,
+            live_id: outcome.live_id,
+            system_entry_id: outcome.system_entry_id,
         })
     }
 
@@ -430,7 +443,7 @@ impl CommandSource for DurableCommands {
     }
 
     async fn read(&self, session: i64) -> Result<ReadResult> {
-        let outcome = mark_read(&self.session, session)
+        let outcome = mark_read(&self.session, session, wall_now_ms())
             .await
             .map_err(command_error)?;
         Ok(ReadResult {
@@ -480,7 +493,7 @@ impl CommandSource for DurableCommands {
     }
 
     async fn purge(&self, session: i64) -> Result<PurgeResult> {
-        purge_session(&self.session, session, self.actor.clone())
+        purge_session(&self.session, session, self.actor.clone(), wall_now_ms())
             .await
             .map_err(command_error)
     }

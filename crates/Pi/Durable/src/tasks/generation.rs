@@ -475,6 +475,73 @@ fn minted_entry(conversation: Id, entry_id: Id, draft: &Value, now: u64) -> Valu
     Value::Object(entry)
 }
 
+/// **final / postTools 两个边界共用的放置 + 结算段**（坏味道 4 的提取）：
+///
+/// ① 铸好的 entry 写（调用方先 mint —— final 的答案 entry 与 postTools 的顺序约束不同）；
+/// ② 选中的 submission 放置（write → done，input → placed）；③ stale 结算 unanswered；
+/// ④ 剩余 inbox 写回 `items`。四处逐行重复过一次，提成这一处。
+#[allow(clippy::too_many_arguments)]
+async fn settle_boundary(
+    rt: &TaskRuntime,
+    plan: &inbox::BoundaryPlan,
+    entries: Vec<StorageWrite>,
+    entry_ids: Vec<Id>,
+    doc: Option<&crate::StoredDocument>,
+    now: u64,
+) -> Result<Vec<StorageWrite>, String> {
+    let mut writes = entries;
+    for ((submission_id, _), entry_id) in plan.appends.iter().zip(entry_ids.iter()) {
+        let Some(mut record) = rt
+            .submission(*submission_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        let is_user = plan.users.contains(submission_id);
+        record["status"] = json!(if is_user { "placed" } else { "done" });
+        record["entry"] = json!(entry_id);
+        if !is_user {
+            if let Some(notify) = record.get("notify").cloned() {
+                if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
+                    writes.push(task_write);
+                }
+            }
+        }
+        writes.push(StorageWrite::Submission(record));
+    }
+    for submission_id in &plan.stale {
+        let Some(mut record) = rt
+            .submission(*submission_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            continue;
+        };
+        record["status"] = json!("unanswered");
+        record["reason"] = json!("stale");
+        if let Some(notify) = record.get("notify").cloned() {
+            if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
+                writes.push(task_write);
+            }
+        }
+        writes.push(StorageWrite::Submission(record));
+    }
+    if let Some(doc) = doc {
+        let doc_id = doc
+            .record
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "pi.inbox record has no id".to_string())?;
+        let remaining = serde_json::to_value(&plan.remaining).map_err(|error| error.to_string())?;
+        writes.push(
+            generation::live_fields_change(doc_id, doc, &[("items", Some(remaining))])
+                .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(writes)
+}
+
 /// **final 边界**（spec §6）：答案 entry + 结算本轮输入 + 放下排队项 +
 /// （有选中 user 时）**同一提交**里起后继 generation。
 ///
@@ -533,60 +600,10 @@ async fn apply_final_boundary(
     }
     let first = entry_ids.first().copied();
 
-    // 放置选中的 submission（write → done，input → placed）；stale 结算。
-    let mut writes = Vec::new();
-    for ((submission_id, _), entry_id) in plan.appends.iter().zip(entry_ids.iter()) {
-        let Some(mut record) = rt
-            .submission(*submission_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            continue;
-        };
-        let is_user = plan.users.contains(submission_id);
-        record["status"] = json!(if is_user { "placed" } else { "done" });
-        record["entry"] = json!(entry_id);
-        if !is_user {
-            if let Some(notify) = record.get("notify").cloned() {
-                if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
-                    writes.push(task_write);
-                }
-            }
-        }
-        writes.push(StorageWrite::Submission(record));
-    }
-    for submission_id in &plan.stale {
-        let Some(mut record) = rt
-            .submission(*submission_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            continue;
-        };
-        record["status"] = json!("unanswered");
-        record["reason"] = json!("stale");
-        if let Some(notify) = record.get("notify").cloned() {
-            if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
-                writes.push(task_write);
-            }
-        }
-        writes.push(StorageWrite::Submission(record));
-    }
-    if let Some(doc) = &inbox {
-        let doc_id = doc
-            .record
-            .get("id")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| "pi.inbox record has no id".to_string())?;
-        let remaining = serde_json::to_value(&plan.remaining).map_err(|error| error.to_string())?;
-        writes.push(
-            generation::live_fields_change(doc_id, doc, &[("items", Some(remaining))])
-                .map_err(|error| error.to_string())?,
-        );
-    }
-    writes.extend(entries);
-
-    // 本轮列出的输入全部结算（done），notification 与结算同一批写。
+    // 放置选中的 submission（write → done，input → placed）；stale 结算；剩余写回。
+    let mut writes = settle_boundary(rt, &plan, entries, entry_ids, inbox.as_ref(), now)
+        .await
+        .map_err(|error| error.to_string())?;
     writes.extend(settle_run_inputs(rt, input.live, task_id, Some(answer_id), None).await?);
     if let Some(answer_entry) = answer_entry {
         // §8.6：这条 assistant entry 的花费与它同一个提交。消息从 entry 自己的 `model[0]` 取 ——
@@ -761,33 +778,19 @@ async fn run_with_inputs(
 
 /// 把一次 postTools 边界选择落地：append 选中的 write / steer entry，放置对应 submission，
 /// 把选中的 steer 追加进本轮 `run.inputs`，写回剩余 inbox。之后 run 继续到下一次请求。
-#[allow(clippy::too_many_arguments)]
 async fn apply_post_tools_boundary(
     rt: &TaskRuntime,
     input: &GenerationInput,
-    _task: &TaskRecord,
     doc: &crate::StoredDocument,
     plan: &inbox::BoundaryPlan,
     model: &Value,
     attempt: u64,
-    _turns: u64,
 ) -> Result<(), String> {
     let now = rt.now_ms().max(0) as u64;
-    let doc_id = doc
-        .record
-        .get("id")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| "pi.inbox record has no id".to_string())?;
-    let remaining = serde_json::to_value(&plan.remaining).map_err(|error| error.to_string())?;
-    let mut extra = vec![generation::live_fields_change(
-        doc_id,
-        doc,
-        &[("items", Some(remaining))],
-    )
-    .map_err(|error| error.to_string())?];
 
     // entry id 先 mint：entry、submission 放置、run.inputs 要在**同一次提交**里落。
     let mut entry_ids = Vec::with_capacity(plan.appends.len());
+    let mut extra = Vec::new();
     for (_, draft) in &plan.appends {
         let entry_id = rt.mint_id().await.map_err(|error| error.to_string())?;
         extra.push(StorageWrite::Entry(minted_entry(
@@ -798,38 +801,10 @@ async fn apply_post_tools_boundary(
         )));
         entry_ids.push(entry_id);
     }
-    for ((submission_id, _), entry_id) in plan.appends.iter().zip(entry_ids.iter()) {
-        let Some(mut record) = rt
-            .submission(*submission_id)
-            .await
-            .map_err(|error| error.to_string())?
-        else {
-            continue;
-        };
-        let is_user = plan.users.contains(submission_id);
-        record["status"] = json!(if is_user { "placed" } else { "done" });
-        record["entry"] = json!(entry_id);
-        if !is_user {
-            if let Some(notify) = record.get("notify").cloned() {
-                if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
-                    extra.push(task_write);
-                }
-            }
-        }
-        extra.push(StorageWrite::Submission(record));
-    }
-    for id in &plan.stale {
-        if let Some(mut record) = rt.submission(*id).await.map_err(|error| error.to_string())? {
-            record["status"] = json!("unanswered");
-            record["reason"] = json!("stale");
-            if let Some(notify) = record.get("notify").cloned() {
-                if let Some(task_write) = notify_task_write(rt, &notify, &record, now).await? {
-                    extra.push(task_write);
-                }
-            }
-            extra.push(StorageWrite::Submission(record));
-        }
-    }
+    // 放置 + stale 结算 + 剩余写回（与 final 边界同一处）。
+    extra = settle_boundary(rt, plan, extra, entry_ids, Some(doc), now)
+        .await
+        .map_err(|error| error.to_string())?;
     extra.extend(run_with_inputs(rt, input.live, &plan.users).await?);
     let next = NextState::Running {
         checkpoint: json!({ "phase": PHASE_REQUEST, "attempt": attempt, "model": model }),
@@ -2653,7 +2628,7 @@ async fn end_round(
             head,
         );
         if !plan.appends.is_empty() || !plan.stale.is_empty() {
-            apply_post_tools_boundary(rt, input, task, doc, &plan, model, attempt, turns).await?;
+            apply_post_tools_boundary(rt, input, doc, &plan, model, attempt).await?;
         }
     }
 

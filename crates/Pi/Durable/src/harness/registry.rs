@@ -288,6 +288,10 @@ impl HookRegistration {
 }
 
 /// 工具 wrap 的 aspect（#149 C6 声明式 wrap）。本体由宿主按枚举实现，进程外扩展不执行代码。
+///
+/// **名字 ↔ 枚举的权威在这里**：`declared_names` / `from_decl` / `as_str` 是清单声明与
+/// 宿主解释的唯一交汇点（ExtendSDK 的作者面镜像那份由 `library-extend` 的跨 crate 判据
+/// 钉住两边一致）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolAspect {
     /// 计时：宿主量出这次调用的耗时，写进结果的 `durationMs`。
@@ -298,11 +302,67 @@ pub enum ToolAspect {
     Deny(String),
 }
 
+impl ToolAspect {
+    /// 声明名（`timing` / `argvPrefix` / `deny`）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Timing => "timing",
+            Self::ArgvPrefix(_) => "argvPrefix",
+            Self::Deny(_) => "deny",
+        }
+    }
+
+    /// 合法声明名清单（单一来源）。
+    pub fn declared_names() -> &'static [&'static str] {
+        &["timing", "argvPrefix", "deny"]
+    }
+
+    /// 声明名 → 枚举。未知名 → `None`（调用方拒载，不静默忽略）。
+    /// `text` 是清单里的数据：argvPrefix 的前缀 / deny 的理由；deny 可省（用默认）。
+    pub fn from_decl(name: &str, text: Option<&str>) -> Option<Self> {
+        match name {
+            "timing" => Some(Self::Timing),
+            "argvPrefix" => Some(Self::ArgvPrefix(text.map(str::to_string).unwrap_or_default())),
+            "deny" => Some(Self::Deny(text.map(str::to_string).unwrap_or_else(|| {
+                DENY_DEFAULT_REASON.to_string()
+            }))),
+            _ => None,
+        }
+    }
+}
+
+/// deny 无理由文本时的默认（单一来源；清单侧可省）。
+pub const DENY_DEFAULT_REASON: &str = "declined by wrap";
+
 /// 段 wrap 的 aspect：渲染输出的文本后处理（宿主侧）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SectionAspect {
     Prefix(String),
     Suffix(String),
+}
+
+impl SectionAspect {
+    /// 声明名（`prefix` / `suffix`）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Prefix(_) => "prefix",
+            Self::Suffix(_) => "suffix",
+        }
+    }
+
+    /// 合法声明名清单（单一来源）。
+    pub fn declared_names() -> &'static [&'static str] {
+        &["prefix", "suffix"]
+    }
+
+    /// 声明名 → 枚举。未知名 → `None`。
+    pub fn from_decl(name: &str, text: Option<&str>) -> Option<Self> {
+        match name {
+            "prefix" => Some(Self::Prefix(text.map(str::to_string).unwrap_or_default())),
+            "suffix" => Some(Self::Suffix(text.map(str::to_string).unwrap_or_default())),
+            _ => None,
+        }
+    }
 }
 
 /// 一条 wrapper 声明：目标（工具名或段 key）+ aspect 枚举。纯数据，无可执行体。

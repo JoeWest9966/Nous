@@ -20,8 +20,6 @@
 //! 中止与 fork 的前置条件（会话存在、没有活跃任务）在这里判，因为它们是会话语义，
 //! 不是 HTTP 语义。
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use pi_chord::context::Context;
 use pi_chord::watch::WatchEnd;
 use serde_json::{json, Value};
@@ -79,18 +77,87 @@ pub struct SubmitRequest {
 }
 
 /// 受理结果。`status` 现在是 `"queued"` —— 真正的生成由 harness 接手，端点只负责受理。
+///
+/// `assistant_entry_id` / `live_id` / `system_entry_id` 是**这一次受理为接下来那一轮预留的号**
+/// （见 [`SubmitIds`]）。调用方按名字取，**不许再做 `entry_id + 2` 这种算术** —— 那套算术在
+/// `#159` 之前是「没人认账的保留」，并发下必被下一条受理铸走。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitOutcome {
     pub submission_id: Id,
+    /// 这条 submission 的 user entry。幂等命中且那条 submission 还没放置时是 `0`
+    /// （`input/queued` 的合法形状里没有 `entry`，见下面的注释）—— 但整块保留照旧可用。
     pub entry_id: Id,
+    /// 答案 entry 的候选号（`+2`）。工具轮 / 续跑仍由边界自己铸，取的是块外的号。
+    pub assistant_entry_id: Id,
+    /// `pi.live` 的候选号（`+3`）：起轮 `resolve_live_document` 直接用它建，库里保证是空的。
+    pub live_id: Id,
+    /// 本轮 `pi.system` 的第一条号（`+4`；段表重排时第二条是 `+5`）。
+    pub system_entry_id: Id,
     pub status: String,
 }
 
-/// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission。
+/// 一次受理在 id 序列上占的**整块**（`#159`）。
+///
+/// 偏移就是契约（`wire.md` 的 `pi.system` 那条写着 `entry id = entry_id + 4`）：
+///
+/// | 偏移 | 用途 |
+/// |---|---|
+/// | `+0` | user entry（`entry`） |
+/// | `+1` | submission（`submission`） |
+/// | `+2` | 答案 entry 的候选（`assistant_entry`） |
+/// | `+3` | `pi.live` 的候选（`live`） |
+/// | `+4` / `+5` | `pi.system`（段表重排时两条，`system_entry` 起的连续号） |
+///
+/// **为什么整块取号、只写两个**：`+2` 到 `+5` 的消费者都不在准入里（答案 entry 由 generation
+/// 的边界铸，`pi.live` 由 [`resolve_live_document`] 建，`pi.system` 由端点层写）。从前它们是
+/// **算术保留**：调用方自己算 `entry_id + 2`，库里没人认账，下一条受理正好把号铸走 —— 32 条并发
+/// 对话下必然 `IdAlreadyBelongs`（`docs/pitfalls.md` 2026-12-17）。现在整块先取号，准入那一次提交
+/// 把水位推过整块（[`Storage::reserve_ids`]），号就真是这一轮的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitIds {
+    pub entry: Id,
+    pub submission: Id,
+    pub assistant_entry: Id,
+    pub live: Id,
+    pub system_entry: Id,
+}
+
+impl SubmitIds {
+    /// 一块占几个号：`+0..+5`（`system_entry` 之后还留一格给重排的第二条 `pi.system`）。
+    pub const LEN: usize = 6;
+    pub const ASSISTANT_OFFSET: Id = 2;
+    pub const LIVE_OFFSET: Id = 3;
+    pub const SYSTEM_OFFSET: Id = 4;
+
+    /// 从 user entry 的 id 推出整块（偏移即契约）。**不给分配器动账**：调用方要么是刚取完号，
+    /// 要么是在回一个已经保留过的号（幂等命中）。
+    pub fn of_entry(entry: Id) -> Self {
+        Self {
+            entry,
+            submission: entry + 1,
+            assistant_entry: entry + Self::ASSISTANT_OFFSET,
+            live: entry + Self::LIVE_OFFSET,
+            system_entry: entry + Self::SYSTEM_OFFSET,
+        }
+    }
+
+    /// 新受理：从 id 序列**一次取整块**。落库靠同一次提交（`Storage::reserve_ids` 的注释）。
+    pub fn reserve(storage: &mut Storage) -> Result<Self, StorageError> {
+        let first = storage.reserve_ids(Self::LEN)?.start;
+        Ok(Self::of_entry(first))
+    }
+}
+
+/// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission，并**一次取走整轮要用的
+/// id 块**（见 [`SubmitIds`]）。
+///
+/// `now` 是**注入的钟**（调用方的 `Clock::now_ms`）：真相层不读挂钟，user entry 的
+/// 时间戳从这里进来（判据：同一口钟拨到不同毫秒，两条 entry 的时间戳跟着变）。
 pub async fn submit_message(
     session: &Session,
     request: SubmitRequest,
     actor: &Actor,
+    now: i64,
 ) -> Result<SubmitOutcome, CommandError> {
     if !valid_content(&request.content) {
         return Err(CommandError::BadRequest(
@@ -98,7 +165,7 @@ pub async fn submit_message(
         ));
     }
     let mut guard = session.storage.lock().await;
-    let (entry_id, submission_id) = {
+    let ids = {
         let storage = storage_mut(&mut guard)?;
         if storage.conversation(request.conversation)?.is_none() {
             return Err(CommandError::NotFound(format!(
@@ -114,12 +181,24 @@ pub async fn submit_message(
                 .into_iter()
                 .find(|record| record.get("requestId").and_then(Value::as_str) == Some(request_id))
             {
+                let entry = existing
+                    .get("entry")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                // 整块也回**第一次那一套**：id 不回收，那几号仍只为它留着。只有「还没放置」
+                // （`input/queued` 没有 `entry`，见下面的注释）时不知道第一块从哪起 —— 这一轮
+                // 现取一块（仍是一次取号 + 下一次提交落库，与新建那条路同一条规矩）。
+                let ids = if entry != 0 {
+                    SubmitIds::of_entry(entry)
+                } else {
+                    SubmitIds::reserve(storage)?
+                };
                 return Ok(SubmitOutcome {
                     submission_id: id_of(&existing)?,
-                    entry_id: existing
-                        .get("entry")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
+                    entry_id: entry,
+                    assistant_entry_id: ids.assistant_entry,
+                    live_id: ids.live,
+                    system_entry_id: ids.system_entry,
                     status: existing
                         .get("status")
                         .and_then(Value::as_str)
@@ -129,8 +208,16 @@ pub async fn submit_message(
             }
         }
 
-        (storage.mint_id()?, storage.mint_id()?)
+        // 新受理：**一整块**一次取完（user entry / submission / 答案 entry / pi.live /
+        // 两条 pi.system）。下面只写前两个，但同一次提交把水位推过整块 —— 剩下四个号不会
+        // 被别的受理铸到（`#159`）。
+        SubmitIds::reserve(storage)?
     };
+    let SubmitIds {
+        entry: entry_id,
+        submission: submission_id,
+        ..
+    } = ids;
 
     let entry = json!({
         "id": entry_id,
@@ -139,7 +226,7 @@ pub async fn submit_message(
         "model": [{
             "role": "user",
             "content": request.content,
-            "timestamp": now_ms(),
+            "timestamp": now,
         }],
         "actor": actor,
     });
@@ -170,6 +257,9 @@ pub async fn submit_message(
     Ok(SubmitOutcome {
         submission_id,
         entry_id,
+        assistant_entry_id: ids.assistant_entry,
+        live_id: ids.live,
+        system_entry_id: ids.system_entry,
         status: "queued".to_string(),
     })
 }
@@ -199,10 +289,13 @@ pub struct ResetOutcome {
 ///   真正落地由 `pi.generation` 在工具轮的边界上做（当前 run 以 `reset` 结算）。
 ///
 /// reset 是**一条 write**，不是一次生成：它本身不触发 run。
+///
+/// `now` 同 [`submit_message`]：注入的钟，handoff entry 的时间戳与准入共用的那一口。
 pub async fn reset(
     session: &Session,
     request: ResetRequest,
     actor: &Actor,
+    now: i64,
 ) -> Result<ResetOutcome, CommandError> {
     // reset 是**一条 write**（`head: "self"`），不是一次生成：走统一的 `admit` 准入。空闲且
     // 没有排队项时直接落地（`done`）；忙、或已有排队项时排进 `pi.inbox`，真正落地由
@@ -217,7 +310,7 @@ pub async fn reset(
         entry["model"] = json!([{
             "role": "user",
             "content": handoff,
-            "timestamp": now_ms(),
+            "timestamp": now,
         }]);
     }
     let draft = crate::types::SubmissionDraft::Write {
@@ -225,7 +318,7 @@ pub async fn reset(
         request_id: request.request_id,
         notify: None,
     };
-    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft)
+    let outcome = crate::harness::submissions::admit(session, request.conversation, &draft, now as u64)
         .await
         .map_err(reset_admission_error)?;
     Ok(ResetOutcome {
@@ -284,6 +377,9 @@ pub async fn current_live_document(
 /// 取（或建）这条会话的 `pi.live` 文档 id：地址里有在世化身就复用；没有就在**同一次提交**里
 /// 建一份，候选 id 已被占用时铸一个新 id。
 ///
+/// `candidate == 0` 表示「没给候选」：直接铸一个新的（`0` 不是合法记录 id，也永不会被铸到）。
+/// 触发器与 `#158` 之后的生产轮次走`0` 或准入保留的 `live_id`，两条都安全。
+///
 /// 为什么不是「调用方拿 `entry_id + 3` 当候选、轮次自己建」：起轮前还可能写系统段
 /// （`pi.system`）和 generation 任务，它们会占掉候选 id；`DocumentCreate` 撞上已有记录会
 /// 直接拒绝并把会话关掉。这里先把地址与 id 分配收敛到一个入口。
@@ -308,7 +404,7 @@ pub async fn resolve_live_document(
     }
     let id = {
         let storage = storage_mut(&mut guard)?;
-        if storage.id_in_use(candidate)? {
+        if candidate == 0 || storage.id_in_use(candidate)? {
             storage.mint_id()?
         } else {
             candidate
@@ -1521,11 +1617,14 @@ pub async fn unread_map(session: &Session) -> Result<Value, CommandError> {
 }
 
 /// 标已读：水位推到该会话当前最新 entry id（只进不退），并广播。
+///
+/// `now` 同 [`submit_message`]：注入的钟，`readAt` 的唯一来源。
 pub async fn mark_read(
     session: &Session,
     id: Id,
+    now: i64,
 ) -> Result<MarkReadOutcome, CommandError> {
-    let read_at = now_ms();
+    let read_at = now;
     let mut guard = session.storage.lock().await;
     let storage = storage_mut(&mut guard)?;
     if storage.conversation(id)?.is_none() {
@@ -1855,10 +1954,13 @@ pub struct PurgeResult {
 /// [`StorageWrite::ConversationPurge`]，墓碑与未读水位是同一批里的 `DocumentChange`。
 /// 于是事务边界、`DocumentCache` 失效、`publication` 与 observer 扇出都由提交管线负责 ——
 /// 早先手搓事务时这三样全被绕过去了（撕掉的会话在缓存里还读得到，SSE 收不到墓碑变化）。
+///
+/// `now` 同 [`submit_message`]：注入的钟，purge 时间戳的唯一来源。
 pub async fn purge_session(
     session: &Session,
     id: Id,
     _actor: Actor,
+    now: i64,
 ) -> Result<PurgeResult, CommandError> {
     let mut guard = session.storage.lock().await;
     let storage = storage_mut(&mut guard)?;
@@ -1878,7 +1980,7 @@ pub async fn purge_session(
         )));
     }
     let gen = tomb.map(|t| t.gen).unwrap_or_default();
-    let at = now_ms();
+    let at = now;
     // 造写（只读）→ 同一把写锁下的一个事务 → 发布。`purge_writes` 不再自己落盘。
     let writes = storage.purge_writes(id, at, &gen)?;
     commit_and_publish(session, &mut guard, writes).await?;
@@ -1985,13 +2087,6 @@ fn id_of(record: &Value) -> Result<Id, CommandError> {
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| CommandError::Session(SessionError::Shape("record has no id".to_string())))
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or_default()
 }
 
 /// 会话取消 token 的只读视图。不是 `Session` 的公开方法（A3 面不许动），

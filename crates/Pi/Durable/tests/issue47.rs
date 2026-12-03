@@ -15,6 +15,9 @@ use pi_durable::types::DocumentScope;
 use pi_durable::{DocumentContent, Storage, StorageWrite};
 use serde_json::{json, Value};
 
+/// 判据用的注入时刻（epoch 毫秒）。durable 的命令不读挂钟，时间全从这里进。
+const NOW: i64 = 1_700_000_000_000;
+
 fn temp_db(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "nous-issue47-{tag}-{}-{:?}.sqlite",
@@ -117,7 +120,7 @@ async fn mark_read_advances_the_watermark_only_forward_and_publishes() {
     let _watch = registry.attach(Arc::new(recorder.clone()));
     let session = Session::with_observers(Storage::open(&path).unwrap(), registry);
 
-    let first = mark_read(&session, 1).await.unwrap();
+    let first = mark_read(&session, 1, NOW).await.unwrap();
     assert_eq!(first.id, 1);
     assert_eq!(first.unread, 0);
     assert!(first.read_at > 0, "readAt 是 epoch 毫秒");
@@ -135,11 +138,11 @@ async fn mark_read_advances_the_watermark_only_forward_and_publishes() {
         .await
         .unwrap();
     assert_eq!(unread_map(&session).await.unwrap()["1"]["unread"], json!(1));
-    let second = mark_read(&session, 1).await.unwrap();
+    let second = mark_read(&session, 1, NOW).await.unwrap();
     assert!(second.read_at >= first.read_at, "水位时间戳不倒退");
     assert_eq!(unread_map(&session).await.unwrap()["1"]["unread"], json!(0));
 
-    let missing = mark_read(&session, 999).await;
+    let missing = mark_read(&session, 999, NOW).await;
     assert!(missing.is_err(), "不存在的会话该报错");
     session.close().await.unwrap();
     let _ = std::fs::remove_file(&path);

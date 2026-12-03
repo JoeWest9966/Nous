@@ -40,13 +40,21 @@ pub struct ManifestWrap {
 }
 
 impl ManifestWrap {
+    /// 工具 aspect 的合法声明名。**内核枚举的镜像**：权威在
+    /// `pi_durable::harness::registry::ToolAspect::declared_names()`（本 crate 不许依赖内核），
+    /// 一致由 `library-extend` 的 `aspect_names_match_the_kernel_enums` 钉住。
+    pub const TOOL_ASPECTS: &[&str] = &["timing", "argvPrefix", "deny"];
+
+    /// 段 aspect 的合法声明名。同上，权威在 `SectionAspect::declared_names()`。
+    pub const SECTION_ASPECTS: &[&str] = &["prefix", "suffix"];
+
     /// aspect 合法值（按目标类型分两组）。
     pub fn aspects_for_tool() -> &'static [&'static str] {
-        &["timing", "argvPrefix", "deny"]
+        Self::TOOL_ASPECTS
     }
 
     pub fn aspects_for_section() -> &'static [&'static str] {
-        &["prefix", "suffix"]
+        Self::SECTION_ASPECTS
     }
 }
 
