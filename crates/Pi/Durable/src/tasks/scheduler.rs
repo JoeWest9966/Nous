@@ -911,6 +911,19 @@ impl Scheduler {
 
     // ── runtime 支撑（TaskRuntime 调用） ─────────────────────────────────
 
+    /// 任务运行时的准入投影（#158）：与任务自己的提交同一把锁 / 同一批写。
+    pub(crate) async fn runtime_admit(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        draft: &crate::types::SubmissionDraft,
+        extra: Vec<StorageWrite>,
+    ) -> Result<(crate::harness::submissions::AdmissionOutcome, TaskRecord), crate::harness::submissions::RuntimeAdmissionError> {
+        self.host
+            .runtime_admit(id, draft, extra, mode == InvocationMode::Run)
+            .await
+    }
+
     pub(crate) async fn runtime_commit(
         &self,
         id: Id,

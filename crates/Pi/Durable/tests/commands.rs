@@ -88,6 +88,38 @@ async fn current_live_document_resolves_the_singleton_by_address() {
     let _ = path;
 }
 
+/// #158：起轮建 `pi.live` 之前先问地址；候选 id 已被占（系统段 / 任务先写过）时铸新的，
+/// 不能拿一个已属于 entry 的 id 去 `DocumentCreate`（那会拒绝并关掉会话）。
+#[tokio::test]
+async fn resolve_live_document_bumps_a_taken_candidate_and_then_reuses_the_address() {
+    let (session, _path) = seeded("live-resolve").await;
+    session
+        .commit(
+            vec![StorageWrite::Entry(json!({
+                "id": 20,
+                "conversationId": 1,
+                "kind": "pi.system",
+            }))],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let id = pi_durable::session::commands::resolve_live_document(&session, 1, 20)
+        .await
+        .unwrap();
+    assert_ne!(id, 20, "候选 20 已经属于 entry：必须换一个 id");
+    assert!(
+        session.snapshot(id).await.unwrap().is_some(),
+        "resolve 要在同一次提交里把 pi.live 建出来"
+    );
+
+    let again = pi_durable::session::commands::resolve_live_document(&session, 1, 30)
+        .await
+        .unwrap();
+    assert_eq!(again, id, "地址里有在世化身时忽略候选、复用同一份");
+}
+
 #[tokio::test]
 async fn the_same_request_id_yields_one_submission_not_two() {
     let (session, path) = seeded("idempotent").await;

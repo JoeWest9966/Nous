@@ -215,6 +215,23 @@ impl Storage {
         Ok(writes)
     }
 
+    /// 这个 id 是否已经在 `record_ids` 里（entry / task / submission / document / revision 共用
+    /// 一个命名空间，且删记录也不回收）。
+    ///
+    /// 起轮建 `pi.live` 时用它避开调用方按算术推出来的候选 id —— 那个候选可能已经被同一轮
+    /// 早些时候写的系统段 / 任务占掉了。
+    pub fn id_in_use(&self, id: Id) -> Result<bool> {
+        self.ensure_open()?;
+        let row = self.store.db().get(
+            &format!(
+                "SELECT id FROM {} WHERE id = ?",
+                self.store.schema().table("record_ids")
+            ),
+            &[Cell::Integer(id)],
+        )?;
+        Ok(row.is_some())
+    }
+
     pub fn next_id(&self) -> i64 {
         self.next_id
     }
@@ -222,6 +239,13 @@ impl Storage {
     /// 取一个 id。**不落盘**：跟着下一次 [`commit`](Self::commit) 一起推上去。
     pub fn mint_id(&mut self) -> Result<i64> {
         self.ensure_open()?;
+        // 同一份库可能被另一个 `Storage` 句柄写过（判据里的「两条会话共用一份库」、以及
+        // 只读观察与写者并存的形状）：先把内存分配器抬到库里记的值，否则会铸出已经属于
+        // 别人（entry / task / document）的 id。提交后台账仍取两边较大者。
+        let (stored, _) = self.store.metadata()?;
+        if let Ok(stored) = stored.parse::<i64>() {
+            self.next_id = self.next_id.max(stored);
+        }
         if self.next_id == i64::MAX {
             return Err(StorageError::Shape("ID space is exhausted".to_string()));
         }
