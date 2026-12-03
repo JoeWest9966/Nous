@@ -125,6 +125,7 @@ async fn a3_provider_backend_answers_and_counts_exactly_one_request() {
     let input = GenerationInput {
         conversation: 1,
         live: 100,
+        inputs: vec![],
         submission: submitted.submission_id,
         entry_id: 1000,
         model: json!({ "provider": "faux", "modelId": "echo" }),

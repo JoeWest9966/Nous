@@ -3390,3 +3390,48 @@ handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt
 write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
 改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
 `generation::start` 统一维护。
+## 2026-12-16 · D1（#150）：Inbox 三态、`admit`、final 后继 run 与 `SubmissionSettled`
+
+**背景**：spec §6 全章 + §2.2 的 `SubmissionDraft` + README「Busy Conversations」+ 示例 `19-inbox`
+/ `34-submit-in-commit` / `43-subagent-waits`。A4 只落了 `pi.inbox` 的 write / reset 一半。
+
+**决定**：
+
+1. **准入是一批写，不是 `Tx`**：`harness::submissions::admit` / `admit_with(session, draft, extra)`
+   在存储锁内读快照（requestId 去重、`pi.live` busy、`pi.inbox`、活动范围 head），算好下一版后
+   与宿主的 `extra` **一次提交**。被拒（`Busy` / `Idle`）时宿主的写一条不落。上游要求「准入先于
+   提交的第一条表写」；本库把读快照与写放在同一个 `admit_with` 里，天然满足。
+2. **边界是纯函数 + 一次提交**：`harness::inbox::plan_boundary` 只算 appends / users / stale /
+   remaining。`apply_boundary`（准入内）与 `generation::finish_answer` / `apply_post_tools_boundary`
+   （run 内）各自 mint entry id、拼 placement / stale / notify 写，**一次 commit 落全批**。
+3. **final 边界在同一提交里起后继 generation**：答案 entry 先 mint，边界选中的 user entry 后 mint
+   （保证「答案在前、下一轮输入在后」），同时写后继 `TaskRecord`(pending) 与 `pi.live.run`。
+   `run_generation` 驱动完一条任务后读 `pi.live.run.taskId`，是未终态的新任务就继续驱动 ——
+   这就是「followUp 排到 run 之后」在本库的落点。`entry_id == 0` 表示调用方没预铸答案 entry，
+   在该提交里 mint（`TaskRuntime::mint_id`）。
+4. **`SubmissionSettled` 与结算同批**：结算一条带 `notify` 的 submission 时，用
+   `signals::deliver` 把**结算后的记录**投给 `notify.taskId` 的 `notify.key`，任务记录写与
+   submission 终态写在同一批；generation 的 `settle_run_inputs` 与准入 / 边界的 write 放置都走它。
+5. **abort**：`commands::cancel` 在 `reason == user_cancel` 且这条会话有活任务时，同一提交撤回排队
+   user 输入（`onAbort: "keep"` 留着、排队 write 留着）；超时 / 扩展死 / 孤儿只让失败那轮结算自己的
+   输入，inbox 原样留。`Submission.abort()`（`submissions::abort_submission`）连 keep 也撤。
+6. **`wait()` 是宿主侧轮询**：`submissions::wait` 读终态（done / unanswered+reason），丢掉 future
+   只取消等待；结算发生在别的提交里，不需要额外等待通道。
+7. **`drive_to_end` 跟 abort mark**：带 `abortRequested` 的任务用 `InvocationMode::Abort` 驱动；
+   否则 `run_loop` 规则 3 直接停，drive 会空转。
+8. **`TaskMigrator: Send + Sync`**：D1 的并发判据（忙时准入）要把 `run_generation` 放进
+   `tokio::spawn`，而 `run_task` 的 future 会持有 `Option<&dyn TaskMigrator>`；给 trait 加这两个
+   自动 trait 边界（实现者本来就都是纯值）。
+
+**边界 / 已知偏离**：
+
+- 不做 afterRun 任务与 `run.afterRun` 的 `[]` 阶段（C4 #147）；successor 是**普通后继 run**。
+- `runFailure.first`（continue 从失败 run 的 first 续起）未落；`start()` 不写 `pi.live.run.first`，
+  只有 final 后继 run 的 run 值带 `first`。
+- 生产 `turn.rs` 薄壳仍未接线（A3/A4 记过的同一条）；本票判据都走 `pi.generation` + `submissions`。
+- `rust` 侧没有 `Tx`，`admit_with` 的 `extra` 写只保证「同提交 / 被拒全不落」，不保证准入读不到
+  调用方在 `extra` 里的写（上游的 `ReadAfterWrite` 反例）；调用方应把读放在 `extra` 之前。
+
+**反悔点**：真需要「宿主读自己的写之后还能准入」时，给 `Session` 加事务对象（`#13` 的决定反过来）；
+afterRun 落地时把 `finish_answer` 的 successor 分支换成 C4 的 afterRun 任务，并让 `run.inputs=[]`
+的 busy 阶段走同一处结算；多写者争 `mint_id` 成为瓶颈时把 `TaskRuntime::mint_id` 并进提交点。

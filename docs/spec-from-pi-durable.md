@@ -31,7 +31,7 @@
 | §5.4–5.5 调度器 / 结构化并发 | 预留循环、abort 级联、ownership | **A2 #135** |
 | §5.6 Sleeping / timers | 睡眠落库、`onWake` 宿主契约 | 已落（B1 #138：`NextState::Sleeping` + `TaskHost::sleep_until` / `sleep_for` + `tasks::sleep` + `session::harness::Harness`；A2 落内存版 `wake()`） |
 | §5.7 Signals | 等外部世界、`harness.signal()` | 已落（B2 #139：`pi_durable::tasks::signals` + `TaskHost::signal` / `signal_writes` / `read_signal`，`NextState::Sleeping` 带 `signals`、预留写 `wake`，`/v1/tasks/:id/signal`；`migrate` 回调与 signal 注册表未做） |
-| §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | **D1 #150** |
+| §6 Submissions / inbox | steer / followUp / admit / `SubmissionSettled` | 已落（D1 #150：`harness::submissions` 准入 / wait / withdraw + `harness::inbox` 三态边界 + `pi.generation` postTools/final 边界与后继 run。判据 `inbox_submissions.rs`。**生产 `turn.rs` 薄壳待接线**，见 decisions 2026-12-13 / 2026-12-16） |
 | §7.1 Registry / agent 解析 | 进程内注册表、六条 Rules | 已落（C0 #143：`pi_durable::harness::registry`） |
 | §7.1 wraps | 工具 / 段装饰 | **C6 #149（先选边）** |
 | §7.2 Hooks（9 种） | beforeTool / afterTool | **C3 #146** |

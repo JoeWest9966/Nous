@@ -913,3 +913,18 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 
 **解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
 `session is closed` 误导。
+
+## 2026-12-16 · D1：预铸 entry id 小于边界新 mint 的 id → 后继 run「nothing_to_answer」
+
+**症状**：final 边界选中 followUp/steer 起后继 run，新 run 的 `prepare` 判 `nothing_to_answer`。
+**根因**：entry 表按 **id** 排序；答案 entry 用调用方预铸的 id（如 300），边界 entry 用
+`mint_id`（如 17/18），历史里答案排到了下一轮输入之后，`last_non_system_role` 看到 assistant。
+**解**：答案 entry 先 mint（`entry_id == 0` 时在 `finish_answer` 里 mint），边界 entry 后 mint；
+判据里手工固定 id 时先把分配器推过它们（`Storage::mint_id` 空推 + 一次提交）。
+
+## 2026-12-16 · D1：`drive_to_end` 用 Run 模式驱动带 abort mark 的任务会空转
+
+**症状**：会话 abort 后 `run_generation` 永不返回（测试 60s 超时）。
+**根因**：`run_loop` 规则 3 见到 `abortRequested` 直接返回、不落任何状态；`drive_to_end` 每轮又用
+`InvocationMode::Run` 调 `run_task_now`，任务停在 `running`，循环没有进展。
+**解**：`drive_to_end` 按 `record.abort_requested` 选 `InvocationMode::Abort`，让 abort handler 落终态。
