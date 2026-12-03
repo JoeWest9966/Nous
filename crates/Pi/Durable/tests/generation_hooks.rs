@@ -1194,6 +1194,7 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
     let outcome = generation::GenerationOutcome {
         outcome: record.state["outcome"].clone(),
         entry_id: record.state["outcome"]["result"]["entryId"].as_i64(),
+        parked: false,
     };
     generation::settle_outcome(&session, 200, &outcome).await.unwrap();
     // 两段答案都在；输入结算到第二段。

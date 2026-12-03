@@ -76,6 +76,22 @@ pub struct RenameResult {
 /// `POST /v1/sessions/:id/pin` 的回执。
 pub type PinResult = PinOutcome;
 
+/// `submit_input` 的结果：一条 input 的准入（fixspec ① —— server 不再手判忙闲）。
+///
+/// `live_id` 是**候选** live 文档 id（只有落地起轮时才有意义；排队时是 0）：起轮时由
+/// `pi-durable` 的 `resolve_live_document` 按地址 get-or-create，候选不可用就换新的。
+#[derive(Debug, Clone)]
+pub struct SubmitAdmission {
+    pub submission_id: i64,
+    pub entry_id: Option<i64>,
+    pub status: String,
+    /// live 文档候选 id（只有落地起轮时才有意义；排队时是 0）。
+    pub live_id: i64,
+    /// 本轮 `pi.system` 段的预留 entry id（受理时整块取号；排队时是 0）。
+    /// #159 评审：wire.md 不再承诺 `entry_id + 4`，端点层只认这个预留号。
+    pub system_entry_id: i64,
+}
+
 #[async_trait]
 pub trait CommandSource: Send + Sync {
     /// 真写后端的同一条 `Session`（只读投影用）；只读装配没有，`None`。
@@ -90,6 +106,33 @@ pub trait CommandSource: Send + Sync {
         content: Value,
         request_id: Option<String>,
     ) -> Result<SubmitResult>;
+
+    /// `POST /v1/sessions/:id/messages` 的**准入**（D1 #150 的 inbox/submission 语义）。
+    ///
+    /// fixspec ①：忙不忙、排队还是落地，全部由 `submissions::admit` 按 `pi.live` 决定 ——
+    /// server 不再手判 `whenBusy`。忙（`pi.live.run` 在）→ submission `queued` + 进
+    /// `pi.inbox`，不起轮；空闲 → 落地（entry + submission `placed`），调用方起轮。
+    /// `entry_id` 为 `None` = 只是排队（还没进转录）。忙 + `reject` 由 `admit` 回
+    /// `AdmissionError::Busy`，适配器翻成 `SessionError::Conflict`（409）。
+    ///
+    /// `when_busy` 是 D1 的三态（`steer` / `followUp` / `reject`；wire 的 `queue` 就是
+    /// `followUp` 的别名），取值封闭性在路由层（wire 契约）。
+    async fn submit_input(
+        &self,
+        session: i64,
+        content: Value,
+        when_busy: pi_durable::types::WhenBusy,
+        request_id: Option<String>,
+    ) -> Result<SubmitAdmission> {
+        let _ = (session, content, when_busy, request_id);
+        Ok(SubmitAdmission {
+            submission_id: 0,
+            entry_id: None,
+            status: "queued".to_string(),
+            live_id: 0,
+            system_entry_id: 0,
+        })
+    }
 
     async fn abort(&self, session: i64) -> Result<()>;
 
@@ -265,6 +308,77 @@ impl CommandSource for DurableCommands {
             assistant_entry_id: outcome.assistant_entry_id,
             live_id: outcome.live_id,
             system_entry_id: outcome.system_entry_id,
+        })
+    }
+
+    async fn submit_input(
+        &self,
+        session: i64,
+        content: Value,
+        when_busy: pi_durable::types::WhenBusy,
+        request_id: Option<String>,
+    ) -> Result<SubmitAdmission> {
+        // fixspec ①：准入走 D1 的 `submissions::admit` —— 忙（`pi.live.run` 在）排进
+        // `pi.inbox`（submission queued、不起轮），空闲落地（entry + placed、起轮）；
+        // `steer` / `followUp` / `reject` 三态与 `onAbort` 的判定全在 `pi-durable` 里，
+        // server 只转发。忙 + `reject` → `AdmissionError::Busy` → 409。
+        let draft = pi_durable::types::SubmissionDraft::Input {
+            content,
+            when_busy: Some(when_busy),
+            when_idle: None,
+            on_abort: None,
+            entry: None,
+            request_id,
+            notify: None,
+        };
+        let outcome = pi_durable::harness::submissions::admit(
+            &self.session,
+            session,
+            &draft,
+            wall_now_ms() as u64,
+        )
+        .await
+            .map_err(|error| match error {
+                pi_durable::harness::submissions::AdmissionError::Busy(_)
+                | pi_durable::harness::submissions::AdmissionError::Idle(_) => {
+                    crate::error::SessionError::Conflict(error.to_string())
+                }
+                pi_durable::harness::submissions::AdmissionError::NotFound(_) => {
+                    crate::error::SessionError::NotFound(error.to_string())
+                }
+                pi_durable::harness::submissions::AdmissionError::BadRequest(message) => {
+                    crate::error::SessionError::BadRequest(message)
+                }
+                // 会话层自己的错误（closed / storage …）原样上抛。
+                pi_durable::harness::submissions::AdmissionError::Session(error) => {
+                    crate::error::SessionError::Internal(error.to_string())
+                }
+            })?;
+        // 落地时起轮要用的两个候选号（live 文档 / system 段）：都走 `Session::mint_id`
+        // （#159 评审：不许摸 `storage` 私有字段，也不许拿 entry_id 算术拼 —— 分配器共用
+        // 命名空间，算术保留会在两条会话先后受理时相撞）。文档 / 段本身由起轮时落。
+        let (live_id, system_entry_id) = match outcome.entry {
+            Some(_) => (
+                self.session.mint_id().await.map_err(|error| {
+                    crate::error::SessionError::Internal(error.to_string())
+                })?,
+                self.session.mint_id().await.map_err(|error| {
+                    crate::error::SessionError::Internal(error.to_string())
+                })?,
+            ),
+            None => (0, 0),
+        };
+        Ok(SubmitAdmission {
+            submission_id: outcome.id,
+            entry_id: outcome.entry,
+            status: match outcome.status {
+                pi_durable::types::SubmissionStatus::Placed => "placed".to_string(),
+                pi_durable::types::SubmissionStatus::Queued => "queued".to_string(),
+                pi_durable::types::SubmissionStatus::Done => "done".to_string(),
+                pi_durable::types::SubmissionStatus::Unanswered => "unanswered".to_string(),
+            },
+            live_id,
+            system_entry_id,
         })
     }
 
@@ -550,6 +664,7 @@ pub async fn resume_orphan(
     };
     let failing = commands.clone();
     tokio::spawn(async move {
+        crate::turn::mark_turn_started(conversation);
         if let Err(error) = driver.run(request).await {
             eprintln!(
                 "nous-server: 续写失败（会话 {conversation}，submission {submission}）：{error}"
@@ -561,6 +676,7 @@ pub async fn resume_orphan(
                 eprintln!("nous-server: submission 收敛失败：{fail}");
             }
         }
+        crate::turn::mark_turn_finished(conversation);
     });
     wait_for_first_commit(&session, live, since_ms).await
 }

@@ -298,6 +298,22 @@ impl Session {
         Ok(storage.materialize(id, DocumentPoint::Current)?)
     }
 
+    /// 取一个新的记录 id（entry / task / submission / document / revision 共用同一个命名空间，
+    /// 且删记录也不回收）。
+    ///
+    /// **不落盘**：id 跟着下一次 [`commit`](Self::commit) 一起推上 `durable_metadata.next_id`；
+    /// 只取号不提交不会消耗任何东西（分配器只增不减，铸了不用也没事）。调用方拿它当
+    /// 「候选 id」交给会 get-or-create 的语义 API（`session::commands::resolve_live_document`），
+    /// 由那边避开已被占用的候选或直接用它新建 —— 调用方**不许**自己拼算术 id（#159 评审：
+    /// 算术保留的两条 id 会在两条会话先后受理时相撞）。
+    ///
+    /// 这是 `Session` 的第七个方法（#159 fixspec 加）。
+    pub async fn mint_id(&self) -> Result<Id, SessionError> {
+        let mut guard = self.storage.lock().await;
+        let storage = guard.as_mut().ok_or(SessionError::Closed)?;
+        storage.mint_id().map_err(SessionError::from)
+    }
+
     /// 建一条新会话（写命令）。和 [`commit`](Self::commit) 走同一把写锁、同一个事务、
     /// 同一份 publication —— 落库后立刻经 `ObserverRegistry` 广播，别的客户端才看得见。
     ///
