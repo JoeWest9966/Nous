@@ -334,6 +334,56 @@ pub fn outcome(record: &TaskRecord) -> Option<&Value> {
     record.state.get("outcome")
 }
 
+/// 结局的种类。上游 `TaskOutcome["status"]` 的五值（票 #157 把 `orphaned` 补齐）。
+///
+/// 记录里的 outcome 仍是**不透明 JSON**（`docs/storage.md` §12.5）；这里只给想按种类分流的
+/// 调用点（结算 / 投影 / 判据）一个类型化的读口，不再到处字符串比较。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeStatus {
+    Completed,
+    Failed,
+    Aborted,
+    /// 定义接不下、没有任务代码能跑清理（`reason` 是 blocked 原因）。**不是** `aborted`。
+    Orphaned,
+    Faulted,
+}
+
+impl OutcomeStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+            Self::Orphaned => "orphaned",
+            Self::Faulted => "faulted",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "completed" => Self::Completed,
+            "failed" => Self::Failed,
+            "aborted" => Self::Aborted,
+            "orphaned" => Self::Orphaned,
+            "faulted" => Self::Faulted,
+            _ => return None,
+        })
+    }
+
+    /// 记不记 durable 取消意图（spec §5.4：`completed` 不记，其余记）。
+    pub fn cancels(self) -> bool {
+        self != Self::Completed
+    }
+}
+
+/// 这条记录（`completing` / `terminal`）的结局种类；没有 outcome 或值不认识 = `None`。
+pub fn outcome_status(record: &TaskRecord) -> Option<OutcomeStatus> {
+    outcome(record)
+        .and_then(|outcome| outcome.get("status"))
+        .and_then(Value::as_str)
+        .and_then(OutcomeStatus::parse)
+}
+
 /// 一次写入里带的 `wake`（唤醒它的那次预留写的，任务自己不写）。
 pub fn wake(record: &TaskRecord) -> Option<&Value> {
     record.state.get("wake")

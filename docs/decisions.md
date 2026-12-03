@@ -3934,3 +3934,60 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
   或改成「上次请求的实测 usage 直接当估算」。
 - D3 #152 决定 `pi.usage` 的文档 id / 形状与本票不同 → 只改 `tasks::compaction::record_usage`
   一处，别在两处记账。
+
+## 2026-12-18 · #157：derived blocked（三原因）/ abort → orphaned / 内置任务收尾 / `tool_unavailable` 补分支
+
+**背景**：A1（#133）的版本闸只看「记录 vs 定义」，A2（#135）的 abort 五步法假设「定义总能接这
+条任务」，B4（#141）只落了 `tool_unavailable` 的两条来路。票 #157 把上游 §5.4 / §8.3–8.5 的三
+处差异补上：blocked 是**派生**的三种原因、abort 接不下时终态是 `orphaned`（不是 `aborted`）、
+调度器自己写 `faulted`/`orphaned` 时必须把内置任务在 `pi.live` 上那一半一起收掉。
+
+**决定**：
+
+1. **blocked 仍不是状态**。`tasks.status` 的 CHECK、`TaskStatus`、`NextState` 一个都没加
+   `blocked`；`Scheduler::blocked_derived` 用「当前 Registry 快照 + 记录」现算，
+   `inspect()` / `task_graph()` / `wake()` 都走它。库里的检查用 SQL 断言（`status='blocked'`
+   既查不到、CHECK 也拒写），reopen 后 reason 随 Registry 重算而记录一字不动。
+2. **定义身份 = 发布代次，不是 pid**。`TaskRegistry::identity(kind)` 返回
+   `DefinitionIdentity {kind, version, publication}`；`StaticRegistry::publish` 只给**换了对象**
+   （`Arc::ptr_eq` 为假）的 kind 前进代次。失败的 `migrate` 记在这条身份上：同一身份不再重跑、
+   不再报；只有新身份才重试一次。进程 / worker 的可用性与定义身份无关（崩溃 ≠ `missing_task`）。
+3. **`TaskOutcome` 补 `orphaned`**：`state::OutcomeStatus` 五值 + `outcome_status(record)` 读口；
+   `aborted` = 任务自己的 abort handler 真跑过，`orphaned` = 没有任务代码能跑，`reason` 就是
+   blocked 原因。orphaned **永不进 `completing` hold**：`abort_task()` 在没有活 invocation、
+   没有活自有工作、当前快照接不下时，**mark + 终态同一次提交**（`TaskHost::commit_orphaned`）。
+   `restart` 标记不 orphan（等定义跑 abort handler），只有真请求 / 级联才换标记并 orphan。
+4. **调度器自写结局的收尾在同一个事务里**（`session::tasks::settle_builtin`）：`pi.generation`
+   结算 `pi.live.run.inputs`（`unanswered` + faulted / orphan reason）、删 `run`/`generation`/
+   `tools`、写 `runFailure`；`pi.tool` 把槽标 `done`、清跑动输出、**不伪造 `entry`**；
+   `pi.compaction` 删状态并按 §8.7 写 `compactionFailure`（fault 的 message / orphan 的 reason）。
+   已答的 run（`run.afterRun` / `run.yield` 或输入已全 `done`）**不** retroactively 改成失败。
+5. **`task_outdated` + 交接**：phase 边界重取 Registry；新定义接得下（同版本 / 更高版本且有
+   `migrate`，`version::reservable` 纯判断、不跑迁移）就 `TaskHost::hand_over` 写回 `pending`
+   并结束这次 invocation；接不下就继续用旧定义、**每个解析到的定义身份报一次** `task_outdated`。
+6. **报告是旁路**（`tasks::report`）：`ReportSink`（默认 `NoReports`），两种 kind 的线格式与上游
+   `ReportInfo` 同形，`extension` 取 `TaskRegistry::extension_of`（内置 `pi.*` 没有）。
+7. **`tool_unavailable` 四条补分支**：`unoffered: true` 的调用在 `call` 直接就 `tool_unavailable`
+   ——即使当前表里有同名实现也不解析、不执行；`parked` 醒来解析不到实现 → `tool_unavailable`
+   **且不跑 `cancel`**、任务 `failed`；`execute` 恢复时「当前策略」按解析面算，解析不到 = 不可知
+   = 按 unsafe → `interrupted`（**不**改写成 `tool_unavailable`）；`tool_unavailable` 与
+   `invalid` / `blocked` 三个诊断码不合并。
+8. **任务图投影在引擎侧**（`tasks::graph`，spec §9.4）：纯函数（活记录 + 会话 owner 边 + 派生
+   blocked 进，值出），`Scheduler::task_graph()` 提供读口。Desk 只消费它，不另推 Registry。
+
+**偏离 / 未做（老实记）**：
+
+- **committed partial 的转换没有对象**：上游「fault / orphan 把已提交 partial 转成 aborted
+  assistant entry」；本库 A3 至今**不落 partial**（`partial_interval_ms` 只是注入面）。收尾函数
+  里留了位置（`settle_builtin` 的 generation 分支），等真正提交 partial 的票接上。
+- **工具缺失结果的上下文合成**（spec §2.1）不在本票：槽标 `done` 没有 `entry`，合成归生成侧
+  的上下文派生（#158 之后的薄壳）。
+- **没有生产 `Scheduler` 实例**：`migration_failed` / `task_outdated` 的宿主接线（打到遥测）仍
+  等 A2 帷幕那条接线票；本票只落 `ReportSink` 接缝与 fake sink 判据。
+
+**反悔点**：
+
+- 如果将来 Registry 的发布代次需要跨进程稳定（多进程共用一个 registry），`DefinitionIdentity`
+  要换成持久化清单的 sha，而不是进程内计数器 —— 只改 `identity()` 一处。
+- 如果出现并行调度（多个 invocation 真并发），`abort_task` 的「没有活 invocation」判断要改成
+  查在飞表，而不是「记录不是 `running`」；那一条写在 `abort_task` 的注释里。

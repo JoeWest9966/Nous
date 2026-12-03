@@ -32,6 +32,7 @@
 //! 不做 sleep / signal 的**驱动**（B1 已落睡眠，B2 做 signal；本层只让到点的 sleeping 可跑），
 //! 不驱动生成（A3 把 generation 落成任务定义）。A2 只搬调度器 + ownership + 并发原语。
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -46,8 +47,11 @@ use crate::tasks::{signals, sleep, version};
 use crate::types::{AbortReason, TaskRecord};
 use crate::{Id, StorageWrite};
 
-use super::defs::{TaskRegistry, TaskSpec};
+use super::defs::{DefinitionIdentity, TaskRegistry, TaskSpec};
 use super::ownership::{has_intent, OwnershipIndex};
+use super::report::{
+    NoReports, ReportSink, ReportTask, TaskReport, TaskReportKind,
+};
 use super::runtime::{InvocationMode, InvocationSignal, TaskRuntime};
 
 /// 调度器的失败。全都是「这次调用没法继续」；存储失败会把会话关掉（`TaskHostError` 里那条）。
@@ -116,6 +120,8 @@ pub struct TaskInspection {
     pub abort_requested: bool,
     pub abort_reason: Option<AbortReason>,
     pub blocked: Option<BlockedReason>,
+    /// blocked 的那句人话（上游 `TaskInspection.blocked.error`）；未 blocked 时没有。
+    pub blocked_error: Option<String>,
     pub phase: Option<String>,
     pub waiting_on: Vec<Id>,
 }
@@ -146,6 +152,12 @@ pub struct Scheduler {
     host: Arc<TaskHost>,
     registry: Arc<dyn TaskRegistry>,
     state: Mutex<SchedulerState>,
+    /// 报告的去处（`migration_failed` / `task_outdated`，spec §10.1）。
+    reports: Arc<dyn ReportSink>,
+    /// 已经失败过的迁移：kind → (定义身份, 人话)。同一条身份上**不再重跑** `migrate`、
+    /// 也不再报第二次（spec §5.4「reported once ... retried only after the registry resolves a
+    /// different definition object」）。
+    failed_migrations: Mutex<BTreeMap<String, (DefinitionIdentity, String)>>,
 }
 
 impl Scheduler {
@@ -156,6 +168,17 @@ impl Scheduler {
         clock: Arc<dyn Clock>,
         registry: Arc<dyn TaskRegistry>,
         limit: crate::tasks::limit::RestartLimit,
+    ) -> Result<Arc<Self>, SchedulerError> {
+        Self::open_with_reports(session, clock, registry, limit, Arc::new(NoReports)).await
+    }
+
+    /// 同 [`open`](Self::open)，但把任务报告交给宿主（`migration_failed` / `task_outdated`）。
+    pub async fn open_with_reports(
+        session: Arc<Session>,
+        clock: Arc<dyn Clock>,
+        registry: Arc<dyn TaskRegistry>,
+        limit: crate::tasks::limit::RestartLimit,
+        reports: Arc<dyn ReportSink>,
     ) -> Result<Arc<Self>, SchedulerError> {
         let host = Arc::new(TaskHost::new(session.clone(), clock.clone()).with_restart_limit(limit));
         host.open().await?;
@@ -168,6 +191,8 @@ impl Scheduler {
                 first_pass_pending: true,
                 gate_wake_pending: true,
             }),
+            reports,
+            failed_migrations: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -216,6 +241,8 @@ impl Scheduler {
                 first_pass_pending: false,
                 gate_wake_pending: true,
             }),
+            reports: Arc::new(NoReports),
+            failed_migrations: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -265,6 +292,14 @@ impl Scheduler {
     /// （spec §7.2「The gates installed now decide」）。下一次调度 pass 会把它们放成可跑。
     pub fn publish_gates(&self) {
         self.state.lock().expect("state poisoned").gate_wake_pending = true;
+    }
+
+    /// **Registry 发布 / 快照替换**后调一次：让被定义卡住的任务重新可被考虑。
+    ///
+    /// spec §5.4：「only a registry change can let it run, and it makes `onWake` report it
+    /// active」—— blocked 不是持久状态，所以这里不写库，只叫醒下一轮决策。
+    pub fn registry_changed(&self) {
+        self.publish_gates();
     }
 
     /// 跑到没有进展为止（预留 + 跑 + 对账，直到稳定）。
@@ -356,6 +391,14 @@ impl Scheduler {
         if matches!(status(&record), Ok(TaskStatus::Terminal)) {
             return Ok(AbortOutcome::Terminal);
         }
+        // 直接结算（spec §5.4）：没有活的 invocation、没有活的普通自有工作、当前快照接不下
+        // 这条任务 —— 这次 marking commit 就写终态 `orphaned`，abort handler 一次都不跑。
+        if status(&record)? != TaskStatus::Running && !self.has_owned_live(id).await? {
+            if let Some((reason, _message)) = self.blocked_derived(&record) {
+                self.host.commit_orphaned(id, reason).await?;
+                return Ok(AbortOutcome::Terminal);
+            }
+        }
         // 1. commit abortRequested（请求替换 restart 标记）。
         if !record.abort_requested || record.abort_reason.is_some() {
             self.host.set_abort(id, None).await?;
@@ -429,7 +472,9 @@ impl Scheduler {
         let mut out = Vec::new();
         for record in index.live() {
             let st = status(record)?;
-            let blocked = self.blocked_reason(record);
+            let derived = self.blocked_derived(record);
+            let blocked = derived.as_ref().map(|(reason, _)| *reason);
+            let blocked_error = derived.map(|(_, message)| message);
             let phase = record
                 .state
                 .get("checkpoint")
@@ -452,6 +497,7 @@ impl Scheduler {
                 abort_requested: record.abort_requested,
                 abort_reason: record.abort_reason,
                 blocked,
+                blocked_error,
                 phase,
                 waiting_on,
             });
@@ -462,6 +508,18 @@ impl Scheduler {
     /// 这条任务若因定义缺失 / 太旧 / 迁移失败而不能跑，返回原因（`running` / `completing` /
     /// 请求 abort 的任务永不 blocked）。
     fn blocked_reason(&self, record: &TaskRecord) -> Option<BlockedReason> {
+        self.blocked_derived(record).map(|(reason, _)| reason)
+    }
+
+    /// **派生**的 blocked：原因来自当前 Registry 快照 + 记录，**不是**持久化状态
+    /// （spec §5.4「The blocked reason is derived runtime state, not a persisted task status」）。
+    ///
+    /// 三个来源，和上游那张解析表一一对应：
+    ///
+    /// - 这个 kind 没有定义 → `missing_task`；
+    /// - 已记下的失败迁移（同一份定义身份）→ `migration_failed`，**不再跑** `migrate`；
+    /// - 定义比记录旧 → `task_too_old`；定义更新且有 `migrate` 只是「还没试」，不算 blocked。
+    fn blocked_derived(&self, record: &TaskRecord) -> Option<(BlockedReason, String)> {
         match status(record) {
             Ok(TaskStatus::Running) | Ok(TaskStatus::Completing) | Ok(TaskStatus::Terminal) => {
                 return None
@@ -471,16 +529,84 @@ impl Scheduler {
         if record.abort_requested && record.abort_reason.is_none() {
             return None;
         }
-        let spec = self.registry.resolve(&record.kind)?;
-        let projection = spec.projection();
-        match version::resolve(
-            record,
-            Some(&projection),
-            spec.migrator.as_deref().map(|m| m as &dyn version::TaskMigrator),
-        ) {
-            version::Resolution::Blocked { reason, .. } => Some(reason),
-            version::Resolution::Ready(_) => None,
+        let Some(spec) = self.registry.resolve(&record.kind) else {
+            return Some((
+                BlockedReason::MissingTask,
+                format!(
+                    "task {} has no registered definition for kind {}",
+                    record.id, record.kind
+                ),
+            ));
+        };
+        if let Some(identity) = self.identity_of(&record.kind) {
+            if let Some((failed, message)) = self
+                .failed_migrations
+                .lock()
+                .expect("failed migrations poisoned")
+                .get(&record.kind)
+            {
+                if *failed == identity {
+                    return Some((BlockedReason::MigrationFailed, message.clone()));
+                }
+            }
         }
+        match version::reservable(record, &spec.projection(), spec.migrator.is_some()) {
+            Ok(()) => None,
+            Err(reason) => Some((reason, blocked_message(record, &spec, reason))),
+        }
+    }
+
+    /// 当前 Registry 给这个 kind 的定义身份；实现不提供代次时退回 `(kind, version, 0)`。
+    fn identity_of(&self, kind: &str) -> Option<DefinitionIdentity> {
+        self.registry
+            .identity(kind)
+            .or_else(|| self.registry.resolve(kind).map(|spec| DefinitionIdentity::of_spec(&spec)))
+    }
+
+    /// 记下一次失败的迁移（同一身份只记一次，也就只报一次）。
+    ///
+    /// 返回 `true` = 这是**这条身份上的第一次**（报告该发）。
+    fn note_migration_failure(&self, record: &TaskRecord, message: &str) -> bool {
+        let Some(identity) = self.identity_of(&record.kind) else {
+            return false;
+        };
+        let mut failed = self
+            .failed_migrations
+            .lock()
+            .expect("failed migrations poisoned");
+        if let Some((previous, _)) = failed.get(&record.kind) {
+            if *previous == identity {
+                return false;
+            }
+        }
+        failed.insert(record.kind.clone(), (identity, message.to_string()));
+        true
+    }
+
+    /// 报一条任务报告（`migration_failed` / `task_outdated`）。归属 = 装出这个定义的扩展。
+    fn report_task(&self, record: &TaskRecord, kind: TaskReportKind, error: String) {
+        let report = TaskReport {
+            kind,
+            task: ReportTask::of(record),
+            extension: self.registry.extension_of(&record.kind),
+            error,
+        };
+        self.reports.report(report);
+    }
+
+    /// **任务图投影**（spec §9.4）：每个活任务一个节点，`blocked` 按当前 Registry 重算。
+    ///
+    /// 这是 Desk 唯一该消费的任务结构（不在客户端另推一份 Registry）。读的是已提交记录 +
+    /// 会话 owner 边，不跑任务代码、不写库。
+    pub async fn task_graph(&self) -> Result<crate::tasks::graph::TaskGraph, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        let owned = owned_conversations(storage)?;
+        crate::tasks::graph::TaskGraph::project(index.live(), |id| {
+            owned.get(&id).cloned().unwrap_or_default()
+        }, |record| self.blocked_reason(record))
+        .map_err(SchedulerError::Message)
     }
 
     /// 宿主何时还要进程：有能跑 / 在跑的任务就算 active；`pending` 但被定义挡住的**不算**
@@ -736,18 +862,18 @@ impl Scheduler {
         if matches!(status(&record), Ok(TaskStatus::Terminal)) {
             return Ok(false);
         }
-        let spec = match self.registry.resolve(&record.kind) {
-            Some(spec) => spec,
-            None => {
-                // 定义缺失：abort（非 restart 标记）→ orphaned；否则留 blocked。
-                if mode == InvocationMode::Abort && record.abort_reason != Some(AbortReason::Restart)
-                {
-                    self.orphan(id, BlockedReason::MissingTask).await?;
-                    return Ok(true);
-                }
-                return Ok(false);
-            }
+        // 派生的 blocked（定义缺失 / 太旧 / 已失败的迁移）：**记录一个字都不写**、不预留，
+        // 也不在这条身份上重跑 `migrate`（spec §5.4）。
+        if let Some((reason, _message)) = self.blocked_derived(&record) {
+            return self.blocked_outcome(id, mode, reason).await;
+        }
+        let Some(spec) = self.registry.resolve(&record.kind) else {
+            // `blocked_derived` 已经盖住缺失；走到这里说明两次读之间定义被撤了 —— 当缺失处理。
+            return self
+                .blocked_outcome(id, mode, BlockedReason::MissingTask)
+                .await;
         };
+        let identity = self.identity_of(&record.kind);
 
         let projection = spec.projection();
         let reserve = self
@@ -764,14 +890,19 @@ impl Scheduler {
             ReserveOutcome::Blocked {
                 record,
                 reason,
-                message: _,
+                message,
             } => {
-                if mode == InvocationMode::Abort && record.abort_reason != Some(AbortReason::Restart)
+                if reason == BlockedReason::MigrationFailed
+                    && self.note_migration_failure(&record, &message)
                 {
-                    self.orphan(id, reason).await?;
-                    return Ok(true);
+                    // 一次失败迁移只报一次；下一条定义身份才重试、才再报（spec §5.4 / §10.1）。
+                    self.report_task(
+                        &record,
+                        TaskReportKind::MigrationFailed,
+                        message.clone(),
+                    );
                 }
-                return Ok(false);
+                return self.blocked_outcome(id, mode, reason).await;
             }
         };
 
@@ -784,7 +915,9 @@ impl Scheduler {
             signal.clone(),
         );
         let result = match mode {
-            InvocationMode::Run => self.run_loop(id, &spec, &runtime, &signal).await,
+            InvocationMode::Run => {
+                self.run_loop(id, &spec, identity, &runtime, &signal).await
+            }
             InvocationMode::Abort => self.run_abort(id, &spec, &runtime).await,
         };
         signal.end();
@@ -797,10 +930,13 @@ impl Scheduler {
         &self,
         id: Id,
         spec: &Arc<TaskSpec>,
+        identity: Option<DefinitionIdentity>,
         runtime: &TaskRuntime,
         signal: &Arc<InvocationSignal>,
     ) -> Result<(), SchedulerError> {
         let mut prev: Option<(Value, Option<String>)> = None;
+        // 这次 invocation 里已经报过 `task_outdated` 的定义身份（每个解析到的定义一次）。
+        let mut outdated: BTreeSet<Option<DefinitionIdentity>> = BTreeSet::new();
         loop {
             if signal.ended() {
                 return Ok(());
@@ -850,7 +986,50 @@ impl Scheduler {
                     .await?;
                     return Ok(());
                 }
-                // 规则 5：progress。刷新 registry（handover 见模块注释，A2 不换定义）。
+                // 规则 5：progress。刷新 registry 快照（spec §5.4 的交接 / `task_outdated`）：
+                // 换到能接这条记录的新定义就把任务写回 pending、结束这次 invocation，下一次预留
+                // 按新定义重新开始；新定义接不下就继续用旧定义跑，每个解析到的定义只报一次。
+                if let Some(start) = &identity {
+                    let current = self.identity_of(&record.kind);
+                    if current.as_ref() != Some(start) {
+                        match self.registry.resolve(&record.kind) {
+                            Some(next_spec)
+                                if version::reservable(
+                                    &record,
+                                    &next_spec.projection(),
+                                    next_spec.migrator.is_some(),
+                                )
+                                .is_ok() =>
+                            {
+                                self.host.hand_over(id).await?;
+                                return Ok(());
+                            }
+                            next => {
+                                if outdated.insert(current.clone()) {
+                                    let reason = match next {
+                                        None => BlockedReason::MissingTask,
+                                        Some(next_spec) => version::reservable(
+                                            &record,
+                                            &next_spec.projection(),
+                                            next_spec.migrator.is_some(),
+                                        )
+                                        .err()
+                                        .unwrap_or(BlockedReason::MissingTask),
+                                    };
+                                    self.report_task(
+                                        &record,
+                                        TaskReportKind::TaskOutdated { reason },
+                                        format!(
+                                            "task {id} keeps its old definition for kind {}: {}",
+                                            record.kind,
+                                            reason.as_str()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = checkpoint_before;
             }
 
@@ -918,10 +1097,42 @@ impl Scheduler {
         Ok(())
     }
 
+    /// 定义接不下这条任务的 abort 结局：**不是** `aborted`（那要求任务自己的 abort handler 真跑
+    /// 过、决定了结局），而是 `orphaned` + 原因 —— 外部副作用可能没清（spec §5.4）。
+    ///
+    /// 永不进 `completing` hold：调度器只在自有工作排干后才预留 abort invocation。
     async fn orphan(&self, id: Id, reason: BlockedReason) -> Result<(), SchedulerError> {
-        let outcome = json!({ "status": "orphaned", "reason": reason.as_str() });
-        self.host.commit_outcome(id, outcome).await?;
+        self.host.commit_orphaned(id, reason).await?;
         Ok(())
+    }
+
+    /// 一个可跑 mode 的「定义接不下」结局：abort invocation（且不是 `restart` 标记）→ `orphaned`；
+    /// 其余保持 blocked（记录不变、仍阻塞 idle）。
+    async fn blocked_outcome(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        reason: BlockedReason,
+    ) -> Result<bool, SchedulerError> {
+        if mode != InvocationMode::Abort {
+            return Ok(false);
+        }
+        let Some(record) = self.host.load(id).await? else {
+            return Ok(false);
+        };
+        if record.abort_reason == Some(AbortReason::Restart) {
+            // `restart` 标记的任务等它的定义回来跑 abort handler（spec §5.4）；不是请求。
+            return Ok(false);
+        }
+        self.orphan(id, reason).await?;
+        Ok(true)
+    }
+
+    async fn has_owned_live(&self, id: Id) -> Result<bool, SchedulerError> {
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let index = OwnershipIndex::load(storage)?;
+        Ok(index.has_owned_live(id))
     }
 
     // ── runtime 支撑（TaskRuntime 调用） ─────────────────────────────────
@@ -1219,6 +1430,62 @@ impl Scheduler {
 
 // ── 纯函数 ───────────────────────────────────────────────────────────────
 
+/// blocked 的那句人话（给人看的 `inspect` 文本；与 `version::resolve` 的口径一致）。
+fn blocked_message(record: &TaskRecord, spec: &TaskSpec, reason: BlockedReason) -> String {
+    match reason {
+        BlockedReason::MissingTask => format!(
+            "task {} has no registered definition for kind {}",
+            record.id, record.kind
+        ),
+        BlockedReason::TaskTooOld => format!(
+            "task {} is stored at {} version {}; the registered definition is version {}",
+            record.id, record.kind, record.version, spec.version
+        ),
+        BlockedReason::MigrationFailed => version::missing_migration_message(
+            record,
+            &spec.projection(),
+            record.version,
+        ),
+    }
+}
+
+/// 每条任务拥有的会话（`ConversationRecord.owner` 的反向边），按任务 id 分组。
+fn owned_conversations(storage: &crate::Storage) -> Result<BTreeMap<Id, Vec<Id>>, SchedulerError> {
+    use crate::storage::commit::ConversationQuery;
+    let mut owned: BTreeMap<Id, Vec<Id>> = BTreeMap::new();
+    let mut cursor = None;
+    loop {
+        let query = ConversationQuery::default();
+        let page = match storage
+            .scan_conversations(&query, 256, cursor.as_ref())
+            .map_err(|error| SchedulerError::Message(error.to_string()))?
+        {
+            Ok(page) => page,
+            Err(refusal) => {
+                return Err(SchedulerError::Message(format!(
+                    "scan conversations: {refusal}"
+                )))
+            }
+        };
+        for value in &page.items {
+            let Some(id) = value.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            if let Some(owner) = value.get("owner").and_then(Value::as_i64) {
+                owned.entry(owner).or_default().push(id);
+            }
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    for ids in owned.values_mut() {
+        ids.sort_unstable();
+    }
+    Ok(owned)
+}
+
 fn machine_checkpoint(record: &TaskRecord) -> Value {
     record
         .state
@@ -1268,10 +1535,9 @@ fn ids_of(record: &TaskRecord) -> Vec<Id> {
 }
 
 fn failed_outcome(record: &TaskRecord) -> bool {
-    outcome(record)
-        .and_then(|value| value.get("status"))
-        .and_then(Value::as_str)
-        .map(|kind| matches!(kind, "failed" | "faulted" | "orphaned" | "aborted"))
+    // `completed` 之外的四种结局都记取消意图（spec §5.4）。
+    crate::tasks::state::outcome_status(record)
+        .map(|status| status.cancels())
         .unwrap_or(false)
 }
 
