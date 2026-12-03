@@ -1064,3 +1064,16 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   根因：`completing` / `terminal` 的写入会**摘掉 checkpoint**（§5.1 / §5.3），收尾发生在拿终态
   记录的时候，phase 已经不在记录里。解：判据只能来自 `pi.live.run`（`afterRun` / `yield`）与
   submissions 的 `done` —— 那才是「答案是否已经落库」的真相（#157）。
+
+## 2026-12-19 · D3：`faulted: session is closed` 其实是「任何 TaskHost Command 失败」
+
+**症状**：第二次 `run_generation` 的任务 `faulted`，`error.message` 只有一句 `session is closed`，
+而 `Session::snapshot` 仍然正常返回（会话根本没关）。
+
+**根因**：`host_commit` / `commit_from_host` 把 `TaskHostError::Command(_)` 一律收成
+`CommitError::Closed`，Display 就是 `session is closed` —— 真实原因（例如测试里 `input.entry_id`
+用了已被占用的 id → `id already belongs to entry`）被吞掉。另外 `input.entry_id` 是**调用方铸的
+答案 entry id**，内核不另 mint，填了占用的 id 就会整批被拒。
+
+**解**：排障时临时把那两个分支改成 `CommitError::Task(TaskError::Shape(format!("{error}")))` 看原文；
+写测试时每次 run 用一个未被占用的 entry id，别复用 `seed` 的 entry id。

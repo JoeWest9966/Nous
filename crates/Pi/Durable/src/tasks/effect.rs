@@ -220,6 +220,9 @@ pub struct ToolResultEntry {
     pub details: Option<Value>,
     pub is_error: bool,
     pub diagnostics: Option<Value>,
+    /// 工具结果自报的 `usage`（spec §8.4 / §8.6）：落进 `pi.usage.tools[<工具名>]`，
+    /// 与这条结果 entry **同一个提交**。嵌套调用（subagent）的结果也走这里。
+    pub usage: Option<Value>,
 }
 
 impl ToolResultEntry {
@@ -236,6 +239,7 @@ impl ToolResultEntry {
             details: None,
             is_error: false,
             diagnostics: None,
+            usage: None,
         }
     }
 
@@ -252,6 +256,7 @@ impl ToolResultEntry {
             details: None,
             is_error: true,
             diagnostics: None,
+            usage: None,
         }
     }
 }
@@ -277,6 +282,10 @@ pub fn tool_result_entry(
         "durationMs": duration_ms,
         "timestamp": now_ms,
     });
+    // 工具自报的 usage 原样留在结果消息上（spec §8.4），记账由提交点并进 pi.usage。
+    if let Some(usage) = &result.usage {
+        model["usage"] = usage.clone();
+    }
     if let Some(details) = &result.details {
         model["details"] = details.clone();
     }

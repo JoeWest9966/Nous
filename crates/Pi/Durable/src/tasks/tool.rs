@@ -327,7 +327,8 @@ pub struct ToolExecutionResult {
     /// 给**程序**读的值（spec §7.3 `structuredOutput`）：声明了 schema 的工具的校验值；
     /// schema 工具的错误结果可以缺它。模型看不见它。
     pub structured_output: Option<Value>,
-    /// 这次执行自己的花销（如一次模型调用）；落在结果上并计入 `pi.usage.tools`。
+    /// 工具自报的 `usage`（spec §8.4 / §8.6，嵌套调用的子会话花费也走这里）：随结果留在
+    /// entry 上，并由提交点记进 `pi.usage.tools[<工具名>]`。
     pub usage: Option<Value>,
 }
 
@@ -1704,6 +1705,7 @@ async fn settle(
         details: result.details,
         is_error: result.is_error,
         diagnostics: result.diagnostics,
+        usage: result.usage,
     };
     // C3 的 afterTool 结果替换链（过了 restartLimit 后不再跑）。
     if limit::after_tool_runs(rt.restart_limit(), task) {
@@ -1771,7 +1773,7 @@ async fn settle(
         task.id,
         &entry,
         result.structured_output.clone(),
-        result.usage.clone(),
+        entry.usage.clone(),
         duration_ms,
     );
     let member = rt

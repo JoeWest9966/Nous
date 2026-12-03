@@ -392,6 +392,20 @@ impl TaskRuntime {
         self.scheduler.runtime_submission(id).await
     }
 
+    /// 把一批花费记进会话的 `pi.usage`（spec §8.6），返回**与本次提交同批**要写的写。
+    ///
+    /// 调用方在下一次 `commit` / `commit_with` 里把它塞进 `extra`，于是「模型请求 / 工具结果 /
+    /// 嵌套调用 / 压缩摘要的 usage」与产生它的 entry / 状态转换落在同一个提交里（不是事后补账）。
+    pub async fn record_usage(
+        &self,
+        contributions: &[crate::UsageContribution],
+    ) -> Result<Vec<crate::StorageWrite>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_usage_writes(self.conversation_id, contributions)
+            .await
+    }
+
     /// 这条会话已提交的 entry（升序，最多 `limit` 条，`model` 字段是 JSON 数组）。
     pub async fn entries(&self, conversation_id: Id, limit: usize) -> Result<Vec<Value>, CommitError> {
         self.gate()?;

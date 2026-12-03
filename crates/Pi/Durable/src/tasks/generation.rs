@@ -107,6 +107,9 @@ pub struct ToolExecution {
     pub is_error: bool,
     /// 工具结果的 post-tools 控制（spec §8.5 / `ToolControl`）：`terminate` / `handoff` / `addTools`。
     pub control: Option<ToolControl>,
+    /// 工具结果自报的 `usage`（spec §8.4 / §8.6）：随结果留在 entry 上，并由提交点记进
+    /// `pi.usage.tools[<工具名>]`（与那条 `pi.tool-result` 同一个提交）。
+    pub usage: Option<Value>,
 }
 
 impl ToolExecution {
@@ -115,6 +118,7 @@ impl ToolExecution {
             content: text.into(),
             is_error: false,
             control: None,
+            usage: None,
         }
     }
     pub fn error(text: impl Into<String>) -> Self {
@@ -122,11 +126,18 @@ impl ToolExecution {
             content: text.into(),
             is_error: true,
             control: None,
+            usage: None,
         }
     }
     /// 附带一个 post-tools 控制（工具想要结束本轮 / 开新上下文）。
     pub fn with_control(mut self, control: ToolControl) -> Self {
         self.control = Some(control);
+        self
+    }
+    /// 附带工具结果自报的 `usage`（记账原语 `pi.usage.tools[<工具名>]`）。
+    #[must_use]
+    pub fn with_usage(mut self, usage: Value) -> Self {
+        self.usage = Some(usage);
         self
     }
 }
@@ -577,6 +588,15 @@ async fn apply_final_boundary(
     // 本轮列出的输入全部结算（done），notification 与结算同一批写。
     writes.extend(settle_run_inputs(rt, input.live, task_id, Some(answer_id), None).await?);
     if let Some(answer_entry) = answer_entry {
+        // §8.6：这条 assistant entry 的花费与它同一个提交。消息从 entry 自己的 `model[0]` 取 ——
+        // 走到边界时它就是最终那条（`yield` 已先落过的路径从上面另一处记过，这里只处理本轮落的）。
+        if let Some(message) = answer_entry
+            .get("model")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.first())
+        {
+            writes.extend(record_message_usage(rt, message).await?);
+        }
         writes.push(StorageWrite::Entry(answer_entry));
     }
 
@@ -1689,6 +1709,49 @@ async fn interrupted(
     Ok(())
 }
 
+/// 一条 assistant 消息的 `usage` 记进 `pi.usage.models`（spec §8.6），返回**与本次提交同批**的写。
+///
+/// 没 usage / 没模型身份就什么都不写（上游同一条：无模型身份无从归桶）。调用方把它并进
+/// 下一次 commit 的 extra，于是花费与那条 assistant entry 同一个提交，不是事后补账。
+async fn record_message_usage(
+    rt: &TaskRuntime,
+    message: &Value,
+) -> Result<Vec<StorageWrite>, String> {
+    let Some(usage) = message.get("usage").filter(|usage| !usage.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(key) = crate::usage_ledger::model_key(message) else {
+        return Ok(Vec::new());
+    };
+    rt.record_usage(&[crate::UsageContribution::model(key, usage.clone())])
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 一批工具结果的 `usage` 记进 `pi.usage.tools`（spec §8.4 / §8.6），返回同批的写。
+///
+/// 嵌套调用（§7.3 的子调用）的结果提交也走这里：它自报的 usage 按**它自己的工具名**归进本会话
+/// 的 `tools` 桶；子会话自己的模型花费在它自己的 `pi.usage` 里，不会重复计。
+async fn record_tool_usage(
+    rt: &TaskRuntime,
+    results: &[(String, Option<Value>)],
+) -> Result<Vec<StorageWrite>, String> {
+    let contributions: Vec<_> = results
+        .iter()
+        .filter_map(|(name, usage)| {
+            usage
+                .clone()
+                .map(|usage| crate::UsageContribution::tool(name.clone(), usage))
+        })
+        .collect();
+    if contributions.is_empty() {
+        return Ok(Vec::new());
+    }
+    rt.record_usage(&contributions)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 async fn phase_request(
     backend: Arc<dyn GenerationBackend>,
     registry: Arc<dyn GenerationHookRegistry>,
@@ -2002,10 +2065,13 @@ async fn finish_answer(
             let live = LiveDoc::read(rt, input.live).await?;
             let current = live.value();
             let stretch = answer_stretch(task);
+            // §8.6：这条答案 entry 的模型花费与它同一个提交。
+            let mut answer_writes = record_message_usage(rt, &message).await?;
+            answer_writes.push(StorageWrite::Entry(entry));
             rt.spawn_children(
                 children,
                 Vec::new(),
-                vec![StorageWrite::Entry(entry)],
+                answer_writes,
                 |ids| {
                     Some(NextState::Waiting {
                         on: ids.children.clone(),
@@ -2088,6 +2154,7 @@ async fn end_stop_answer(
     let stretch = answer_stretch(task);
     let mut writes =
         settle_run_inputs(rt, input.live, rt.task_id(), Some(answer_id), None).await?;
+    writes.extend(record_message_usage(rt, message).await?);
     writes.push(StorageWrite::Entry(entry));
     writes.extend(live.write(
         input.conversation,
@@ -2141,7 +2208,7 @@ async fn continue_after_answer(
     let mut entry = answer_entry(input, message);
     entry["id"] = json!(answer_id);
     let stretch = answer_stretch(task) + 1;
-    let mut writes = Vec::new();
+    let mut writes = record_message_usage(rt, message).await?;
     writes.extend(live.write(
         input.conversation,
         &[
@@ -2239,6 +2306,8 @@ async fn start_tool_round(
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
     let turns = run_turns(&current) + 1;
+    // §8.6：这一轮的模型请求花费与它的 assistant entry 同一个提交。
+    let usage_writes = record_message_usage(rt, &message).await?;
     let draft = EntryDraft::new(
         "pi.assistant",
         with_actor(
@@ -2252,7 +2321,7 @@ async fn start_tool_round(
     // 一次提交：追加 assistant + run.turns（+ run.first）+ 删 generation + checkpoint 转 tools。
     rt.commit_then(
         vec![draft],
-        Vec::new(),
+        usage_writes,
         |ids| {
             let assistant = ids.entries[0];
             Some(NextState::Running {
@@ -2325,6 +2394,7 @@ async fn phase_tools(
         .map_err(|error| format!("tool round begin: {error}"))?;
     let mut drafts = Vec::new();
     let mut controls: Vec<Option<ToolControl>> = Vec::new();
+    let mut results: Vec<(String, Option<Value>)> = Vec::new();
     for call in &calls {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
         let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
@@ -2333,21 +2403,22 @@ async fn phase_tools(
             .execute_tool_with(call_id, name, arguments)
             .await;
         controls.push(result.control.clone());
+        results.push((name.to_string(), result.usage.clone()));
+        // 结果消息本身也带上工具自报的 usage（spec §8.4），记账由提交点并进 `pi.usage.tools`。
+        let mut message = json!({
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": name,
+            "content": [{ "type": "text", "text": result.content }],
+            "isError": result.is_error,
+            "timestamp": now,
+        });
+        if let Some(usage) = &result.usage {
+            message["usage"] = usage.clone();
+        }
         drafts.push(EntryDraft::new(
             "pi.tool-result",
-            with_actor(
-                json!({
-                    "model": [{
-                        "role": "toolResult",
-                        "toolCallId": call_id,
-                        "toolName": name,
-                        "content": [{ "type": "text", "text": result.content }],
-                        "isError": result.is_error,
-                        "timestamp": now,
-                    }],
-                }),
-                &input,
-            ),
+            with_actor(json!({ "model": [message] }), &input),
         ));
     }
     // 本轮的控制（spec §8.5）：每个结果都 terminate=true 才终止；handoff 取调用顺序里最后一个。
@@ -2379,10 +2450,12 @@ async fn phase_tools(
         .end_tool_round()
         .await
         .map_err(|error| format!("tool round end: {error}"))?;
-    // 一次提交：结果 entry（按调用序）+ reset（如果有）+ checkpoint 转 `afterTools`。
+    // 一次提交：结果 entry（按调用序）+ reset（如果有）+ 工具自报的 usage（同批记账）
+    // + checkpoint 转 `afterTools`。
+    let usage_writes = record_tool_usage(rt, &results).await?;
     rt.commit_then(
         drafts,
-        Vec::new(),
+        usage_writes,
         |ids| {
             Some(NextState::Running {
                 checkpoint: json!({
