@@ -238,8 +238,8 @@ impl Storage {
     /// 这个 id 是否已经在 `record_ids` 里（entry / task / submission / document / revision 共用
     /// 一个命名空间，且删记录也不回收）。
     ///
-    /// 起轮建 `pi.live` 时用它避开调用方按算术推出来的候选 id —— 那个候选可能已经被同一轮
-    /// 早些时候写的系统段 / 任务占掉了。
+    /// 起轮建 `pi.live` 时用它避开调用方给的候选 id —— 那个候选可能已经被同一轮早些时候写的
+    /// 系统段 / 任务占掉了（`#159` 之后生产路径的候选来自准入时的整块保留，通常就在世）。
     pub fn id_in_use(&self, id: Id) -> Result<bool> {
         self.ensure_open()?;
         let row = self.store.db().get(
@@ -256,8 +256,13 @@ impl Storage {
         self.next_id
     }
 
-    /// 取一个 id。**不落盘**：跟着下一次 [`commit`](Self::commit) 一起推上去。
-    pub fn mint_id(&mut self) -> Result<i64> {
+    /// 取一**块**连续 id，返回首个（块是 `first .. first + count`）。
+    ///
+    /// 与 [`mint_id`](Self::mint_id) 同一条序列、同样**不落盘**：下一次 [`commit`](Self::commit)
+    /// 会把水位推过整块（提交时候选水位从内存里的 `next_id` 起算），所以「先取号、再在同一次
+    /// 提交里只写其中几个」就是一次**落库的保留** —— 库里别的写者拿不到块里剩下的号。
+    /// `submit_message` 用它预留一整轮要用的 id（`#159`）。
+    pub fn reserve_ids(&mut self, count: usize) -> Result<std::ops::Range<Id>> {
         self.ensure_open()?;
         // 同一份库可能被另一个 `Storage` 句柄写过（判据里的「两条会话共用一份库」、以及
         // 只读观察与写者并存的形状）：先把内存分配器抬到库里记的值，否则会铸出已经属于
@@ -266,12 +271,19 @@ impl Storage {
         if let Ok(stored) = stored.parse::<i64>() {
             self.next_id = self.next_id.max(stored);
         }
-        if self.next_id == i64::MAX {
-            return Err(StorageError::Shape("ID space is exhausted".to_string()));
-        }
-        let id = self.next_id;
-        self.next_id += 1;
-        Ok(id)
+        let first = self.next_id;
+        let count = i64::try_from(count).unwrap_or(i64::MAX);
+        let end = first
+            .checked_add(count)
+            .filter(|end| *end < i64::MAX)
+            .ok_or_else(|| StorageError::Shape("ID space is exhausted".to_string()))?;
+        self.next_id = end;
+        Ok(first..end)
+    }
+
+    /// 取一个 id。**不落盘**：跟着下一次 [`commit`](Self::commit) 一起推上去。
+    pub fn mint_id(&mut self) -> Result<i64> {
+        Ok(self.reserve_ids(1)?.start)
     }
 
     /// 关库：**之后每一次调用都明确失败**（[`StorageError::Closed`]），包括提交与取 id。

@@ -42,11 +42,13 @@ fn wall_now_ms() -> i64 {
 pub struct SubmitResult {
     pub submission_id: i64,
     pub status: String,
-    /// durable 的 `submit_message` 同批分配的 id：user entry、submission。
-    /// 轮次需要的辅助 id 由这两个推出来（submit 同批铸两个 id，下一个从 entry_id+2 起）。
+    /// durable 的 `submit_message` 同批分配的整块：user entry、submission。
+    /// 一轮要用的其余 id（答案 entry / `pi.live` / `pi.system`）由同一块**预留**（`#159`），
+    /// 下面三个字段直接取它们，调用方与端点层都不再做 `entry_id + 2` 那种算术。
     pub entry_id: i64,
     pub assistant_entry_id: i64,
     pub live_id: i64,
+    pub system_entry_id: i64,
 }
 
 /// fork 结果（`POST /fork` 的 201 体）。
@@ -259,9 +261,10 @@ impl CommandSource for DurableCommands {
             submission_id: outcome.submission_id,
             status: outcome.status,
             entry_id: outcome.entry_id,
-            // submit 同批铸了 entry_id、submission_id 两个 id；下一个可用 id 从 entry_id+2 起。
-            assistant_entry_id: outcome.entry_id + 2,
-            live_id: outcome.entry_id + 3,
+            // 整块是受理时取的号（`#159`）：不在这里推导偏移，偏移属于 durable 的 `SubmitIds`。
+            assistant_entry_id: outcome.assistant_entry_id,
+            live_id: outcome.live_id,
+            system_entry_id: outcome.system_entry_id,
         })
     }
 
