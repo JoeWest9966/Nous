@@ -481,7 +481,7 @@ async fn entries<H: Host>(
     if with_system {
         for item in &mut items {
             if item.get("kind").and_then(Value::as_str) == Some("pi.system") {
-                item["delta"] = json!(system_entry_text(item));
+                item["delta"] = json!(pi_durable::session::system::entry_text(item));
             }
         }
     } else {
@@ -492,44 +492,15 @@ async fn entries<H: Host>(
         "next": next.map(|cursor| cursor.encode()),
     });
     if with_system {
-        // 回放：按 entry id 升序遍历全部 pi.system，最后一条生效的提示词为当前 system。
-        let mut all = host.source().entries(session)?;
-        all.sort_by_key(|entry| entry.get("id").and_then(Value::as_i64).unwrap_or(0));
-        let effective = all
-            .iter()
-            .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some("pi.system"))
-            .filter_map(system_entry_text)
-            .last()
-            .unwrap_or_default();
-        response["system"] = json!(effective);
+        // 回放：`pi.system` 的 `sections` 按 entry id 升序就地合并（`null` 删除）——
+        // 与宿主喂给扩展的 `shown` 是**同一个重放函数**（`pi_durable::session::system`，
+        // C5 #148）。以前这里只读 `model[].content`，而引擎写的段在 `sections` 里，
+        // 于是 `?system=1` 永远回空串。
+        let all = host.source().entries(session)?;
+        response["system"] = json!(pi_durable::session::system::replay_text(&all));
     }
     Ok(Json(response))
 }
-
-/// 一条 `pi.system` entry 自己带来的提示词文本。`model[]` 里 system 消息的 content
-/// 可能是字符串，也可能是 `[{type:"text",text}]` 块。
-fn system_entry_text(entry: &Value) -> Option<String> {
-    let message = entry
-        .get("model")?
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|message| message.get("role").and_then(Value::as_str) == Some("system"))?;
-    let content = message.get("content")?;
-    match content {
-        Value::String(text) => Some(text.clone()),
-        Value::Array(blocks) => {
-            let text = blocks
-                .iter()
-                .filter_map(|block| block.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("");
-            Some(text)
-        }
-        _ => None,
-    }
-}
-
 
 /// `POST /v1/sessions/:id/abort`：没有活跃任务时 409（不是 200「假装停了」）。
 async fn abort<H: Host>(State(host): State<H>, Path(id): Path<String>) -> Result<Json<Value>> {
