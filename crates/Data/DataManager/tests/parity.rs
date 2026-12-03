@@ -64,6 +64,18 @@ fn assistant_entry(
             },
         }],
     }));
+    // #152：花费的真相在会话的 `pi.usage` 文档（#152 / D3，spec §8.6），与这条 entry
+    // 同一个提交（`entry` 用 commit_seq = id）。端点拿它当值，时间仍取 entry 的 timestamp。
+    db.usage_revision(
+        conversation,
+        id,
+        &format!("p/{model_id}"),
+        json!({
+            "input": input, "output": output, "cacheRead": cache_read,
+            "cacheWrite": cache_write, "reasoning": reasoning,
+            "totalTokens": total, "cost": { "total": 3 },
+        }),
+    );
 }
 
 fn conversation_row(db: &Db, id: i64, owner_conv: Option<i64>) {
@@ -206,11 +218,13 @@ fn conversation_detail_has_tasks_documents_submissions_and_prompt() {
     assert_eq!(tasks[0]["kind"], json!("pi.agent"), "kind 去引号");
     assert_eq!(tasks[0]["ms"], json!(2000));
     assert_eq!(tasks[0]["outcome"], json!("done"));
-    // documents 带 revision 计数。
+    // documents 带 revision 计数。#152 起会话还带一份 `pi.usage`（与 assistant entry 同批写）。
     let docs = out["documents"].as_array().unwrap();
-    assert_eq!(docs.len(), 1);
-    assert_eq!(docs[0]["kind"], json!("pi.agent"));
-    assert_eq!(docs[0]["revisions"], json!(2));
+    assert_eq!(docs.len(), 2);
+    let agent = docs.iter().find(|doc| doc["kind"] == json!("pi.agent")).unwrap();
+    assert_eq!(agent["revisions"], json!(2));
+    let usage = docs.iter().find(|doc| doc["kind"] == json!("pi.usage")).unwrap();
+    assert_eq!(usage["revisions"], json!(1));
     // submissions。
     assert_eq!(out["submissions"][0]["status"], json!("unanswered"));
     // prompt 重建：消息流 + realInputTokens。

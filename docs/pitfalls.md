@@ -913,3 +913,16 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 
 **解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
 `session is closed` 误导。
+
+## 2026-12-14 · D3：`faulted: session is closed` 其实是「任何 TaskHost Command 失败」
+
+**症状**：第二次 `run_generation` 的任务 `faulted`，`error.message` 只有一句 `session is closed`，
+而 `Session::snapshot` 仍然正常返回（会话根本没关）。
+
+**根因**：`host_commit` / `commit_from_host` 把 `TaskHostError::Command(_)` 一律收成
+`CommitError::Closed`，Display 就是 `session is closed` —— 真实原因（例如测试里 `input.entry_id`
+用了已被占用的 id → `id already belongs to entry`）被吞掉。另外 `input.entry_id` 是**调用方铸的
+答案 entry id**，内核不另 mint，填了占用的 id 就会整批被拒。
+
+**解**：排障时临时把那两个分支改成 `CommitError::Task(TaskError::Shape(format!("{error}")))` 看原文；
+写测试时每次 run 用一个未被占用的 entry id，别复用 `seed` 的 entry id。

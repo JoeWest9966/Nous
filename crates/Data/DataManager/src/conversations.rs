@@ -184,6 +184,29 @@ pub fn conversations(durable_db: &Path) -> Result<Value> {
         "SELECT id, owner_conversation_id, owner_task_id FROM conversations ORDER BY id",
     )?;
     let entries = read_entries(&db, None, ENTRIES_SCAN_LIMIT);
+    // #152 / D3：每会话的 tokens / cost 从 `pi.usage` 文档读（花费真相在文档域，spec §8.6），
+    // entries 只负责条数 / 工具调用 / 起止 / 标题这些非账目字段。`models` 仍是模型 id
+    // （不带 provider 前缀）—— 端点的形状不变，文档键 `provider/modelId` 在这里切掉前缀。
+    let usage_docs = crate::doc_usage::load_docs(&db)?;
+    let mut spend_by_conv: std::collections::HashMap<i64, (i64, f64)> =
+        std::collections::HashMap::new();
+    let mut models_by_conv: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    for doc in &usage_docs {
+        let current = doc.current();
+        let parts = crate::doc_usage::spend(current);
+        spend_by_conv.insert(doc.conversation, (parts.tokens, parts.cost));
+        let mut models: Vec<String> = crate::doc_usage::bucket_of(current, "models")
+            .keys()
+            .map(|key| match key.split_once('/') {
+                Some((_, model)) => model.to_string(),
+                None => key.clone(),
+            })
+            .collect();
+        models.sort();
+        models.dedup();
+        models_by_conv.insert(doc.conversation, models);
+    }
 
     // conv id → 它的 entry 行。
     let mut by_conv: std::collections::BTreeMap<i64, Vec<&Value>> = std::collections::BTreeMap::new();
@@ -211,18 +234,14 @@ pub fn conversations(durable_db: &Path) -> Result<Value> {
             .map(|text| clamp(text, 80))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "(没有用户输入)".to_string());
-        let tokens: i64 = items.iter().map(|e| e.get("tokens").and_then(Value::as_i64).unwrap_or(0)).sum();
-        let cost: i64 = items.iter().map(|e| e.get("cost").and_then(Value::as_i64).unwrap_or(0)).sum();
+        let (tokens, cost_spend) = spend_by_conv.get(&id).copied().unwrap_or((0, 0.));
+        // `cost` 在会话树里一直是整数（面板 `StatsConvRow.cost`）—— 形状不变。
+        let cost = cost_spend as i64;
         let tool_calls: i64 = items
             .iter()
             .map(|e| e.get("toolCalls").and_then(Value::as_array).map(Vec::len).unwrap_or(0) as i64)
             .sum();
-        let mut models: Vec<String> = items
-            .iter()
-            .filter_map(|e| e.get("model").and_then(Value::as_str).map(str::to_owned))
-            .collect();
-        models.sort();
-        models.dedup();
+        let models = models_by_conv.get(&id).cloned().unwrap_or_default();
         let first_at = items.first().and_then(|e| e.get("at").and_then(Value::as_i64)).unwrap_or(0);
         let last_at = items.last().and_then(|e| e.get("at").and_then(Value::as_i64)).unwrap_or(0);
 

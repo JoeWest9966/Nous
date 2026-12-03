@@ -144,6 +144,8 @@ pub struct ToolExecutionResult {
     pub details: Option<Value>,
     /// diagnostic 数组（`[{"severity":"error","message":"...","code":"..."}]`）。
     pub diagnostics: Option<Value>,
+    /// 工具自报的 `usage`（spec §8.4 / §8.6）：提交点记进 `pi.usage.tools[<工具名>]`。
+    pub usage: Option<Value>,
 }
 
 impl ToolExecutionResult {
@@ -153,6 +155,7 @@ impl ToolExecutionResult {
             is_error: false,
             details: None,
             diagnostics: None,
+            usage: None,
         }
     }
 
@@ -162,6 +165,7 @@ impl ToolExecutionResult {
             is_error: true,
             details: None,
             diagnostics: None,
+            usage: None,
         }
     }
 
@@ -173,6 +177,7 @@ impl ToolExecutionResult {
             is_error: true,
             details: None,
             diagnostics: Some(json!([{ "severity": "error", "message": text, "code": code }])),
+            usage: None,
         }
     }
 }
@@ -537,6 +542,7 @@ async fn finish(
         details: result.details,
         is_error: result.is_error,
         diagnostics: result.diagnostics,
+        usage: result.usage,
     };
     rt.finish_tool(ToolFinishPlan {
         result: entry,

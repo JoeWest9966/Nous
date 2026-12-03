@@ -144,6 +144,9 @@ impl GenerationBackend for ProviderBackend {
         {
             Ok(result) => {
                 let terminate = result.terminate;
+                // #152 / D3：工具结果自报的 `usage`（spec §8.4）原样带去记账点；
+                // 记账由 `pi.generation` 的提交点并进本会话的 `pi.usage.tools`。
+                let usage = result.usage.clone();
                 let text = result
                     .into_content()
                     .into_iter()
@@ -153,6 +156,11 @@ impl GenerationBackend for ProviderBackend {
                     })
                     .collect::<String>();
                 let mut execution = ToolExecution::text(text);
+                if let Some(usage) = usage {
+                    if let Ok(usage) = serde_json::to_value(usage) {
+                        execution = execution.with_usage(usage);
+                    }
+                }
                 // `AgentToolResult.terminate` 映射到 `control.terminate`（spec §8.5）。handoff 由
                 // 扩展工具在 C4 的 `control` 通道里给；当前 `AgentToolResult` 没有那个字段。
                 if terminate {

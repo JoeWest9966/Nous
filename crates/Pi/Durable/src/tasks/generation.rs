@@ -91,6 +91,8 @@ pub struct ToolExecution {
     pub is_error: bool,
     /// 工具结果的 post-tools 控制（spec §8.5 / `ToolControl`）：`terminate` / `handoff` / `addTools`。
     pub control: Option<ToolControl>,
+    /// 工具结果自报的 `usage`（spec §8.4 / §8.6）：落进 `pi.usage.tools[<工具名>]`，与结果同批。
+    pub usage: Option<Value>,
 }
 
 impl ToolExecution {
@@ -99,6 +101,7 @@ impl ToolExecution {
             content: text.into(),
             is_error: false,
             control: None,
+            usage: None,
         }
     }
     pub fn error(text: impl Into<String>) -> Self {
@@ -106,11 +109,17 @@ impl ToolExecution {
             content: text.into(),
             is_error: true,
             control: None,
+            usage: None,
         }
     }
     /// 附带一个 post-tools 控制（工具想要结束本轮 / 开新上下文）。
     pub fn with_control(mut self, control: ToolControl) -> Self {
         self.control = Some(control);
+        self
+    }
+    /// 附带工具结果自报的 `usage`（会被记进 `pi.usage` 的 `tools` 桶）。
+    pub fn with_usage(mut self, usage: Value) -> Self {
+        self.usage = Some(usage);
         self
     }
 }
@@ -576,6 +585,47 @@ async fn interrupted(
     Ok(())
 }
 
+/// 一条 assistant 消息的 usage 记进 `pi.usage.models`（spec §8.6），返回**与本次提交同批**的写。
+///
+/// 没 usage / 没模型身份就什么都不写（上游同一条：无模型身份无从归桶）。调用方把它并进
+/// 下一次 `commit` / `commit_with` 的 extra，于是花费与那条 assistant entry 同一个提交。
+async fn record_message_usage(rt: &TaskRuntime, message: &Value) -> Result<Vec<StorageWrite>, String> {
+    let Some(usage) = message.get("usage") else {
+        return Ok(Vec::new());
+    };
+    if usage.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(key) = crate::usage_ledger::model_key(message) else {
+        return Ok(Vec::new());
+    };
+    rt.record_usage(&[crate::UsageContribution::model(key, usage.clone())])
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// 把一批工具结果的 usage 记进 `pi.usage.tools`（spec §8.4 / §8.6），返回同批的写。
+///
+/// 嵌套调用（subagent 等）的结果也走这里：它们自报的 usage 按工具名归进**本会话**的
+/// `tools` 桶（§8.6 尾句：子会话自己的 `pi.usage` 已算它自己的模型花费）。
+async fn record_tool_usage(rt: &TaskRuntime, results: &[(ToolExecution, &str)]) -> Result<Vec<StorageWrite>, String> {
+    let contributions: Vec<_> = results
+        .iter()
+        .filter_map(|(result, name)| {
+            result
+                .usage
+                .clone()
+                .map(|usage| crate::UsageContribution::tool(*name, usage))
+        })
+        .collect();
+    if contributions.is_empty() {
+        return Ok(Vec::new());
+    }
+    rt.record_usage(&contributions)
+        .await
+        .map_err(|error| error.to_string())
+}
+
 async fn phase_request(
     backend: Arc<dyn GenerationBackend>,
     task: &TaskRecord,
@@ -691,6 +741,7 @@ async fn classify(
             "reason": "done",
         });
         let mut extra = live_write(rt, input.live, &end_fields(None)).await?;
+        extra.extend(record_message_usage(rt, &message).await?);
         extra.push(StorageWrite::Entry(entry));
         let outcome = json!({ "status": "completed", "result": { "entryId": input.entry_id } });
         rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), extra)
@@ -762,7 +813,8 @@ async fn start_tool_round(
         ("generation", None),
         ("run", Some(run_with_turns(&live, turns))),
     ];
-    let extra = live_write(rt, input.live, &fields).await?;
+    let mut extra = live_write(rt, input.live, &fields).await?;
+    extra.extend(record_message_usage(rt, &message).await?);
     rt.commit_with(
         Some(NextState::Running {
             checkpoint: json!({
@@ -805,24 +857,29 @@ async fn phase_tools(
         let now = rt.now_ms();
         let mut drafts = Vec::new();
         let mut controls: Vec<Option<ToolControl>> = Vec::new();
+        let mut results: Vec<(ToolExecution, &str)> = Vec::new();
         for call in &calls {
             let name = call.get("name").and_then(Value::as_str).unwrap_or("");
             let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
             let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
             let result = backend.execute_tool(name, arguments).await;
             controls.push(result.control.clone());
+            results.push((result.clone(), name));
+            // 结果消息本身也带上工具自报的 usage（spec §8.4），记账由提交点并进 `pi.usage.tools`。
+            let mut message = json!({
+                "role": "toolResult",
+                "toolCallId": call_id,
+                "toolName": name,
+                "content": [{ "type": "text", "text": result.content }],
+                "isError": result.is_error,
+                "timestamp": now,
+            });
+            if let Some(usage) = &result.usage {
+                message["usage"] = usage.clone();
+            }
             drafts.push(EntryDraft::new(
                 "pi.tool-result",
-                json!({
-                    "model": [{
-                        "role": "toolResult",
-                        "toolCallId": call_id,
-                        "toolName": name,
-                        "content": [{ "type": "text", "text": result.content }],
-                        "isError": result.is_error,
-                        "timestamp": now,
-                    }],
-                }),
+                json!({ "model": [message] }),
             ));
         }
         // 本轮的控制（spec §8.5）：每个结果都 terminate=true 才终止；handoff 取调用顺序里最后一个。
@@ -855,7 +912,9 @@ async fn phase_tools(
                 "handoff": handoff.is_some(),
             }),
         };
-        rt.commit_with(Some(next), drafts, Vec::new())
+        // 工具结果的 usage（spec §8.4 / §8.6）与这批 tool-result entry 同一个提交。
+        let usage_writes = record_tool_usage(rt, &results).await?;
+        rt.commit_with(Some(next), drafts, usage_writes)
             .await
             .map_err(|error| error.to_string())?;
         return Ok(());

@@ -107,9 +107,22 @@ async fn all_three_stats_routes_and_openapi_are_declared_and_live() {
 #[tokio::test]
 async fn usage_endpoint_honours_half_open_window_over_http() {
     let db = temp_db("http-window");
-    // 直接往库里插两条 assistant entry（判据 2/3 的 lib 级已对账，这里验 HTTP 参数解析）。
+    // 直接往库里插两条 assistant entry，并在同一个 commit_seq 上记 `pi.usage`
+    // （判据 2/3 的 lib 级已对账，这里验 HTTP 参数解析；#152 起花费从文档读）。
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
+        let document_id = 7_000_001_i64;
+        conn.execute(
+            "INSERT INTO documents \
+             (id, kind, family, key_value, scope_kind, owner_id, created_at, retired_at, record) \
+             VALUES (?1, '\"pi.usage\"', 0, '\"\"', 'conversation', 1, 10, NULL, ?2)",
+            rusqlite::params![document_id, json!({
+                "id": document_id, "kind": "pi.usage",
+                "scope": { "kind": "conversation", "conversationId": 1 },
+                "history": "rewindable", "fork": "initial", "createdAt": 10,
+            }).to_string()],
+        )
+        .unwrap();
         for (id, at) in [(10_i64, 1_700_000_000_000_i64), (11, 1_700_000_010_000)] {
             let record = json!({
                 "id": id, "conversationId": 1, "kind": "pi.assistant",
@@ -119,6 +132,16 @@ async fn usage_endpoint_honours_half_open_window_over_http() {
             conn.execute(
                 "INSERT INTO entries (id, conversation_id, head, commit_seq, record) VALUES (?1, 1, NULL, ?2, ?3)",
                 rusqlite::params![id, id, record.to_string()],
+            ).unwrap();
+            // 每次变更写完整 base（spec §8.6 `checkpoint: complete base on every change`）。
+            let value = json!({ "models": { "p/m": {
+                "totalTokens": 5 * (id - 9),
+                "cost": { "total": id - 9 },
+            } }, "tools": {} });
+            conn.execute(
+                "INSERT INTO document_revisions (document_id, seq, kind, version, content) \
+                 VALUES (?1, ?2, 'base', 1, ?3)",
+                rusqlite::params![document_id, id, value.to_string()],
             ).unwrap();
         }
     }

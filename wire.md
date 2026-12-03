@@ -312,12 +312,17 @@
 
 用量与账本。`totals` 与 `rows[]` 的四元组完全相同：`totalTokens` / `costTotal` /
 `requests` / `errors`；额外 `rows[].key`（桶名）与 `rows[].label`（可直接上屏）。
-`group_by=day` 用 UTC 日期 `YYYY-MM-DD`（按 entry 的 `model[].timestamp` 归桶）；
-`model` 用 `provider/modelId`（缺失记 `unknown`）；`conversation` 用会话 id 字符串。
+**值来自每会话一份的 `pi.usage` 文档**（spec §8.6，见「用量文档 `pi.usage`」），不是从 entry 现算。
+`group_by=day` 用 UTC 日期 `YYYY-MM-DD`（按**记录这笔花费的提交**里 entry 的 `model[].timestamp`
+归桶）；`model` 用 `provider/<modelId>`（文档的桶键：assistant 消息的 `provider` + `modelId`，
+只有 `model` 字段的方言就取它；工具的花费没有模型身份，归 `unknown`）；
+`conversation` 用会话 id 字符串。
 - `from` / `to` 都是 **epoch 毫秒**，闭开区间 `[from, to)` —— `from` 命中、`to` 不命中。
-  缺省 `from` = 全量起点、缺省 `to` = 全量终点；无时间戳的 entry 不进任何桶、也不进 totals。
-- `requests` 计有时间戳的 `pi.assistant` entry，`errors` 计 `model[].stopReason == "error"`。
-- 只聚合 durable 库里现存 entry；归档/fixture 副本不在内。只读，无分页。
+  缺省 `from` = 全量起点、缺省 `to` = 全量终点；**没有提交时间戳的变更**（只可能来自没带时间戳
+  entry 的提交）不进任何桶、也不进 totals。
+- `requests` 计文档 `models` 桶有内容的变更（一次模型请求一条；压缩摘要那笔没有 entry 也算），
+  `errors` 计 `model[].stopReason == "error"` 的 assistant entry（文档不记请求结局）。
+- 只聚合 durable 库里现存的文档；归档/fixture 副本不在内。只读，无分页。
 
 ### GET /v1/stats/tasks
 
@@ -356,7 +361,8 @@ plugins 这一份与 `nous-app --check` 之后那条插件库检查共用 `Store
 数据监控室「会话树」屏：总数、每会话一行、一份合计。每会话给的是会话 id、所属会话与任务、
 entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首末时间、标题。
 
-`tokens` = 该会话所有 assistant entry 的 `usage.totalTokens` 之和；`models` 去重；
+`tokens` = 该会话 `pi.usage` 文档的合计（`models` + `tools`），`cost` 同源、仍是整数；
+`models` = 文档 `models` 桶的键去掉 `provider/` 前缀后去重；
 `title` 取首条 `pi.user` 的正文（无用户输入时 `(没有用户输入)`）。
 
 ### GET /v1/stats/conversation/:id
@@ -378,10 +384,15 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 数据监控室「账单」屏：合计、按天 / 按小时 / 按模型 / 按会话四组桶，外加一句备注。
 
-- 合计：entry 数、tokens，以及 input / output / cacheRead / cacheWrite / reasoning 分项和 cost。
+- 合计：模型请求数（JSON 字段名仍是 `entries`）、tokens，以及 input / output / cacheRead /
+cacheWrite / reasoning 分项和 cost。
 - 四组桶每桶：label、tokens、cost、调用数，以及 input / output / cacheRead 分项；
   按模型 / 按会话两组按 tokens 降序。
 - 备注固定一句「cost 为 0 不代表免费」—— provider 不回 price 时 `cost` 记 0，`tokens` 才是真数。
+
+值同 `/v1/stats/usage`：来自 `pi.usage` 文档；`byDay` / `byHour` 按记录花费的提交时间归桶；
+工具结果 / 嵌套调用的花费进 tokens / cost / 分项，不进 `calls`（它没有模型身份）也不进 `byModel`。
+**本票落地前没有 `pi.usage` 文档的会话，历史读数从 0 起**（不强行回填，见 decisions 2026-12-14）。
 
 `/v1/stats/usage` 是**单** `group_by` 四元组；`cost` 是**四组一起**带 usage 分项 + 按小时，两者不重复。
 
@@ -1091,6 +1102,26 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 - **纯度纪律**：扩展只允许读宿主喂的已提交状态与注入的 `now`；**不许**持跨调用可变状态、
   取进程时钟 / 随机 / 环境变量。写在 SDK 的 `Section` / `Tool` 文档与探针判据里
   （`nous-ext-probe state-purity` / `state-resume` / `state-idempotent`）。
+
+### 用量文档 `pi.usage`（#152 D3）
+
+**花费的真相在文档域**：每会话一份 `pi.usage`，`/v1/stats/*` 的用量与账单只做投影
+（spec §8.6）。会话第一次记账时铸造（`fork: initial` 的子会话从零起算），字段名照上游 camelCase：
+
+| 字段 | 值 |
+|---|---|
+| `kind` | `pi.usage` |
+| `scope` | `{kind: "conversation", conversationId}` |
+| `history` | `rewindable`（as-of 读 = 该点的用量；**与上游 `latest` 的偏离见 decisions 2026-12-14**） |
+| `fork` | `initial`（子会话从零起算，父后续花费不泄漏） |
+| 值 | `{models: {"provider/modelId": Usage}, tools: {toolName: Usage}}` |
+
+- **`models`**：assistant entry 的 `usage`（按消息自己的 `provider/modelId` 归桶），外加压缩摘要
+  每次尝试的响应 `usage`（§8.7，那笔没有 entry）。
+- **`tools`**：`pi.tool-result` 的 `usage`，按工具名归桶（工具的花费没有模型身份）；嵌套调用的
+  结果提交也计在这里。
+- **记账点 = 提交点**：每次 `commit` 一次变更、写整份 base（§8.6 `checkpoint: complete base on
+  every change`），与产生它的 entry / 状态转换**同一个 commit**，不是事后补账。
 
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 

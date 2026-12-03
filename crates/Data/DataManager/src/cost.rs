@@ -1,8 +1,11 @@
-//! `GET /v1/stats/cost` 的读口：tokens / 钱，按天 / 小时 / 模型 / 会话四组桶。
+//! `GET /v1/stats/cost` 的读口：tokens / 钱，按天 / 小时 / 模型 / 会话四组桶（#152 / D3 起
+//! 从 `pi.usage` 文档读，spec §8.6）。
 //!
 //! 六屏里的「账单」。和 `/v1/stats/usage` 的区别：usage 是**一个** `group_by`、四元组；
 //! cost 是**四组一起**、每组带 `input/output/cacheRead`，外加 `byHour` 与那句 `note`。
-//! 两者都从 `entries.record` 现算，不建表、不写库。
+//! 花费真相在每会话一份的 `pi.usage` 文档里，本文件只做投影：不建表、不写库。
+//! 时间归属同 `doc_usage`（变更所在提交的时间戳）；`calls` = 模型请求数（文档修订链上
+//! models 桶有内容的变更），工具的花费只进 tokens / cost 与分项，不进 calls。
 //!
 //! 面板原话必须带上（**cost 全 0 不代表免费**）：provider 不回 price 时 pi-durable 记 0，
 //! `tokens` 才是真数。
@@ -12,11 +15,9 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use crate::doc_usage;
 use crate::util;
 use crate::Result;
-
-/// 扫多少条 entry（面板同值）。
-const SCAN_LIMIT: i64 = 20_000;
 
 const NOTE: &str =
     "cost 为 0 不代表免费：provider 没回 price 的时候 pi-durable 记 0，tokens 才是真数。";
@@ -33,13 +34,12 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn add(&mut self, input: i64, output: i64, cache_read: i64, tokens: i64, cost: f64) {
-        self.tokens += tokens;
-        self.cost += cost;
-        self.calls += 1;
-        self.input += input;
-        self.output += output;
-        self.cache_read += cache_read;
+    fn add(&mut self, parts: &doc_usage::UsageParts) {
+        self.tokens += parts.tokens;
+        self.cost += parts.cost;
+        self.input += parts.input;
+        self.output += parts.output;
+        self.cache_read += parts.cache_read;
     }
 
     fn to_json(&self, label: &str) -> Value {
@@ -55,78 +55,12 @@ impl Bucket {
     }
 }
 
-/// 一条 assistant entry 的用量分项（对齐面板 `entry.usage`）。
-struct EntryUsage {
-    at: i64,
-    model: String,
-    conv: String,
-    input: i64,
-    output: i64,
-    cache_read: i64,
-    cache_write: i64,
-    reasoning: i64,
-    tokens: i64,
-    cost: f64,
-}
-
-fn entry_usage(record: &Value) -> Option<EntryUsage> {
-    if record.get("kind").and_then(Value::as_str) != Some("pi.assistant") {
-        return None;
+/// 把一条花费记进一个桶；`request` = 它是不是一次模型请求（进 `calls`）。
+fn record(bucket: &mut Bucket, parts: &doc_usage::UsageParts, request: bool) {
+    bucket.add(parts);
+    if request {
+        bucket.calls += 1;
     }
-    let message = record.get("model")?.as_array()?.first()?;
-    let usage = message.get("usage")?;
-    let num = |value: Option<&Value>| {
-        value
-            .and_then(Value::as_i64)
-            .or_else(|| value.and_then(Value::as_f64).map(|n| n as i64))
-            .unwrap_or(0)
-    };
-    let at = num(message.get("timestamp"));
-    let model = message
-        .get("model")
-        .or_else(|| message.get("modelId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .map(|name| {
-            message
-                .get("provider")
-                .and_then(Value::as_str)
-                .map(|provider| format!("{provider}/{name}"))
-                .unwrap_or(name)
-        })
-        .unwrap_or_else(|| "?".to_string());
-    let conv = record
-        .get("conversationId")
-        .map(|value| {
-            value
-                .as_i64()
-                .map(|id| format!("#{id}"))
-                .unwrap_or_else(|| value.to_string().trim_matches('"').to_string())
-        })
-        .unwrap_or_else(|| "?".to_string());
-    Some(EntryUsage {
-        at,
-        model,
-        conv,
-        input: num(usage.get("input")),
-        output: num(usage.get("output")),
-        cache_read: num(usage.get("cacheRead")),
-        cache_write: num(usage.get("cacheWrite")),
-        reasoning: num(usage.get("reasoning")),
-        tokens: num(usage.get("totalTokens")),
-        cost: usage
-            .get("cost")
-            .and_then(|cost| cost.get("total"))
-            .and_then(Value::as_f64)
-            .or_else(|| {
-                usage
-                    .get("cost")
-                    .and_then(|cost| cost.get("total"))
-                    .and_then(Value::as_i64)
-                    .map(|n| n as f64)
-            })
-            .unwrap_or(0.),
-    })
 }
 
 /// 面板的 `day` / `hour` 标签：`MM-DD` 与 `MM-DD HHh`（UTC 日期 + 本地小时；面板同算法）。
@@ -155,13 +89,11 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// `GET /v1/stats/cost`：四组桶 + totals + note。
+/// `GET /v1/stats/cost`：四组桶 + totals + note。全部从 `pi.usage` 文档现算。
 pub fn cost(durable_db: &Path) -> Result<Value> {
     let db = util::open_read_only(durable_db)?;
-    let rows = util::all(
-        &db,
-        &format!("SELECT record FROM entries ORDER BY id DESC LIMIT {SCAN_LIMIT}"),
-    )?;
+    let times = doc_usage::scan_entries(&db)?.times;
+    let docs = doc_usage::load_docs(&db)?;
 
     let mut totals = Bucket::default();
     let mut total_cache_write = 0i64;
@@ -171,49 +103,33 @@ pub fn cost(durable_db: &Path) -> Result<Value> {
     let mut by_model: BTreeMap<String, Bucket> = BTreeMap::new();
     let mut by_conv: BTreeMap<String, Bucket> = BTreeMap::new();
 
-    for row in &rows {
-        let Some(text) = row.get("record").and_then(pi_chord::sqlite::SqliteValue::as_str) else {
-            continue;
-        };
-        let Some(record) = util::parse_record(text) else { continue };
-        let Some(usage) = entry_usage(&record) else { continue };
-
-        totals.add(usage.input, usage.output, usage.cache_read, usage.tokens, usage.cost);
-        total_cache_write += usage.cache_write;
-        total_reasoning += usage.reasoning;
-
-        if usage.at > 0 {
-            let day = day_label(usage.at);
-            let hour = hour_label(usage.at);
-            by_day.entry(day).or_default().add(
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.tokens,
-                usage.cost,
-            );
-            by_hour.entry(hour).or_default().add(
-                usage.input,
-                usage.output,
-                usage.cache_read,
-                usage.tokens,
-                usage.cost,
-            );
+    for doc in &docs {
+        // 会话桶的标签与 #62 一致（`#<id>`）：形状与读数都不变，只是值的来源换成文档。
+        let conversation = format!("#{}", doc.conversation);
+        for change in doc_usage::changes(doc, &times) {
+            let at = change.at;
+            // 一次模型请求 = `models` 桶的一条（按 `provider/modelId`），进 calls。
+            for (key, usage) in doc_usage::bucket_of(&change.value, "models") {
+                let parts = doc_usage::parts(&usage);
+                total_cache_write += parts.cache_write;
+                total_reasoning += parts.reasoning;
+                record(&mut totals, &parts, true);
+                record(by_day.entry(day_label(at)).or_default(), &parts, true);
+                record(by_hour.entry(hour_label(at)).or_default(), &parts, true);
+                record(by_model.entry(key).or_default(), &parts, true);
+                record(by_conv.entry(conversation.clone()).or_default(), &parts, true);
+            }
+            // 工具结果 / 嵌套调用自报的花费：没有模型身份，只进 tokens / cost / 分项。
+            for usage in doc_usage::bucket_of(&change.value, "tools").values() {
+                let parts = doc_usage::parts(usage);
+                total_cache_write += parts.cache_write;
+                total_reasoning += parts.reasoning;
+                record(&mut totals, &parts, false);
+                record(by_day.entry(day_label(at)).or_default(), &parts, false);
+                record(by_hour.entry(hour_label(at)).or_default(), &parts, false);
+                record(by_conv.entry(conversation.clone()).or_default(), &parts, false);
+            }
         }
-        by_model.entry(usage.model).or_default().add(
-            usage.input,
-            usage.output,
-            usage.cache_read,
-            usage.tokens,
-            usage.cost,
-        );
-        by_conv.entry(usage.conv).or_default().add(
-            usage.input,
-            usage.output,
-            usage.cache_read,
-            usage.tokens,
-            usage.cost,
-        );
     }
 
     let collect = |map: &BTreeMap<String, Bucket>| -> Vec<Value> {

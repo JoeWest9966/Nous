@@ -3390,3 +3390,51 @@ handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt
 write）并补边界选择（`prepareBoundary`/`applyBoundary` 的 one-at-a-time / all），`commands::reset`
 改为走 `admit`；`turn.rs` 切成薄壳后删掉它自建 `pi.live.generation` 的那段，让 `run` 由
 `generation::start` 统一维护。
+
+## 2026-12-14 · D3（#152）：`pi.usage` 迁文档域，DataManager 只剩投影
+
+**背景**：spec §8.6 —— 用量是**会话文档**，随会话走、随 fork / rewind；§8.4 嵌套调用的结果提交
+也记 `usage`；§8.7 摘要的花费计入 `pi.usage`。此前用量在 `crates/Data/DataManager/src/cost.rs`，
+是管理库的独立账：fork 之后子会话继承多少无法表达，rewind 不回溯。
+
+**决定**：
+
+1. **真相在文档域，每会话一份 `pi.usage`**，值形状 `{models: {"provider/modelId": Usage},
+   tools: {toolName: Usage}}`（字段名照上游 camelCase，`Usage` 原样 JSON 逐计数器累加，不引
+   强类型 —— 见 `crates/Pi/Durable/src/usage_ledger.rs` 头）。`models` 收 assistant 消息与压缩
+   摘要（后者没有 entry）的 `usage`；`tools` 收工具结果（含嵌套调用）自报的 `usage`，按工具名
+   归桶（工具的花费没有模型身份）。
+2. **记账点 = 提交点**：`TaskRuntime::record_usage` 在同一把存储锁里找到（或铸出）这份文档、
+   累加、产出写，调用方把写并进**产生它的那次 commit**（模型请求的 assistant entry、工具结果的
+   `pi.tool-result`、摘要的分类提交）。不允许事后补账：读侧靠「相邻两份 base 的差」摊明细，
+   补账会让一笔花费落在错误的提交时间上。
+3. **每次变更写整份 base**（§8.6 `checkpoint: () => true`）：读侧只要相邻 base 相减就能归桶，
+   不必另建明细表（票面约束：不建表、不改 durable schema）。
+4. **与上游的一处刻意偏离**：`history` 用 `rewindable`（上游 §8.6 写的是 `latest`）。理由：
+   「用量随文档回到该点」这条判据要能用 as-of 读验证，`latest` 会把旧 revision 丢掉；代价是修订链
+   变长（每笔花费一条 base），由 DataManager 侧只读摊平，不影响写路径。反悔点：修订链被实测成
+   写入瓶颈（每天上万笔）时改回 `latest` + 一张派生汇总表，判据改成「派生表随文档一起回滚」。
+5. **`fork: initial`**：fork 出来的子会话**从零起算**（§8.6「A fork starts at zero」），父会话
+   已有的花费不复制进子；父后续的花费也进不了子（各写各的文档）。子会话首次记账时才铸第一份文档。
+6. **迁移只向前**：本票落地前 DataManager 从 entry 现算的历史账目**保留只读、不回填**
+   （`entries.record` 一行没动，历史仍能按旧口径读出）；本票之后的新花费只进文档，`/v1/stats/*`
+   的用量与账单**只从文档读**。于是旧会话在本票之后读数从 0 起 —— 这是明说的代价，见 `wire.md`
+   的 `/v1/stats/cost` 段。反悔点：需要一致的历史曲线时，写一个一次性的回填器把 entry 的 usage
+   摊成 `pi.usage` 的 base（本事票据不做的理由：回填会把「当时的价格」与「回填时刻」混在一起，
+   且票面要求「不强行回填」）。
+7. **端点形状不变、只是换数据源**：`/v1/stats/{usage,cost,conversations}` 的 JSON 字段一个不改
+   （`cost.totals.entries` 仍叫 `entries`，值是模型请求数；会话树的 `cost` 仍是整数）；`errors`
+   仍从 assistant entry 的 `stopReason` 数（文档不记请求结局）。`cost.byConv` 的 label 仍是
+   `#<id>`。
+8. **零花费不写 base**：一笔全零 usage（provider 报 0 的重试、没有正文的续跑）不往修订链里塞
+   一条「什么都没变」的 base；反过来说，一个**首次出现**的全零桶仍算一次请求（`diff_values` 只
+   删「上一份 base 里已有、这回减完是零」的桶条）。这条同时钉住 `/v1/stats/usage` 的 `requests`
+   口径：一次模型请求一条 `models` 变更。
+
+**边界**：不做定价表本身（沿用 DataManager 现有价格数据）；不改 `/v1` 端点形状；压缩任务本体归
+D2 #151（本票给它的是记账原语 `UsageContribution::model` + 提交纪律，`phase_prepare` 的 overflow
+分支仍按 A3 的 `model_error` 收尾）。
+
+**反悔点**：若「按提交时间归桶」被证明不够（同一提交里有跨天的时间戳），把时间归属改成「entry
+自己的时间戳优先，缺了才用提交时间」—— 现在是提交内取最小 entry 时间戳，规则集中在
+`doc_usage::commit_times`。

@@ -215,6 +215,8 @@ pub struct ToolExecSpec {
 pub struct ToolExecOutput {
     pub content: Value,
     pub diagnostics: Option<Value>,
+    /// 工具自报的 `usage`（spec §8.4 / §8.6）：提交点记进 `pi.usage.tools[<工具名>]`。
+    pub usage: Option<Value>,
 }
 
 impl ToolExecOutput {
@@ -223,6 +225,7 @@ impl ToolExecOutput {
         Self {
             content: json!([{ "type": "text", "text": text.into() }]),
             diagnostics: None,
+            usage: None,
         }
     }
 }
@@ -1214,6 +1217,7 @@ impl TaskHost {
                     details: None,
                     is_error: false,
                     diagnostics: output.diagnostics,
+                    usage: output.usage,
                 },
                 outcome: ToolOutcome::Completed,
                 submission: None,
@@ -1274,8 +1278,22 @@ impl TaskHost {
             (record, retire)
         };
         let next_record = machine::stamp_lifecycle(&next_record, Some(&record), now);
-        let writes =
+        let mut writes =
             effect::tool_finish_batch(&next_record, &entry, &retire, plan.submission.as_ref())?;
+        // 工具自报的 usage（spec §8.4 / §8.6，含嵌套调用结果）与这条 tool-result entry
+        // **同一个提交**：在同一把存储锁里找到（或铸出）会话的 `pi.usage`、累加、产写。
+        if let Some(usage) = &plan.result.usage {
+            let storage = storage_mut(guard)?;
+            let contributions = vec![crate::UsageContribution::tool(
+                plan.result.tool_name.clone(),
+                usage.clone(),
+            )];
+            writes.extend(crate::usage_ledger::storage_usage_writes(
+                storage,
+                record.conversation_id,
+                &contributions,
+            )?);
+        }
         Ok((next_record, held, writes))
     }
 
