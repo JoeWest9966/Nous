@@ -232,6 +232,21 @@ impl Scheduler {
         self.host.now_ms()
     }
 
+    /// 读一份已提交文档（压缩状态的写入面用）。
+    pub async fn read_document(&self, id: Id) -> Result<Option<crate::StoredDocument>, String> {
+        self.session
+            .snapshot(id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 提交一批不绑当前任务状态的写。
+    pub async fn commit_writes(&self, writes: Vec<StorageWrite>) -> Result<(), String> {
+        self.runtime_commit_writes(writes)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub fn is_closing(&self) -> bool {
         self.state.lock().expect("state poisoned").closing
     }
@@ -995,6 +1010,47 @@ impl Scheduler {
         self.host
             .runtime_commit_with(id, next, entries, extra, mode == InvocationMode::Run)
             .await
+    }
+
+    /// 压缩 / 工具落地：mint entry id、写 entry、结算 `completed { entryId }`，一次事务。
+    pub(crate) async fn runtime_finish_with_entry(
+        &self,
+        id: Id,
+        mode: InvocationMode,
+        entry: crate::tasks::runtime::EntryDraft,
+        extra: Vec<StorageWrite>,
+    ) -> Result<(crate::types::TaskRecord, Id), CommitError> {
+        self.host
+            .finish_with_entry(id, entry, extra, mode == InvocationMode::Run)
+            .await
+    }
+
+    /// 建一条子任务（压缩归生成所有时用）。
+    pub(crate) async fn runtime_create_task(
+        &self,
+        new: crate::session::tasks::NewTask,
+    ) -> Result<crate::types::TaskRecord, CommitError> {
+        self.host.create(new).await.map_err(commit_from_host)
+    }
+
+    /// 提交任意一批写（不绑到当前任务状态）。压缩状态落 `pi.live` 用它。
+    pub(crate) async fn runtime_commit_writes(
+        &self,
+        writes: Vec<StorageWrite>,
+    ) -> Result<(), CommitError> {
+        match self
+            .session
+            .commit(writes, crate::session::CommitOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            // 关会话是真 `Closed`；被拒的提交（形状 / 地址冲突）带上原错误 —— 否则排查时只看到
+            // 一句误导的「session is closed」。
+            Err(crate::session::SessionError::Closed) => Err(CommitError::Closed),
+            Err(error) => Err(CommitError::Task(crate::tasks::state::TaskError::Shape(
+                error.to_string(),
+            ))),
+        }
     }
 
     pub(crate) async fn runtime_outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {

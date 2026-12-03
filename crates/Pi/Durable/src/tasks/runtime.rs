@@ -192,6 +192,34 @@ impl TaskRuntime {
             .await
     }
 
+    /// 压缩 / 工具落地用：同一次事务里 mint entry id、写 entry、结算成 `completed { entryId }`。
+    /// 返回 `(committed record, entry id)`。
+    pub async fn finish_with_entry(
+        &self,
+        entry: EntryDraft,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<(TaskRecord, Id), CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_finish_with_entry(self.task_id, self.mode, entry, extra)
+            .await
+    }
+
+    /// 建一条子任务（压缩）。
+    pub async fn create_task(
+        &self,
+        new: crate::session::tasks::NewTask,
+    ) -> Result<TaskRecord, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_create_task(new).await
+    }
+
+    /// 提交一批不绑当前任务状态的写（压缩状态落 `pi.live`）。
+    pub async fn commit_writes(&self, writes: Vec<crate::StorageWrite>) -> Result<(), CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_commit_writes(writes).await
+    }
+
     /// 只提交下一状态。
     pub async fn commit_state(&self, next: NextState) -> Result<TaskRecord, CommitError> {
         self.commit(Some(next), Vec::new()).await

@@ -1702,6 +1702,12 @@ pub async fn configure_session(
     if !value.is_object() {
         value = json!({});
     }
+    // `compaction` 的 token 数在这里 fail-fast：上游 `configure()` 对非整数 / 负数抛 `RangeError`，
+    // 对应物就是 400（`BadRequest`）。不是整数的 JSON 在反序列化那一步就挂，不会静默变 0。
+    if let Some(next) = patch.get("compaction") {
+        crate::harness::compaction::CompactionSettings::from_value(next.clone())
+            .map_err(|error| CommandError::BadRequest(error.to_string()))?;
+    }
     for key in [
         "readOnly",
         "model",
@@ -1712,6 +1718,7 @@ pub async fn configure_session(
         "template",
         "machine",
         "cwd",
+        "compaction",
     ] {
         // #83：`skills` / `extensions` 的请求值是 {add,remove} patch，不是生效值本身；
         // 必须在下面单独做相对增删，不能被这一段整份覆盖掉（否则第二次 config 只剩 add 项）。

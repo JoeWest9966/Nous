@@ -36,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
+use crate::harness::compaction;
 use crate::harness::generation::{self, RetryPolicy};
 use crate::harness::inbox::{self, InboxItem};
 use crate::harness::live::LiveState;
@@ -45,7 +46,7 @@ use crate::tasks::defs::{FnPhase, PhaseHandler, StaticRegistry, TaskRegistry, Ta
 use crate::tasks::limit;
 use crate::tasks::runtime::{EntryDraft, TaskRuntime};
 use crate::tasks::scheduler::Scheduler;
-use crate::tasks::state::{checkpoint, sleep_deadline, status, NextState, TaskStatus};
+use crate::tasks::state::{checkpoint, status, NextState, TaskStatus};
 use crate::types::TaskRecord;
 use crate::{Id, StorageWrite};
 
@@ -178,6 +179,41 @@ pub trait GenerationBackend: Send + Sync {
     fn partial_interval_ms(&self) -> u64 {
         100
     }
+
+    /// 模型的窗口信息 `(contextWindow, maxTokens)`；不认识的模型 / 未接线返回 `None`。
+    ///
+    /// 压缩的阻塞 / 后台阈值只在 `contextWindow > 0` 时生效（与上游同一条），所以默认 `None`
+    /// 等于「这个 backend 不参与自动压缩」——A3 的旧假 backend 一行不改也不会被压缩干扰。
+    fn model_window(&self, _model: &Value) -> Option<(u64, u64)> {
+        None
+    }
+
+    /// 全局压缩设置（harness 的 `settings.compaction`）。默认全空（取 `CompactionPolicy` 默认值）。
+    fn compaction_settings(&self) -> crate::harness::compaction::CompactionSettings {
+        crate::harness::compaction::CompactionSettings::default()
+    }
+
+    /// 摘要请求：一次独立的朴素流式调用（无工具、system+user 两条），返回 assistant message JSON。
+    ///
+    /// 默认落到 [`stream`](GenerationBackend::stream)（判据的假 backend 可覆写以区分聊天与摘要）。
+    async fn summarize(
+        &self,
+        model: &Value,
+        messages: Vec<Value>,
+        _max_tokens: u64,
+    ) -> Result<Value, String> {
+        self.stream(model, messages, None).await
+    }
+
+    /// `beforeCompact` 的接缝（spec §7.2）：范围选定后、摘要前问一次，第一个决策获胜。
+    ///
+    /// **扩展侧协议归 C4**（票面边界）：默认无决策（照常摘要）。C4 把钩子表接到这里即可。
+    async fn before_compact(
+        &self,
+        _range: &compaction::CompactionRange,
+    ) -> Option<compaction::CompactionDecision> {
+        None
+    }
 }
 
 // ── 相位 ──────────────────────────────────────────────────────────────
@@ -281,19 +317,41 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
 ///
 /// 1. **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
 ///    压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
-///    （但它们仍在库里，rewind / fork 照旧）。
+///    （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
+///    规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
+///    上下文的第一条。
 /// 2. **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
 ///    messages 替换（`ContextEdit`）。
-/// 3. **拼 flat messages**：按 entry 顺序展开每条的 `model` 数组。
+/// 3. **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组。
 ///
 /// 这是 A4 从「全量拼接」改成的真实语义：工具 handoff 写一条 head=`self` 的 `pi.reset` 之后，
 /// 下一次请求就只看见交接文本 + 之后的 entry。
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
-    let start = entries
-        .iter()
-        .rev()
-        .find_map(|entry| entry.get("head").and_then(Value::as_i64));
+    let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
+    let start = marker.and_then(|entry| match entry.get("head") {
+        Some(Value::String(text)) if text == "self" => {
+            entry.get("id").and_then(Value::as_i64)
+        }
+        Some(value) => value.as_i64(),
+        None => None,
+    });
+    let marker_id = marker.and_then(|entry| entry.get("id").and_then(Value::as_i64));
+    // 活动 entry 的顺序：标记在前，然后是非标记且 id >= 起点的 entry（升序）。
+    let mut active: Vec<&Value> = Vec::new();
+    if let Some(marker) = marker {
+        active.push(marker);
+    }
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if Some(id) == marker_id {
+            continue;
+        }
+        if start.is_some_and(|start| id < start) {
+            continue;
+        }
+        active.push(entry);
+    }
     // edits：同一 target 最新一条赢（按 entry 顺序覆盖）。
     let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
     for entry in entries {
@@ -306,11 +364,8 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
         }
     }
     let mut messages = Vec::new();
-    for entry in entries {
+    for entry in active {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-        if start.is_some_and(|start| id < start) {
-            continue;
-        }
         if let Some(edit) = edits.get(&id) {
             match edit.get("action").and_then(Value::as_str) {
                 Some("omit") => continue,
@@ -368,6 +423,23 @@ fn merge_prefix(message: &mut Value, prefix: Option<&str>) {
     message["content"] = Value::Array(blocks);
 }
 
+/// 一次 `error` 响应是不是上下文溢出（`isContextOverflow`）：显式 `overflow` 标志，或错误正文里的常见措辞。
+fn is_overflow(message: &Value) -> bool {
+    if message.get("overflow").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let text = message
+        .get("errorMessage")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_lowercase();
+    text.contains("too long")
+        || text.contains("context length")
+        || text.contains("context window")
+        || text.contains("maximum context")
+        || text.contains("prompt is too long")
+}
+
 fn tool_calls(message: &Value) -> Vec<Value> {
     message
         .get("content")
@@ -413,6 +485,8 @@ async fn end_unanswered(
     entries: Vec<EntryDraft>,
     extra_entries: Vec<StorageWrite>,
 ) -> Result<(), String> {
+    // 这一轮结束的边界：排队的被动写（压缩摘要）先落地（spec §8.7 放置）。
+    place_inbox_writes(rt).await?;
     let mut extra = extra_entries;
     extra.extend(live_write(
         rt,
@@ -469,29 +543,63 @@ async fn phase_prepare(
         .await?;
         return Ok(());
     }
-    // 阻塞压缩等待点（D2 未落）：带 overflow 的 checkpoint 到这里时 A3 直接按 model_error 结束。
-    if checkpoint(task)
+    // 阻塞压缩的等待结果（spec §8.3）：带着 `compacted` 醒来时读一次它的结局。
+    let compacted_in = checkpoint(task)
+        .and_then(|checkpoint| checkpoint.get("compacted"))
+        .and_then(Value::as_i64);
+    let overflow_text = checkpoint(task)
         .and_then(|checkpoint| checkpoint.get("overflow"))
         .and_then(Value::as_str)
-        .is_some()
-    {
-        let text = checkpoint(task)
-            .and_then(|checkpoint| checkpoint.get("overflow"))
-            .and_then(Value::as_str)
-            .unwrap_or("Context overflow")
-            .to_string();
-        end_unanswered(
-            rt,
-            &input,
-            task.id,
-            "model_error",
-            Some(text.clone()),
-            text,
-            Vec::new(),
-            Vec::new(),
-        )
-        .await?;
-        return Ok(());
+        .map(str::to_string);
+    let mut carried_compacted = None;
+    if let Some(compacted) = compacted_in {
+        let (status, entry_id, error) = compaction_outcome(rt, compacted).await?;
+        match status.as_str() {
+            "completed" => {
+                // 溢出压缩必须真产出 summary（有 entryId）才能重试；否则按溢出失败。
+                if overflow_text.is_some() && entry_id.is_none() {
+                    let text = overflow_text
+                        .clone()
+                        .unwrap_or_else(|| "Context overflow".to_string());
+                    end_unanswered(
+                        rt,
+                        &input,
+                        task.id,
+                        "model_error",
+                        Some(text.clone()),
+                        text,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                carried_compacted = Some(compacted);
+            }
+            _ => {
+                // 失败 / faulted / orphaned / aborted：不发请求，输入以 model_error 结算。
+                let detail = if status == "aborted" {
+                    "Compaction was aborted".to_string()
+                } else {
+                    format!(
+                        "Compaction failed: {}",
+                        error.unwrap_or_else(|| status.clone())
+                    )
+                };
+                end_unanswered(
+                    rt,
+                    &input,
+                    task.id,
+                    "model_error",
+                    Some(detail.clone()),
+                    detail,
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .await?;
+                return Ok(());
+            }
+        }
     }
     // 上下文必须以 user / toolResult 结尾（system 不算）：空会话 / continue 之后 → nothing_to_answer。
     let messages = context_messages(rt, input.conversation).await?;
@@ -513,6 +621,67 @@ async fn phase_prepare(
             return Ok(());
         }
     }
+    // 阻塞 / 后台阈值检查（spec §8.3 / §8.7）：只在 `compacted` 缺席、策略开启、窗口 > 0 时。
+    if carried_compacted.is_none() {
+        if let Some((context_window, _)) = backend.model_window(&input.model) {
+            if context_window > 0 {
+                let harness = backend.compaction_settings();
+                let conversation = conversation_compaction_settings(rt).await?;
+                let policy = compaction::compaction_policy(&harness, &input.model, conversation.as_ref());
+                if policy.enabled {
+                    let entries = rt
+                        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let view = compaction::context_view(&entries);
+                    if compaction::select_cut(&view, policy.keep_recent_tokens).is_some() {
+                        let estimate = compaction::estimate_context(&view, &[]);
+                        let blocking_threshold = context_window as i64 - policy.reserve_tokens;
+                        if estimate > blocking_threshold {
+                            let id = crate::tasks::compaction::create_for_task(
+                                rt,
+                                input.conversation,
+                                input.live,
+                                input.model.clone(),
+                                crate::harness::live::CompactionReason::Threshold,
+                                None,
+                                Some(task.id),
+                            )
+                            .await?;
+                            let next = NextState::Waiting {
+                                checkpoint: json!({
+                                    "phase": PHASE_PREPARE,
+                                    "attempt": attempt,
+                                    "compacted": id,
+                                    "threshold": true,
+                                }),
+                                on: vec![id],
+                                policy: crate::tasks::state::JoinPolicy::AllSettled,
+                            };
+                            rt.commit_state(next).await.map_err(|error| error.to_string())?;
+                            return Ok(());
+                        }
+                        let background_threshold = blocking_threshold - policy.background_tokens;
+                        if policy.background_tokens > 0
+                            && estimate > background_threshold
+                            && !has_live_compaction(rt, input.live).await?
+                        {
+                            crate::tasks::compaction::create_for_task(
+                                rt,
+                                input.conversation,
+                                input.live,
+                                input.model.clone(),
+                                crate::harness::live::CompactionReason::Threshold,
+                                None,
+                                None,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
     // 续写基线（#113）：半截回答作为本次 request 的 prefill。
     let prefix = input
         .prefill
@@ -523,8 +692,67 @@ async fn phase_prepare(
     if let Some(prefix) = &prefix {
         checkpoint["prefix"] = json!(prefix);
     }
+    if let Some(compacted) = carried_compacted {
+        checkpoint["compacted"] = json!(compacted);
+    }
     rt.advance(checkpoint).await.map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// 读一条（阻塞）压缩任务的结局：`(status, entryId, errorMessage)`。
+async fn compaction_outcome(
+    rt: &TaskRuntime,
+    id: Id,
+) -> Result<(String, Option<Id>, Option<String>), String> {
+    let record = rt
+        .get_task(id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("compaction task {id} disappeared"))?;
+    let outcome = record.state.get("outcome").cloned().unwrap_or(Value::Null);
+    let status = outcome
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("failed")
+        .to_string();
+    let entry_id = outcome
+        .get("result")
+        .and_then(|result| result.get("entryId"))
+        .and_then(Value::as_i64);
+    let error = outcome
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Ok((status, entry_id, error))
+}
+
+/// 会话自己的压缩设置（`pi.agent.compaction`）。
+async fn conversation_compaction_settings(
+    rt: &TaskRuntime,
+) -> Result<Option<compaction::CompactionSettings>, String> {
+    let document = rt
+        .conversation_document("pi.agent")
+        .await
+        .map_err(|error| error.to_string())?;
+    let Some(document) = document else {
+        return Ok(None);
+    };
+    let Some(value) = document.value.get("compaction") else {
+        return Ok(None);
+    };
+    Ok(compaction::CompactionSettings::from_value(value.clone()).ok())
+}
+
+/// `pi.live.compactions` 是否非空。
+async fn has_live_compaction(rt: &TaskRuntime, live: Id) -> Result<bool, String> {
+    let Some(value) = rt.snapshot(live).await.map_err(|error| error.to_string())? else {
+        return Ok(false);
+    };
+    Ok(value
+        .get("compactions")
+        .and_then(Value::as_array)
+        .is_some_and(|statuses| !statuses.is_empty()))
 }
 
 // ── request ───────────────────────────────────────────────────────────
@@ -607,6 +835,9 @@ async fn phase_request(
         .and_then(|checkpoint| checkpoint.get("prefix"))
         .and_then(Value::as_str)
         .map(str::to_string);
+    let compacted = checkpoint(task)
+        .and_then(|checkpoint| checkpoint.get("compacted"))
+        .and_then(Value::as_i64);
     let messages = context_messages(rt, input.conversation).await?;
     let message = match backend.stream(&model, messages, prefix.clone()).await {
         Ok(message) => message,
@@ -615,7 +846,7 @@ async fn phase_request(
             json!({ "role": "assistant", "content": [], "stopReason": "error", "errorMessage": error, "retryable": true })
         }
     };
-    classify(backend, rt, &input, attempt, &model, prefix, message, None).await
+    classify(backend, rt, &input, attempt, &model, prefix, message, None, compacted).await
 }
 
 // ── classify（request / poll 共用） ───────────────────────────────────
@@ -630,6 +861,7 @@ async fn classify(
     prefix: Option<String>,
     mut message: Value,
     poll_at: Option<u64>,
+    compacted: Option<Id>,
 ) -> Result<(), String> {
     let stop = message
         .get("stopReason")
@@ -652,13 +884,19 @@ async fn classify(
             _ => next_poll,
         };
         let next = NextState::Sleeping {
-            checkpoint: json!({
-                "phase": PHASE_POLL,
-                "attempt": attempt,
-                "model": model,
-                "handle": handle,
-                "pollAt": next_poll,
-            }),
+            checkpoint: {
+                let mut checkpoint = json!({
+                    "phase": PHASE_POLL,
+                    "attempt": attempt,
+                    "model": model,
+                    "handle": handle,
+                    "pollAt": next_poll,
+                });
+                if let Some(compacted) = compacted {
+                    checkpoint["compacted"] = json!(compacted);
+                }
+                checkpoint
+            },
             until: Some(next_poll),
             signals: Vec::new(),
         };
@@ -682,6 +920,8 @@ async fn classify(
     if stop == "stop" || stop == "length" || (stop == "toolUse" && tool_calls(&message).is_empty()) {
         // 答案：与续写基线拼成一条。entry id 用调用方铸的（`input.entry_id`），不另 mint。
         merge_prefix(&mut message, prefix.as_deref());
+        // 这一轮结束的边界：排队的被动写（压缩摘要）先落地（spec §8.7 放置）。
+        place_inbox_writes(rt).await?;
         let entry = json!({
             "id": input.entry_id,
             "conversationId": input.conversation,
@@ -699,6 +939,53 @@ async fn classify(
         return Ok(());
     }
 
+    // 上下文溢出：只重试一次。策略开启、还没压缩过（`compacted` 缺）、范围选得出切点才压缩重试。
+    if stop == "error" && is_overflow(&message) && compacted.is_none() {
+        if let Some((context_window, _)) = backend.model_window(model) {
+            if context_window > 0 {
+                let harness = backend.compaction_settings();
+                let conversation = conversation_compaction_settings(rt).await?;
+                let policy = compaction::compaction_policy(&harness, model, conversation.as_ref());
+                if policy.enabled {
+                    let entries = rt
+                        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    let view = compaction::context_view(&entries);
+                    if compaction::select_cut(&view, policy.keep_recent_tokens).is_some() {
+                        let text = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Context overflow")
+                            .to_string();
+                        let id = crate::tasks::compaction::create_for_task(
+                            rt,
+                            input.conversation,
+                            input.live,
+                            model.clone(),
+                            crate::harness::live::CompactionReason::Overflow,
+                            None,
+                            Some(rt.task_id()),
+                        )
+                        .await?;
+                        let next = NextState::Waiting {
+                            checkpoint: json!({
+                                "phase": PHASE_PREPARE,
+                                "attempt": attempt,
+                                "compacted": id,
+                                "overflow": text,
+                            }),
+                            on: vec![id],
+                            policy: crate::tasks::state::JoinPolicy::AllSettled,
+                        };
+                        rt.commit_state(next).await.map_err(|error| error.to_string())?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     // 错误 / 其它：重试或失败。
     let retryable = stop == "error"
         && message.get("retryable").and_then(Value::as_bool).unwrap_or(false)
@@ -712,11 +999,17 @@ async fn classify(
     if retryable && policy.enabled && attempt <= policy.max_retries {
         let until = now + policy.delay_for(attempt);
         let next = NextState::Sleeping {
-            checkpoint: json!({
-                "phase": PHASE_RETRY,
-                "attempt": attempt,
-                "until": until,
-            }),
+            checkpoint: {
+                let mut checkpoint = json!({
+                    "phase": PHASE_RETRY,
+                    "attempt": attempt,
+                    "until": until,
+                });
+                if let Some(compacted) = compacted {
+                    checkpoint["compacted"] = json!(compacted);
+                }
+                checkpoint
+            },
             until: Some(until),
             signals: Vec::new(),
         };
@@ -893,6 +1186,8 @@ async fn phase_tools(
         }
     }
 
+    // 这一轮继续跑（再请求一次）时，排队的被动写（压缩摘要）还在等真正的结束边界。
+
     // 到 maxTurns 上限：这一轮工具照跑，run 以 unanswered + turn_limit 结束。
     if let Some(max_turns) = backend.max_turns() {
         if turns >= max_turns {
@@ -919,6 +1214,8 @@ async fn phase_tools(
 
     // 全 terminate：run 在 handoff（如果有）之后结束，答案是工具调用那条 assistant。
     if terminate {
+        // 这一轮结束的边界：排队的被动写（压缩摘要）先落地。
+        place_inbox_writes(rt).await?;
         let answer = latest_tool_assistant(rt, input.conversation, input.submission)
             .await
             .unwrap_or(input.entry_id);
@@ -1045,6 +1342,90 @@ async fn end_at_queued_reset(
     Ok(())
 }
 
+/// 这一轮结束的边界：把 inbox 里排队的被动写（压缩摘要的 write submission）落地。
+/// 没心不在焉的写就是一次读。
+async fn place_inbox_writes(rt: &TaskRuntime) -> Result<(), String> {
+    let Some(doc) = rt
+        .conversation_document(inbox::INBOX_KIND)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(());
+    };
+    let items = inbox::items_of(&doc.value);
+    if items.is_empty() {
+        return Ok(());
+    }
+    place_queued_writes(rt, &doc, &items).await
+}
+
+/// 边界上落地排队的**被动写**（压缩摘要的 write submission，spec §8.7 放置）：
+/// 追加 entry、把它从 inbox 删掉，并把那条 submission 结算 `done`（`write` 的 done 带 entry，
+/// 不带 answer）。不等下一次生成 —— 否则排队的手动压缩要等到用户再发一句才生效。
+async fn place_queued_writes(
+    rt: &TaskRuntime,
+    doc: &crate::StoredDocument,
+    items: &[InboxItem],
+) -> Result<(), String> {
+    let mut drafts = Vec::new();
+    let mut placed = Vec::new();
+    let mut remaining = Vec::new();
+    for item in items {
+        // reset 已在上面的分支里带走，这里只处理 head 是数字的 write（压缩摘要）。
+        match item {
+            InboxItem::Write { id, entry }
+                if entry.get("head").and_then(Value::as_i64).is_some() =>
+            {
+                let kind = entry
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pi.compaction")
+                    .to_string();
+                drafts.push(EntryDraft::new(kind, entry.clone()));
+                placed.push(*id);
+            }
+            other => remaining.push(other.clone()),
+        }
+    }
+    if drafts.is_empty() {
+        return Ok(());
+    }
+    let doc_id = doc
+        .record
+        .get("id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "pi.inbox record has no id".to_string())?;
+    let inbox_write = generation::live_fields_change(doc_id, doc, &[("items", Some(json!(remaining)))])
+        .map_err(|error| error.to_string())?;
+    let committed = rt
+        .commit_with(None, drafts, vec![inbox_write])
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut submission_writes = Vec::new();
+    for (index, submission_id) in placed.iter().enumerate() {
+        if let Some(entry_id) = committed.entry_ids.get(index) {
+            if let Some(mut record) = rt
+                .submission(*submission_id)
+                .await
+                .map_err(|error| error.to_string())?
+            {
+                let status = record.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "done" && status != "unanswered" {
+                    record["status"] = json!("done");
+                    record["entry"] = json!(entry_id);
+                    submission_writes.push(StorageWrite::Submission(record));
+                }
+            }
+        }
+    }
+    if !submission_writes.is_empty() {
+        rt.commit_writes(submission_writes)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// 会话当前最新的 head 标记那条 entry 的 id（reset / compaction 的区间下界）。
 /// 工具轮跑完后它就是刚追加的 handoff reset。
 async fn latest_reset_id(rt: &TaskRuntime, conversation: Id) -> Option<Id> {
@@ -1109,7 +1490,16 @@ async fn phase_retry(
         return Ok(());
     }
     let next = NextState::Running {
-        checkpoint: json!({ "phase": PHASE_PREPARE, "attempt": attempt + 1 }),
+        checkpoint: {
+            let mut next_checkpoint = json!({ "phase": PHASE_PREPARE, "attempt": attempt + 1 });
+            if let Some(compacted) = checkpoint(task)
+                .and_then(|value| value.get("compacted"))
+                .and_then(Value::as_i64)
+            {
+                next_checkpoint["compacted"] = json!(compacted);
+            }
+            next_checkpoint
+        },
     };
     rt.commit_state(next).await.map_err(|error| error.to_string())?;
     Ok(())
@@ -1156,7 +1546,8 @@ async fn phase_poll(
             json!({ "role": "assistant", "content": [], "stopReason": "error", "errorMessage": error, "retryable": true })
         }
     };
-    classify(backend, rt, &input, attempt, &model, None, message, Some(poll_at)).await
+    let compacted = cp.get("compacted").and_then(Value::as_i64);
+    classify(backend, rt, &input, attempt, &model, None, message, Some(poll_at), compacted).await
 }
 
 // ── finish / drain（无 hook 直通） ────────────────────────────────────
@@ -1167,6 +1558,8 @@ async fn end_answered(
     answer: Id,
 ) -> Result<(), String> {
     let input = input_of(task)?;
+    // 这一轮结束的边界：排队的被动写（压缩摘要）先落地（spec §8.7 放置）。
+    place_inbox_writes(rt).await?;
     let extra = live_write(rt, input.live, &end_fields(None)).await?;
     let outcome = json!({ "status": "completed", "result": { "entryId": answer } });
     rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), extra)
@@ -1313,15 +1706,13 @@ pub async fn drive_to_end(
     clock: Arc<dyn Clock>,
 ) -> Result<GenerationOutcome, String> {
     loop {
-        let record = scheduler
+        if let Some(record) = scheduler
             .host()
             .load(task_id)
             .await
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| format!("generation task {task_id} disappeared"))?;
-        let st = status(&record).map_err(|error| error.to_string())?;
-        match st {
-            TaskStatus::Terminal => {
+        {
+            if matches!(status(&record), Ok(TaskStatus::Terminal)) {
                 let outcome = record.state.get("outcome").cloned().unwrap_or(Value::Null);
                 let entry_id = outcome
                     .get("result")
@@ -1329,30 +1720,42 @@ pub async fn drive_to_end(
                     .and_then(Value::as_i64);
                 return Ok(GenerationOutcome { outcome, entry_id });
             }
-            TaskStatus::Sleeping => {
-                if let Some(until) = sleep_deadline(&record) {
-                    if until > clock.now_ms() {
-                        clock.wait_until(until).await;
-                    }
-                }
-                scheduler
-                    .run_task_now(task_id, crate::tasks::runtime::InvocationMode::Run)
-                    .await
-                    .map_err(|error| error.to_string())?;
-            }
-            TaskStatus::Completing => {
-                // 没有 owned 子任务的 generation 不应 hold；保守地当终态处理。
+        }
+        if scheduler.is_closing() {
+            return Err("session is closed".to_string());
+        }
+        // 跑一轮调度：会顺带驱动它等待的子任务（阻塞压缩等）。
+        let progressed = scheduler
+            .run_once()
+            .await
+            .map_err(|error| error.to_string())?;
+        if progressed {
+            continue;
+        }
+        if let Some(record) = scheduler
+            .host()
+            .load(task_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            if matches!(status(&record), Ok(TaskStatus::Terminal)) {
                 let outcome = record.state.get("outcome").cloned().unwrap_or(Value::Null);
-                return Ok(GenerationOutcome {
-                    outcome,
-                    entry_id: None,
-                });
+                let entry_id = outcome
+                    .get("result")
+                    .and_then(|result| result.get("entryId"))
+                    .and_then(Value::as_i64);
+                return Ok(GenerationOutcome { outcome, entry_id });
             }
-            TaskStatus::Pending | TaskStatus::Running | TaskStatus::Waiting => {
-                scheduler
-                    .run_task_now(task_id, crate::tasks::runtime::InvocationMode::Run)
-                    .await
-                    .map_err(|error| error.to_string())?;
+        }
+        // 没推进：可能剩睡觉的任务。等到最早睡眠点再跑。
+        let wake = scheduler.wake().await.map_err(|error| error.to_string())?;
+        match wake.at {
+            Some(at) if at > clock.now_ms().max(0) as u64 => clock.wait_until(at).await,
+            Some(at) => clock.wait_until(at + 1).await,
+            None => {
+                return Err(format!(
+                    "generation task {task_id} made no progress and nothing is sleeping"
+                ))
             }
         }
     }
@@ -1439,7 +1842,10 @@ pub async fn run_generation(
 
 /// 用给定 backend 建一个只含 `pi.generation` 的 registry。
 pub fn generation_registry(backend: Arc<dyn GenerationBackend>) -> Arc<dyn TaskRegistry> {
-    Arc::new(StaticRegistry::new(vec![generation_spec(backend)]))
+    Arc::new(StaticRegistry::new(vec![
+        generation_spec(backend.clone()),
+        crate::tasks::compaction::compaction_spec(backend),
+    ]))
 }
 
 /// 按终态 outcome 结算 submission：`completed` → done；`failed` → 读 reason 后 unanswered。
@@ -1469,7 +1875,15 @@ pub async fn settle_outcome(
         .and_then(Value::as_str)
         .unwrap_or(if status == "aborted" { "aborted" } else { "model_error" })
         .to_string();
-    fail_submission(session, submission, &reason, None)
+    // `detail`：阻塞压缩失败那条要带到输入上 —— 「Compaction failed: <error>」（spec §8.7）。
+    let detail = outcome
+        .outcome
+        .get("error")
+        .and_then(|error| error.get("detail"))
+        .and_then(|detail| detail.get("detail"))
+        .cloned()
+        .filter(|detail| !detail.is_null());
+    fail_submission(session, submission, &reason, detail)
         .await
         .map_err(|error| error.to_string())
 }

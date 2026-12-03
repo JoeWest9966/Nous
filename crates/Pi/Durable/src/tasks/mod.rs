@@ -37,6 +37,7 @@
 
 pub mod effect;
 pub mod defs;
+pub mod compaction;
 pub mod generation;
 pub mod limit;
 pub mod machine;

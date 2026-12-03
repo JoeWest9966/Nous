@@ -699,6 +699,80 @@ impl TaskHost {
         Ok(next)
     }
 
+    /// 压缩 / 工具落地用：在同一次事务里 mint 一条 entry 的 id、写 entry，并把任务结算成
+    /// `completed { result: { entryId } }`（entryId 在锁内定，故不能由调用方先拼 outcome）。
+    pub async fn finish_with_entry(
+        &self,
+        id: Id,
+        entry: EntryDraft,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+    ) -> Result<(TaskRecord, Id), CommitError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        let current_status = state::status(&current).map_err(CommitError::Task)?;
+        if current_status.is_terminal() {
+            return Err(CommitError::Terminal);
+        }
+        if abort_mark_rejects && current.abort_requested {
+            return Err(CommitError::AbortMarked);
+        }
+        if current_status != TaskStatus::Running {
+            return Err(CommitError::NotRunning(current_status));
+        }
+        let entry_id = {
+            let storage = storage_mut(&mut guard).map_err(host_commit)?;
+            storage
+                .mint_id()
+                .map_err(|error| host_commit(TaskHostError::Command(CommandError::from(error))))?
+        };
+        let mut entry_value = serde_json::Map::new();
+        entry_value.insert("id".to_string(), json!(entry_id));
+        entry_value.insert("conversationId".to_string(), json!(current.conversation_id));
+        entry_value.insert("kind".to_string(), json!(entry.kind));
+        for (key, value) in entry.fields {
+            if key == "head" && value == serde_json::json!("self") {
+                entry_value.insert("head".to_string(), json!(entry_id));
+            } else {
+                entry_value.insert(key, value);
+            }
+        }
+        let outcome = json!({ "status": "completed", "result": { "entryId": entry_id } });
+        let next = {
+            let held = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                OwnershipIndex::load(storage)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                    .has_owned_live(id)
+            };
+            if held {
+                NextState::Completing { outcome }
+            } else {
+                NextState::Terminal { outcome }
+            }
+        };
+        let staged = machine::commit_state(&current, &next).map_err(CommitError::Task)?;
+        let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
+        let mut writes = vec![
+            StorageWrite::Task(to_value(&staged).map_err(CommitError::Task)?),
+            StorageWrite::Entry(Value::Object(entry_value)),
+        ];
+        if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
+            let docs = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                task_scoped_documents(storage, id).map_err(host_commit)?
+            };
+            for doc in docs {
+                writes.push(StorageWrite::DocumentRetire { id: doc });
+            }
+        }
+        writes.extend(extra);
+        commit_and_publish(&self.session, &mut guard, writes)
+            .await
+            .map_err(|error| host_commit(TaskHostError::Command(error)))?;
+        Ok((staged, entry_id))
+    }
+
     /// 同 [`runtime_commit`](Self::runtime_commit)，但**在同一次事务里**追加若干 entry：
     /// entry id 在存储锁内 mint，与任务记录同批落库（不会与别的写者撞 id）。
     pub async fn runtime_commit_with(
