@@ -22,6 +22,9 @@ use serde_json::{json, Value};
 const CONVERSATIONS: i64 = 32;
 
 /// 一次受理在 id 序列上占的整块（偏移即契约，`wire.md` 的 `pi.system` 那条写着 `+4`）。
+///
+/// 这里故意写**字面偏移**、不引 `SubmitIds` 的常量：判据 1–3 对比的是契约，判据 4 对比的
+/// 是实现 —— 两源比，两边不一致就红（同一个常量读三遍不算判据）。
 const ASSISTANT_OFFSET: i64 = 2;
 const LIVE_OFFSET: i64 = 3;
 const SYSTEM_OFFSET: i64 = 4;
