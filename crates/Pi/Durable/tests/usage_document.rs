@@ -8,7 +8,7 @@
 //! 时间一律走 [`ManualClock`]；provider 用假 backend 报 usage。判据名带 `d3_` 前缀。
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -147,7 +147,7 @@ fn usage(input: i64, output: i64, cost: f64) -> Value {
     })
 }
 
-async fn seed_conversation(path: &PathBuf, conversation: i64, entry: i64, submission: i64) {
+async fn seed_conversation(path: &Path, conversation: i64, entry: i64, submission: i64) {
     let session = Arc::new(Session::open(path).unwrap());
     let mut writes = vec![StorageWrite::Conversation(json!({ "id": conversation }))];
     writes.extend(input_writes(conversation, entry, submission));
@@ -164,7 +164,7 @@ async fn seed_conversation(path: &PathBuf, conversation: i64, entry: i64, submis
 }
 
 /// 同会话的第二笔输入：conversation 行已经在，只追加 entry + submission。
-async fn seed_input(path: &PathBuf, conversation: i64, entry: i64, submission: i64) {
+async fn seed_input(path: &Path, conversation: i64, entry: i64, submission: i64) {
     let session = Arc::new(Session::open(path).unwrap());
     let committed = session
         .commit(
@@ -215,7 +215,7 @@ fn input_at(entry_id: i64, submission: i64, conversation: i64) -> GenerationInpu
 }
 
 async fn drive(
-    path: &PathBuf,
+    path: &Path,
     backend: Arc<ReportingBackend>,
     input: GenerationInput,
 ) -> generation::GenerationOutcome {
@@ -226,13 +226,14 @@ async fn drive(
             .await
             .unwrap();
     if outcome.outcome.get("status").and_then(Value::as_str) != Some("completed") {
-        eprintln!("DEBUG outcome: {:?}", outcome.outcome);
+        // 失败的 outcome 本身不带原因链，断言之外先把它打到 stderr（`--nocapture` 可见）。
+        eprintln!("generation outcome: {:?}", outcome.outcome);
     }
     outcome
 }
 
 /// 会话的 `pi.usage` 文档（`(id, 当前值)`；没建过返回 `None`）。
-async fn usage_document(path: &PathBuf, conversation: i64) -> Option<(i64, Value)> {
+async fn usage_document(path: &Path, conversation: i64) -> Option<(i64, Value)> {
     let storage = Storage::open_read_only(path).unwrap();
     let address = json!({
         "kind": "pi.usage",
@@ -247,7 +248,7 @@ async fn usage_document(path: &PathBuf, conversation: i64) -> Option<(i64, Value
 }
 
 /// 这份文档全部 base 修订的 `(seq, 值)`（升序）。
-async fn usage_bases(path: &PathBuf, document_id: i64) -> Vec<(i64, Value)> {
+async fn usage_bases(path: &Path, document_id: i64) -> Vec<(i64, Value)> {
     let db = pi_durable::LocalDatabase::open_read_only(path).unwrap();
     let sql = format!(
         "SELECT seq, content FROM document_revisions \
@@ -264,7 +265,7 @@ async fn usage_bases(path: &PathBuf, document_id: i64) -> Vec<(i64, Value)> {
 }
 
 /// 某会话里最后一条某 kind 的 entry 记录。
-fn latest_entry(path: &PathBuf, conversation: i64, kind: &str) -> Value {
+fn latest_entry(path: &Path, conversation: i64, kind: &str) -> Value {
     let db = pi_durable::LocalDatabase::open_read_only(path).unwrap();
     let sql = format!(
         "SELECT record FROM entries WHERE conversation_id = {conversation} ORDER BY id DESC"
@@ -280,7 +281,7 @@ fn latest_entry(path: &PathBuf, conversation: i64, kind: &str) -> Value {
 ///
 /// 不写死 entry id：生成过程会按需铸 id（doc / task / entry 共用一个 id 空间），
 /// 写死的 id 会在「上一次运行铸了几个」变化时漂。
-fn latest_entry_seq(path: &PathBuf, conversation: i64, kind: &str) -> Option<i64> {
+fn latest_entry_seq(path: &Path, conversation: i64, kind: &str) -> Option<i64> {
     let db = pi_durable::LocalDatabase::open_read_only(path).unwrap();
     let sql = format!(
         "SELECT id, commit_seq, record FROM entries WHERE conversation_id = {conversation} \
