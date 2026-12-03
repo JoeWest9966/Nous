@@ -1037,6 +1037,10 @@ id 也铸掉并**落库**（占位行或一次 `next_id` 保留提交），或�
 答案 entry 由 final boundary mint。`submit_message` 仍回 `assistant_entry_id` / `live_id`（客户端兼容），
 所以这条缺陷本身没修，只少了两个消费者。
 
+**#159 后记**：已修（准入时整块取号并随那次提交落库，见本文件 2026-12-19 那条与
+`docs/decisions.md` 同日条目）。`group_commit_bench.rs` 的负 id 夹具也改回了生产路径
+（`live: submitted.live_id`）。
+
 ## 2026-12-18 · `#151`：任何提交被拒在任务里都显示「session is closed」
 
 **症状**：生成的终态是 `{"status":"faulted","error":{"message":"session is closed"}}`，但会话
@@ -1081,3 +1085,11 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 
 **解**：排障时临时把那两个分支改成 `CommitError::Task(TaskError::Shape(format!("{error}")))` 看原文；
 写测试时每次 run 用一个未被占用的 entry id，别复用 `seed` 的 entry id。
+
+## 2026-12-19 · `#159`：`entry_id + 2 / +3 / +4` 的算术保留（已修：准入时整块取号）
+
+**症状**：32 条并发受理之后有 96 处「保留位」被别的会话铸走 —— `pi.live` 的候选被占（只能
+另建一个号）、`pi.system` / 答案 entry 的写被拒：`ID 37 already belongs to entry`。
+**根因**：准入只铸 user entry + submission 两个号，`+2..+5` 是调用方的算术，库里没人认账。
+**解**：`SubmitIds::reserve` 一次取 6 号、准入那次提交把水位推过整块（`Storage::reserve_ids`）；
+端点 / 触发器改取 `system_entry_id` / `live_id`。判据 `tests/submit_reservation.rs`（32 并发）。

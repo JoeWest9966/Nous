@@ -683,10 +683,9 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
             .run(TurnRequest {
                 conversation: 1,
                 submission: submitted.submission_id,
-                // 生产同款的 id 算术：submit 同批铸 user entry + submission 两个
-                // id，mint 从库里 max+1 起 —— 终态 entry 用 entry_id+2 才与 mint
-                // 交错不撞（贴 mint 发过的 id 会 IdAlreadyBelongs 假红）。
-                entry_id: submitted.entry_id + 2,
+                // 答案 entry 的候选号：受理时**整块预留**的那一格（`#159` 之前这里是
+                // `submitted.entry_id + 2` 的算术，并发下会被别的受理铸走）。
+                entry_id: submitted.assistant_entry_id,
                 live: candidate_live,
                 model: provider.default_model().clone(),
                 context: Context::new(Vec::new()),

@@ -79,14 +79,79 @@ pub struct SubmitRequest {
 }
 
 /// 受理结果。`status` 现在是 `"queued"` —— 真正的生成由 harness 接手，端点只负责受理。
+///
+/// `assistant_entry_id` / `live_id` / `system_entry_id` 是**这一次受理为接下来那一轮预留的号**
+/// （见 [`SubmitIds`]）。调用方按名字取，**不许再做 `entry_id + 2` 这种算术** —— 那套算术在
+/// `#159` 之前是「没人认账的保留」，并发下必被下一条受理铸走。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmitOutcome {
     pub submission_id: Id,
+    /// 这条 submission 的 user entry。幂等命中且那条 submission 还没放置时是 `0`
+    /// （`input/queued` 的合法形状里没有 `entry`，见下面的注释）—— 但整块保留照旧可用。
     pub entry_id: Id,
+    /// 答案 entry 的候选号（`+2`）。工具轮 / 续跑仍由边界自己铸，取的是块外的号。
+    pub assistant_entry_id: Id,
+    /// `pi.live` 的候选号（`+3`）：起轮 `resolve_live_document` 直接用它建，库里保证是空的。
+    pub live_id: Id,
+    /// 本轮 `pi.system` 的第一条号（`+4`；段表重排时第二条是 `+5`）。
+    pub system_entry_id: Id,
     pub status: String,
 }
 
-/// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission。
+/// 一次受理在 id 序列上占的**整块**（`#159`）。
+///
+/// 偏移就是契约（`wire.md` 的 `pi.system` 那条写着 `entry id = entry_id + 4`）：
+///
+/// | 偏移 | 用途 |
+/// |---|---|
+/// | `+0` | user entry（`entry`） |
+/// | `+1` | submission（`submission`） |
+/// | `+2` | 答案 entry 的候选（`assistant_entry`） |
+/// | `+3` | `pi.live` 的候选（`live`） |
+/// | `+4` / `+5` | `pi.system`（段表重排时两条，`system_entry` 起的连续号） |
+///
+/// **为什么整块取号、只写两个**：`+2` 到 `+5` 的消费者都不在准入里（答案 entry 由 generation
+/// 的边界铸，`pi.live` 由 [`resolve_live_document`] 建，`pi.system` 由端点层写）。从前它们是
+/// **算术保留**：调用方自己算 `entry_id + 2`，库里没人认账，下一条受理正好把号铸走 —— 32 条并发
+/// 对话下必然 `IdAlreadyBelongs`（`docs/pitfalls.md` 2026-12-17）。现在整块先取号，准入那一次提交
+/// 把水位推过整块（[`Storage::reserve_ids`]），号就真是这一轮的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitIds {
+    pub entry: Id,
+    pub submission: Id,
+    pub assistant_entry: Id,
+    pub live: Id,
+    pub system_entry: Id,
+}
+
+impl SubmitIds {
+    /// 一块占几个号：`+0..+5`（`system_entry` 之后还留一格给重排的第二条 `pi.system`）。
+    pub const LEN: usize = 6;
+    pub const ASSISTANT_OFFSET: Id = 2;
+    pub const LIVE_OFFSET: Id = 3;
+    pub const SYSTEM_OFFSET: Id = 4;
+
+    /// 从 user entry 的 id 推出整块（偏移即契约）。**不给分配器动账**：调用方要么是刚取完号，
+    /// 要么是在回一个已经保留过的号（幂等命中）。
+    pub fn of_entry(entry: Id) -> Self {
+        Self {
+            entry,
+            submission: entry + 1,
+            assistant_entry: entry + Self::ASSISTANT_OFFSET,
+            live: entry + Self::LIVE_OFFSET,
+            system_entry: entry + Self::SYSTEM_OFFSET,
+        }
+    }
+
+    /// 新受理：从 id 序列**一次取整块**。落库靠同一次提交（`Storage::reserve_ids` 的注释）。
+    pub fn reserve(storage: &mut Storage) -> Result<Self, StorageError> {
+        let first = storage.reserve_ids(Self::LEN)?.start;
+        Ok(Self::of_entry(first))
+    }
+}
+
+/// 受理一条输入：写一条 `pi.user` entry + 一条 `queued` submission，并**一次取走整轮要用的
+/// id 块**（见 [`SubmitIds`]）。
 pub async fn submit_message(
     session: &Session,
     request: SubmitRequest,
@@ -98,7 +163,7 @@ pub async fn submit_message(
         ));
     }
     let mut guard = session.storage.lock().await;
-    let (entry_id, submission_id) = {
+    let ids = {
         let storage = storage_mut(&mut guard)?;
         if storage.conversation(request.conversation)?.is_none() {
             return Err(CommandError::NotFound(format!(
@@ -114,12 +179,24 @@ pub async fn submit_message(
                 .into_iter()
                 .find(|record| record.get("requestId").and_then(Value::as_str) == Some(request_id))
             {
+                let entry = existing
+                    .get("entry")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                // 整块也回**第一次那一套**：id 不回收，那几号仍只为它留着。只有「还没放置」
+                // （`input/queued` 没有 `entry`，见下面的注释）时不知道第一块从哪起 —— 这一轮
+                // 现取一块（仍是一次取号 + 下一次提交落库，与新建那条路同一条规矩）。
+                let ids = if entry != 0 {
+                    SubmitIds::of_entry(entry)
+                } else {
+                    SubmitIds::reserve(storage)?
+                };
                 return Ok(SubmitOutcome {
                     submission_id: id_of(&existing)?,
-                    entry_id: existing
-                        .get("entry")
-                        .and_then(Value::as_i64)
-                        .unwrap_or_default(),
+                    entry_id: entry,
+                    assistant_entry_id: ids.assistant_entry,
+                    live_id: ids.live,
+                    system_entry_id: ids.system_entry,
                     status: existing
                         .get("status")
                         .and_then(Value::as_str)
@@ -129,8 +206,16 @@ pub async fn submit_message(
             }
         }
 
-        (storage.mint_id()?, storage.mint_id()?)
+        // 新受理：**一整块**一次取完（user entry / submission / 答案 entry / pi.live /
+        // 两条 pi.system）。下面只写前两个，但同一次提交把水位推过整块 —— 剩下四个号不会
+        // 被别的受理铸到（`#159`）。
+        SubmitIds::reserve(storage)?
     };
+    let SubmitIds {
+        entry: entry_id,
+        submission: submission_id,
+        ..
+    } = ids;
 
     let entry = json!({
         "id": entry_id,
@@ -170,6 +255,9 @@ pub async fn submit_message(
     Ok(SubmitOutcome {
         submission_id,
         entry_id,
+        assistant_entry_id: ids.assistant_entry,
+        live_id: ids.live,
+        system_entry_id: ids.system_entry,
         status: "queued".to_string(),
     })
 }
@@ -284,6 +372,9 @@ pub async fn current_live_document(
 /// 取（或建）这条会话的 `pi.live` 文档 id：地址里有在世化身就复用；没有就在**同一次提交**里
 /// 建一份，候选 id 已被占用时铸一个新 id。
 ///
+/// `candidate == 0` 表示「没给候选」：直接铸一个新的（`0` 不是合法记录 id，也永不会被铸到）。
+/// 触发器与 `#158` 之后的生产轮次走`0` 或准入保留的 `live_id`，两条都安全。
+///
 /// 为什么不是「调用方拿 `entry_id + 3` 当候选、轮次自己建」：起轮前还可能写系统段
 /// （`pi.system`）和 generation 任务，它们会占掉候选 id；`DocumentCreate` 撞上已有记录会
 /// 直接拒绝并把会话关掉。这里先把地址与 id 分配收敛到一个入口。
@@ -308,7 +399,7 @@ pub async fn resolve_live_document(
     }
     let id = {
         let storage = storage_mut(&mut guard)?;
-        if storage.id_in_use(candidate)? {
+        if candidate == 0 || storage.id_in_use(candidate)? {
             storage.mint_id()?
         } else {
             candidate
