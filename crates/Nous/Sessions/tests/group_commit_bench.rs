@@ -215,6 +215,11 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
     let path = temp_db(&tag);
     println!("… 基准库: {}", path.display());
 
+    // 落定两秒再开量：上一档（上一个进程）留下的脏页回写会落进**这一档的第一个探针窗口**里。
+    // 实测：紧跟满负荷那档跑 1 ms 档，单次提交中位数从 1.16 ms 变成 2.5-3.9 ms（同一档单独跑是
+    // 1.16）。两秒是「让内核把上一档的 WAL 落完」，不是调结果 —— 它发生在任何计时之前。
+    std::thread::sleep(Duration::from_secs(2));
+
     let mut storage = Storage::open(&path).expect("打开");
     storage.set_commit_latency(
         (latency_ms > 0).then(|| Duration::from_millis(latency_ms)),
