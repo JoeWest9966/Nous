@@ -64,6 +64,8 @@ pub struct Storage {
     /// `close()` 之后为 true。**这就是「关了」的全部状态**：没有连接池、没有重连、没有后台任务，
     /// 只有一个门闩（理由见 [`Storage::close`]）。
     closed: bool,
+    /// 模拟一次「存储往返」要多久，见 [`Storage::set_commit_latency`]。默认 `None` = 不模拟。
+    commit_latency: Option<std::time::Duration>,
 }
 
 impl Storage {
@@ -79,6 +81,7 @@ impl Storage {
             base_next_id: next_id,
             cache: Mutex::new(DocumentCache::new()),
             closed: false,
+            commit_latency: None,
         })
     }
 
@@ -95,7 +98,24 @@ impl Storage {
             base_next_id: next_id,
             cache: Mutex::new(DocumentCache::new()),
             closed: false,
+            commit_latency: None,
         })
+    }
+
+    /// 给基准用：**模拟一次存储往返的延迟**（默认 `None`，即本地 SQLite 的真实代价）。
+    ///
+    /// 存在的理由只有一个：`docs/bench-commit.md` 的「group commit 前置基线」要回答
+    /// 「如果一次提交的往返是 1 / 4 ms（远地后端），这条单写线每秒能跑几个 run」。本地
+    /// SQLite 没有网络往返，`docs/bench-commit.md` 量到的单次提交是 0.08-0.2 ms 量级 ——
+    /// 所以那组数字只能注入，不能等它自己出现。
+    ///
+    /// 位置是**提交整段之前**：设了之后每次 [`commit`](Self::commit) 先阻塞这么久再开事务。
+    /// 与真实后端一致（往返与事务都在写线里，别人排队等），所以注入出来的就是「线被往返
+    /// 占住」的效果。它**不是**语义开关：不改任何落库结果、不改 seq、不改回执时机；唯一
+    /// 的用途是把「远地存储」这个假设变成可测量的数字。执行期间阻塞线程（真 SQLite 也是
+    /// 阻塞调用，同一个形状）。
+    pub fn set_commit_latency(&mut self, latency: Option<std::time::Duration>) {
+        self.commit_latency = latency;
     }
 
     pub fn store(&self) -> &SqliteStore {
@@ -292,6 +312,11 @@ impl Storage {
         F: FnMut(usize, Seq),
     {
         self.ensure_open()?;
+        // 基准的往返注入（`set_commit_latency`）：在事务之前、在写线之内。默认是 `None`，
+        // 这一行在线上就是一次分支预测。
+        if let Some(latency) = self.commit_latency {
+            std::thread::sleep(latency);
+        }
         let schema = self.store.schema().clone();
         let base_next_id = self.next_id;
 
