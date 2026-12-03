@@ -298,6 +298,14 @@ impl TaskRuntime {
         self.scheduler.runtime_get_task(id).await
     }
 
+    /// 铸一个新 id（D1 #150）。边界要在**同一次提交**里写 entry / submission / 后继任务，
+    /// 所以先在这里拿 id，再自己拼那批写（与 [`commit_with`](Self::commit_with) 的 entry 薄荷
+    /// 同一分配器；`mint_id` 只推进内存分配器，随下一批提交落库）。
+    pub async fn mint_id(&self) -> Result<Id, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_mint_id().await
+    }
+
     /// 一批任务的终态 outcome（按给定顺序）。任一未终态就报错。
     pub async fn outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {
         self.gate()?;
