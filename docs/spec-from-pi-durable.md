@@ -53,7 +53,7 @@
 | §10 / §11 存储契约与后端 | SQLite + 一致性套件 | 已落；多后端不采纳 |
 | Reset / Handoff（§6 + README） | 开新上下文、工具 handoff | 已落（A4 #137：`reset()` 命令 + `pi.inbox` 最小队列；`pi.generation` 在工具轮边界落地 reset、`control.handoff` 继续 run、`control.terminate` 结束；`context` 按 head 标记切新上下文。判据 `generation_reset.rs`。**生产 `turn.rs` 接线仍待薄壳**，见 decisions 2026-12-13 A4） |
 | ExecutionEnv（§2.2 / §8.4） | 每会话执行环境 | **B5 #142** |
-| group-commit（`docs/group-commit.md`） | 提交合批 | **D6 #155**（最后，benchmark 先行） |
+| group-commit（`docs/group-commit.md`） | 提交合批 | **D6 #155：暂缓（有数据）** —— 我们的往返是本地一次函数调用（`Storage::commit` 中位数 0.082 ms），线上真实节拍下写线只占 1.1-1.5%；注入 4 ms 才撞线（23-25 runs/s，与上游改前 26.8 一致）。决定 / 反悔点见 `docs/decisions.md` 2026-12-17，数字与跑法见 `docs/bench-commit.md` |
 
 ## 2. 总验收判据
 
