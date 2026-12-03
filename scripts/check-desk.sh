@@ -4,9 +4,13 @@
 #   ./scripts/check-desk.sh
 #
 # 断言三件事（缺一不可）：
-#   1. GET /v1/capabilities 里 presets.enabled == true 且 reason 消失；
-#   2. PUT 一条模板后 GET /v1/presets/Session-Template 200 且 items 非空；
-#   3. #61：GET /v1/combos/Session-Template 200。
+#   1. GET /v1/capabilities 里 `Presets` 模块 enabled == true 且 reason 消失；
+#   2. PUT 一条模板后 GET /v1/presets/Session-Template 200 且 `presets` 非空；
+#   3. #61：GET /v1/combos/Ultimate-Template 200 且 `combos` 是数组。
+#
+# 载荷以 `wire.md` 的 §`/v1/presets` 为准：模块名是 `Presets`（旧的 `presets` 已拆成
+# `Presets` / `Presets-Admin` / `Combos`），`PUT` 的 body 是**扁平**的 preset（不是 `{preset:…}`），
+# 名册键是 `presets`（不是 `items`），combos 的段是 `Ultimate-Template`。
 #
 # SKIP 不是 PASS：任何一步跑不起来都打印 SKIP 到 stderr 并退出非 0。
 set -uo pipefail
@@ -29,7 +33,7 @@ trap 'kill ${PID:-} 2>/dev/null || true; wait ${PID:-} 2>/dev/null || true; rm -
 
 mkdir -p "$TMP/home" "$TMP/presets"
 cat >"$TMP/preset.json" <<'JSON'
-{"name":"desk-gate","summary":"判据样本","description":"","category":["默认"],"spec":{"v":1},"requestId":"desk-gate-1"}
+{"v":1,"name":"desk-gate","summary":"判据样本","description":"","category":["默认"],"requestId":"desk-gate-1"}
 JSON
 
 env HOME="$TMP/home" \
@@ -64,10 +68,10 @@ check() { # $1=描述 $2=实际值 $3=期望值
 }
 
 CAP=$(curl -sS --max-time 5 "http://$ADDR/v1/capabilities")
-ENABLED=$(printf '%s' "$CAP" | python3 -c 'import json,sys; m=[m for m in json.load(sys.stdin)["modules"] if m["name"]=="presets"]; print("true" if m and m[0]["enabled"] is True else "false")')
-HAS_REASON=$(printf '%s' "$CAP" | python3 -c 'import json,sys; m=[m for m in json.load(sys.stdin)["modules"] if m["name"]=="presets"]; print("true" if m and "reason" in m[0] else "false")')
-check 'capabilities.presets.enabled' "$ENABLED" 'true'
-check 'capabilities.presets.reason 消失' "$HAS_REASON" 'false'
+ENABLED=$(printf '%s' "$CAP" | python3 -c 'import json,sys; m=[m for m in json.load(sys.stdin)["modules"] if m["name"]=="Presets"]; print("true" if m and m[0]["enabled"] is True else "false")')
+HAS_REASON=$(printf '%s' "$CAP" | python3 -c 'import json,sys; m=[m for m in json.load(sys.stdin)["modules"] if m["name"]=="Presets"]; print("true" if m and "reason" in m[0] else "false")')
+check 'capabilities.Presets.enabled' "$ENABLED" 'true'
+check 'capabilities.Presets.reason 消失' "$HAS_REASON" 'false'
 
 CODE=$(curl -sS --max-time 5 -o "$TMP/put.json" -w '%{http_code}' \
 	-X PUT -H 'content-type: application/json' \
@@ -78,17 +82,17 @@ check 'PUT /v1/presets/Session-Template/desk-gate' "$CODE" '201'
 CODE=$(curl -sS --max-time 5 -o "$TMP/roster.json" -w '%{http_code}' \
 	"http://$ADDR/v1/presets/Session-Template")
 check 'GET /v1/presets/Session-Template' "$CODE" '200'
-COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["items"]))' "$TMP/roster.json")
+COUNT=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["presets"]))' "$TMP/roster.json")
 if [ "$COUNT" -ge 1 ]; then
-	printf '  ✓ roster.items 非空: %s 条\n' "$COUNT"
+	printf '  ✓ roster.presets 非空: %s 条\n' "$COUNT"
 else
-	printf '  ✗ roster.items 是空的 —— Desk 模板页会白屏\n' >&2
+	printf '  ✗ roster.presets 是空的 —— Desk 模板页会白屏\n' >&2
 	FAILED=$((FAILED + 1))
 fi
 
 CODE=$(curl -sS --max-time 5 -o "$TMP/combos.json" -w '%{http_code}' \
-	"http://$ADDR/v1/combos/Session-Template")
-check 'GET /v1/combos/Session-Template' "$CODE" '200'
+	"http://$ADDR/v1/combos/Ultimate-Template")
+check 'GET /v1/combos/Ultimate-Template' "$CODE" '200'
 COMBOS_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1]))["combos"], list) else "false")' "$TMP/combos.json")
 check 'combos 是数组' "$COMBOS_OK" 'true'
 

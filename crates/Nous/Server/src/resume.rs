@@ -6,6 +6,8 @@
 //!   不写 entry、不清 `generation`；
 //! - **sessions** 起这一轮（`nous_sessions::commands::resume_orphan`）：`TurnRequest`、
 //!   驱动、失败收敛都是会话自己的面（票面第 2 条本来就写在 sessions）；
+//! - **sessions 的 `pi.generation` 任务**拥有起轮语义（`prepare` 写 `generation.startedAt`
+//!   与续写基线；`run_generation` 用原 submission id 结算）。本文件不重复实现那些。
 //! - **这里**（app 层）只做它才做得了的两件：注入时钟、解析模型（要编目与会话配置）。
 //!
 //! 续写**不写第二条 `pi.user`**、**复用原来那条 submission**、终态 entry 的 `reason` 仍是
@@ -20,12 +22,17 @@
 //!
 //! ## 半截文本走哪条路
 //!
-//! 它留在 `pi.live.generation.message` 里：起轮时被写成 **live 的基线**（一条文本块），
-//! 于是续写期间的每次 partial 提交都是「基线 + 增量」→ `text_delta` 帧（客户端上的正文
-//! 接着长，不被抹掉）。同时它作为 **assistant prefill** 交给 provider；终态 entry 里是
-//! 「半截 + 续写」拼起来的全文（`nous_sessions::turn` 的 `merge_prefill`）。
+//! 它留在 `pi.live.generation.message` 里：起轮时由 `pi.generation` 的 **`prepare`** 写成
+//! live 的基线（一条文本块），于是续写期间的每次 partial 提交都是「基线 + 增量」→
+//! `text_delta` 帧（客户端上的正文接着长，不被抹掉）。同时它作为 **assistant prefill**
+//! 交给 provider（`GenerationInput.prefill` → `stream_response`）；终态 entry 里是
+//! 「半截 + 续写」拼起来的全文（`harness::generation` 的 `attach_prefill`）。
 //! 历史里仍只有一个 assistant 气泡 —— 不选「先把半截落成一条 entry 再重跑」那条路，
 //! 那会在桌面端多出一个气泡（协议里没有按 `submissionId` 合并这回事）。
+//!
+//! 这四条语义（半截基线 / prefill / 不写第二条 `pi.user` / 复用原 submission、settle 用原 id）
+//! 现在**都在 `pi.generation` 的 `prepare` 与 `run_generation` 收尾里**；本文件不再是它们的
+//! 另一半实现，只剩「扫出来 → 解析模型 → 把计划交给 sessions 起轮」这一跳。
 
 use std::sync::Arc;
 
