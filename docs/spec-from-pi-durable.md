@@ -41,7 +41,7 @@
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23；C5 #148：段按 section key 进 `sections`、`shown` 由已提交 `pi.system` 重放、`tag` 包裹与 key 校验在渲染侧、`pi.system` 收敛到一个写入口；`instructions` 最后 / 段顺序重排 / `SystemMessage` 之外的 context 裁剪未做） |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
-| §8.2 `pi.live` | 类型面已落；提交纪律 | **D4 #153** |
+| §8.2 `pi.live` | 类型面 + 提交纪律（每状态转换一次提交；工具槽全生命周期 + 节流发布） | 已落（D4 #153） |
 | §8.3 Generation | 七相位任务 | 已落骨架（A3 #136：`tasks::generation` 七相位 `TaskSpec` + 生产适配器 `nous_sessions::generation_backend`；判据 `generation_task.rs` / `generation_adapter.rs`）。**`turn.rs` 薄壳待接线**（等 A4/C4/D1，见 decisions 2026-12-13） |
 | §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 `call` / `execute` / `parked` + abort handler；`call` / `execute` 在 C3 #146 上带 `beforeTool` / `afterTool` 链与 gate park；调用身份 **C1 #144**） |
 | §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |

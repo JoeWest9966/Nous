@@ -14,12 +14,23 @@ use pi_durable::harness::generation::{
     self, assistant_entry, generation_change, live_record, ClassifyRequest, RetryPolicy,
     StreamRequest,
 };
+use pi_durable::harness::live;
+use pi_durable::harness::live::{
+    admit_tool_slots, append_tool_output, end_tool_slots, finish_tool_slot, set_tool_output,
+    start_tool_slot, SlotProgress, ToolSlot, ToolStatus,
+};
+use pi_durable::harness::clock::Clock;
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::types::TerminalReason;
 
-use pi_durable::{DocumentContent, Id, StorageWrite};
+use pi_durable::{DocumentContent, Id, StorageWrite, StoredDocument};
 use nous_env::ExecutionEnv;
+use pi_ai::TextContentOrImage;
+use pi_ai::tool::ToolResultPartial;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 /// 一轮的输入。
 #[derive(Debug, Clone)]
@@ -280,6 +291,241 @@ impl HarnessTurnDriver {
     }
 }
 
+/// 读快照 → 造一条 `pi.live` 写 → 提交。**每次状态转换各调一次**（D4 #153 的纪律：
+/// 书签类变更没有自家节拍，不许攒到下一次别的事件）。构造器返回 `None` = 这次转换无写
+/// （槽不在、轮里没有调用），不提交空批。
+async fn commit_live_change(
+    session: &Session,
+    live: Id,
+    build: impl Fn(&StoredDocument) -> Result<Option<StorageWrite>, pi_durable::harness::HarnessError>,
+) -> Result<(), String> {
+    let snapshot = session
+        .snapshot(live)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("pi.live {live} 不在：起轮那次提交没落库"))?;
+    let Some(write) = build(&snapshot).map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+    let committed = session
+        .commit(vec![write], CommitOptions::default())
+        .await
+        .map_err(|error| error.to_string())?;
+    if committed.stored == 0 {
+        return Err(format!("live commit refused: {:?}", committed.refused));
+    }
+    Ok(())
+}
+
+/// 一个工具槽的进度发布器（`on_update` 收 partial → 节流提交进 `pi.live.tools`）。
+///
+/// 纪律（D4 #153）：节流**只管进度、不管状态** ——
+/// [`commit_live_change`] 的每次状态转换提交都不经过时间闸；只有输出增量按
+/// [`live::output_pause_ms`]（100 ms 最小间隔 + 100 KiB/s 配速）节流，且任何时刻至多一次
+/// 提交在飞（单飞：期间到达的 partial 合并进下一次）。上游用 `Progress` + deferred commit，
+/// 本库 deferred 不做（decisions 永久），所以每次都是真提交。
+struct ToolSlotPublisher {
+    live: Id,
+    session: Arc<Session>,
+    clock: Arc<dyn Clock>,
+    call_id: String,
+    inner: Arc<PublisherInner>,
+}
+
+impl Clone for ToolSlotPublisher {
+    fn clone(&self) -> Self {
+        Self {
+            live: self.live,
+            session: self.session.clone(),
+            clock: self.clock.clone(),
+            call_id: self.call_id.clone(),
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+/// 发布器共享的那一半（闭包与驱动方同一个状态；`Clone` 只是 `Arc` 的克隆）。
+struct PublisherInner {
+    state: Mutex<PublisherState>,
+    /// 单飞：一次提交在飞时不另起（期间的变化合并进下一次）。
+    in_flight: AtomicBool,
+    /// 最后一次提交的任务（`stop_and_flush` 等它落定，再做终局 flush）。
+    last_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+/// 发布器攒着的那一截：工具交来的**全量**输出（bash 每次给全量）vs 已提交的。
+struct PublisherState {
+    /// 工具交来的最新全文。
+    latest: String,
+    /// 已提交进 `pi.live` 的前缀（追加配准；配不上就整段覆盖）。
+    published: String,
+    dirty: bool,
+    /// 下一次进度提交最早的时刻（`None` = 还没提交过，下一个 partial 立刻提交）。
+    next_at: Option<u64>,
+}
+
+impl ToolSlotPublisher {
+    fn new(live: Id, session: Arc<Session>, clock: Arc<dyn Clock>, call_id: String) -> Self {
+        Self {
+            live,
+            session,
+            clock,
+            call_id,
+            inner: Arc::new(PublisherInner {
+                state: Mutex::new(PublisherState {
+                    latest: String::new(),
+                    published: String::new(),
+                    dirty: false,
+                    next_at: None,
+                }),
+                in_flight: AtomicBool::new(false),
+                last_handle: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// 交给 `AgentTool::execute` 的 `on_update`：**同步**回调，只攒 + 排提交。
+    /// 每次调用现造一份闭包（Arc 克隆共享同一个状态），工具整个 `execute` 只拿一份。
+    fn on_update(&self) -> Arc<dyn Fn(ToolResultPartial) + Send + Sync> {
+        let publisher = self.clone();
+        Arc::new(move |partial| publisher.observe(partial))
+    }
+
+    fn observe(&self, partial: ToolResultPartial) {
+        let text = partial_text(&partial);
+        let mut state = self.inner.state.lock().expect("not poisoned");
+        if text.is_empty() {
+            return;
+        }
+        state.latest = text;
+        state.dirty = true;
+        let due = state.next_at.is_none_or(|at| self.clock.now_ms() >= at);
+        drop(state);
+        if !due {
+            return;
+        }
+        // 单飞：在飞就让 dirty 留着（终局 flush 收走）。
+        if self
+            .inner
+            .in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let publisher = self.clone();
+        let handle = tokio::spawn(async move { publisher.publish().await; });
+        *self.inner.last_handle.lock().expect("not poisoned") = Some(handle);
+    }
+
+    /// 一次进度提交：快照 → 追加（或整段覆盖）→ 提交。返回写入的字节数（配速用）。
+    async fn publish(&self) -> usize {
+        let (chunk, whole) = {
+            let mut state = self.inner.state.lock().expect("not poisoned");
+            if !state.dirty || state.latest.is_empty() {
+                state.dirty = false;
+                self.inner.in_flight.store(false, Ordering::SeqCst);
+                return 0;
+            }
+            state.dirty = false;
+            let aligned = state.latest.starts_with(&state.published);
+            let chunk = if aligned {
+                state.latest[state.published.len()..].to_string()
+            } else {
+                state.published.clear();
+                state.latest.clone()
+            };
+            (chunk, !aligned)
+        };
+        if chunk.is_empty() {
+            self.inner.in_flight.store(false, Ordering::SeqCst);
+            return 0;
+        }
+        let written = match self.write_output(&chunk, whole).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // 进度提交失败不拖垮这一轮：输出回到「未提交」，终局 flush 再试一次。
+                eprintln!("nous-sessions: 工具 {} 进度提交失败（{error}），终局 flush 重试", self.call_id);
+                self.inner.in_flight.store(false, Ordering::SeqCst);
+                return 0;
+            }
+        };
+        {
+            let mut state = self.inner.state.lock().expect("not poisoned");
+            if whole {
+                state.published = chunk.clone();
+            } else {
+                state.published.push_str(&chunk);
+            }
+            state.next_at = Some(self.clock.now_ms() + live::output_pause_ms(written));
+        }
+        self.inner.in_flight.store(false, Ordering::SeqCst);
+        written
+    }
+
+    /// 快照 → 追加 / 覆盖 → 一次提交。
+    async fn write_output(&self, chunk: &str, whole: bool) -> Result<usize, String> {
+        let snapshot = self
+            .session
+            .snapshot(self.live)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("pi.live {} 不在：起轮那次提交没落库", self.live))?;
+        let write = if whole {
+            set_tool_output(self.live, &snapshot, &self.call_id, chunk)
+        } else {
+            append_tool_output(self.live, &snapshot, &self.call_id, chunk)
+        }
+        .map_err(|error| error.to_string())?;
+        let Some(write) = write else {
+            return Ok(0);
+        };
+        let committed = self
+            .session
+            .commit(vec![write], CommitOptions::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        if committed.stored == 0 {
+            return Err(format!("live commit refused: {:?}", committed.refused));
+        }
+        Ok(utf8_len(chunk))
+    }
+
+    /// 工具 `execute` 返回之后：等在飞的那次落定，再做**终局 flush**（上游：终态提交前的
+    /// 最后一次 flush）。dirty 还在就再提交一次。
+    async fn stop_and_flush(&self) {
+        let handle = self
+            .inner
+            .last_handle
+            .lock()
+            .expect("not poisoned")
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+        while self.inner.state.lock().expect("not poisoned").dirty {
+            self.publish().await;
+        }
+    }
+}
+
+/// `on_update` 载荷里的正文（文本块拼起来；图片等非文本块不计入工具输出）。
+fn partial_text(partial: &ToolResultPartial) -> String {
+    partial
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            TextContentOrImage::Text(text) => Some(text.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// chunk 的 UTF-8 字节数（配速按字节算，与上游 `utf8ByteLength` 同一条）。
+fn utf8_len(text: &str) -> usize {
+    text.len()
+}
+
 /// 续写基线：库里的半截正文收成**一条** assistant 消息。
 ///
 /// 为什么归一成一条文本块：`flush` 的 `attach_prefill` 要能在同一个块上追加（`a` 而不是
@@ -423,7 +669,36 @@ impl TurnDriver for HarnessTurnDriver {
                 _ => None,
             })
             .collect();
-        for call in tool_blocks {
+
+        // D4 #153：工具轮开始 —— 全部槽 `pending`，**一次提交**（上游在「追加工具调用那条
+        // assistant」的提交里建全部槽；本库最小轮次没有那条 entry，提交点就是开跑前这一次）。
+        // 纪律：每次状态转换自带一次提交，不许攒到下一次别的事件。
+        let slots: Vec<ToolSlot> = tool_blocks
+            .iter()
+            .map(|call| ToolSlot {
+                progress: SlotProgress {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    status: ToolStatus::Pending,
+                    output: None,
+                    dropped_bytes: None,
+                    dropped_lines: None,
+                    details: None,
+                    diagnostics: None,
+                },
+                task_id: None,
+                unoffered: false,
+                entry: None,
+            })
+            .collect();
+        if !slots.is_empty() {
+            commit_live_change(&self.session, live, |snapshot| {
+                admit_tool_slots(live, snapshot, &slots)
+            })
+            .await?;
+        }
+
+        for call in tool_blocks.iter() {
             tool_calls.push(call.id.clone());
 
             // spec §8.4：**每次执行前**用 `HarnessOptions.env` 造一次环境，并在它上面跑工具。
@@ -445,6 +720,11 @@ impl TurnDriver for HarnessTurnDriver {
                 None => (*self.runtime.tools).clone(),
             };
             if let Some(error) = env_error {
+                // 槽没跑过（pending → done，不进 running）：状态转换照样自带一次提交。
+                commit_live_change(&self.session, live, |snapshot| {
+                    finish_tool_slot(live, snapshot, &call.id, None)
+                })
+                .await?;
                 context.messages.push(Message::ToolResult(Box::new(
                     pi_ai::types::ToolResultMessage {
                         role: Default::default(),
@@ -463,18 +743,42 @@ impl TurnDriver for HarnessTurnDriver {
                 )));
                 continue;
             }
-            let tool = tools
-                .get(&call.name)
-                .ok_or_else(|| format!("unknown tool: {}", call.name))?;
-            let result = tool
+            let tool = match tools.get(&call.name) {
+                Some(tool) => tool,
+                None => {
+                    // 未知工具：槽先收尾（done），再按既有行为报错 —— 不把 `tools` 留在
+                    // live 里（下一次提交 `checkpoint_when` 就永远为假）。
+                    commit_live_change(&self.session, live, |snapshot| {
+                        finish_tool_slot(live, snapshot, &call.id, None)
+                    })
+                    .await?;
+                    return Err(format!("unknown tool: {}", call.name));
+                }
+            };
+            // pending → running：**一次提交，不被节流闸住**（节流只管进度，ticket D4）。
+            // 客户端在这一次提交里就看到 `running` —— 不等工具结束。
+            commit_live_change(&self.session, live, |snapshot| {
+                start_tool_slot(live, snapshot, &call.id)
+            })
+            .await?;
+            // 跑工具：进度经 `on_update` 收，节流后提交进槽（见 `ToolSlotPublisher`）。
+            let publisher =
+                ToolSlotPublisher::new(live, self.session.clone(), clock.clone(), call.id.clone());
+            let executed = tool
                 .execute(
                     &call.id,
                     call.arguments.clone(),
                     abort_token(&self.session),
-                    std::sync::Arc::new(|_| {}),
+                    publisher.on_update(),
                 )
-                .await
-                .map_err(|error| error.to_string())?;
+                .await;
+            // 终局 flush（等在飞的那次落定，再补最后一截），然后 running → done。
+            publisher.stop_and_flush().await;
+            commit_live_change(&self.session, live, |snapshot| {
+                finish_tool_slot(live, snapshot, &call.id, None)
+            })
+            .await?;
+            let result = executed.map_err(|error| error.to_string())?;
             context.messages.push(Message::ToolResult(Box::new(
                 pi_ai::types::ToolResultMessage {
                     role: Default::default(),
@@ -488,6 +792,15 @@ impl TurnDriver for HarnessTurnDriver {
                     timestamp: chrono_millis() as i64,
                 },
             )));
+        }
+
+        // 工具轮结束：整键删 `tools`（生成回到 request 的那次提交；之后 live 是完整 base，
+        // delta 链最多跨一次生成或一轮工具的重叠执行 —— 上游 checkpoint_when 那条 REMINDER）。
+        if !tool_blocks.is_empty() {
+            commit_live_change(&self.session, live, |snapshot| {
+                end_tool_slots(live, snapshot)
+            })
+            .await?;
         }
 
         if !tool_calls.is_empty() {

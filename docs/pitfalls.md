@@ -914,6 +914,15 @@ extension_crash/abandoned 五值），中途的工具调用轮不是终态，不
 **解**：中途 assistant entry 不写 `reason`（终态才写 `done`）；调试存储失败时看**第一次**报错，别被
 `session is closed` 误导。
 
+## 工具槽的第一次进度提交必须是 `Set`，不是 `Append`（D4 #153）
+
+- 症状：槽刚进 `running`（`output` 键还不存在）就发 `Append(["tools",i,"output"])`，
+  draft 直接 `unresolvable path`。
+- 根因：chord 的 `append_text` 要求路径当前**真的是字符串**；上游那句「`output` 作为一个
+  字符串字段赋值，Chord 再 diff 成追加」就是这个意思 —— 第一次没有旧值可追加。
+- 解：`append_tool_output` 里先查槽有没有 `output`，没有就走 `set_tool_output`（整段），
+  之后的增量才是 `a`。发布器侧同理：全量与已提交前缀配不上时整段覆盖。
+
 ## 2026-12-16 · D1：预铸 entry id 小于边界新 mint 的 id → 后继 run「nothing_to_answer」
 
 **症状**：final 边界选中 followUp/steer 起后继 run，新 run 的 `prepare` 判 `nothing_to_answer`。
