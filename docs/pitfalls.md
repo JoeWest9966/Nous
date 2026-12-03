@@ -1063,3 +1063,8 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 **症状**：SSE 压测里「慢消费者该被断开」永远绿，可实现明明还在 `Lagged(_) => continue`。
 **根因**：帧太小，全进了内核发送缓冲 —— 客户端不读也压不满链路，`Lagged` 根本没发生。
 **解**：慢消费者判据要喂够**字节 × 帧数**（8 KiB × 2000），并断言「最后收到的 seq < 总数」。
+
+- 症状：调度器收尾内置任务时读 `record.state.checkpoint.phase` 判断「这一轮答过没有」，永远读到空。
+  根因：`completing` / `terminal` 的写入会**摘掉 checkpoint**（§5.1 / §5.3），收尾发生在拿终态
+  记录的时候，phase 已经不在记录里。解：判据只能来自 `pi.live.run`（`afterRun` / `yield`）与
+  submissions 的 `done` —— 那才是「答案是否已经落库」的真相（#157）。
