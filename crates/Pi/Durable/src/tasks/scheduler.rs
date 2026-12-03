@@ -880,6 +880,7 @@ impl Scheduler {
             conversation,
             "aborted",
             true,
+            self.now_ms() as u64,
         )
         .await
         .map_err(|error| SchedulerError::Message(error.to_string()))?;

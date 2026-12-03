@@ -113,14 +113,11 @@ async fn inject_system_sections(
     }
 
     // 4. 唯一写入口：同一份 shown / desired 交给 planner；空 = 零增量。
-    //    `pi.system` 的号是受理时**整块预留**的第一格（`#159`）：不再在这里算 `entry_id + 4`。
+    //    这里的 `entry_id` 是受理时**整块预留**的那条 system entry 号（#159 评审：
+    //    wire.md 不再承诺 entry_id + 4，端点层只认预留号）。
     let writes = pi_durable::session::system::writes(
         session_id,
-<<<<<<< HEAD
-        entry_id + 4,
-=======
-        submitted.system_entry_id,
->>>>>>> integration/pi-durable-align
+        entry_id,
         &shown,
         &desired,
         "extensions",
@@ -430,7 +427,7 @@ async fn messages(
                 attempt: 1,
                 prefill: None,
             },
-            Some(entry_id),
+            Some(admission.system_entry_id),
         )
         .await;
     }

@@ -188,7 +188,7 @@ async fn queue_input(
         request_id,
         notify: None,
     };
-    let outcome = submissions::admit(session, conversation, &draft)
+    let outcome = submissions::admit(session, conversation, &draft, 1_000)
         .await
         .expect("忙时准入 = 排队");
     assert_eq!(outcome.status, pi_durable::types::SubmissionStatus::Queued);

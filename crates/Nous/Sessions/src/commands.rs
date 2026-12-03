@@ -87,6 +87,9 @@ pub struct SubmitAdmission {
     pub status: String,
     /// live 文档候选 id（只有落地起轮时才有意义；排队时是 0）。
     pub live_id: i64,
+    /// 本轮 `pi.system` 段的预留 entry id（受理时整块取号；排队时是 0）。
+    /// #159 评审：wire.md 不再承诺 `entry_id + 4`，端点层只认这个预留号。
+    pub system_entry_id: i64,
 }
 
 #[async_trait]
@@ -127,6 +130,7 @@ pub trait CommandSource: Send + Sync {
             entry_id: None,
             status: "queued".to_string(),
             live_id: 0,
+            system_entry_id: 0,
         })
     }
 
@@ -327,8 +331,13 @@ impl CommandSource for DurableCommands {
             request_id,
             notify: None,
         };
-        let outcome = pi_durable::harness::submissions::admit(&self.session, session, &draft)
-            .await
+        let outcome = pi_durable::harness::submissions::admit(
+            &self.session,
+            session,
+            &draft,
+            wall_now_ms() as u64,
+        )
+        .await
             .map_err(|error| match error {
                 pi_durable::harness::submissions::AdmissionError::Busy(_)
                 | pi_durable::harness::submissions::AdmissionError::Idle(_) => {
@@ -345,16 +354,19 @@ impl CommandSource for DurableCommands {
                     crate::error::SessionError::Internal(error.to_string())
                 }
             })?;
-        // 落地时起轮要用一个 live 文档候选 id：走 `Session::mint_id`（#159 评审：
-        // 不许摸 `storage` 私有字段，也不许拿 entry_id 算术拼 —— 分配器共用命名空间，
-        // 算术保留会在两条会话先后受理时相撞）。文档本身由起轮时 get-or-create。
-        let live_id = match outcome.entry {
-            Some(_) => self
-                .session
-                .mint_id()
-                .await
-                .map_err(|error| crate::error::SessionError::Internal(error.to_string()))?,
-            None => 0,
+        // 落地时起轮要用的两个候选号（live 文档 / system 段）：都走 `Session::mint_id`
+        // （#159 评审：不许摸 `storage` 私有字段，也不许拿 entry_id 算术拼 —— 分配器共用
+        // 命名空间，算术保留会在两条会话先后受理时相撞）。文档 / 段本身由起轮时落。
+        let (live_id, system_entry_id) = match outcome.entry {
+            Some(_) => (
+                self.session.mint_id().await.map_err(|error| {
+                    crate::error::SessionError::Internal(error.to_string())
+                })?,
+                self.session.mint_id().await.map_err(|error| {
+                    crate::error::SessionError::Internal(error.to_string())
+                })?,
+            ),
+            None => (0, 0),
         };
         Ok(SubmitAdmission {
             submission_id: outcome.id,
@@ -366,6 +378,7 @@ impl CommandSource for DurableCommands {
                 pi_durable::types::SubmissionStatus::Unanswered => "unanswered".to_string(),
             },
             live_id,
+            system_entry_id,
         })
     }
 
