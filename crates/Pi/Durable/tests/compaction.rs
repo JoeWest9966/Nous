@@ -1197,7 +1197,7 @@ async fn d2_configure_compaction_rejects_bad_tokens() {
     );
 }
 
-// ── 判据：上游 examples/24-compaction（长聊天后台压缩 + 溢出后压缩） ──
+// ── 判据：改写上游 test/examples/24-compaction（长聊天后台压缩 / 忙时手动 / 溢出后压缩） ──
 
 #[tokio::test]
 async fn d2_example_24_long_chat_background_then_overflow() {
@@ -1218,13 +1218,18 @@ async fn d2_example_24_long_chat_background_then_overflow() {
     // 3000 窗口、reserve 1000 → 阻塞阈值 2000；background 800 → 后台阈值 1200。
     let backend = FakeBackend::new(
         vec![
+            // 1) 长聊天的两条回答（第二条之后起后台压缩）。
             ChatStep::Text(format!("answer one {}", "details ".repeat(200))),
             ChatStep::Text(format!("answer two {}", "details ".repeat(200))),
+            // 2) 忙时手动压缩之后那一回合的回答（摘要要在这次 final 边界落下）。
+            ChatStep::Text("public transport it is".into()),
+            // 3) 上下文过长的拒绝 → 压缩 → 重试一次。
             ChatStep::Overflow("prompt is too long".into()),
             ChatStep::Text("answer after overflow compaction".into()),
         ],
         vec![
             SummaryStep::Ok { text: "## Goal\nPlan a week in Lisbon".into(), usage: None },
+            SummaryStep::Ok { text: "Keep the hotel shortlist".into(), usage: None },
             SummaryStep::Ok { text: "## Goal\nPlan a week in Lisbon (overflow)".into(), usage: None },
         ],
     )
@@ -1295,7 +1300,58 @@ async fn d2_example_24_long_chat_background_then_overflow() {
     .unwrap();
     assert_eq!(second.outcome["status"], json!("completed"), "{}", second.outcome);
 
-    // 2. 关掉后台压缩，让 provider 报一次上下文过长：生成压缩后重试一次。
+    // 2. 忙时手动压缩（上游示例第二段）：摘要先备好、排队等边界，回答落下后立刻放置。
+    {
+        // 把会话标成忙（有一个 run 在跑）。
+        let busy = Session::open(&path).unwrap();
+        busy.commit(
+            vec![StorageWrite::DocumentChange {
+                id: LIVE,
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: json!({ "run": { "taskId": 999, "inputs": [200], "turns": 0 } }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    }
+    let manual = compaction::compact(
+        &scheduler,
+        CONVERSATION,
+        LIVE,
+        json!({ "provider": "fake", "modelId": "m" }),
+        Some("Keep the hotel shortlist".into()),
+    )
+    .await
+    .unwrap();
+    let record = pump(&scheduler, &clock, manual).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    let placement = record.state["outcome"]["result"]["submissionId"]
+        .as_i64()
+        .expect("会话自有的压缩给 submissionId");
+    assert_eq!(
+        submission(&path, placement)["status"],
+        json!("queued"),
+        "忙的时候摘要排队，不在摘要完成那一刻 append"
+    );
+    let base = next_id(&path);
+    append_entry(&path, user_entry(base, "How do we get around?")).await;
+    let answered = generation::run_generation(
+        Arc::new(Session::open(&path).unwrap()),
+        clock.clone(),
+        backend.clone() as Arc<dyn GenerationBackend>,
+        input(base + 50),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answered.outcome["status"], json!("completed"), "{}", answered.outcome);
+    let placed = submission(&path, placement);
+    assert_eq!(placed["status"], json!("done"), "下一回合的边界把它放下来了：{placed}");
+    assert!(placed["entry"].as_i64().is_some(), "放置后 submission 指向那条摘要 entry");
+
+    // 3. 关掉后台压缩，让 provider 报一次上下文过长：生成压缩后重试一次。
     let mut settings = backend.settings.lock().unwrap().clone();
     settings.background_tokens = Some(0);
     *backend.settings.lock().unwrap() = settings;
@@ -1316,13 +1372,21 @@ async fn d2_example_24_long_chat_background_then_overflow() {
         "溢出 → 压缩 → 重试一次后答上：{}",
         overflow.outcome
     );
-    assert_eq!(backend.summary_count(), 2, "第二次摘要是溢出压缩");
-    let entries = read_entries(&path).await;
     assert!(
-        entries.iter().any(|entry| entry["kind"] == json!("pi.compaction")
-            && entry["data"]["reason"] == json!("overflow")),
-        "溢出触发过一次 overflow 压缩：{entries:?}"
+        backend.summary_count() >= 3,
+        "长聊天 / 手动 / 溢出各要过一次摘要：{}",
+        backend.summary_count()
     );
+    let entries = read_entries(&path).await;
+    for reason in ["threshold", "manual", "overflow"] {
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry["kind"] == json!("pi.compaction")
+                    && entry["data"]["reason"] == json!(reason)),
+            "缺一次 {reason} 压缩：{entries:?}"
+        );
+    }
     // 按 entry id 界的读取在压缩前后不变：旧 entry 一条没删。
     assert!(entries.len() > stored_before, "压缩不删 entry，只追加");
     drop(session);
