@@ -1,8 +1,9 @@
 //! `nous.json`：能力声明，不是分发清单。
 //!
 //! 清单里**只有**这些字段（spec ch1.1）：`name` / `version` / `protocol` / `file` /
-//! `entry` / `sections`（有序，每项带 `tag`）/ `handles`（句柄**名**）/ `summary` /
-//! `category`。没有超时、没有并发、没有内核版本（`E7`），没有本机路径（EX-01）。
+//! `entry` / `sections`（有序，每项带 `tag`）/ `handles`（句柄**名**）/ `wraps`（声明式
+//! wrap，#149 C6：aspect 枚举，不是任意代码）/ `summary` / `category`。没有超时、没有并发、
+//! 没有内核版本（`E7`），没有本机路径（EX-01）。
 
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,39 @@ pub struct SectionDecl {
     pub key: String,
     #[serde(default)]
     pub tag: String,
+}
+
+/// `nous.json` 里的一条声明式 wrap（#149 C6）。
+///
+/// 进程外扩展拿不到宿主内存里的工具 / 段对象，也看不见别的扩展注册了什么 —— 上游的
+/// `wrapTool(tool, wrapper)` 同进程装饰做不到。清单能声明的只有「包哪个目标 + 用哪个
+/// aspect」，本体由宿主按枚举实现：**工具** `timing`（计时）/ `argvPrefix`（参数前缀
+/// 改写）/ `deny`（拒绝）；**段** `prefix` / `suffix`（渲染输出文本后处理）。
+/// `text` 是清单里的数据：argvPrefix 的前缀文本 / deny 的理由 / 段的先后缀文本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestWrap {
+    /// 目标工具名（与 `section` 二选一）。
+    #[serde(default)]
+    pub tool: Option<String>,
+    /// 目标段 key（与 `tool` 二选一）。
+    #[serde(default)]
+    pub section: Option<String>,
+    /// aspect 枚举。未知值一律拒载，不静默忽略。
+    pub aspect: String,
+    /// argvPrefix 的前缀文本 / deny 的理由 / 段的前后缀文本。
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
+impl ManifestWrap {
+    /// aspect 合法值（按目标类型分两组）。
+    pub fn aspects_for_tool() -> &'static [&'static str] {
+        &["timing", "argvPrefix", "deny"]
+    }
+
+    pub fn aspects_for_section() -> &'static [&'static str] {
+        &["prefix", "suffix"]
+    }
 }
 
 /// `nous.json`。
@@ -35,6 +69,9 @@ pub struct Manifest {
     /// 句柄**名**（`skills` / `prompts` / …），不是值、不是路径。
     #[serde(default)]
     pub handles: Vec<String>,
+    /// 声明式 wrap（#149 C6）：目标 + aspect 枚举，本体由宿主实现。
+    #[serde(default)]
+    pub wraps: Vec<ManifestWrap>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
@@ -145,6 +182,52 @@ impl Manifest {
                 });
             }
         }
+        // #149 C6：wraps 声明校验 —— 目标二选一、aspect 必须在枚举里、数据字段按
+        // aspect 要求。**未知 aspect 一律拒载**，不静默忽略（判据）。
+        for (index, wrap) in manifest.wraps.iter().enumerate() {
+            let field = format!("wraps.{index}");
+            let (has_tool, has_section) = (wrap.tool.is_some(), wrap.section.is_some());
+            if has_tool == has_section {
+                problems.push(ManifestProblem {
+                    kind: "invalid-wrap",
+                    field: field.clone(),
+                    message: "wrap 必须二选一声明目标：tool（工具名）或 section（段 key）".to_string(),
+                });
+                continue;
+            }
+            let aspects = if has_tool {
+                ManifestWrap::aspects_for_tool()
+            } else {
+                ManifestWrap::aspects_for_section()
+            };
+            if !aspects.contains(&wrap.aspect.as_str()) {
+                problems.push(ManifestProblem {
+                    kind: "invalid-wrap",
+                    field,
+                    message: format!(
+                        "wrap aspect {:?} 不在枚举里（{}）",
+                        wrap.aspect,
+                        aspects.join(" / ")
+                    ),
+                });
+                continue;
+            }
+            let needs_text = wrap.aspect == "argvPrefix"
+                || wrap.aspect == "prefix"
+                || wrap.aspect == "suffix";
+            if needs_text
+                && wrap
+                    .text
+                    .as_ref()
+                    .is_none_or(|text| text.trim().is_empty())
+            {
+                problems.push(ManifestProblem {
+                    kind: "invalid-wrap",
+                    field,
+                    message: format!("wrap aspect {} 需要非空 text（前缀 / 理由 / 段文本）", wrap.aspect),
+                });
+            }
+        }
         if !problems.is_empty() {
             return Err(problems);
         }
@@ -152,6 +235,7 @@ impl Manifest {
     }
 
     /// 四件能力全空？section 与句柄都在清单里；tool / 名牌在应答里（本方法只看清单面）。
+    /// wrap 不是自足能力（它只装饰别人的工具 / 段），只声明 wraps 的扩展仍算空（EX-03）。
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty() && self.handles.is_empty()
     }
@@ -270,5 +354,128 @@ mod legacy_tests {
             "sections": [{ "key": "a", "tag": "a" }]
         });
         assert!(!legacy_js_shape(&only_no_protocol));
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn base() -> serde_json::Value {
+        serde_json::json!({
+            "name": "timing",
+            "version": "0.1.0",
+            "protocol": 4,
+            "file": "timing",
+            "entry": "timing",
+            "sections": [{ "key": "a", "tag": "a" }],
+            "handles": ["probe"]
+        })
+    }
+
+    fn with_wraps(raw: serde_json::Value, wraps: serde_json::Value) -> serde_json::Value {
+        let mut value = raw;
+        value["wraps"] = wraps;
+        value
+    }
+
+    /// #149 C6 判据：未声明（未知）的 aspect 一律拒绝装载，**不静默忽略**。
+    /// 工具的 aspect 不在 {timing, argvPrefix, deny} 里 → 拒；段的 aspect 不在
+    /// {prefix, suffix} 里 → 拒；把工具的枚举用在段上（反之）同样拒。
+    #[test]
+    fn c6_unknown_aspect_rejected_not_ignored() {
+        let cases: Vec<(&str, &str)> = vec![
+            ("tool", "exec"),
+            ("tool", "count"),
+            ("tool", "TIMING"),
+            ("section", "timing"),
+            ("section", "deny"),
+            ("section", "wrap"),
+        ];
+        for (target, aspect) in cases {
+            let wrap = if target == "tool" {
+                serde_json::json!({ "tool": "echo", "aspect": aspect })
+            } else {
+                serde_json::json!({ "section": "preamble", "aspect": aspect })
+            };
+            let raw = with_wraps(base(), serde_json::json!([wrap]));
+            let problems = Manifest::parse(&raw).expect_err("未知 aspect 必须拒载");
+            assert!(
+                problems.iter().any(|problem| problem.kind == "invalid-wrap"),
+                "target={target} aspect={aspect} 该报 invalid-wrap：{problems:?}"
+            );
+            assert!(
+                problems.iter().any(|problem| problem.message.contains(aspect)),
+                "诊断要指名 aspect {aspect}：{problems:?}"
+            );
+        }
+    }
+
+    /// wrap 目标必须二选一：tool 与 section 都给、或都不给 → 拒。
+    #[test]
+    fn c6_wrap_target_must_be_exactly_one() {
+        let both = with_wraps(
+            base(),
+            serde_json::json!([{ "tool": "echo", "section": "preamble", "aspect": "timing" }]),
+        );
+        assert!(Manifest::parse(&both).expect_err("两个目标都给了必须拒").iter().any(|p| p.kind == "invalid-wrap"));
+
+        let neither = with_wraps(base(), serde_json::json!([{ "aspect": "timing" }]));
+        assert!(Manifest::parse(&neither).expect_err("没有目标必须拒").iter().any(|p| p.kind == "invalid-wrap"));
+    }
+
+    /// 五个合法 aspect 全部解析通过（工具三个 + 段两个）。
+    #[test]
+    fn c6_all_five_aspects_parse() {
+        let raw = with_wraps(
+            base(),
+            serde_json::json!([
+                { "tool": "echo", "aspect": "timing" },
+                { "tool": "echo", "aspect": "argvPrefix", "text": "source .venv/bin/activate" },
+                { "tool": "write", "aspect": "deny", "text": "needs approval" },
+                { "section": "preamble", "aspect": "prefix", "text": "BEFORE:" },
+                { "section": "preamble", "aspect": "suffix", "text": "AFTER:" }
+            ]),
+        );
+        let manifest = Manifest::parse(&raw).expect("五个合法 aspect 全部通过");
+        assert_eq!(manifest.wraps.len(), 5);
+        assert_eq!(manifest.wraps[1].text.as_deref(), Some("source .venv/bin/activate"));
+    }
+
+    /// argvPrefix / 段前后缀需要非空 text；deny 的 text 可省（默认理由）。
+    #[test]
+    fn c6_argv_prefix_and_section_text_required() {
+        let no_text = with_wraps(
+            base(),
+            serde_json::json!([{ "tool": "echo", "aspect": "argvPrefix" }]),
+        );
+        assert!(Manifest::parse(&no_text).expect_err("argvPrefix 缺 text 必须拒").iter().any(|p| p.kind == "invalid-wrap"));
+
+        let blank = with_wraps(
+            base(),
+            serde_json::json!([{ "section": "preamble", "aspect": "prefix", "text": "  " }]),
+        );
+        assert!(Manifest::parse(&blank).expect_err("空白 text 必须拒").iter().any(|p| p.kind == "invalid-wrap"));
+
+        let bare_deny = with_wraps(base(), serde_json::json!([{ "tool": "echo", "aspect": "deny" }]));
+        let bare_deny = Manifest::parse(&bare_deny).expect("deny 无 text 合法");
+        assert_eq!(bare_deny.wraps[0].text, None, "deny 的理由可省");
+    }
+
+    /// 只声明 wraps 的扩展不提供任何自足能力：is_empty 仍为 true（装载按 EX-03 拒）。
+    #[test]
+    fn c6_wrap_only_extension_is_empty() {
+        let raw = with_wraps(
+            serde_json::json!({
+                "name": "timing",
+                "version": "0.1.0",
+                "protocol": 4,
+                "file": "timing",
+                "entry": "timing"
+            }),
+            serde_json::json!([{ "tool": "echo", "aspect": "timing" }]),
+        );
+        let manifest = Manifest::parse(&raw).expect("wraps 合法");
+        assert!(manifest.is_empty(), "wrap 只装饰别人的工具，不算自足能力");
     }
 }
