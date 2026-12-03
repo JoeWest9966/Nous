@@ -250,8 +250,10 @@ pub fn wrap_section() -> i32 {
         .render_turn_with_extensions(7, 0, &cwd, &[], &["section".to_string()]);
     let legacy = runtime.render_turn_with(7, 0, &cwd, &[]);
 
-    let has_decor = decorated.text.contains("[ROLE] You are an agent inside Nous")
-        && decorated.text.contains(" [/ROLE]");
+    // C5 #148 之后段文本带 `<tag>…</tag>`：prefix 落在标签前、suffix 落在标签后（同一段）。
+    let has_decor = decorated.text.contains("[ROLE] <preamble>")
+        && decorated.text.contains("</preamble> [/ROLE]")
+        && decorated.text.contains("You are an agent inside Nous");
     let no_decor =
         !bare.text.contains("[ROLE]") && !legacy.text.contains("[ROLE]");
     kv(&[

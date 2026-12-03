@@ -149,6 +149,7 @@ fn input_at(entry_id: i64, submission: i64) -> GenerationInput {
     GenerationInput {
         conversation: 2,
         live: 100,
+        inputs: vec![],
         submission,
         entry_id,
         model: json!({ "provider": "fake", "modelId": "m" }),
