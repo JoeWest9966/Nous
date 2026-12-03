@@ -327,7 +327,8 @@ struct SubmitBody {
     /// `0`/省略 = 立即 202；`>0` = 最多等这么久，拿到答案回 200，超时回 202。
     #[serde(default)]
     wait_ms: Option<Value>,
-    /// `queue`（默认）/ `interrupt`。忙时排队或先停当前轮次。
+    /// 忙时行为（`#156` 的契约见 `wire.md` / `capabilities.agent.whenBusy`）：
+    /// `queue`（默认）/ `interrupt`；`followUp` 是 `queue` 的**别名**（上游同名语义）。
     #[serde(default)]
     when_busy: Option<Value>,
 }
@@ -348,12 +349,21 @@ async fn messages(
             .as_u64()
             .ok_or_else(|| ServerError::BadRequest("waitMs must be a non-negative integer".to_string()))?,
     };
+    // #156：三种取值，**没有第四种**。`followUp` 是 `queue` 的有界别名（同样的「忙时排队」
+    // 行为），`steer` / `reject` 明确不支持 —— 400 并指向能力声明，绝不静默换成排队。
     let when_busy = match &body.when_busy {
         None | Some(Value::Null) => "queue",
         Some(Value::String(value)) if value == "queue" || value == "interrupt" => value.as_str(),
+        Some(Value::String(value)) if value == "followUp" => "queue",
+        Some(Value::String(value)) if value == "steer" || value == "reject" => {
+            return Err(ServerError::BadRequest(format!(
+                "whenBusy={value} 还没实现；本进程收 queue / interrupt / followUp \
+                 （见 /v1/capabilities 的 agent.whenBusy）"
+            )))
+        }
         _ => {
             return Err(ServerError::BadRequest(
-                "whenBusy must be queue or interrupt".to_string(),
+                "whenBusy must be queue, interrupt or followUp".to_string(),
             ))
         }
     };

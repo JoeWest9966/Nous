@@ -8,6 +8,20 @@
 铁律：**补丁流不是可独立应用的快照**。慢客户端收到 `Lagged` 必须重连拿 `snapshot`，
 不替它重放缓冲（补一段旧帧只会拼出错位的气泡）。
 
+## 0 帧信封（`#156`）
+
+每一格投影出来的 `RemoteEvent` 在扇形分发时被包进 `nous_wire::Frame`：
+
+| 信封字段 | 值 | 说明 |
+|---|---|---|
+| `sessionId` | `project::session_of(change)` | 判不出会话的改动本来就 0 帧 |
+| `seq` | `CommitPublication.seq` | 同一批改动里的**每一帧**同 `seq` |
+| `seqFrom` | 合帧跨提交时的第一条 | 只由 `coalesce` 写；单提交帧不出现 |
+
+推论：`docs/projection.md` 的「0 帧」格子意味着 `seq` 会跳号。**跳号不是丢帧**，客户端不许
+假设 `seq + 1`（`wire.md` 的 SSE 一节）。慢消费者的唯一信号是**连接被关**：`forward` 收到
+`Lagged` 立即返回（`hub.rs` 模块纪律），不 `continue`、不重放。
+
 ---
 
 

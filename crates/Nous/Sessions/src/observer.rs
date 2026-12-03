@@ -52,7 +52,8 @@ pub fn publish_publication(
         let Some(session) = project::session_of(change) else {
             continue;
         };
-        hub.publish_all(session, project::of_change(change)?);
+        // #156：同一批里的每一帧都挂同一个 `seq` —— 客户端据此把帧挂回提交线。
+        hub.publish_all_at(session, Some(publication.seq), project::of_change(change)?);
     }
     Ok(())
 }

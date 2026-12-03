@@ -44,6 +44,26 @@ pub enum RemoteEvent {
         generation: Option<Generation>,
         #[serde(default)]
         entries: Vec<Value>,
+        /// `#156`：**完整的** `pi.live`（`run` / `generation` / `tools` / `nestedTools` /
+        /// `compactions` / `retry` / `deferred`）。老客户端只读 `generation.message`，
+        /// 多这个键不会坏。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        live: Option<Value>,
+        /// 活的 `tasks`（`status != "terminal"`），id 升序。`taskId` 是稳定身份。
+        #[serde(default)]
+        tasks: Vec<Value>,
+        /// 还没收场的提交（`queued` / `placed` / `unanswered`），id 升序 = 队列顺序。
+        #[serde(default)]
+        submissions: Vec<Value>,
+        /// 会话作用域文档的当前值：`[{documentId, kind, key, value}]`（`pi.inbox` 等）。
+        #[serde(default)]
+        documents: Vec<Value>,
+        /// 还没被消费 / 没过期的等待键：`{taskId, signal, version, key, deadline?}`。
+        #[serde(default)]
+        signals: Vec<Value>,
+        /// 当前 context 的起点与边界（reset / handoff / compaction 切点）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<Value>,
     },
 
     /// user / system 也会发，只有 `message.role == "assistant"` 该开口一个气泡。

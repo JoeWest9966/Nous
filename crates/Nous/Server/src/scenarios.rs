@@ -1,0 +1,455 @@
+//! `#156` §6：确定性的 faux / 状态场景 —— 让 NousDesk 跑**真实 HTTP + SSE**。
+//!
+//! ## 两种来源，分开说清楚
+//!
+//! - `Provider`：faux provider 的脚本驱动（多消息、慢流）。真轮次、真提交、真 SSE。
+//! - `State`：**状态夹具** —— 启动时把 `pi.live` / `tasks` / `submissions` / `entries` /
+//!   会话文档写成目标状态。这些状态对应的**功能本体**属于 #133–#155（本票不改它们），
+//!   但客户端要画的状态机今天就得有确定形状可跑。夹具只写库，之后照样是真 HTTP + SSE。
+//! - `Both`：两者都要（状态 + 脚本）。
+//!
+//! 入口是一个环境变量：`NOUS_FAUX_SCENARIO=<name>`（名字见 [`CATALOG`]）。不设 = 零行为变化。
+//! 场景**不是产品功能**：它只在验收进程里开，判据是 `crates/Nous/Server/tests/faux_scenarios.rs`。
+//!
+//! ## 为什么场景要有名字而不是命令行开关
+//!
+//! NousDesk 的判据与人工验收要能各自独立启动同一份场景；名字是稳定接口，写进
+//! `docs/faux-scenarios.md`。新增场景 = 往 [`CATALOG`] 加一行 + 一个 `seed_*` 分支。
+
+use pi_durable::session::{CommitOptions, Session};
+use pi_durable::{DocumentContent, StorageWrite};
+use serde_json::{json, Value};
+
+/// 场景数据从哪来。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// faux provider 脚本驱动（真轮次）。
+    Provider,
+    /// 启动时写库的状态夹具。
+    State,
+    /// 两者都要。
+    Both,
+}
+
+/// 一条场景的目录项。`covers` 直接对票面第 6 节的 11 条编号。
+#[derive(Clone, Copy, Debug)]
+pub struct Scenario {
+    pub name: &'static str,
+    pub title: &'static str,
+    /// 票面第 6 节的第几条（1..=11）。
+    pub covers: u8,
+    pub source: Source,
+}
+
+/// 11 条场景。顺序就是票面第 6 节的顺序。
+pub const CATALOG: &[Scenario] = &[
+    Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider },
+    Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State },
+    Scenario { name: "retry-poll-limit", title: "retry / deferred poll / turn_limit", covers: 3, source: Source::State },
+    Scenario { name: "park", title: "sleeping / waiting / park / interrupted", covers: 4, source: Source::State },
+    Scenario { name: "approval", title: "审批 allow / deny / expire / duplicate / closed", covers: 5, source: Source::State },
+    Scenario { name: "nested", title: "nested tools 与输出 append / set", covers: 6, source: Source::State },
+    Scenario { name: "steer-followup", title: "steer / followUp + abort keep/withdraw", covers: 7, source: Source::State },
+    Scenario { name: "reset-handoff", title: "reset / handoff", covers: 8, source: Source::State },
+    Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State },
+    Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State },
+    Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider },
+];
+
+/// `NOUS_FAUX_SCENARIO` 的读取口（空串 = 没设）。只给组装根用。
+pub fn from_env() -> Option<String> {
+    std::env::var("NOUS_FAUX_SCENARIO")
+        .ok()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+/// 名字 → 目录项。空串 / 未知名字回 `None`（启动方自己决定是拒绝还是忽略）。
+pub fn lookup(name: &str) -> Option<&'static Scenario> {
+    CATALOG.iter().find(|scenario| scenario.name == name)
+}
+
+/// 会话 id 固定为 1：场景是一次性的临时库，id 从 1 起最省事，也让判据能直接写地址。
+pub const SESSION: i64 = 1;
+/// `pi.live` 文档 id（固定，判据不必扫库）。
+pub const LIVE: i64 = 100;
+
+fn live_write(value: Value) -> StorageWrite {
+    StorageWrite::DocumentCreate {
+        id: LIVE,
+        record: pi_durable::harness::generation::live_record(LIVE, SESSION),
+        content: DocumentContent::Base { version: 0, value },
+    }
+}
+
+fn task(id: i64, kind: &str, state: Value, memos: Option<Value>) -> StorageWrite {
+    let mut record = json!({
+        "id": id,
+        "conversationId": SESSION,
+        "kind": kind,
+        "version": 1,
+        "input": {},
+        "background": kind != "pi.generation",
+        "abortRequested": false,
+        "state": state,
+    });
+    if let Some(memos) = memos {
+        record["memos"] = memos;
+    }
+    StorageWrite::Task(record)
+}
+
+fn entry(id: i64, kind: &str, model: Value, extra: Value) -> StorageWrite {
+    let mut value = json!({
+        "id": id,
+        "conversationId": SESSION,
+        "kind": kind,
+        "model": model,
+    });
+    if let Value::Object(fields) = extra {
+        for (key, field) in fields {
+            value_into(&mut value, key, field);
+        }
+    }
+    StorageWrite::Entry(value)
+}
+
+fn value_into(target: &mut Value, key: String, value: Value) {
+    if let Value::Object(object) = target {
+        object.insert(key, value);
+    }
+}
+
+fn user_entry(id: i64, text: &str, at: i64) -> StorageWrite {
+    entry(
+        id,
+        "pi.user",
+        json!([{ "role": "user", "content": text, "timestamp": at }]),
+        json!({}),
+    )
+}
+
+fn submission(id: i64, status: &str, request_id: &str) -> StorageWrite {
+    StorageWrite::Submission(json!({
+        "id": id,
+        "conversationId": SESSION,
+        "type": "input",
+        "status": status,
+        "requestId": request_id,
+    }))
+}
+
+/// `placed` 的 input 必须带它那条 entry（提交矩阵）；`queued` 不能带。
+fn placed_submission(id: i64, entry: i64, request_id: &str) -> StorageWrite {
+    StorageWrite::Submission(json!({
+        "id": id,
+        "conversationId": SESSION,
+        "type": "input",
+        "status": "placed",
+        "entry": entry,
+        "requestId": request_id,
+    }))
+}
+
+fn document(id: i64, kind: &str, value: Value) -> StorageWrite {
+    StorageWrite::DocumentCreate {
+        id,
+        record: json!({
+            "id": id,
+            "kind": kind,
+            "scope": { "kind": "conversation", "conversationId": SESSION },
+            "history": "latest",
+            "fork": "current",
+        }),
+        content: DocumentContent::Base { version: 0, value },
+    }
+}
+
+/// 一个场景的整批写：会话 + （可选）状态 + 一条提交。
+///
+/// 幂等：`pi.live` 已经在库里的库（同一个 `NOUS_DB` 重启）直接跳过，不重复建。
+/// 返回 `true` = 这次真写了。
+pub async fn seed(session: &Session, name: &str) -> Result<bool, String> {
+    let Some(scenario) = lookup(name) else {
+        return Err(format!(
+            "unknown NOUS_FAUX_SCENARIO={name}（可选：{}）",
+            CATALOG.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+        ));
+    };
+    if session
+        .snapshot(LIVE)
+        .await
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let mut writes = vec![StorageWrite::Conversation(json!({ "id": SESSION }))];
+    writes.extend(state_writes(scenario.name));
+    session
+        .commit(writes, CommitOptions::default())
+        .await
+        .map_err(|error| format!("seed {}: {error}", scenario.name))?;
+    Ok(true)
+}
+
+/// 每条场景的状态夹具。`Provider` 场景只有空的会话，轮次由 faux 脚本驱动。
+fn state_writes(name: &str) -> Vec<StorageWrite> {
+    let now = 1_700_000_000_000_i64;
+    match name {
+        // 1 / 11：真轮次，不需要状态。
+        "multi-message" | "slow-stream" => Vec::new(),
+
+        // 2：答完还在跑 afterRun 任务；另有一个失败的中途任务（终态不进快照，但 entry 在）。
+        "afterrun" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [], "turns": 1,
+                         "afterRun": { "tasks": [701] } },
+            })),
+            task(
+                701,
+                "pi.afterRun",
+                json!({ "status": "running", "checkpoint": { "phase": "run" } }),
+                None,
+            ),
+            user_entry(10, "run the checks", now),
+            entry(
+                11,
+                "pi.assistant",
+                json!([{ "role": "assistant", "timestamp": now + 1,
+                         "content": [{ "type": "text", "text": "done, hooks still running" }] }]),
+                json!({ "reason": "done" }),
+            ),
+            // `done` 的 input 必须带 entry + answer（矩阵）；这里只演 afterRun，不给终态提交。
+        ],
+
+        // 3：重试退避 + 延后轮询 + turns 到上限的 runFailure。
+        "retry-poll-limit" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [11], "turns": 5, "first": 12 },
+                "generation": {
+                    "attempt": 3,
+                    "startedAt": now,
+                    "retry": { "at": now + 5_000, "error": "rate limited" },
+                    "deferred": { "pollAt": now + 9_000 }
+                },
+                "runFailure": { "taskId": 70, "inputs": [11], "reason": "turn_limit" }
+            })),
+            task(
+                70,
+                "pi.generation",
+                json!({ "status": "sleeping", "until": now + 5_000,
+                         "checkpoint": { "phase": "retry" } }),
+                None,
+            ),
+            user_entry(11, "keep going", now),
+        ],
+
+        // 4：工具槽 sleeping / waiting（park 的两种），任务里也各有一个。
+        "park" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [11], "turns": 1 },
+                "generation": { "attempt": 1, "startedAt": now },
+                "tools": [
+                    { "callId": "call-sleep", "name": "wait", "status": "sleeping", "taskId": 71 },
+                    { "callId": "call-join", "name": "join", "status": "waiting", "taskId": 72 }
+                ]
+            })),
+            task(
+                71,
+                "pi.tool",
+                json!({ "status": "sleeping", "until": now + 60_000,
+                         "signals": [{ "signal": "ci.done", "key": "ci-1" }],
+                         "checkpoint": { "phase": "call" } }),
+                None,
+            ),
+            task(
+                72,
+                "pi.tool",
+                json!({ "status": "waiting", "on": [71], "policy": "any",
+                         "checkpoint": { "phase": "call" } }),
+                None,
+            ),
+            user_entry(11, "wait for ci", now),
+        ],
+
+        // 5：审批门 —— 等的那个、已到还没消费的、以及一个过期值（closed 的视觉）。
+        "approval" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [11], "turns": 1 },
+                "tools": [{ "callId": "call-approve", "name": "bash", "status": "sleeping", "taskId": 73 }]
+            })),
+            task(
+                73,
+                "pi.tool",
+                json!({ "status": "sleeping", "until": now + 86_400_000,
+                         "signals": [{ "signal": "app.approval", "key": "approve" }],
+                         "checkpoint": { "phase": "call" } }),
+                Some(json!({
+                    "pi.signal.app.approval/approve": { "version": 1, "value": { "allow": true } },
+                    "pi.signal.app.approval/old": { "version": 1, "expired": true }
+                })),
+            ),
+            user_entry(11, "rm -rf build", now),
+        ],
+
+        // 6：父工具 + 两个嵌套槽（一个 append 输出、一个已结算的 set 输出）。
+        "nested" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [11], "turns": 1 },
+                "tools": [{ "callId": "call-1", "name": "script", "status": "running", "taskId": 71,
+                            "output": "step 1\n" }],
+                "nestedTools": [
+                    { "callId": "call-1/a", "parentCallId": "call-1", "parentTaskId": 71, "taskId": 72,
+                      "name": "search", "status": "running", "arguments": { "q": "x" },
+                      "output": "partial" },
+                    { "callId": "call-1/b", "parentCallId": "call-1", "parentTaskId": 71, "taskId": 73,
+                      "name": "read", "status": "done", "arguments": { "path": "a" },
+                      "output": "whole", "summary": { "isError": false, "durationMs": 3 } }
+                ]
+            })),
+            task(71, "pi.tool", json!({ "status": "running", "checkpoint": { "phase": "call" } }), None),
+            user_entry(11, "run the script", now),
+        ],
+
+        // 7：steer 已在当前 run 里、followUp 排在后面；abort 的 keep 语义看 `inputs`。
+        "steer-followup" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [51, 52], "turns": 1, "first": 11,
+                         "yield": { "answer": 11, "tasks": [] } },
+                "generation": { "attempt": 1, "startedAt": now }
+            })),
+            document(
+                110,
+                "pi.inbox",
+                json!({ "items": [
+                    { "kind": "steer", "submissionId": 51, "requestId": "req-steer" },
+                    { "kind": "followUp", "submissionId": 52, "requestId": "req-follow" }
+                ] }),
+            ),
+            placed_submission(51, 11, "req-steer"),
+            submission(52, "queued", "req-follow"),
+            user_entry(11, "first", now),
+        ],
+
+        // 8：上下文的切点 = 那条 `pi.reset`（带 handoff 正文）；旧 entry 仍在历史里。
+        "reset-handoff" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [], "turns": 1, "first": 12 }
+            })),
+            user_entry(10, "before the handoff", now),
+            entry(
+                12,
+                "pi.reset",
+                json!([{ "role": "user", "content": "handoff: continue from here", "timestamp": now + 1 }]),
+                // 落库时 `head: "self"` 一定被翻成这条 entry 自己的 id（`submissions.rs`），
+                // 夹具直接写翻好的形状。
+                json!({ "head": 12 }),
+            ),
+        ],
+
+        // 9：一个在跑的压缩 + 上一次 overflow 的失败；历史里有一条摘要 entry。
+        "compaction" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [11], "turns": 1 },
+                "compactions": [{ "taskId": 80, "trigger": "threshold", "attempt": 1 }],
+                "compactionFailure": { "taskId": 81, "trigger": "overflow", "error": "context too long" }
+            })),
+            task(80, "pi.compaction", json!({ "status": "running", "checkpoint": { "phase": "summarize" } }), None),
+            user_entry(10, "old context", now),
+            entry(
+                20,
+                "pi.compaction",
+                json!([{ "role": "user", "timestamp": now + 1,
+                         "content": [{ "type": "text", "text": "<summary>old context</summary>" }] }]),
+                json!({ "head": 10 }),
+            ),
+            user_entry(21, "new context", now + 2),
+        ],
+
+        // 10：kill -9 之后**恢复完**的现场：历史里只有一个 assistant 气泡（半截 + 续写），
+        // `pi.live` 里没有 generation（那一轮已经收尾）。启动扫描不会碰它 —— 现场是稳定的，
+        // 而「半截正文还没收尾」那个中间态由 `turn_resume_orphans.rs` 在真重启上验。
+        "recovered" => vec![
+            live_write(json!({
+                "run": { "taskId": 70, "inputs": [], "turns": 1 }
+            })),
+            user_entry(11, "say something", now),
+            entry(
+                12,
+                "pi.assistant",
+                json!([{ "role": "assistant", "timestamp": now + 1,
+                         "content": [{ "type": "text", "text": "half an answer + rest" }] }]),
+                json!({ "reason": "done" }),
+            ),
+        ],
+
+        other => {
+            // 目录与分支必须一一对应：漏一条就是判据空转。
+            debug_assert!(false, "scenario {other} has no state fixture");
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_catalog_covers_the_tickets_eleven_scenarios_with_unique_names() {
+        assert_eq!(CATALOG.len(), 11);
+        let mut names: Vec<_> = CATALOG.iter().map(|scenario| scenario.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 11, "场景名不许重复");
+        let mut covers: Vec<_> = CATALOG.iter().map(|scenario| scenario.covers).collect();
+        covers.sort_unstable();
+        assert_eq!(covers, (1..=11).collect::<Vec<u8>>(), "票面 11 条一条不少");
+    }
+
+    #[test]
+    fn every_catalog_entry_has_a_state_branch_or_is_provider_driven() {
+        for scenario in CATALOG {
+            // `debug_assert!(false)` 的兜底分支会被这条测试抓住：Provider 场景之外，
+            // 每条都必须有夹具（否则真实场景启动后只有一个空会话）。
+            let writes = state_writes(scenario.name);
+            if scenario.source == Source::Provider {
+                assert!(writes.is_empty(), "{} 是纯 provider 场景", scenario.name);
+            } else {
+                assert!(!writes.is_empty(), "{} 缺状态夹具", scenario.name);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_name_says_what_is_available() {
+        assert!(lookup("nope").is_none());
+        assert!(lookup("multi-message").is_some());
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+    use nous_sessions::source::{ImportedSource, SessionSource};
+
+    #[tokio::test]
+    async fn a_seeded_scenario_is_visible_through_the_read_projection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nous.db");
+        let session = Session::open(&path).unwrap();
+        assert!(seed(&session, "park").await.unwrap(), "首次 seed 真写库");
+        assert!(!seed(&session, "park").await.unwrap(), "第二次 seed 幂等");
+        drop(session);
+
+        let source = ImportedSource::open(&path).unwrap();
+        let sessions = source.sessions().unwrap();
+        assert_eq!(sessions.len(), 1, "会话要出现在 /v1/sessions");
+        assert_eq!(sessions[0].id, SESSION);
+        let view = source.snapshot_view(SESSION).unwrap();
+        assert!(view.seq.unwrap() >= 1);
+        assert_eq!(view.tasks.len(), 2, "park 场景两个活任务：{:?}", view.tasks);
+        assert!(view.live.as_ref().unwrap()["tools"].is_array());
+    }
+}

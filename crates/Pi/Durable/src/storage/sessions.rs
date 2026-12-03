@@ -638,10 +638,30 @@ pub fn render_live_message_query(
     schema: &super::sqlite::schema::SqliteSchema,
     conversation_id: i64,
 ) -> Result<Option<Value>> {
+    let live = conversation_live_query(db, schema, conversation_id)?;
+    Ok(live.and_then(|content| {
+        content
+            .get("generation")
+            .and_then(|generation| generation.get("message"))
+            .cloned()
+    }))
+}
+
+/// 一条会话**完整的** `pi.live` 值（`#156`：SSE 首帧的基线不能只有
+/// `generation.message`）。没有文档或没读过任何 revision 时是 `None`。
+///
+/// 重放与 [`render_live_message_query`] 同一段实现 —— 两条查询读同一份事实，
+/// 不许各自拼一棵树。
+pub fn conversation_live_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Option<Value>> {
     use pi_chord::sqlite::SqliteValue as Cell;
     let rows = db.all(
         &format!(
-            "SELECT id FROM {} WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ?",
+            "SELECT id FROM {} WHERE kind = ? AND scope_kind = 'conversation' AND owner_id = ? \
+             AND retired_at IS NULL ORDER BY id",
             schema.table("documents")
         ),
         &[
@@ -653,50 +673,151 @@ pub fn render_live_message_query(
     )?;
     for row in rows {
         let document_id = integer(&row, "id")?;
-        let mut value: Option<Value> = None;
-        let tail = db.all(
-            &format!(
-                "SELECT kind, content FROM {} WHERE document_id = ? ORDER BY seq",
-                schema.table("document_revisions")
-            ),
-            &[Cell::Integer(document_id)],
-        )?;
-        let mut saw_any = false;
-        for revision in tail {
-            saw_any = true;
-            let kind = text(&revision, "kind")?;
-            let content = text(&revision, "content")?;
-            if kind == "base" {
-                value = Some(serde_json::from_str(content)?);
-                continue;
-            }
-            let Some(current) = value.as_mut() else {
-                return Err(StorageError::UndecodedDelta { document_id });
-            };
-            let wire: Vec<Value> = serde_json::from_str(content)?;
-            let mut decoder = pi_chord::delta::codec::Decoder::new();
-            let ops = decoder
-                .decode(&wire)
-                .map_err(|error| StorageError::Shape(format!("delta decode: {error:?}")))?;
-            pi_chord::delta::apply::apply_in_place(current, &ops)
-                .map_err(|error| StorageError::Shape(format!("delta apply: {error:?}")))?;
-        }
-        // 没读过任何 revision 的文档没有值，跳过（与导出版同判）。
-        if !saw_any {
-            continue;
-        }
-        let message = value.and_then(|content: Value| {
-            content
-                .get("generation")
-                .and_then(|generation| generation.get("message"))
-                .cloned()
-        });
-        if message.is_some() {
-            return Ok(message);
+        if let Some(value) = replay_document_query(db, schema, document_id)? {
+            return Ok(Some(value));
         }
     }
     Ok(None)
 }
+
+/// 一份文档在当前点上的完整值：最新 base + 之后按 seq 升序的全部 delta。
+///
+/// 与 [`conversation_live_query`] 同一段重放；也用于会话作用域的 `pi.inbox` /
+/// `pi.agent` 等文档（`#156` 的快照）。
+pub fn replay_document_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    document_id: i64,
+) -> Result<Option<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let mut value: Option<Value> = None;
+    let tail = db.all(
+        &format!(
+            "SELECT kind, content FROM {} WHERE document_id = ? ORDER BY seq",
+            schema.table("document_revisions")
+        ),
+        &[Cell::Integer(document_id)],
+    )?;
+    let mut saw_any = false;
+    for revision in tail {
+        saw_any = true;
+        let kind = text(&revision, "kind")?;
+        let content = text(&revision, "content")?;
+        if kind == "base" {
+            value = Some(serde_json::from_str(content)?);
+            continue;
+        }
+        let Some(current) = value.as_mut() else {
+            return Err(StorageError::UndecodedDelta { document_id });
+        };
+        let wire: Vec<Value> = serde_json::from_str(content)?;
+        let mut decoder = pi_chord::delta::codec::Decoder::new();
+        let ops = decoder
+            .decode(&wire)
+            .map_err(|error| StorageError::Shape(format!("delta decode: {error:?}")))?;
+        pi_chord::delta::apply::apply_in_place(current, &ops)
+            .map_err(|error| StorageError::Shape(format!("delta apply: {error:?}")))?;
+    }
+    Ok(if saw_any { value } else { None })
+}
+
+/// 提交线的当前切点：**已经落库的最后一个 `seq`**。
+///
+/// `durable_metadata.next_seq` 是「下一个要分配的」，每次真提交推进一格
+/// （`storage::storage::commit`），被拒绝的批不推进。空库 = `0`（对齐
+/// `next_seq` 的初始值 1）。
+pub fn current_seq_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+) -> Result<i64> {
+    let row = db
+        .get(
+            &format!(
+                "SELECT next_seq FROM {} WHERE singleton = 1",
+                schema.table("durable_metadata")
+            ),
+            &[],
+        )?
+        .ok_or_else(|| StorageError::Shape("durable_metadata has no singleton row".into()))?;
+    let next_seq = integer(&row, "next_seq")?;
+    Ok(next_seq.saturating_sub(1))
+}
+
+/// 会话的活任务（`status != 'terminal'`，按 id 升序）。
+///
+/// 终态任务不进快照：它们的结果已经在 entry / 提交里，塞进首帧只会随库龄增长
+/// （线上调度器心跳有十几万行）。`taskId` 仍然是稳定身份。
+pub fn conversation_tasks_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT record FROM {} WHERE conversation_id = ? AND status != 'terminal' ORDER BY id",
+            schema.table("tasks")
+        ),
+        &[Cell::Integer(conversation_id)],
+    )?;
+    rows.iter().map(record_of).collect()
+}
+
+/// 会话里**还没收场**的提交（`queued` / `placed` / `unanswered`），按 id 升序 ——
+/// 这个顺序就是队列顺序（`#156`：`submissionId` 是稳定身份，下标不是）。
+pub fn conversation_submissions_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT record FROM {} WHERE conversation_id = ? AND status != 'done' ORDER BY id",
+            schema.table("submissions")
+        ),
+        &[Cell::Integer(conversation_id)],
+    )?;
+    rows.iter().map(record_of).collect()
+}
+
+/// 会话作用域的文档（活着的），每条带 `{documentId, kind, key, value}`。
+///
+/// `value` 是**当前点的完整值**（不是 delta）：`pi.inbox` 的队列顺序、`pi.agent` 的
+/// 选中项、`pi.ext` 的扩展状态都靠它，客户端不该自己去重放 revision。
+pub fn conversation_documents_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<Value>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT id, kind, key_value FROM {} WHERE scope_kind = 'conversation' AND owner_id = ? \
+             AND retired_at IS NULL ORDER BY id",
+            schema.table("documents")
+        ),
+        &[Cell::Integer(conversation_id)],
+    )?;
+    let mut documents = Vec::with_capacity(rows.len());
+    for row in rows {
+        let document_id = integer(&row, "id")?;
+        let kind = decode_indexed_string(text(&row, "kind")?)?;
+        let key = text(&row, "key_value")?;
+        if let Some(value) = replay_document_query(db, schema, document_id)? {
+            documents.push(serde_json::json!({
+                "documentId": document_id,
+                "kind": kind,
+                // 地址里的 `key`：空串是合法地址（`key` 缺席与 `key: ""` 不同，见 scans.rs），
+                // 这里原样给出，不替客户端猜。
+                "key": key,
+                "value": value,
+            }));
+        }
+    }
+    Ok(documents)
+}
+
 
 /// 旧引擎的 `names` 表：会话 id → 名字，外加同一份文档里的置顶 id 顺序、归档墓碑与 #72 模板。
 pub(crate) fn legacy_session_state(

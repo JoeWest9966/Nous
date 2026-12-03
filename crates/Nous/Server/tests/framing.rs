@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use nous_server::{coalesce, Framing, FRAME_INTERVAL};
-use nous_wire::{MessageChange, RemoteEvent};
+use nous_wire::{Frame, MessageChange, RemoteEvent};
 use serde_json::json;
 use tokio::sync::mpsc;
 
@@ -21,15 +21,15 @@ async fn settle() {
     }
 }
 
-fn update(change: MessageChange) -> RemoteEvent {
-    RemoteEvent::MessageUpdate {
+fn update(change: MessageChange) -> Frame {
+    Frame::new(RemoteEvent::MessageUpdate {
         changes: vec![change],
         message_id: None,
         message: None,
-    }
+    })
 }
 
-fn delta(text: impl Into<String>) -> RemoteEvent {
+fn delta(text: impl Into<String>) -> Frame {
     update(MessageChange::TextDelta {
         content_index: 0,
         delta: text.into(),
@@ -38,10 +38,10 @@ fn delta(text: impl Into<String>) -> RemoteEvent {
 
 /// 客户端按 `wire.md` 应用补丁流的规则：`text_start` 重置累加器（`block.text` 已是全文），
 /// `text_delta` 追加，`block` / `message` 以它为准。
-fn applied_text(frames: &[RemoteEvent]) -> String {
+fn applied_text(frames: &[Frame]) -> String {
     let mut text = String::new();
     for frame in frames {
-        let RemoteEvent::MessageUpdate { changes, .. } = frame else {
+        let RemoteEvent::MessageUpdate { changes, .. } = &frame.event else {
             continue;
         };
         for change in changes {
@@ -74,7 +74,7 @@ fn applied_text(frames: &[RemoteEvent]) -> String {
 }
 
 /// 把 1,000 个 delta 灌进合帧器，再把输出全收下来。
-async fn run_feeding_thousand(framing: Framing) -> (Vec<RemoteEvent>, String) {
+async fn run_feeding_thousand(framing: Framing) -> (Vec<Frame>, String) {
     let (input_tx, input_rx) = mpsc::channel(2048);
     let (output_tx, mut output_rx) = mpsc::channel(2048);
     let task = coalesce::spawn(framing, input_rx, output_tx);
@@ -141,7 +141,7 @@ async fn the_first_frame_arrives_within_one_window_of_the_first_delta() {
         .await
         .expect("首帧必须在窗口内出现，实测超时")
         .expect("合帧器不该先关");
-    assert!(matches!(frame, RemoteEvent::MessageUpdate { .. }));
+    assert!(matches!(frame.event, RemoteEvent::MessageUpdate { .. }));
     drop(input_tx);
     let _ = task.await;
 }
@@ -195,11 +195,11 @@ async fn a_state_change_flushes_pending_deltas_first_and_is_never_coalesced() {
 
     input_tx.send(delta("d")).await.unwrap();
     input_tx
-        .send(RemoteEvent::MessageEnd {
+        .send(Frame::new(RemoteEvent::MessageEnd {
             entry: Some(json!({"id": 1, "kind": "pi.assistant"})),
             message: None,
             message_id: None,
-        })
+        }))
         .await
         .unwrap();
     tokio::task::yield_now().await;
@@ -209,12 +209,68 @@ async fn a_state_change_flushes_pending_deltas_first_and_is_never_coalesced() {
         .await
         .expect("delta 不该等窗口")
         .unwrap();
-    assert!(matches!(first, RemoteEvent::MessageUpdate { .. }));
+    assert!(matches!(first.event, RemoteEvent::MessageUpdate { .. }));
     let second = tokio::time::timeout(Duration::from_millis(1), output_rx.recv())
         .await
         .expect("message_end 不该等窗口")
         .unwrap();
-    assert!(matches!(second, RemoteEvent::MessageEnd { .. }));
+    assert!(matches!(second.event, RemoteEvent::MessageEnd { .. }));
+    drop(input_tx);
+    let _ = task.await;
+}
+
+/// #156：合帧后的 `seq` 表示法 —— `seq` 是最后一条提交，`seqFrom` 是第一条，
+/// 单提交帧**不带** `seqFrom`（客户端别把它当「总是有」）。
+#[tokio::test(start_paused = true)]
+async fn a_coalesced_frame_reports_the_commit_range_it_merged() {
+    let (input_tx, input_rx) = mpsc::channel(16);
+    let (output_tx, mut output_rx) = mpsc::channel(16);
+    let task = coalesce::spawn(Framing::Windowed, input_rx, output_tx);
+
+    for (seq, text) in [(10_i64, "a"), (12, "b")] {
+        input_tx
+            .send(Frame {
+                event: delta(text).event,
+                envelope: nous_wire::Envelope {
+                    session_id: Some(1),
+                    seq: Some(seq),
+                    seq_from: None,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::advance(FRAME_INTERVAL + Duration::from_millis(1)).await;
+
+    let frame = tokio::time::timeout(FRAME_INTERVAL * 2, output_rx.recv())
+        .await
+        .expect("窗口过了该有一帧")
+        .unwrap();
+    assert_eq!(frame.envelope.session_id, Some(1));
+    assert_eq!(frame.envelope.seq, Some(12), "最后一条提交");
+    assert_eq!(frame.envelope.seq_from, Some(10), "第一条提交（跨提交才出现）");
+
+    // 单提交的帧不带 seqFrom：两条 delta 同属 seq 20。
+    for text in ["c", "d"] {
+        input_tx
+            .send(Frame {
+                event: delta(text).event,
+                envelope: nous_wire::Envelope {
+                    session_id: Some(1),
+                    seq: Some(20),
+                    seq_from: None,
+                },
+            })
+            .await
+            .unwrap();
+    }
+    tokio::time::advance(FRAME_INTERVAL + Duration::from_millis(1)).await;
+    let frame = tokio::time::timeout(FRAME_INTERVAL * 2, output_rx.recv())
+        .await
+        .expect("第二窗口该有一帧")
+        .unwrap();
+    assert_eq!(frame.envelope.seq, Some(20));
+    assert_eq!(frame.envelope.seq_from, None, "同一条提交不算合并区间");
     drop(input_tx);
     let _ = task.await;
 }

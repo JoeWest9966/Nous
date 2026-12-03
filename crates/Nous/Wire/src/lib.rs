@@ -17,7 +17,9 @@
 //! ```
 
 pub mod event;
+pub mod frame;
 
 pub use event::{
     entry_kind, message_role, Generation, MessageChange, RemoteEvent, SubmissionRecord,
 };
+pub use frame::{Envelope, Frame};

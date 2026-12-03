@@ -191,6 +191,7 @@ fn snapshot_exposes_generation_and_keeps_entries_opaque() {
             session,
             generation,
             entries,
+            ..
         } => {
             assert_eq!(session.unwrap()["id"], 189);
             // generation.message 有值 = 有正在生成的消息，续上。
