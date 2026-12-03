@@ -312,10 +312,26 @@ impl TaskRuntime {
             .await
     }
 
-    /// **提交一条工具终态结果**（`pi.tool` 相位用，票 #140 / B3）：结果 entry + 终态 / `completing`
-    /// hold 走 A5 `TaskHost::finish_tool` 的同一条原子路径（entry id 锁内 mint、`durationMs` 从
-    /// `startedAt` 算起，含 park 整段）。run 模式下任务已带 abort mark 时拒绝（结构性 gate）。
-    pub async fn finish_tool(&self, plan: ToolFinishPlan) -> Result<(), CommitError> {
+    /// 读一个 signal key 的已提交状态（`beforeTool` 醒来后用）：`None` / `Value` / `Expired`。
+    pub async fn read_signal(
+        &self,
+        token: &crate::tasks::signals::SignalToken,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_read_signal(self.task_id, token, key)
+            .await
+    }
+
+    /// **提交一条工具终态结果**（`pi.tool` 相位用，票 #140 / B3 + #146 / C3）：结果 entry + 终态 /
+    /// `completing` hold 走 A5 `TaskHost::finish_tool` 的同一条原子路径（entry id 锁内 mint、
+    /// `durationMs` 从 `startedAt` 算起，含 park 整段）。run 模式下任务已带 abort mark 时拒绝
+    /// （结构性 gate）。返回 `ToolFinish`（终态 / `completing`），供调用方判断是否已 hold。
+    pub async fn finish_tool(
+        &self,
+        plan: ToolFinishPlan,
+    ) -> Result<crate::session::tasks::ToolFinish, CommitError> {
         self.gate()?;
         self.scheduler
             .runtime_finish_tool(self.task_id, self.mode, plan)
