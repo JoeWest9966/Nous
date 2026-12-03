@@ -907,7 +907,10 @@ async fn d1_submission_settled_wakes_a_parked_parent_tool() {
     let scheduler = Scheduler::open_scoped(
         session.clone(),
         clock.clone(),
-        tool::tool_registry(tool_backend.clone() as Arc<dyn ToolBackend>),
+        tool::tool_registry(
+            tool_backend.clone() as Arc<dyn ToolBackend>,
+            Arc::new(pi_durable::tasks::NoToolHooks),
+        ),
         pi_durable::tasks::RestartLimit::default(),
     )
     .await
