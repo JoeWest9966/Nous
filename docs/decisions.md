@@ -3935,6 +3935,56 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
 - D3 #152 决定 `pi.usage` 的文档 id / 形状与本票不同 → 只改 `tasks::compaction::record_usage`
   一处，别在两处记账。
 
+## 2026-12-18 `#156` Agent 客户端契约：帧信封 / 完整快照 / 能力块 / `whenBusy` 别名
+
+**背景**：`#132` 的 20 张票各自加 `/v1` 语义，但没人规定「重连第一帧够不够当基线」「每帧怎么挂回
+提交」「慢客户端会怎样」。NousDesk 只能猜；`Lagged(_) => continue` 这种实现还能悄悄跳过一段。
+
+**决定 1：帧信封是加法，`sessionId` + `seq` 每帧都带。**
+事件体一个字段不改；信封由 `nous_wire::Frame` 手写序列化（不是 `#[serde(flatten)]`，那会给
+`#[serde(other)]` 的 `Unknown` 变体添无意义字段）。`seq` 是「这一帧最后一个来源提交」，
+合帧跨提交时另带 `seqFrom`（第一个）。**`seq` 跳号不是丢帧**（一次提交可以 0 帧），客户端唯一
+的丢帧判据是连接被关。run 没有单独的 `runId` —— 就是 `pi.live.run.taskId`（与 generation
+同一个任务），不再造第二个身份。
+
+**决定 2：首帧快照在同一个读事务里取全量，`seq` 是切点。**
+`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 = 队列顺序）、
+`documents`（会话作用域当前值）、`signals`（等待键 + early signal）、`context`（reset/handoff/
+compaction 边界）全部内嵌。不内嵌任何要靠第二个 GET 去对账的东西。终态任务不进快照：线上调度器
+心跳有十几万行，按库龄增长的首帧不是一个客户端基线。
+
+**决定 3：慢消费者关流，不发 `resync_required`。**
+广播 `Lagged` 与「未发送字节撞 1MB」走同一条路：关掉这条 SSE。客户端重连拿新 `snapshot`
+（替换基线，不是叠加）。少一种客户端必须解释的帧；补丁流不是可独立应用的快照
+（`docs/streaming.md` §2.2）。
+
+**决定 4：`whenBusy` 的契约升到 2，`followUp ≡ queue` 是有界别名，`steer` / `reject` 400。**
+旧值 `queue` / `interrupt` 一字不变。`followUp`（上游「排在 run 之后」）与今天的 `queue` 行为
+相同，收下并写进 `capabilities.agent.whenBusy.aliases`。`steer` / `reject` 在 D1 的 HTTP 接入
+之前**明确 400**，错误文本指向能力块 —— **不静默换成排队**，否则一句插话会变成另一种行为。
+契约从 1 升到 2（`/v1/capabilities.contract` 与 `agent.contract` 两处同值）。
+
+**决定 5：能力粒度进 `/v1/capabilities.agent`，不在模块 `enabled` 里猜。**
+`signals` / `approvals` / `steer` / `followUp` / `reset` / `handoff` / `compaction`
+（configure/manual/auto/triggers 分开）/ `nestedTools`（snapshot/events 分开）/
+`backgroundTasks`（observe/signal/abort 分开）/ `extensions`（PROTOCOL 4、`pi.ext`、reload、
+probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
+`nous_device::agent::declaration()` 由测试逐字段比对（文档不是散文）。
+
+**决定 6：11 条 faux 场景落成可跑的名字（`NOUS_FAUX_SCENARIO`），状态夹具与真轮次分开。**
+`Provider` 场景（multi-message / slow-stream）由 faux 脚本驱动真轮次；`State` 场景在启动时把
+`pi.live` / `tasks` / `submissions` / `entries` / 会话文档写成目标状态 —— 功能本体仍归
+`#133–#155`，本票只保证客户端今天就有确定形状可跑。目录见 `docs/faux-scenarios.md`。
+
+**反悔点**：
+
+- D1 的 HTTP 接入落地时：`steer` / `reject` 变成真值，`followUp` 与 `queue` 若语义分叉
+  （例如 `queue` 保留「先 abort 再排队」的旧含义）→ 再升契约，并把别名写进同一张表。
+- 若客户端确实需要「补丁流重放」而不是重连（例如移动端断线续传）→ 先证明补丁流可独立应用，
+  再加 `resync_required`；今天的关流语义不许改。
+- 终态任务进快照的诉求出现（例如「最近失败的任务」）→ 加**有界**窗口（最近 N 条），
+  不许把整表塞进首帧。
+
 ## 2026-12-18 · #157：derived blocked（三原因）/ abort → orphaned / 内置任务收尾 / `tool_unavailable` 补分支
 
 **背景**：A1（#133）的版本闸只看「记录 vs 定义」，A2（#135）的 abort 五步法假设「定义总能接这

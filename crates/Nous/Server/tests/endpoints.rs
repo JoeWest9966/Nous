@@ -125,6 +125,7 @@ async fn a_session_without_a_live_message_has_no_generation_key() {
         sessions: vec![common::item(3, "")],
         entries: Default::default(),
         live: Default::default(),
+        ..Default::default()
     });
     let app = router(AppState::with_source(source));
     let response = app
@@ -227,6 +228,7 @@ async fn entries_are_newest_first_and_follow_an_opaque_cursor() {
         sessions: vec![common::item(1, "first")],
         entries,
         live: Default::default(),
+        ..Default::default()
     });
     let app = router(AppState::with_source(source));
 
@@ -274,6 +276,7 @@ async fn entries_are_capped_at_a_thousand_without_an_error() {
         sessions: vec![common::item(1, "first")],
         entries,
         live: Default::default(),
+        ..Default::default()
     });
     let app = router(AppState::with_source(source));
     let response = app
@@ -375,6 +378,7 @@ async fn system_switch_adds_system_entries_and_replays_the_effective_prompt() {
         sessions: source.sessions.clone(),
         entries,
         live: source.live.clone(),
+        ..Default::default()
     });
     let app = router(AppState::with_source(source));
     let response = app.clone().oneshot(

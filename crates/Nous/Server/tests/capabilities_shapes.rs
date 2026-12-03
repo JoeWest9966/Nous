@@ -443,6 +443,8 @@ async fn capabilities_declares_modules_and_reasons() {
             ("resumeOrphans", is_bool),
             // #123：附件上传能力位（加法键）。测试 router 没装配附件库 → false。
             ("resources", |v| v.is_object()),
+            // #156：能力粒度（signals / steer / compaction / nested tools / whenBusy）。
+            ("agent", |v| v.is_object()),
         ],
     );
     assert_eq!(
@@ -468,7 +470,7 @@ async fn capabilities_declares_modules_and_reasons() {
         .expect("services 必须声明 triggers");
     fields(triggers, "services[triggers]", &[("name", is_string), ("enabled", is_bool)]);
     assert_eq!(triggers["enabled"], json!(true), "#57 后 triggers 已可用");
-    assert_eq!(body["contract"], json!(1));
+    assert_eq!(body["contract"], json!(2));
     fields(
         &body["server"],
         "server",

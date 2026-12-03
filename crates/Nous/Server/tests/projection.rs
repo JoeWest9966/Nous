@@ -157,7 +157,11 @@ async fn a_failed_terminal_task_reaches_the_sse_subscriber_with_its_id() {
         .publish_publication(&publication(vec![task(failed)]))
         .expect("投影不该失败");
     tokio::task::yield_now().await;
-    let RemoteEvent::TaskFailed { message, task_id } = subscriber.try_recv().expect("SSE 必须收到 task_failed") else {
+    let frame = subscriber.try_recv().expect("SSE 必须收到 task_failed");
+    // #156：帧带会话与提交的身份。
+    assert_eq!(frame.envelope.session_id, Some(1));
+    assert_eq!(frame.envelope.seq, Some(1), "seq 取自 publication");
+    let RemoteEvent::TaskFailed { message, task_id } = frame.event else {
         panic!("订阅端收到的不是 task_failed");
     };
     assert_eq!(task_id.as_deref(), Some("7"), "task_id 与库里的 id 相等");
@@ -247,7 +251,7 @@ async fn a_tool_start_reaches_the_subscriber_within_one_event_loop() {
         tool_call_id,
         tool_name,
         ..
-    } = event
+    } = event.event
     else {
         panic!("第一帧该是 tool_execution_start，实测 {event:?}");
     };

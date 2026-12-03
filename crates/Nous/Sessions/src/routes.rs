@@ -36,7 +36,7 @@ use futures::{Stream, StreamExt};
 use pi_durable::session::Session;
 use pi_durable::storage::cursor::{Cursor, ScanOrder};
 use pi_durable::storage::sessions::ENTRIES_MAX_LIMIT;
-use nous_wire::{Generation, RemoteEvent};
+use nous_wire::{Frame, RemoteEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
@@ -581,7 +581,10 @@ async fn events<H: Host>(
         outstanding.clone(),
     ));
 
-    let Some(snapshot_data) = encode_data(&snapshot, SSE_UNSENT_LIMIT) else {
+    // `#156`：首帧的信封就是切点 —— `sessionId` + `seq`（快照读事务算出来的那条提交）。
+    let snapshot_seq = snapshot.seq;
+    let snapshot_frame = Frame::at(snapshot.event, id, snapshot_seq);
+    let Some(snapshot_data) = encode_data(&snapshot_frame, SSE_UNSENT_LIMIT) else {
         return Err(SessionError::Internal(
             "snapshot frame exceeds SSE limit".into(),
         ));
@@ -614,13 +617,13 @@ async fn events<H: Host>(
 ///
 /// 序列化直接写进**受预算约束的 writer**：超限就中止，不先生成完整字符串再检查。
 /// "拒绝发生在分配之前" 的判据就在这一层 —— 不会为了丢掉一帧而先分配它的全尺寸副本。
-fn encode_data(event: &RemoteEvent, limit: usize) -> Option<String> {
+fn encode_data(frame: &Frame, limit: usize) -> Option<String> {
     let mut writer = LimitedWriter {
         buf: Vec::new(),
         limit,
     };
-    // `RemoteEvent` 全是 `Serialize`；序列化失败只可能是 `Unknown`（不产出）。
-    serde_json::to_writer(&mut writer, event).ok()?;
+    // `RemoteEvent` / `Frame` 全是 `Serialize`；序列化失败只可能是 `Unknown`（不产出）。
+    serde_json::to_writer(&mut writer, frame).ok()?;
     String::from_utf8(writer.buf).ok()
 }
 
@@ -669,12 +672,12 @@ impl Drop for UnsentGuard {
 /// 客户端重连拿 `snapshot`。这是 `Lagged` 那条断流路径在字节维度的对应物。
 async fn encode_with_backpressure(
     session_id: i64,
-    mut framed: mpsc::Receiver<RemoteEvent>,
+    mut framed: mpsc::Receiver<Frame>,
     tx: mpsc::Sender<PendingFrame>,
     outstanding: Arc<AtomicUsize>,
 ) {
-    while let Some(event) = framed.recv().await {
-        let Some(data) = encode_data(&event, SSE_UNSENT_LIMIT) else {
+    while let Some(frame) = framed.recv().await {
+        let Some(data) = encode_data(&frame, SSE_UNSENT_LIMIT) else {
             return;
         };
         let bytes = data.len();
@@ -697,30 +700,35 @@ async fn encode_with_backpressure(
     }
 }
 
-/// `snapshot` 帧：会话 + 正在生成的消息 + entry 历史（`entries` 是唯一的时间源）。
-fn snapshot(source: &dyn SessionSource, id: i64) -> Result<RemoteEvent> {
+/// 首帧：会话值 + [`crate::source::SnapshotView`]（同一份切点）交给
+/// [`crate::snapshot::event`] 拼。这个函数只负责 404 与「会话值怎么序列化」。
+fn snapshot(source: &dyn SessionSource, id: i64) -> Result<SnapshotFrame> {
     let session = source
         .sessions()?
         .into_iter()
         .find(|item| item.id == id)
         .ok_or_else(|| SessionError::NotFound(format!("session {id} not found")))?;
-    Ok(RemoteEvent::Snapshot {
-        session: Some(
-            serde_json::to_value(&session)
-                .map_err(|error| SessionError::Internal(format!("serialize session: {error}")))?,
-        ),
-        generation: source.live_message(id)?.map(|message| Generation {
-            message: Some(message),
-        }),
-        entries: source.entries(id)?,
+    let session = serde_json::to_value(&session)
+        .map_err(|error| SessionError::Internal(format!("serialize session: {error}")))?;
+    let view = source.snapshot_view(id)?;
+    let seq = view.seq;
+    Ok(SnapshotFrame {
+        event: crate::snapshot::event(session, view),
+        seq,
     })
+}
+
+/// 首帧 + 它对应的提交 `seq`（信封用）。
+struct SnapshotFrame {
+    event: RemoteEvent,
+    seq: Option<i64>,
 }
 
 /// 广播 → mpsc。`Lagged` 表示客户端落后超过缓冲：补丁流已断，**断开连接**让客户端
 /// 重连拿新 `snapshot`。不补旧帧（补丁流不是可独立应用的快照）。
 async fn forward(
-    mut subscription: broadcast::Receiver<RemoteEvent>,
-    tx: mpsc::Sender<RemoteEvent>,
+    mut subscription: broadcast::Receiver<Frame>,
+    tx: mpsc::Sender<Frame>,
 ) {
     loop {
         match subscription.recv().await {
@@ -746,6 +754,32 @@ pub fn parse_session(raw: &str) -> Result<i64> {
 mod tests {
     use super::*;
 
+    /// #156：慢消费者（广播 `Lagged`）必须**关流**，不是 `continue` 跳帧。
+    ///
+    /// 判据看下游：`forward` 返回后发送端被 drop，接收端读到 `None`（= 流关闭）。
+    /// 退回 `continue` 的实现会一直活着并继续转发。
+    #[tokio::test]
+    async fn a_lagged_subscription_closes_the_stream_instead_of_skipping() {
+        let hub = crate::hub::Hub::new();
+        let subscription = hub.subscribe(1);
+        // 没人读这条订阅：超过通道容量之后 `recv` 必然 `Lagged`。
+        for seq in 0..600 {
+            hub.publish_at(
+                1,
+                Some(seq),
+                RemoteEvent::EntryAppended {
+                    entry: json!({ "id": seq }),
+                },
+            );
+        }
+        let (tx, mut rx) = mpsc::channel(4);
+        forward(subscription, tx).await;
+        assert!(
+            rx.recv().await.is_none(),
+            "`forward` 返回后下游必须看到流关闭（`None`），而不是继续等下一帧"
+        );
+    }
+
     /// 超限帧在序列化途中就中止：没有先分配它的全尺寸副本。
     #[test]
     fn an_oversized_frame_is_refused_before_it_is_fully_materialized() {
@@ -756,14 +790,14 @@ mod tests {
             buf: Vec::new(),
             limit: SSE_UNSENT_LIMIT,
         };
-        let error = serde_json::to_writer(&mut writer, &event).unwrap_err();
+        let error = serde_json::to_writer(&mut writer, &Frame::new(event.clone())).unwrap_err();
         assert!(error.is_io(), "应当是 writer 在超限处中止：{error}");
         assert!(
             writer.buf.len() <= SSE_UNSENT_LIMIT,
             "中止时缓冲区不该膨胀到全尺寸：{}",
             writer.buf.len()
         );
-        assert!(encode_data(&event, SSE_UNSENT_LIMIT).is_none());
+        assert!(encode_data(&Frame::new(event), SSE_UNSENT_LIMIT).is_none());
     }
 }
 /// `POST /v1/resources?name=<原名>`：正文是裸字节，`content-type` 记成 mime。

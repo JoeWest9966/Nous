@@ -304,9 +304,21 @@ async fn run() -> Result<(), RunError> {
             return Err(error.to_string().into());
         }
     };
+    // `#156`：`NOUS_FAUX_SCENARIO` 在装配根读一次。场景**只写一次库**（幂等），
+    // 之后照样走真轮次 / 真 HTTP / 真 SSE；名字不在目录里就拒绝启动（别静默跑空场景）。
+    let scenario = nous_server::scenarios::from_env();
+    if let Some(name) = scenario.as_deref() {
+        match nous_server::scenarios::seed(&session, name).await {
+            Ok(true) => eprintln!("nous-server: faux scenario {name} seeded"),
+            Ok(false) => eprintln!("nous-server: faux scenario {name} already seeded"),
+            Err(detail) => return Err(detail.into()),
+        }
+    }
     let commands = DurableCommands::with_session(session.clone(), registry);
     let address = std::env::var("NOUS_LISTEN").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
-    let faux = nous_server::runtime::provider_kind(&nous_server::runtime::ProcessEnvValues) == "faux";
+    // 场景自带状态时也要 faux provider（否则 503，场景等于没起）。
+    let faux = nous_server::runtime::provider_kind(&nous_server::runtime::ProcessEnvValues) == "faux"
+        || scenario.is_some();
 
     let state = AppState::durable_with_commands(
         nous_server::ImportedSource::open(&db)?,

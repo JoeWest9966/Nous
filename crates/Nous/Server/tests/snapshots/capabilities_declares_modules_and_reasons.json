@@ -1,5 +1,5 @@
 {
-  "contract": 1,
+  "contract": 2,
   "server": {
     "name": "nous",
     "version": "0.1.50"
@@ -442,5 +442,86 @@
   "resumeOrphans": false,
   "resources": {
     "upload": false
+  },
+  "agent": {
+    "contract": 2,
+    "snapshot": {
+      "cut": "seq",
+      "fields": [
+        "session",
+        "generation",
+        "live",
+        "entries",
+        "tasks",
+        "submissions",
+        "documents",
+        "signals",
+        "context"
+      ]
+    },
+    "events": {
+      "identity": [
+        "sessionId",
+        "seq",
+        "taskId",
+        "submissionId",
+        "requestId",
+        "callId",
+        "parentCallId",
+        "messageId",
+        "entryId"
+      ],
+      "runIdentity": "live.run.taskId",
+      "seq": {
+        "last": "seq",
+        "first": "seqFrom",
+        "gapsAreLossless": true
+      },
+      "slowConsumer": "disconnect"
+    },
+    "features": {
+      "signals": true,
+      "approvals": false,
+      "steer": false,
+      "followUp": true,
+      "reset": false,
+      "handoff": false,
+      "compaction": {
+        "configure": true,
+        "manual": false,
+        "auto": false,
+        "triggers": []
+      },
+      "nestedTools": {
+        "snapshot": true,
+        "events": false
+      },
+      "backgroundTasks": {
+        "observe": true,
+        "signal": true,
+        "abort": false
+      }
+    },
+    "whenBusy": {
+      "accepted": [
+        "queue",
+        "interrupt",
+        "followUp"
+      ],
+      "aliases": {
+        "followUp": "queue"
+      },
+      "unsupported": [
+        "steer",
+        "reject"
+      ]
+    },
+    "extensions": {
+      "protocol": 4,
+      "stateDocument": "pi.ext",
+      "reload": true,
+      "probe": true,
+      "registryRefresh": "reload"
+    }
   }
 }
