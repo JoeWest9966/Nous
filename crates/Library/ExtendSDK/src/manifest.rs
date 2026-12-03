@@ -7,6 +7,25 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 九个 hook 的合法声明名（spec §7.2 Hooks 表；单一来源，宿主与 SDK 共用这一份）。
+///
+/// **进程外模型下清单是路由依据**：扩展只被问自己声明的 hook；未声明的一律不路由
+/// （不静默忽略 —— 声明缺失 / 实现缺失都走诊断）。
+pub const HOOK_NAMES: [&str; 9] = [
+    "beforeTool",
+    "afterTool",
+    "beforeRequest",
+    "beforeProviderRequest",
+    "afterResponse",
+    "onYield",
+    "afterTools",
+    "afterRun",
+    "beforeCompact",
+];
+
+/// 工具类 hook（能 `block` / `sleep` 的 gate 只有 `beforeTool`）。
+pub const GATE_HOOKS: [&str; 1] = ["beforeTool"];
+
 /// 清单里的一项 section。**顺序就是提示词里的顺序**；`tag` 也在清单里。
 ///
 /// 应答里的顺序与 `tag` 一律不算数（EX-15 / EX-16）—— 所以两者必须随清单走。
@@ -80,6 +99,10 @@ pub struct Manifest {
     /// 声明式 wrap（#149 C6）：目标 + aspect 枚举，本体由宿主实现。
     #[serde(default)]
     pub wraps: Vec<ManifestWrap>,
+    /// 本扩展提供哪些 hook（#159：进程外 hook 帧的路由依据）。
+    /// 九个名字见 [`HOOK_NAMES`]；未知名字一律拒载。
+    #[serde(default)]
+    pub hooks: Vec<String>,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
@@ -239,13 +262,48 @@ impl Manifest {
         if !problems.is_empty() {
             return Err(problems);
         }
+        // #159：hook 声明校验 —— 未知名字一律拒载（不静默忽略），重复报 duplicate。
+        let mut seen_hooks = std::collections::BTreeSet::new();
+        for (index, hook) in manifest.hooks.iter().enumerate() {
+            let field = format!("hooks.{index}");
+            if !HOOK_NAMES.contains(&hook.as_str()) {
+                problems.push(ManifestProblem {
+                    kind: "invalid-hook",
+                    field,
+                    message: format!(
+                        "hook {:?} 不在九个声明名里（{}）",
+                        hook,
+                        HOOK_NAMES.join(" / ")
+                    ),
+                });
+                continue;
+            }
+            if !seen_hooks.insert(hook.clone()) {
+                problems.push(ManifestProblem {
+                    kind: "duplicate",
+                    field,
+                    message: format!("hook 声明重复：{hook}"),
+                });
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
         Ok(manifest)
     }
 
     /// 四件能力全空？section 与句柄都在清单里；tool / 名牌在应答里（本方法只看清单面）。
-    /// wrap 不是自足能力（它只装饰别人的工具 / 段），只声明 wraps 的扩展仍算空（EX-03）。
+    /// wrap / hook 不是自足能力（它们只挂别人的相位），只声明它们的扩展仍算空（EX-03）。
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty() && self.handles.is_empty()
+    }
+
+    /// 声明的 hook 名（保序、去重后）。
+    pub fn hook_names(&self) -> Vec<&str> {
+        let mut names: Vec<&str> = self.hooks.iter().map(String::as_str).collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 
@@ -485,5 +543,69 @@ mod wrap_tests {
         );
         let manifest = Manifest::parse(&raw).expect("wraps 合法");
         assert!(manifest.is_empty(), "wrap 只装饰别人的工具，不算自足能力");
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+
+    fn base() -> serde_json::Value {
+        serde_json::json!({
+            "name": "hooks",
+            "version": "0.1.0",
+            "protocol": 4,
+            "file": "exts-hooks",
+            "entry": "exts-hooks",
+            "sections": [{ "key": "a", "tag": "a" }],
+            "handles": ["probe"]
+        })
+    }
+
+    /// #159 判据：未知 hook 名一律拒载（不静默忽略），诊断指名字与九个合法名。
+    #[test]
+    fn hooks_unknown_name_rejected() {
+        for hook in ["beforeToll", "BeforeTool", "onyield", "compact", ""] {
+            let mut raw = base();
+            raw["hooks"] = serde_json::json!([hook]);
+            let problems = Manifest::parse(&raw).expect_err("未知 hook 名必须拒载");
+            assert!(
+                problems.iter().any(|p| p.kind == "invalid-hook"),
+                "hook={hook} 该报 invalid-hook：{problems:?}"
+            );
+            assert!(
+                problems.iter().any(|p| p.message.contains(hook)),
+                "诊断要指名 hook={hook}：{problems:?}"
+            );
+        }
+    }
+
+    /// #159 判据：九个合法名全部解析通过；重复声明报 duplicate。
+    #[test]
+    fn hooks_nine_names_parse_and_duplicates_rejected() {
+        for hook in HOOK_NAMES {
+            let mut raw = base();
+            raw["hooks"] = serde_json::json!([hook]);
+            Manifest::parse(&raw).expect("九个合法名全部通过");
+        }
+        let mut raw = base();
+        raw["hooks"] = serde_json::json!(["beforeTool", "beforeTool"]);
+        let problems = Manifest::parse(&raw).expect_err("重复声明必须拒");
+        assert!(problems.iter().any(|p| p.kind == "duplicate"));
+    }
+
+    /// hook 不是自足能力：只声明 hooks 的扩展仍算空（EX-03，装载按空拒）。
+    #[test]
+    fn hooks_only_extension_is_empty() {
+        let mut raw = serde_json::json!({
+            "name": "hooks",
+            "version": "0.1.0",
+            "protocol": 4,
+            "file": "exts-hooks",
+            "entry": "exts-hooks",
+        });
+        raw["hooks"] = serde_json::json!(["beforeTool"]);
+        let manifest = Manifest::parse(&raw).expect("hooks 合法");
+        assert!(manifest.is_empty(), "只声明 hook 不算自足能力");
     }
 }
