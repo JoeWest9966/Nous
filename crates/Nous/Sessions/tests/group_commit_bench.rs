@@ -179,16 +179,9 @@ impl CommitObserver for CountingObserver {
     fn end(&self, _end: &WatchEnd) {}
 }
 
-fn median(mut values: Vec<f64>) -> f64 {
-    values.sort_by(f64::total_cmp);
-    let middle = values.len() / 2;
-    if values.len() % 2 == 0 {
-        (values[middle - 1] + values[middle]) / 2.0
-    } else {
-        values[middle]
-    }
-}
-
+/// 分位数：**取实测样本，不插值**（`round((n-1)·fraction)`）。0.50 就是中位数。
+///
+/// 不取均值：WAL 的自动 checkpoint 会恰好落进某个窗口里（`docs/bench-commit.md` 的量法纪律第 1 条）。
 fn percentile(mut values: Vec<f64>, fraction: f64) -> f64 {
     values.sort_by(f64::total_cmp);
     if values.is_empty() {
@@ -300,7 +293,7 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
             .expect("探针提交");
         commit_times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
-    let commit_median_ms = median(commit_times);
+    let commit_median_ms = percentile(commit_times, 0.50);
     let before = counter.commits.load(Ordering::Relaxed);
 
     // ---- ② 32 并发 × RUNS_PER_CONVERSATION 个 run ----
