@@ -92,6 +92,16 @@ impl Finished {
     }
 }
 
+/// "我把这次调用 park 了"：工具调 [`ToolCtx::finish_park`] 发一帧 `kind:"park"` 后返回它，
+/// SDK 不再补 `final`。宿主把 park 转成任务睡眠，checkpoint 由宿主落库（B3 #140）。
+pub struct Parked;
+
+impl Parked {
+    pub fn as_str() -> &'static str {
+        "\u{1}parked"
+    }
+}
+
 /// 名牌规则：扫哪个句柄的内容、加什么前缀。
 ///
 /// 名字是**扫盘后才知道的**（`skill:<名>` / `prompt:<名>`），清单里写不出来 ——
@@ -345,6 +355,9 @@ where
                 let state = frame.get("state").cloned().filter(|value| !value.is_null());
                 let snapshot = frame.get("snapshot").cloned().unwrap_or(Value::Null);
                 let memo = frame.get("memo").cloned().unwrap_or_else(|| json!({}));
+                // B3 #140：唤醒原因 / 上次 park 的 checkpoint 由宿主注入。
+                let wake = frame.get("wake").cloned().unwrap_or(Value::Null);
+                let checkpoint = frame.get("checkpoint").cloned().unwrap_or(Value::Null);
                 // 把取消标志塞进一张表，主循环收到 cancel 时置位。
                 CANCELS.lock().expect("cancels").insert(call, cancelled.clone());
                 std::thread::spawn(move || {
@@ -356,12 +369,15 @@ where
                         state,
                         snapshot,
                         memo,
+                        wake,
+                        checkpoint,
                     };
                     let mut guard = tool_box.lock().expect("tool");
                     match guard.call(&mut ctx, &args) {
                         Ok(result) => ctx.finish_ok(result),
                         Err(message) if message == Cancel::as_str() => ctx.finish_cancelled(),
                         Err(message) if message == Finished::as_str() => {}
+                        Err(message) if message == Parked::as_str() => {}
                         Err(message) => ctx.finish_error(&message),
                     }
                 });
@@ -457,6 +473,10 @@ pub struct ToolCtx {
     state: Option<Value>,
     snapshot: Value,
     memo: Value,
+    /// 宿主导入的唤醒原因（`api.wake`）：全新调用 / `cancel` 里是 `Null`。
+    wake: Value,
+    /// 宿主导入的上次 park 的 checkpoint（`api.checkpoint`）。
+    checkpoint: Value,
 }
 
 impl ToolCtx {
@@ -475,6 +495,17 @@ impl ToolCtx {
     /// 任务自己的备忘录（first-writer-wins）。与 hook memo 共享命名空间。
     pub fn memo(&self, name: &str) -> Option<&Value> {
         self.memo.get(name)
+    }
+
+    /// `api.wake`：这一跑为什么开始（`{reason:"signal"|"time"|"expired"|"tasks"}`）。
+    /// 全新调用与 `cancel` 里是 `Null`（宿主注入，B3 #140）。
+    pub fn wake(&self) -> &Value {
+        &self.wake
+    }
+
+    /// `api.checkpoint`：上次 park 存的那份（全新调用 / 没带 checkpoint 的 park 是 `Null`）。
+    pub fn checkpoint(&self) -> &Value {
+        &self.checkpoint
     }
 
     /// 发一段输出。`seq` 单调、无缺号、不重排（EX-17）。
@@ -532,6 +563,16 @@ impl ToolCtx {
         send(
             &self.writer,
             &json!({ "call": self.call, "seq": seq, "kind": "final", "error": message }),
+        );
+    }
+
+    /// park 这次调用：发一帧 `kind:"park"`，宿主把它转成任务睡眠（checkpoint 由宿主落库）。
+    /// 发完要返回 [`Parked::as_str()`] 让 SDK 不再补 `final`。
+    pub fn finish_park(&self, park: Value) {
+        let seq = self.next_seq();
+        send(
+            &self.writer,
+            &json!({ "call": self.call, "seq": seq, "kind": "park", "park": park }),
         );
     }
 }

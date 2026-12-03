@@ -3320,3 +3320,38 @@ migrate 回调与 signal 注册表不在本票。
 去掉 `schema`（或忽略它）。若某天要限制「一个任务最多存多少 signal」，加在 `deliver` 的 memos 写入前。
 A2 调度器接管后，`resume()` / `wake()` 应把「signal-ready 的睡眠」与「到点的睡眠」一视同仁地列给
 预留，别再靠调用点手算。
+
+## 2026-12-13 · B3（#140）：工具 park 落在 `tasks::tool` 的三相位 `pi.tool`，checkpoint 由宿主落库
+
+1. **park 是任务相位，不是进程内循环**：`pi.tool` version 4 三个相位 `call` / `execute` / `parked`
+   加 abort handler，全走 A2 的 `Scheduler`。`execute()` 返回 park 后，本模块把 park 转成
+   `NextState::Sleeping` / `Waiting`，`parked` checkpoint（参数 + replay + 幂等键 + park 自己的
+   checkpoint + 累积的 details/diagnostics）写进**任务 record**——扩展本身不存任何 checkpoint。
+   唤醒那次预留写 `wake`，`parked` 相位把它与上次的 checkpoint 注入 `ToolRunRequest`。
+2. **工具经 `ToolBackend` 注入**（与 A3 的 `GenerationBackend` 同构）：`pi-durable` 不认识帧协议，
+   只认识一张 JSON 面（`execute` → result 或 raw park，`cancel`，`after_tool`）。生产适配器
+   （把 `nous-extend::call_tool_resumed` 包成 `ToolBackend`）与嵌套槽位归 **B4 #141**；本票判据用
+   假 backend 钉 park / cancel / invalid_park / replay 语义。
+3. **park 的形状校验与语义校验分开**：形状（`kind` 是 sleep/wait、不带 result 字段、不同时 sleep+wait）
+   在 `tasks::tool` 里做；睡眠规则（`until`/`signals` 至少一个、一个 key 只等一次）复用
+   `machine::commit_state`；`wait.on` 的归属在本层用 `get_task` 判。任一不过 = `invalid_park` 错误结果，
+   **过 `after_tool` 链**、任务 `failed`（spec §7.3）。
+4. **`after_tool` 只留注入点**：C3 #146 才落真正的 hook 链；本票给 `ToolBackend::after_tool` 一个缝，
+   让 `invalid_park` / `tool_error` 能「被链看到」（判据断言的就是它）。
+5. **cancel 的触发点**：abort handler 在 `parked`（或 `execute`+`wake`）时跑一次 `cancel`，带上次
+   park 的 checkpoint、`api.wake` 为 `Null`；第一次跑在 park 前被掐断（`call` / `execute` 无 wake）不跑。
+   park 的 commit 因期间被 abort 标记而拒绝时，用**那份从未存储的** park checkpoint 先跑一次 `cancel`
+   （spec §8.4 尾段）；这一次可能和随后 abort handler 的 cancel 叠加（规范允许 cancel 幂等多次），
+   但「park 期间 Stop」这条只有 abort handler 一次。
+6. **SDK / 帧协议**：扩展工具调 `ToolCtx::finish_park` 发 `kind:"park"` 帧后返回 `Parked` 哨兵；宿主帧
+   里多带 `wake` / `checkpoint`，工具用 `ToolCtx::wake()` / `checkpoint()` 读。`Runtime::call_tool_resumed`
+   返回的 `ToolOutcome.park` 为 `Some` 时表示这一跑 park 了、没有 result、没有提交。
+
+**边界**：不做 hook 本体（C3）、不做嵌套 `executeTool` / `NestedCallDoc` / `pi.live` 槽位（B4）。
+`cancel` 里禁止起嵌套调用或任务：本票没有嵌套调用的入口，天然满足；B4 落 `execute_tool` 时要显式拒绝。
+
+**反悔点**：B4 落嵌套调用时，`parked` checkpoint 要加 `NestedCallDoc` 成员与 `pi.live.nestedTools` 槽位，
+`ToolBackend` 要让工具拿到 `TaskRuntime`（现在的 `ToolRunRequest` 只有 JSON 面）。生产适配器接进
+`turn.rs` 的工具环时，把 `ToolBackend` 换成 `nous-extend::call_tool_resumed` 的真实现，并给每个工具的
+`replay` 从清单/注册表解析（现在由 backend 的 `replay(tool)` 决定）。若某天 park 的 commit 拒绝与 abort
+handler 的 cancel 叠加被实测成问题，给 `cancel` 加一个 per-attempt 去重键（现状按 spec 允许多次）。

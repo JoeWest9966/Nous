@@ -46,6 +46,7 @@ pub mod runtime;
 pub mod scheduler;
 pub mod sleep;
 pub mod state;
+pub mod tool;
 pub mod version;
 
 pub use effect::{
@@ -80,6 +81,10 @@ pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
     define_signal, deliver, signal_keys, SignalError, SignalKey, SignalResult, SignalState,
     SignalToken,
+};
+pub use tool::{
+    tool_registry, tool_spec, ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun,
+    ToolRunRequest, ToolTaskOutcome, TOOL_TASK, TOOL_TASK_VERSION,
 };
 pub use version::{
     check_migrated, missing_migration_message, resolve, MigratedTask, Resolution, TaskDefinition,

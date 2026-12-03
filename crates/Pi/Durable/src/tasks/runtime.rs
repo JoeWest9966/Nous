@@ -18,6 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::tasks::limit::RestartLimit;
 use crate::tasks::state::{CommitError, JoinPolicy, NextState};
+use crate::session::tasks::ToolFinishPlan;
 use crate::types::TaskRecord;
 use crate::Id;
 
@@ -290,6 +291,16 @@ impl TaskRuntime {
         self.gate()?;
         self.scheduler
             .runtime_memo(self.task_id, self.mode, name, candidate)
+            .await
+    }
+
+    /// **提交一条工具终态结果**（`pi.tool` 相位用，票 #140 / B3）：结果 entry + 终态 / `completing`
+    /// hold 走 A5 `TaskHost::finish_tool` 的同一条原子路径（entry id 锁内 mint、`durationMs` 从
+    /// `startedAt` 算起，含 park 整段）。run 模式下任务已带 abort mark 时拒绝（结构性 gate）。
+    pub async fn finish_tool(&self, plan: ToolFinishPlan) -> Result<(), CommitError> {
+        self.gate()?;
+        self.scheduler
+            .runtime_finish_tool(self.task_id, self.mode, plan)
             .await
     }
 

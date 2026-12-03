@@ -147,6 +147,8 @@ pub enum ToolOutcome {
     Completed,
     Failed,
     Interrupted,
+    /// 被 abort（park 期间被停 / 醒来后被掐断）：终态 `aborted`（spec §8.4 abort handler）。
+    Aborted,
 }
 
 /// 一次工具终态提交的输入。`submission` 是「由它 settle 的 submission」收口后的记录。
@@ -1241,6 +1243,7 @@ impl TaskHost {
             ToolOutcome::Interrupted => {
                 effect::interrupted_outcome(entry_id, &plan.result.tool_name)
             }
+            ToolOutcome::Aborted => json!({ "status": "aborted" }),
         };
         // `completing` hold：任务自有普通工作还活着 → 先 hold（spec §5.5 rule 4）。
         let held = {
