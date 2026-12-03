@@ -163,6 +163,8 @@ async fn extension_sections(
         generation: 0,
         cwd: cwd.clone(),
         selected,
+        // #149 C6：会话选中的扩展名还没接线（`pi.agent` 的 extensions 归后续票）；空 = 不应用 wrap。
+        extensions: Vec::new(),
         shown: Some(shown),
         tools,
         env: serde_json::json!({ "cwd": cwd }),

@@ -5,14 +5,16 @@
 //! 类型，本库用 `flatten` 展开共用那截 —— 一旦 `flatten` 的顺序或 `rename` 写错，键名就漂了。
 
 use pi_durable::harness::live::{
-    add_compaction_status, checkpoint_when, compaction_status, end_run,
-    fail_compaction_status, finish_slot, remove_compaction_status, remove_nested_slots, tool_slot,
+    add_compaction_status, admit_tool_slots, append_tool_output, checkpoint_when, compaction_status,
+    end_run, end_tool_slots, fail_compaction_status, finish_slot, finish_tool_slot, output_pause_ms,
+    remove_compaction_status, remove_nested_slots, set_tool_output, start_tool_slot, tool_slot,
     AfterRun, CompactionFailure, CompactionReason, CompactionStatus, Deferred, DiagnosticSeverity,
     LiveGeneration, LiveRun, LiveState, NestedToolSlot, NestedToolSummary, Retry, RunEnd, RunFailure,
     RunFailureReason, RunYield, SlotProgress, ToolDiagnostic, ToolSlot, ToolStatus,
 };
 use pi_durable::types::SubmissionSettlement;
-use serde_json::json;
+use pi_durable::Id;
+use serde_json::{json, Value};
 
 /// 共用那截：每个可选字段都填上。
 fn progress(call_id: &str, name: &str, status: ToolStatus) -> SlotProgress {
@@ -583,4 +585,233 @@ fn remove_nested_slots_takes_the_children_with_the_parent() {
     // 7 是这一轮的工具任务，20 与 30 都是它发的 ⇒ 一起走，列表空了就删掉。
     remove_nested_slots(&mut live, 7);
     assert_eq!(live.nested_tools, None);
+}
+
+// ── D4 #153：提交纪律（每状态转换一次提交） ─────────────────────────────────────────────
+
+fn slot(call_id: &str, name: &str) -> ToolSlot {
+    ToolSlot {
+        progress: SlotProgress {
+            call_id: call_id.to_string(),
+            name: name.to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            dropped_bytes: None,
+            dropped_lines: None,
+            details: None,
+            diagnostics: None,
+        },
+        task_id: None,
+        unoffered: false,
+        entry: None,
+    }
+}
+
+fn snap(value: &Value, version: i64) -> pi_durable::StoredDocument {
+    pi_durable::StoredDocument {
+        record: json!({}),
+        version,
+        value: value.clone(),
+        deltas_since_base: 0,
+    }
+}
+
+/// 把一条 builder 写的 delta 应用到 `value` 上（判据的「apply」半边）。
+fn apply(value: &mut Value, write: &pi_durable::StorageWrite) {
+    let ops = ops_of(write);
+    pi_chord::delta::apply::apply_in_place(value, &ops).expect("apply 失败");
+}
+
+/// 一条 delta 写里编码的 op。
+fn ops_of(write: &pi_durable::StorageWrite) -> Vec<pi_chord::delta::Op> {
+    let pi_durable::StorageWrite::DocumentChange {
+        content: pi_durable::DocumentContent::Delta { ops, .. },
+        ..
+    } = write
+    else {
+        panic!("工具槽变更必须是 delta 写");
+    };
+    let wire: &[Value] = ops.as_array().expect("ops 是数组");
+    let mut decoder = pi_chord::delta::codec::Decoder::new();
+    decoder.decode(wire).expect("ops 解不开")
+}
+
+fn parsed(value: &Value) -> LiveState {
+    serde_json::from_value(value.clone()).expect("live 值必须是 LiveState")
+}
+
+/// **每状态转换一次提交**：一轮两个工具（read → bash）的完整生命周期，每一步都是独立的一批
+/// op；且**任意前缀 apply 后的文档 == 同时刻快照**（从最初的 base 重新放任意前缀，必须逐字
+/// 得到那一批提交后的值 —— 攒着不提交会让中间前缀对不上）。
+#[test]
+fn d4_every_tool_state_change_is_its_own_commit_and_prefixes_replay_to_snapshots() {
+    let live: Id = 100;
+    let base = json!({});
+    let mut state = RoundState {
+        value: base.clone(),
+        ..Default::default()
+    };
+
+    // 入场：两个 pending 槽，一次提交。
+    state.step(
+        "admit",
+        admit_tool_slots(
+            live,
+            &snap(&state.value, state.version),
+            &[slot("call_a", "read"), slot("call_b", "bash")],
+        )
+        .unwrap(),
+    );
+    let live_state = parsed(&state.value);
+    assert_eq!(live_state.tools.as_ref().map(Vec::len), Some(2));
+    assert!(checkpoint_when(&live_state), "全 pending：完整 base");
+
+    // read 进 running —— 状态转换提交，不被节流闸住。
+    state.step(
+        "start_a",
+        start_tool_slot(live, &snap(&state.value, state.version), "call_a").unwrap(),
+    );
+    let live_state = parsed(&state.value);
+    assert_eq!(live_state.tools.clone().unwrap()[0].progress.status, ToolStatus::Running);
+    assert!(!checkpoint_when(&live_state), "有 running 槽：不是 base");
+
+    // 进度两次提交（追加）。
+    state.step(
+        "append_a_1",
+        append_tool_output(live, &snap(&state.value, state.version), "call_a", "hello\n")
+            .unwrap(),
+    );
+    state.step(
+        "append_a_2",
+        append_tool_output(live, &snap(&state.value, state.version), "call_a", "world\n")
+            .unwrap(),
+    );
+    assert_eq!(
+        parsed(&state.value).tools.clone().unwrap()[0].progress.output.as_deref(),
+        Some("hello\nworld\n")
+    );
+
+    // read 收尾：done + 清掉跑动时公布的东西。
+    state.step(
+        "finish_a",
+        finish_tool_slot(live, &snap(&state.value, state.version), "call_a", None).unwrap(),
+    );
+    let live_state = parsed(&state.value);
+    assert_eq!(live_state.tools.clone().unwrap()[0].progress.status, ToolStatus::Done);
+    assert_eq!(live_state.tools.clone().unwrap()[0].progress.output, None);
+    assert!(
+        checkpoint_when(&live_state),
+        "工具之间必为 base：read 已 done、bash 还没跑"
+    );
+
+    // bash 进 running。
+    state.step(
+        "start_b",
+        start_tool_slot(live, &snap(&state.value, state.version), "call_b").unwrap(),
+    );
+    assert!(!checkpoint_when(&parsed(&state.value)));
+
+    state.step(
+        "append_b",
+        append_tool_output(live, &snap(&state.value, state.version), "call_b", "hi\n").unwrap(),
+    );
+    state.step(
+        "finish_b",
+        finish_tool_slot(live, &snap(&state.value, state.version), "call_b", None).unwrap(),
+    );
+    assert!(checkpoint_when(&parsed(&state.value)), "两个都 done：又是 base");
+
+    // 一轮结束：整键删 tools。
+    state.step(
+        "end",
+        end_tool_slots(live, &snap(&state.value, state.version)).unwrap(),
+    );
+    assert!(parsed(&state.value).tools.is_none());
+
+    // 一致性：任意前缀从 base 重新放 == 同时刻快照。
+    assert_eq!(state.batches.len(), state.snapshots.len());
+    let mut replay = base.clone();
+    for (index, ops) in state.batches.iter().enumerate() {
+        pi_chord::delta::apply::apply_in_place(&mut replay, ops).expect("apply 失败");
+        assert_eq!(replay, state.snapshots[index], "前缀 {index} apply 后必须等于那一批的快照");
+    }
+}
+
+/// 一轮判据的滚动状态（值 + 版本 + 记录下来的每批 op 与快照）。
+#[derive(Default)]
+struct RoundState {
+    value: Value,
+    version: i64,
+    batches: Vec<Vec<pi_chord::delta::Op>>,
+    snapshots: Vec<Value>,
+}
+
+impl RoundState {
+    /// 走一批：apply → 记 op 与快照。`None` 写 = 这次转换没写（不算一批）。
+    fn step(&mut self, name: &str, write: Option<pi_durable::StorageWrite>) {
+        let Some(write) = write else { return };
+        apply(&mut self.value, &write);
+        self.version += 1;
+        self.batches.push(ops_of(&write));
+        self.snapshots.push(self.value.clone());
+        // 名字只是失败时的日志。
+        let _ = name;
+    }
+}
+
+/// park 的两个状态（`sleeping` / `waiting`）不挡 base：槽只在 `running` 时带输出（上游
+/// checkpoint_when 那条 REMINDER 的另一半）。
+#[test]
+fn d4_parked_slot_statuses_do_not_block_a_complete_base() {
+    let mut live = LiveState {
+        tools: Some(vec![
+            ToolSlot {
+                progress: progress("call_a", "read", ToolStatus::Done),
+                task_id: None,
+                unoffered: false,
+                entry: None,
+            },
+            ToolSlot {
+                progress: progress("call_b", "bash", ToolStatus::Sleeping),
+                task_id: None,
+                unoffered: false,
+                entry: None,
+            },
+        ]),
+        ..Default::default()
+    };
+    assert!(checkpoint_when(&live), "park 的槽不带输出，不挡 base");
+
+    live.tools.as_mut().unwrap()[1].progress.status = ToolStatus::Waiting;
+    assert!(checkpoint_when(&live), "waiting 同理");
+
+    live.tools.as_mut().unwrap()[1].progress.status = ToolStatus::Running;
+    assert!(!checkpoint_when(&live), "running 才挡 base");
+}
+
+/// 配速：至少 100 ms，再按 100 KiB/s（上游 `PROGRESS_BYTES_PER_SECOND`）。**只管进度** ——
+/// 状态转换的提交不经过这个闸。
+#[test]
+fn d4_output_pause_never_beats_100ms_and_paces_at_100_kib() {
+    assert_eq!(output_pause_ms(0), 100);
+    assert_eq!(output_pause_ms(1), 100);
+    assert_eq!(output_pause_ms(1024), 100);
+    assert_eq!(output_pause_ms(100 * 1024), 1000, "100 KiB 按 100 KiB/s 就是 1 s");
+    assert_eq!(output_pause_ms(200 * 1024), 2000, "200 KiB → 2 s");
+    assert_eq!(output_pause_ms(100 * 1024 * 1024), 1_024_000, "100 MiB → 1024 s");
+}
+
+/// 上游那条「槽只在存在时更新」：槽不在（callId 认不出）就什么都不写，不报错也不空提交。
+#[test]
+fn d4_slot_updates_without_a_slot_write_nothing() {
+    let live: Id = 100;
+    let empty = snap(&json!({}), 0);
+    assert!(start_tool_slot(live, &empty, "ghost").unwrap().is_none());
+    assert!(append_tool_output(live, &empty, "ghost", "x").unwrap().is_none());
+    assert!(set_tool_output(live, &empty, "ghost", "x").unwrap().is_none());
+    assert!(finish_tool_slot(live, &empty, "ghost", None).unwrap().is_none());
+    // tools 在时才删：present → Some；absent → None（没东西可删，不空提交）。
+    let with_tools = snap(&json!({"tools": []}), 0);
+    assert!(end_tool_slots(live, &with_tools).unwrap().is_some(), "tools 在时才删");
+    assert!(end_tool_slots(live, &empty).unwrap().is_none(), "tools 不在就不写");
 }

@@ -12,6 +12,13 @@
 //! 一次提交**，不许攒到下一次别的事件（一个跑 60 秒的 `bash` 期间没有别的事件，攒就等于客户端
 //! 60 秒看不见这个工具）。
 //!
+//! **D4 #153 已兑现的那一半**：`turn.rs` 的工具环按 [`admit_tool_slots`] → 每调用
+//! [`start_tool_slot`] → 节流 [`append_tool_output`] → [`finish_tool_slot`] →
+//! [`end_tool_slots`] 逐次提交；generation 的 attempt / retry / deferred / 终态各已有提交点
+//! （`harness::generation::classify`、`tasks::generation`）。嵌套槽的写入点随 B4 #141 落
+//! （本库的 `tool_slot` / `finish_slot` 已对称支持两种槽）；`sleeping` / `waiting` 的写入点
+//! 随工具 park 接线落（B3 的 `pi.tool` 任务相位），五值状态先补齐。
+//!
 //! ## 字段名
 //!
 //! 一律照上游 `camelCase`（`callId` / `droppedBytes` / `taskId` / `pollAt` / `parentTaskId` …），
@@ -33,8 +40,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use pi_chord::delta::codec::Encoder;
+use pi_chord::delta::draft::Draft;
+use pi_chord::delta::{Revision, Seg};
+
+use crate::harness::HarnessError;
 use crate::types::SubmissionSettlement;
-use crate::Id;
+use crate::{DocumentContent, Id, StorageWrite};
 
 /// 一次工具调用对外公布的那截，模型发起与嵌套调用共用（上游 `SlotProgress`）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,7 +75,7 @@ pub struct SlotProgress {
     pub diagnostics: Option<Vec<ToolDiagnostic>>,
 }
 
-/// 工具槽的三步。
+/// 工具槽的状态（上游 spec §8.2 的五值全抄）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolStatus {
@@ -71,6 +83,10 @@ pub enum ToolStatus {
     Pending,
     /// 正在跑。
     Running,
+    /// park 在睡眠门上（spec §8.4）。写入点随工具 park 接线落（B3 任务相位）。
+    Sleeping,
+    /// park 在等任务（spec §8.4）。写入点随工具 park 接线落（B3 任务相位）。
+    Waiting,
     /// 做完了。
     Done,
 }
@@ -111,8 +127,9 @@ pub struct ToolSlot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<Id>,
     /// 请求里没提供这个工具：它的任务直接以 `tool_unavailable` 结束，什么都不跑。上游是字面量
-    /// `true`，所以 `false` 时整个键不出现，而不是写成 `false`。
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// `true`，所以 `false` 时整个键不出现，而不是写成 `false`。反序列化给默认 `false`：
+    /// 键缺席 = 没标注（老文档与上游 `false` 时都不带这个键）。
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub unoffered: bool,
     /// 做完之后的结果 entry；工具任务 faulted 或孤儿时没有。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,4 +616,243 @@ pub fn checkpoint_when(live: &LiveState) -> bool {
             .unwrap_or_default()
             .iter()
             .any(|slot| slot.progress.status == ToolStatus::Running)
+}
+
+// ── 工具槽的 draft 变更形状（提交点在调用方，纪律见模块文档） ─────────────────────────
+
+/// 工具输出进度提交的最小间隔（毫秒）。上游 `settings.progress.outputIntervalMs` 默认 100。
+pub const TOOL_OUTPUT_INTERVAL_MS: u64 = 100;
+
+/// 一次进度提交买来的暂停：**至少** [`TOOL_OUTPUT_INTERVAL_MS`]，再按 100 KiB/s 配速
+/// （上游 `Progress` 的 `nextAt = started + max(minIntervalMs, bytes * 1000 / rate)`，
+/// `PROGRESS_BYTES_PER_SECOND` = 100 * 1024）。节流**只管进度、不管状态**：状态转换的提交
+/// 不经过这个闸。
+pub fn output_pause_ms(bytes_written: usize) -> u64 {
+    let paced = bytes_written as u64 * 1000 / pi_chord::output::PROGRESS_BYTES_PER_SECOND as u64;
+    paced.max(TOOL_OUTPUT_INTERVAL_MS)
+}
+
+/// `pi.live.tools` 数组里 `call_id` 那个槽的下标。找不到 = 上游那句「槽只在 taskId 存在时
+/// 更新」——本库最小轮次里没有 `pi.tool` 任务，槽没有 `taskId`，按 `callId` 认。
+fn tool_index(value: &Value, call_id: &str) -> Option<usize> {
+    value
+        .get("tools")
+        .and_then(Value::as_array)?
+        .iter()
+        .position(|slot| slot.get("callId").and_then(Value::as_str) == Some(call_id))
+}
+
+/// 工具槽入场后重放一批 op 得到的值（判据用；`chord` 的 `apply_in_place` 的薄壳）。
+///
+/// 一条判据的形态是「任意前缀 apply 后 == 同时刻快照」：`ops` 从同一份 base 起按批顺序
+/// 应用，每一批之后读回来的值必须等于那一批提交时的快照 —— 攒着不提交（把几批合成一批）
+/// 会让中间前缀对不上，这条就红。
+pub fn replay_tool_ops(base: &Value, batches: &[Vec<pi_chord::delta::Op>]) -> Result<Vec<Value>, String> {
+    let mut value = base.clone();
+    let mut out = Vec::with_capacity(batches.len());
+    for ops in batches {
+        pi_chord::delta::apply::apply_in_place(&mut value, ops)
+            .map_err(|error| error.to_string())?;
+        out.push(value.clone());
+    }
+    Ok(out)
+}
+
+/// 这一轮全部工具槽入场（**一次提交**）：`tools` 数组按调用顺序摆上全部 `pending` 槽。
+///
+/// 上游在「追加工具调用那条 assistant」的提交里建全部槽（spec §8.2）；本库最小轮次没有那条
+/// entry，提交点就是开跑前的这一次。数组不存在（或为 null）时先建一个空数组，再逐槽
+/// `Set` —— 整数组一次 `Set` 会让投影认不出「哪个槽刚开出来」（`Start` 帧按槽发）。
+///
+/// 返回 `None` = 一轮没有调用（不必提交）。
+pub fn admit_tool_slots(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    slots: &[ToolSlot],
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    if snapshot.value.get("tools").is_none_or(Value::is_null) {
+        draft
+            .set(&[Seg::key("tools")], Value::Array(Vec::new()))
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    let base = snapshot
+        .value
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    for (offset, slot) in slots.iter().enumerate() {
+        let value = serde_json::to_value(slot)
+            .map_err(|error| HarnessError::Shape(error.to_string()))?;
+        draft
+            .set(&[Seg::key("tools"), Seg::index(base + offset)], value)
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 槽进 `running`（**状态转换提交，不被节流闸住**）。槽不在就什么都不写（上游同一条规则）。
+pub fn start_tool_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
+            Value::String("running".into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 往跑着的槽的 `output` **追加**一段（节流提交；`append` 让投影出 `output.append` 帧）。
+///
+/// 槽还没有 `output` 键时（刚进 running 的第一次进度）先整段 `Set`：上游那句 REMINDER ——
+/// `output` 作为一个字符串字段赋值，Chord 再把它 diff 成追加；第一次没有旧值可追加。
+///
+/// 只在 `running` 时写：上游「槽只在跑着的时候带输出」，所以每份 base 都很小。
+pub fn append_tool_output(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    chunk: &str,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if chunk.is_empty() {
+        return Ok(None);
+    }
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let has_output = snapshot
+        .value
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| tools.get(index))
+        .and_then(|slot| slot.get("output"))
+        .is_some_and(|output| !output.is_null());
+    if !has_output {
+        return set_tool_output(live, snapshot, call_id, chunk);
+    }
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .append_text(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("output")],
+            chunk,
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 整段**覆盖**槽的 `output`（工具交来的全量与已提交的对不上前缀时用；投影出 `output.set`）。
+pub fn set_tool_output(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    text: &str,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("output")],
+            Value::String(text.into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 槽收尾（**状态转换提交**）：`done` + 清掉跑动时公布的东西 + 可选结果 entry。
+///
+/// 上游在终态提交里连结果 entry 一起写；本库最小轮次一条 turn 只有一条终态 entry，工具
+/// 结果住在它的 `data` 里，没有每调用 entry —— 所以 `entry` 恒 `None`（同 faulted / 孤儿
+/// 那样不写这个键）。
+pub fn finish_tool_slot(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    entry: Option<Id>,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
+            Value::String("done".into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    // `clear_progress` 那五个键：结果 entry（或最小轮次的终态 data）接管它们。
+    for key in ["output", "droppedBytes", "droppedLines", "details", "diagnostics"] {
+        let path = [Seg::key("tools"), Seg::index(index), Seg::key(key)];
+        draft
+            .remove(&path)
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    if let Some(entry) = entry {
+        let path = [Seg::key("tools"), Seg::index(index), Seg::key("entry")];
+        draft
+            .set(&path, Value::from(entry))
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 一轮工具结束：整键删 `tools`（生成回到 request 的那次提交，上游同一条）。
+pub fn end_tool_slots(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if snapshot.value.get("tools").is_none_or(Value::is_null) {
+        return Ok(None);
+    }
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .remove(&[Seg::key("tools")])
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// draft → 一条 `pi.live` delta 写。
+fn delta_write(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    draft: Draft,
+) -> Result<StorageWrite, HarnessError> {
+    let current = Revision::new(snapshot.version as u64);
+    let trusted = draft
+        .prepare(current)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    let ops = trusted.into_ops();
+    if ops.is_empty() {
+        return Err(HarnessError::Ops(
+            "tool slot change produced no ops".to_string(),
+        ));
+    }
+    Ok(StorageWrite::DocumentChange {
+        id: live,
+        content: DocumentContent::Delta {
+            version: snapshot.version,
+            ops: Value::Array(Encoder::new().encode(&ops)),
+        },
+    })
 }
