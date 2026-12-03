@@ -1723,27 +1723,28 @@ async fn finish_answer(
                     })
                 },
                 |ids| {
-                    live.write(
-                        input.conversation,
-                        &[
-                            ("generation", None),
-                            ("tools", None),
-                            (
-                                "run",
-                                Some(run_fields(
-                                    &current,
-                                    &[(
-                                        "yield",
-                                        Some(json!({
-                                            "answer": answer_id,
-                                            "tasks": ids.children,
-                                        })),
-                                    )],
-                                )),
-                            ),
-                        ],
-                    )
-                    .unwrap_or_default()
+                    Ok(live
+                        .write(
+                            input.conversation,
+                            &[
+                                ("generation", None),
+                                ("tools", None),
+                                (
+                                    "run",
+                                    Some(run_fields(
+                                        &current,
+                                        &[(
+                                            "yield",
+                                            Some(json!({
+                                                "answer": answer_id,
+                                                "tasks": ids.children,
+                                            })),
+                                        )],
+                                    )),
+                                ),
+                            ],
+                        )
+                        .unwrap_or_default())
                 },
             )
             .await
@@ -1974,20 +1975,21 @@ async fn start_tool_round(
                 .and_then(|run| run.get("first"))
                 .and_then(Value::as_i64)
                 .unwrap_or(ids.entries[0]);
-            live.write(
-                input.conversation,
-                &[
-                    ("generation", None),
-                    (
-                        "run",
-                        Some(run_fields(
-                            &current,
-                            &[("turns", Some(json!(turns))), ("first", Some(json!(first)))],
-                        )),
-                    ),
-                ],
-            )
-            .unwrap_or_default()
+            Ok(live
+                .write(
+                    input.conversation,
+                    &[
+                        ("generation", None),
+                        (
+                            "run",
+                            Some(run_fields(
+                                &current,
+                                &[("turns", Some(json!(turns))), ("first", Some(json!(first)))],
+                            )),
+                        ),
+                    ],
+                )
+                .unwrap_or_default())
         },
     )
     .await
@@ -2098,7 +2100,7 @@ async fn phase_tools(
                 }),
             })
         },
-        |_| Vec::new(),
+        |_| Ok(Vec::new()),
     )
     .await
     .map_err(|error| error.to_string())?;
@@ -2178,7 +2180,7 @@ async fn phase_after_tools(
                         }),
                     })
                 },
-                |_| Vec::new(),
+                |_| Ok(Vec::new()),
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -2704,17 +2706,18 @@ async fn phase_finish(
             })
         },
         |ids| {
-            live.write(
-                input.conversation,
-                &[(
-                    "run",
-                    Some(run_fields(
-                        &current,
-                        &[("afterRun", Some(json!({ "tasks": ids.children })))],
-                    )),
-                )],
-            )
-            .unwrap_or_default()
+            Ok(live
+                .write(
+                    input.conversation,
+                    &[(
+                        "run",
+                        Some(run_fields(
+                            &current,
+                            &[("afterRun", Some(json!({ "tasks": ids.children })))],
+                        )),
+                    )],
+                )
+                .unwrap_or_default())
         },
     )
     .await

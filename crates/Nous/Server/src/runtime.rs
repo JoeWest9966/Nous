@@ -246,7 +246,7 @@ fn assemble_in(
     let actor = Actor::system("nous-app");
     let tool_names: Vec<String> = tools.keys().cloned().collect();
     let driver_session = session.clone();
-    let driver_tools = Arc::new(tools);
+    let driver_tools = Arc::new(nous_sessions::turn::ToolSet::from(tools));
     // 真装配的供应商从元素组的投影里建：密钥引用在这里解成值，解不出来的供应商
     // 被跳选（日志点名），一个都没成就退回离线 provider（轮次会失败，不假装有回答）。
     let (real_provider, provider_notes) = if kind == "faux" {
@@ -393,11 +393,11 @@ pub fn assemble_with_provider(
     let registry = ProviderRegistry::default();
     let runtime = TurnRuntime {
         providers,
-        tools,
+        tools: Arc::new(nous_sessions::turn::ToolSet::from((*tools).clone())),
         // 判据也用生产那份时钟：partial 的节拍要真的走（虚拟表会让「星在跳」永远不发生）。
         clock: crate::clock::system_clock(),
     };
-    let tool_names = runtime.tools.keys().cloned().collect();
+    let tool_names = runtime.tools.names();
     let watcher = Arc::new(AbortWatcher::new(nous_sessions::turn::abort_token(&session)));
     AssembledRuntime {
         actor: Actor::system("nous-app"),

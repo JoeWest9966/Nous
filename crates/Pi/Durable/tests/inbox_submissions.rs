@@ -178,6 +178,9 @@ struct FakeTool {
     calls: Mutex<Vec<ToolRunRequest>>,
 }
 
+// B4 #141 给 `ToolExecutionResult` 加了 `structuredOutput` / `usage`，这个夹具的变体差过大；
+// 装箱只会把每个匹配点写脏，判据本身不关心大小。
+#[allow(clippy::large_enum_variant)]
 enum ToolStep {
     Result(ToolExecutionResult),
     Park(Value),

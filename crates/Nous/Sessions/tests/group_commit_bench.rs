@@ -302,10 +302,10 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
     let before = counter.commits.load(Ordering::Relaxed);
 
     // ---- ② 32 并发 × RUNS_PER_CONVERSATION 个 run ----
-    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::from([(
+    let tools = Arc::new(nous_sessions::turn::ToolSet::from(BTreeMap::from([(
         "echo".to_string(),
         Arc::new(EchoTool::new()) as Arc<dyn AgentTool>,
-    )]));
+    )])));
     // 每条会话一份 provider：脚本队列是**有状态的**（faux 的 steps 是一个队列），共享一份
     // 会让「工具调用 → 文本」两步按到达顺序乱配，量出来的 run 就不是同一个形状了。
     let drivers: Vec<HarnessTurnDriver> = (0..CONVERSATIONS)

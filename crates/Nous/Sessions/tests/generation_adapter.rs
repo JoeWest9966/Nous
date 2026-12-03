@@ -3,14 +3,12 @@
 //! 接缝就是票面点名的 `TurnRuntime.providers` 注入点：这里塞一个**数请求次数**的包装 provider，
 //! 走的是与生产同一份 `pi.generation` TaskSpec + `ProviderBackend` + 真 SQLite。
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use pi_ai::provider::{Provider, SimpleStreamOptions};
 use pi_ai::providers::faux::{FauxProvider, FauxScript};
-use pi_ai::tool::AgentTool;
 use pi_ai::{AssistantMessageEventStream, Context, Model};
 use pi_durable::harness::clock::Clock;
 use pi_durable::session::{CommitOptions, Session};
@@ -104,7 +102,7 @@ async fn a3_provider_backend_answers_and_counts_exactly_one_request() {
         inner: faux.clone(),
         calls: calls.clone(),
     });
-    let tools: Arc<BTreeMap<String, Arc<dyn AgentTool>>> = Arc::new(BTreeMap::new());
+    let tools = Arc::new(nous_sessions::turn::ToolSet::new());
     let runtime = TurnRuntime {
         providers: counting,
         tools,

@@ -18,6 +18,7 @@ pub mod records;
 pub mod resources;
 pub mod routes;
 pub mod source;
+pub mod tool_set;
 pub mod turn;
 
 pub use error::{Result, SessionError};

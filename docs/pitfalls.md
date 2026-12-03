@@ -970,6 +970,28 @@ user → 续跑 user → 答案，最后一条是 assistant。
 **解**：续跑段**总是**先 `rt.mint_id()` 铸答案 id、再在提交里铸续跑 `pi.user` entry（ids 天然
 递增）；第一段仍用 `input.entry_id`（A3 判据钉住）。
 
+
+## 2026-12-17 · B4：「正整数」的嵌套 key 不是 `all(is_ascii_digit)`（`0` / `007` 合法）
+
+**症状**：`executeTool(key: "0")` 被判非法，而上游只拒「正整数」，`0` 与带前导零的 key 是合法的。
+
+**根因**：把「正整数」写成「全是数字」，顺手把 `0` / `007` 也拒了；同一条规则还决定 call ID
+（`<父 callId>/<key>`）会不会和缺省位置 key 撞车。
+
+**解**：逐字照抄上游 `/^[1-9][0-9]*$/`（首字符 1–9，其余数字）；判据 `b4_nested_calls_reject_bad_keys…`。
+
+## 2026-12-17 · B4：`session.commit` 的拒绝在 `CommitOutcome::refused` 里，不是 `Err`
+
+**症状**：判据里手写一份嵌套调用文档（`id: 101`）撞上同库 task id 101，`session.commit(...).await`
+是 `Ok`，但之后 `find_document` / `snapshot(101)` 都读不到 —— 报成「成员文档不在」，看起来像
+文档被静默丢了。
+
+**根因**：存储层的拒绝（`Refusal::IdAlreadyBelongs`）走 `CommitOutcome { refused: Some(..) }`，
+`SessionError` 只装「这次调用没法继续」的失败。`expect()` 加在 `Ok` 上把拒绝一起吞了。
+
+**解**：判据里除了 `.expect("提交")` 还要断言 `outcome.refused.is_none()`；手造 id 用一段远离
+task id 的区间。拒绝不是错（它是可预期的语义），但**空跑的绿**是。
+
 ## 2026-12-17 · 接线 #158：任务/entry 的 id 撞车
 
 **症状**：`wiring` 后轮次直接失败 `ID 11 already belongs to entry`，或任务 `faulted` 成

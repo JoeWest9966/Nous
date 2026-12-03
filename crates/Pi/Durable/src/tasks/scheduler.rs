@@ -1006,6 +1006,34 @@ impl Scheduler {
         }
     }
 
+    /// 按 `(kind, key)` 读 `task_id` 作用域里在世的文档（B4 #141 的 `NestedCallDoc`）。
+    pub(crate) async fn runtime_find_task_document(
+        &self,
+        task_id: Id,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<crate::StoredDocument>, CommitError> {
+        let id = {
+            let guard = self.session.storage.lock().await;
+            let storage = guard
+                .as_ref()
+                .ok_or_else(|| CommitError::Task(TaskError::Shape("session is closed".to_string())))?;
+            let address = serde_json::json!({
+                "kind": kind,
+                "scope": { "kind": "task", "taskId": task_id },
+                "key": key,
+            });
+            storage
+                .find_document(&address, crate::storage::documents::DocumentPoint::Current)
+                .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                .and_then(|record| record.get("id").and_then(Value::as_i64))
+        };
+        match id {
+            Some(id) => self.runtime_document(id).await,
+            None => Ok(None),
+        }
+    }
+
     /// 读一条 submission 记录（`storage.submission` 的 runtime 包装）。
     pub(crate) async fn runtime_submission(&self, id: Id) -> Result<Option<Value>, CommitError> {
         let guard = self.session.storage.lock().await;
@@ -1061,7 +1089,7 @@ impl Scheduler {
     ) -> Result<crate::tasks::runtime::Committed, CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<StorageWrite>, String>,
     {
         self.host
             .runtime_commit_then(
@@ -1090,7 +1118,7 @@ impl Scheduler {
     ) -> Result<(crate::tasks::runtime::Committed, crate::session::tasks::MintedIds), CommitError>
     where
         F: FnOnce(&crate::session::tasks::MintedIds) -> Option<NextState>,
-        G: FnOnce(&crate::session::tasks::MintedIds) -> Vec<StorageWrite>,
+        G: FnOnce(&crate::session::tasks::MintedIds) -> Result<Vec<StorageWrite>, String>,
     {
         self.host
             .runtime_spawn_then(

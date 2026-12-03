@@ -27,7 +27,7 @@ DocumentCommitChange::{ Change{record, conversation_id, version, value, ops}, Re
 | `CommitChange` 格 | 产出 | 为什么 |
 |---|---|---|
 | `Document::Change`，`record.kind == "pi.live"`，`ops` 触及 `generation.message` | **0..N**，按 §2 逐条 op 生成 | **唯一**产出 `MessageChange` 的格子 |
-| `Document::Change`，`pi.live`，`ops` 只触及 `run` / `tools` / `compactions` / `retry` / `deferred` | **0** | 工具卡片、重试提示走各自的 SSE 事件（`tool_execution_*`、`auto_retry_*`），不是 `message_update.changes[]` |
+| `Document::Change`，`pi.live`，`ops` 只触及 `run` / `tools` / `nestedTools` / `compactions` / `retry` / `deferred` | **0** | 工具卡片、重试提示走各自的 SSE 事件（`tool_execution_*`、`auto_retry_*`），不是 `message_update.changes[]` |
 | `Document::Change`，其它 `record.kind`（`pi.transcript` / `pi.agent` / `pi.usage` / `pi.inbox` …） | **0** | 没有消息语义 |
 | `Document::Retire` | **0** | 退役后客户端只能读到「没有值了」；`wire.md` 没有「文档退役」帧，硬发一条 `message` 会让气泡凭空清空 |
 | `Document::Copy` | **0** | 复制产生一条新 base，客户端首次拿到的就是值，不回放 ops（`#13` 12d 已定：复制结果是一条 base） |

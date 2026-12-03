@@ -110,15 +110,156 @@ pub fn builtin_tasks() -> Vec<Arc<dyn AnyTask>> {
         .collect()
 }
 
-/// 一个工具声明。C0 只要名字（工具本体在进程里，名字来自握手）。
+/// 谁可以调这个工具（spec §7.3 `callers`）：模型，或别的工具（`executeTool()`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Caller {
+    /// 模型发起的调用（请求里提供的工具表）。
+    Model,
+    /// 工具内部发起的嵌套调用（`executeTool()`）。
+    Tools,
+}
+
+impl Caller {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Tools => "tools",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "tools" => Some(Self::Tools),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Caller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// 一个工具的「谁能调它」集合（spec §7.3）。
+///
+/// 上游把「不写」与「空数组」分开：不写 = 两者都行（默认），写 `["model"]` = 只有模型，
+/// 写 `[]` 则**谁都不能调**。所以内部用 `Option<Vec<Caller>>`，`None` 才是缺省。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Callers(Option<Vec<Caller>>);
+
+impl Callers {
+    /// 缺省：模型与工具都能调。
+    pub fn both() -> Self {
+        Self(None)
+    }
+
+    pub fn model_only() -> Self {
+        Self(Some(vec![Caller::Model]))
+    }
+
+    pub fn tools_only() -> Self {
+        Self(Some(vec![Caller::Tools]))
+    }
+
+    pub fn from_list(list: impl IntoIterator<Item = Caller>) -> Self {
+        Self(Some(list.into_iter().collect()))
+    }
+
+    /// 从声明面（`nous.json` / 扩展握手）的名字串解析。未知名字 = 错（声明面 fail-fast，
+    /// 与「协议是哑的」不冲突：这是本地配置）。
+    pub fn parse_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self, String> {
+        let mut out = Vec::new();
+        for name in names {
+            let caller = Caller::parse(name)
+                .ok_or_else(|| format!("unknown tool caller {name:?}: only `model` and `tools`"))?;
+            if !out.contains(&caller) {
+                out.push(caller);
+            }
+        }
+        Ok(Self(Some(out)))
+    }
+
+    /// 从 JSON 解析：缺席 = 缺省（两者都行）；数组原样解析。
+    pub fn parse(value: Option<&serde_json::Value>) -> Result<Self, String> {
+        let Some(value) = value else {
+            return Ok(Self::both());
+        };
+        let Some(items) = value.as_array() else {
+            return Err(format!("tool callers must be an array, got {value}"));
+        };
+        let mut names = Vec::with_capacity(items.len());
+        for item in items {
+            let name = item
+                .as_str()
+                .ok_or_else(|| format!("tool caller is not a string: {item}"))?;
+            names.push(name);
+        }
+        Self::parse_names(names)
+    }
+
+    /// 这个调用者能不能调它。
+    pub fn allows(&self, caller: Caller) -> bool {
+        match &self.0 {
+            None => true,
+            Some(list) => list.contains(&caller),
+        }
+    }
+
+    /// 声明面的 JSON：缺省（两者都行）写成 `null`，由调用方决定省不省这个键。
+    pub fn as_json(&self) -> serde_json::Value {
+        match &self.0 {
+            None => serde_json::Value::Null,
+            Some(list) => serde_json::Value::Array(
+                list.iter()
+                    .map(|caller| serde_json::Value::String(caller.as_str().to_string()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// 一个工具声明。C0 只要名字（工具本体在进程里，名字来自握手）；B4 #141 加上应用元数据面：
+/// `callers`（谁能调）与 `deferred`（装载前不给模型）。**这两样都不进转录** —— 模型只看见
+/// pi-ai `Tool` 的字段（`toToolDeclaration`）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolDecl {
     pub name: String,
+    pub callers: Callers,
+    pub deferred: bool,
 }
 
 impl ToolDecl {
+    /// 缺省声明：两者都能调、不延后。
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            callers: Callers::both(),
+            deferred: false,
+        }
+    }
+
+    #[must_use]
+    pub fn with_callers(mut self, callers: Callers) -> Self {
+        self.callers = callers;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deferred(mut self, deferred: bool) -> Self {
+        self.deferred = deferred;
+        self
+    }
+
+    /// 模型能不能调它（`tools` 表的一半）。
+    pub fn model_callable(&self) -> bool {
+        self.callers.allows(Caller::Model)
+    }
+
+    /// 别的工具能不能调它（`callable` 表的一半）。
+    pub fn tools_callable(&self) -> bool {
+        self.callers.allows(Caller::Tools)
     }
 }
 
@@ -413,6 +554,29 @@ impl RegistrySnapshot {
                     .cloned()
                     .map(move |tool| (extension.clone(), tool))
             })
+            .collect()
+    }
+
+    /// 选中的扩展按选中序解析出**已启用的工具声明**（spec §7.1 + §7.3）：同名后者替换前者，
+    /// 位置留在**首次出现**处（上游 `composed.set` 的 Map 语义 —— 替换不挪位置）。
+    ///
+    /// 这是 `agent.tools` / `agent.callable` 的输入面：`callers` / `deferred` 随声明走，
+    /// 所以「谁被启用」在解析前是确定的，与模型看见什么（`modelTools`）分开。
+    pub fn tool_declarations(&self, selection: &[String]) -> Vec<ToolDecl> {
+        let selected = self.resolve_selection(selection);
+        let mut order: Vec<String> = Vec::new();
+        let mut by_name: BTreeMap<String, ToolDecl> = BTreeMap::new();
+        for extension in &selected {
+            for tool in extension.tools() {
+                if !by_name.contains_key(&tool.name) {
+                    order.push(tool.name.clone());
+                }
+                by_name.insert(tool.name.clone(), tool.clone());
+            }
+        }
+        order
+            .into_iter()
+            .filter_map(|name| by_name.remove(&name))
             .collect()
     }
 
