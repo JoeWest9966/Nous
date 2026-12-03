@@ -136,6 +136,7 @@ fn a1_the_restart_limit_settles_a_run_as_a_run_failure() {
             turns: 2,
             first: Some(31),
             after_run: None,
+            yield_: None,
         }),
         ..Default::default()
     };
@@ -188,6 +189,7 @@ fn a1_a_generation_that_answered_before_the_limit_records_no_failure() {
             after_run: Some(pi_durable::harness::live::AfterRun {
                 tasks: Some(vec![41]),
             }),
+            yield_: None,
         }),
         ..Default::default()
     };

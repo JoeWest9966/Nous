@@ -283,24 +283,7 @@ impl TaskHost {
             }
             storage.mint_id()?
         };
-        let record = TaskRecord {
-            id,
-            conversation_id: new.conversation_id,
-            kind: new.kind,
-            version: new.version,
-            input: new.input,
-            owner: new.owner,
-            background: new.background,
-            abort_requested: false,
-            abort_reason: None,
-            abandon_on_restart: new.abandon_on_restart.then_some(true),
-            started_at: None,
-            ended_at: None,
-            restarts: None,
-            state: json!({ "status": "pending", "checkpoint": new.checkpoint }),
-            memos: None,
-        };
-        let record = machine::stamp_lifecycle(&record, None, self.now_ms());
+        let record = new_record(&new, id, self.now_ms());
         self.write_record(&mut guard, &record).await?;
         Ok(record)
     }
@@ -699,7 +682,6 @@ impl TaskHost {
         }
         Ok(next)
     }
-
     /// 同 [`runtime_commit`](Self::runtime_commit)，但**在同一次事务里**追加若干 entry：
     /// entry id 在存储锁内 mint，与任务记录同批落库（不会与别的写者撞 id）。
     pub async fn runtime_commit_with(
@@ -710,6 +692,98 @@ impl TaskHost {
         extra: Vec<StorageWrite>,
         abort_mark_rejects: bool,
     ) -> Result<Committed, CommitError> {
+        self.runtime_commit_then(
+            id,
+            entries,
+            extra,
+            abort_mark_rejects,
+            move |_ids| next,
+            |_ids| Vec::new(),
+        )
+        .await
+    }
+
+    /// 同 [`runtime_commit_with`](Self::runtime_commit_with)，但**下一状态与额外写在这一批 entry 的
+    /// id 铸好之后才算**（票 #147 / C4）。
+    ///
+    /// 为什么需要：`onYield` 的任务从 `pi.live.run.yield.answer` 读答案，答案 entry 的 id 要在
+    /// **同一次**提交里写进去；而 id 是锁内 mint 的。于是把「算下一状态 / 额外写」推迟到 mint
+    /// 之后 —— 一次提交落齐答案 entry、run 的 `yield` 字段、`waiting` 的 checkpoint 与子任务。
+    pub async fn runtime_commit_then<F, G>(
+        &self,
+        id: Id,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<Committed, CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+    {
+        let (committed, _ids) = self
+            .runtime_ids_then(
+                id,
+                Vec::new(),
+                entries,
+                extra,
+                abort_mark_rejects,
+                next_of,
+                extra_of,
+            )
+            .await?;
+        Ok(committed)
+    }
+
+    /// 同 [`runtime_commit_then`](Self::runtime_commit_then)，但这一批里还**建若干子任务**
+    /// （C4 #147 的 `hookTask`）。
+    ///
+    /// 子任务的 id 与 entry 的 id 都在锁内 mint，`next_of` / `extra_of` 拿到两组 id 之后才决定
+    /// 下一状态（`waiting` 的 `on`）与额外写（`pi.live.run.afterRun.tasks`）。所以「建子任务 +
+    /// 记下它们 + 提交 `waiting`」是**一次**提交 —— 崩溃只会落在「建了」或「没建」两侧。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn runtime_spawn_then<F, G>(
+        &self,
+        id: Id,
+        children: Vec<NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, MintedIds), CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+    {
+        self.runtime_ids_then(
+            id,
+            children,
+            entries,
+            extra,
+            abort_mark_rejects,
+            next_of,
+            extra_of,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn runtime_ids_then<F, G>(
+        &self,
+        id: Id,
+        children: Vec<NewTask>,
+        entries: Vec<EntryDraft>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        next_of: F,
+        extra_of: G,
+    ) -> Result<(Committed, MintedIds), CommitError>
+    where
+        F: FnOnce(&MintedIds) -> Option<NextState>,
+        G: FnOnce(&MintedIds) -> Vec<StorageWrite>,
+    {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
         let current_status = state::status(&current).map_err(CommitError::Task)?;
@@ -719,77 +793,15 @@ impl TaskHost {
         if abort_mark_rejects && current.abort_requested {
             return Err(CommitError::AbortMarked);
         }
-        let mut writes = Vec::new();
-        let mut staged = current.clone();
-        if let Some(next) = next {
-            if current_status != TaskStatus::Running {
-                return Err(CommitError::NotRunning(current_status));
-            }
-            if let NextState::Waiting { on, policy, .. } = &next {
-                let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                for member in on {
-                    if storage
-                        .task(*member)
-                        .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
-                        .is_none()
-                    {
-                        return Err(CommitError::Task(TaskError::Shape(format!(
-                            "task {id} wait names a missing task: {member}"
-                        ))));
-                    }
-                }
-                if matches!(policy, JoinPolicy::FailFast) {
-                    for member in on {
-                        let value = storage
-                            .task(*member)
-                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
-                            .expect("checked above");
-                        let owner = value.get("owner").and_then(Value::as_i64);
-                        if owner != Some(id) {
-                            return Err(CommitError::Task(TaskError::Shape(format!(
-                                "task {id} can wait failFast only on tasks it owns; {member} is not one"
-                            ))));
-                        }
-                    }
-                }
-            }
-            let next = match next {
-                NextState::Terminal { outcome } => {
-                    let held = {
-                        let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                        let index = OwnershipIndex::load(storage)
-                            .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
-                        index.has_owned_live(id)
-                    };
-                    if held {
-                        NextState::Completing { outcome }
-                    } else {
-                        NextState::Terminal { outcome }
-                    }
-                }
-                other => other,
-            };
-            staged = machine::commit_state(&current, &next).map_err(CommitError::Task)?;
-            staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
-            writes.push(StorageWrite::Task(
-                to_value(&staged).map_err(CommitError::Task)?,
-            ));
-            if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
-                let docs = {
-                    let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                    task_scoped_documents(storage, id).map_err(host_commit)?
-                };
-                for doc in docs {
-                    writes.push(StorageWrite::DocumentRetire { id: doc });
-                }
-            }
-        }
-        // entry 草稿：在锁内 mint id，与任务记录同批写。
-        let mut entry_ids = Vec::with_capacity(entries.len());
+        // entry 草稿：先在锁内 mint id（`ids.entries` 的顺序与 `entries` 一致）。
+        let mut ids = MintedIds::default();
+        let mut entry_writes = Vec::with_capacity(entries.len());
         for draft in entries {
             let entry_id = {
                 let storage = storage_mut(&mut guard).map_err(host_commit)?;
-                storage.mint_id().map_err(|error| host_commit(TaskHostError::Command(CommandError::from(error))))?
+                storage.mint_id().map_err(|error| {
+                    host_commit(TaskHostError::Command(CommandError::from(error)))
+                })?
             };
             let mut entry = serde_json::Map::new();
             entry.insert("id".to_string(), json!(entry_id));
@@ -804,21 +816,43 @@ impl TaskHost {
                     entry.insert(key, value);
                 }
             }
-            writes.push(StorageWrite::Entry(Value::Object(entry)));
-            entry_ids.push(entry_id);
+            entry_writes.push(StorageWrite::Entry(Value::Object(entry)));
+            ids.entries.push(entry_id);
         }
+        // 子任务：id 与记录在同一把锁里铸好，只是先放在这批写里。
+        let now = self.now_ms();
+        let mut child_writes = Vec::with_capacity(children.len());
+        for new in children {
+            let child_id = {
+                let storage = storage_mut(&mut guard).map_err(host_commit)?;
+                storage.mint_id().map_err(|error| {
+                    host_commit(TaskHostError::Command(CommandError::from(error)))
+                })?
+            };
+            let record = new_record(&new, child_id, now);
+            child_writes.push(StorageWrite::Task(to_value(&record).map_err(CommitError::Task)?));
+            ids.children.push(child_id);
+        }
+        let next = next_of(&ids);
+        let (staged, mut writes) =
+            stage_commit(&mut guard, id, &current, current_status, next, &ids.children, now)?;
+        writes.extend(child_writes);
+        writes.extend(entry_writes);
         writes.extend(extra);
+        writes.extend(extra_of(&ids));
         if !writes.is_empty() {
             commit_and_publish(&self.session, &mut guard, writes)
                 .await
                 .map_err(|error| host_commit(TaskHostError::Command(error)))?;
         }
-        Ok(Committed {
-            record: staged,
-            entry_ids,
-        })
+        Ok((
+            Committed {
+                record: staged,
+                entry_ids: ids.entries.clone(),
+            },
+            ids,
+        ))
     }
-
     /// 写一条**调度器定的** outcome（`faulted` / `orphaned`）或收尾一条 `completing`。
     ///
     /// 与 [`runtime_commit`](Self::runtime_commit) 的差别：接受任意非终态状态（`pending` /
@@ -1289,6 +1323,132 @@ impl TaskHost {
         commit_and_publish(&self.session, guard, vec![write]).await?;
         Ok(())
     }
+}
+
+/// 一次提交里 mint 出来的两组 id（票 #147 / C4）：这批 entry 的、这批子任务的。
+///
+/// `runtime_commit_then` / `runtime_spawn_then` 把 `next_of` / `extra_of` 推迟到 mint 之后，
+/// 让「答案 entry 的 id 写进 `pi.live.run.yield`」「子任务的 id 写进 `waiting.on`」都能落在
+/// **同一次**提交里。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MintedIds {
+    pub entries: Vec<Id>,
+    pub children: Vec<Id>,
+}
+
+/// 一条新任务记录的记录面（`create` 与同批 spawn 共用）。
+fn new_record(new: &NewTask, id: Id, now_ms: i64) -> TaskRecord {
+    let record = TaskRecord {
+        id,
+        conversation_id: new.conversation_id,
+        kind: new.kind.clone(),
+        version: new.version,
+        input: new.input.clone(),
+        owner: new.owner,
+        background: new.background,
+        abort_requested: false,
+        abort_reason: None,
+        abandon_on_restart: new.abandon_on_restart.then_some(true),
+        started_at: None,
+        ended_at: None,
+        restarts: None,
+        state: json!({ "status": "pending", "checkpoint": new.checkpoint }),
+        memos: None,
+    };
+    machine::stamp_lifecycle(&record, None, now_ms)
+}
+
+/// 把「下一状态」算成这一批写：任务记录（+ 终态退役任务域文档）。
+///
+/// `known` 是这批写里**同时新建**的子任务 id —— `waiting` 的 `on` 命名它们时，存储里还查不到，
+/// 所以先拿 `known` 放行；别的一律仍按「引用的任务必须存在」校验。
+fn stage_commit(
+    guard: &mut Option<Storage>,
+    id: Id,
+    current: &TaskRecord,
+    current_status: TaskStatus,
+    next: Option<NextState>,
+    known: &[Id],
+    now_ms: i64,
+) -> Result<(TaskRecord, Vec<StorageWrite>), CommitError> {
+    let mut writes = Vec::new();
+    let mut staged = current.clone();
+    let Some(next) = next else {
+        return Ok((staged, writes));
+    };
+    if current_status != TaskStatus::Running {
+        return Err(CommitError::NotRunning(current_status));
+    }
+    if let NextState::Waiting { on, policy, .. } = &next {
+        for member in on {
+            if known.contains(member) {
+                continue;
+            }
+            let present = {
+                let storage = storage_mut(guard).map_err(host_commit)?;
+                storage
+                    .task(*member)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                    .is_some()
+            };
+            if !present {
+                return Err(CommitError::Task(TaskError::Shape(format!(
+                    "task {id} wait names a missing task: {member}"
+                ))));
+            }
+        }
+        if matches!(policy, JoinPolicy::FailFast) {
+            for member in on {
+                if known.contains(member) {
+                    // 同批新建的子任务：owner 就是这条任务。
+                    continue;
+                }
+                let owner = {
+                    let storage = storage_mut(guard).map_err(host_commit)?;
+                    storage
+                        .task(*member)
+                        .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?
+                        .and_then(|value| value.get("owner").and_then(Value::as_i64))
+                };
+                if owner != Some(id) {
+                    return Err(CommitError::Task(TaskError::Shape(format!(
+                        "task {id} can wait failFast only on tasks it owns; {member} is not one"
+                    ))));
+                }
+            }
+        }
+    }
+    let next = match next {
+        NextState::Terminal { outcome } => {
+            let held = {
+                let storage = storage_mut(guard).map_err(host_commit)?;
+                let index = OwnershipIndex::load(storage)
+                    .map_err(|error| CommitError::Task(TaskError::Shape(error.to_string())))?;
+                index.has_owned_live(id)
+            };
+            if held {
+                NextState::Completing { outcome }
+            } else {
+                NextState::Terminal { outcome }
+            }
+        }
+        other => other,
+    };
+    staged = machine::commit_state(current, &next).map_err(CommitError::Task)?;
+    staged = machine::stamp_lifecycle(&staged, Some(current), now_ms);
+    writes.push(StorageWrite::Task(
+        to_value(&staged).map_err(CommitError::Task)?,
+    ));
+    if matches!(state::status(&staged), Ok(TaskStatus::Terminal)) {
+        let docs = {
+            let storage = storage_mut(guard).map_err(host_commit)?;
+            task_scoped_documents(storage, id).map_err(host_commit)?
+        };
+        for doc in docs {
+            writes.push(StorageWrite::DocumentRetire { id: doc });
+        }
+    }
+    Ok((staged, writes))
 }
 
 fn closed() -> TaskHostError {

@@ -303,6 +303,18 @@ pub struct LiveRun {
     /// 答完之后还在等 `afterRun` 钩子要的任务时才有。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after_run: Option<AfterRun>,
+    /// 答案已经进转录、输入还开着：`onYield` 钩子要的任务在决定它是否成立（spec §8.2 / §8.3）。
+    #[serde(rename = "yield", skip_serializing_if = "Option::is_none")]
+    pub yield_: Option<RunYield>,
+}
+
+/// `pi.live.run.yield`（spec §8.2）：答案 entry + 决定它的任务。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunYield {
+    /// 已经在转录里的答案。
+    pub answer: Id,
+    /// 决定它是否成立的任务，按创建序。
+    pub tasks: Vec<Id>,
 }
 
 /// 答完之后还在等的那些任务。
