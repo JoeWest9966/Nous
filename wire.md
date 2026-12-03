@@ -400,8 +400,9 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 
 历史。返回 `{ items: [{id, kind, text, parent}], next }`，**新的在前**，客户端要翻正。
 
-- `kind` 有 `pi.user` / `pi.assistant` / `pi.system` / `pi.tool-result` 等。桌面端至少处理
-  `pi.user`（右气泡）和 `pi.assistant`（左气泡），其余降级显示，别崩。
+- `kind` 有 `pi.user` / `pi.assistant` / `pi.system` / `pi.tool-result` / `pi.reset` /
+  `pi.compaction` 等。桌面端至少处理 `pi.user`（右气泡）和 `pi.assistant`（左气泡），其余降级
+  显示，别崩。`pi.compaction` 是压缩摘要（见「压缩」一节），`pi.reset` 是上下文切点。
 - `parent` 是 entry 的父指针，和会话树的 `parent` 不是一回事。
 - `next` 是分页游标，`?limit=` 上限 1000。
 - `?system=1` 是回放开关：额外回 `system`（回放全部 `pi.system` 后**当前生效**的提示词，
@@ -559,11 +560,41 @@ entry 条数、tokens 与 cost、工具调用数、用过的模型集合、首�
 ### POST /v1/sessions/:id/config
 
 逐键覆盖会话配置：`readOnly` / `model`（`provider/modelId`）/ `thinkingLevel` / `skills` /
-`extensions` / `template`（单值或 `null`）/ `machine` / `cwd`。**未出现的键不动**；
+`extensions` / `template`（单值或 `null`）/ `machine` / `cwd` / `compaction`。**未出现的键不动**；
 `skills` / `extensions` 是相对增删，不是整份覆盖。换模型按新模型的 `thinkingLevels` 重新夹
 档位（`off` 一定要在表里，没有就退成 `off`）。回包是生效值，**并带 `id`（放在最前，就是路径里
 那条会话）** —— 客户端拿回包覆盖本地会话时靠它确认覆盖的是哪条；除 `id` 外的键与「只有生效值」
 时一字不变（#130）。
+
+`compaction` 是会话自己的压缩设置（spec §8.7，D2 #151）：
+
+```
+{ enabled?, reserveTokens?, keepRecentTokens?, backgroundTokens?,
+  modelOverrides?: { "provider/modelId": { enabled?, reserveTokens?, keepRecentTokens?, backgroundTokens? } } }
+```
+
+`reserveTokens` / `keepRecentTokens` / `backgroundTokens` 必须是**非负整数**；给小数或负数
+按 `400` 拒绝（上游 `configure()` 的 `RangeError` 的对应物，整份 patch 不落）。`backgroundTokens: 0`
+关掉后台压缩。生效值按四层取值（会话 `modelOverrides` → 全局设置的 `modelOverrides` → 会话字段
+→ 全局设置；同层会话胜全局，例外是会话自己的 `enabled: false` 也胜过全局的 model override）。
+`modelOverrides` 的键是 `"provider/modelId"`，**精确匹配**。子会话与 fork 继承这份设置。
+
+### 压缩（spec §8.7，D2 #151）
+
+**没有新端点**：手动压缩是库面 `tasks::compaction::compact(instructions?)`，由宿主决定挂哪个
+路由（端点归插件，见 `docs/magento2-migration.md`）。客户端能看见的只有下面三样（全是加法）：
+
+- **`pi.compaction` entry**：压缩产出的摘要。`kind = "pi.compaction"`，`head` 是**第一条原样保留
+  的 entry id**（数字），`model[0]` 是包在 `<summary>` 里的一段 user 正文，`data.reason` 是
+  `manual` / `threshold` / `overflow`。entry 不可变、压缩**不删 entry** —— 按 entry id 界的读取
+  在压缩前后读到的是同一批记录。活动上下文的顺序是「`head` 标记在前，然后 id ≥ `head` 的 entry」。
+- **`pi.live.compactions`**（数组，缺席 = 没有压缩在跑）：每一项 `{ taskId, trigger
+  (manual|threshold|overflow), blocking, attempt, retry? }`，`retry` 是 `{ at, error }`。
+- **`pi.live.compactionFailure`**（对象，缺席 = 没有失败）：`{ taskId, trigger, error }`，保留最近
+  一次失败直到有一次压缩产出摘要。
+
+客户端对这三样都**只显示不解释**：老客户端读到未知键 / 未知 kind 不会坏（`pi.compaction` 按
+「其余 kind 降级显示」处理）。
 
 ### GET /v1/unread
 

@@ -237,6 +237,21 @@ impl Scheduler {
         self.host.now_ms()
     }
 
+    /// 读一份已提交文档（压缩状态的写入面用）。
+    pub async fn read_document(&self, id: Id) -> Result<Option<crate::StoredDocument>, String> {
+        self.session
+            .snapshot(id)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    /// 提交一批不绑当前任务状态的写。
+    pub async fn commit_writes(&self, writes: Vec<StorageWrite>) -> Result<(), String> {
+        self.runtime_commit_writes(writes)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     pub fn is_closing(&self) -> bool {
         self.state.lock().expect("state poisoned").closing
     }
@@ -1133,6 +1148,34 @@ impl Scheduler {
             .await
     }
 
+    /// 建一条子任务（压缩归生成所有时用）。
+    pub(crate) async fn runtime_create_task(
+        &self,
+        new: crate::session::tasks::NewTask,
+    ) -> Result<crate::types::TaskRecord, CommitError> {
+        self.host.create(new).await.map_err(commit_from_host)
+    }
+
+    /// 提交任意一批写（不绑到当前任务状态）。压缩状态落 `pi.live` 用它。
+    pub(crate) async fn runtime_commit_writes(
+        &self,
+        writes: Vec<StorageWrite>,
+    ) -> Result<(), CommitError> {
+        match self
+            .session
+            .commit(writes, crate::session::CommitOptions::default())
+            .await
+        {
+            Ok(_) => Ok(()),
+            // 关会话是真 `Closed`；被拒的提交（形状 / 地址冲突）带上原错误 —— 否则排查时只看到
+            // 一句误导的「session is closed」。
+            Err(crate::session::SessionError::Closed) => Err(CommitError::Closed),
+            Err(error) => Err(CommitError::Task(crate::tasks::state::TaskError::Shape(
+                error.to_string(),
+            ))),
+        }
+    }
+
     pub(crate) async fn runtime_outcomes(&self, ids: &[Id]) -> Result<Vec<Value>, CommitError> {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -1187,7 +1230,12 @@ fn machine_checkpoint(record: &TaskRecord) -> Value {
 fn commit_from_host(error: TaskHostError) -> CommitError {
     match error {
         TaskHostError::Task(error) => CommitError::Task(error),
-        TaskHostError::Command(_) => CommitError::Closed,
+        // 会话真关了才是 `Closed`；其它命令错误（形状 / 地址冲突 / 版本闸）带上原消息 —— 否则
+        // 排查时只看到一句误导的「session is closed」。
+        TaskHostError::Command(crate::session::commands::CommandError::Session(
+            crate::session::SessionError::Closed,
+        )) => CommitError::Closed,
+        TaskHostError::Command(error) => CommitError::Task(TaskError::Shape(error.to_string())),
     }
 }
 

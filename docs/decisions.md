@@ -3864,3 +3864,73 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
   出现这种负载的第一个信号是 run 的 p95 被提交排队拖长，而不是模型慢。
 - **一次 run 的提交次数涨到几十**（例如每个 token 一次提交、或工具输出按 16 ms 合帧真落库）：
   那时 `9 次/run` 这个前提不成立，重算这张表。
+
+## 2026-12-18 · D2（#151）：Compaction —— 三相位任务、两个归属、摘要走 `admit`
+
+**决定**：
+
+1. **压缩是 `pi.compaction` 三相位任务**（`select` / `summarize` / `retry` + abort handler），
+   纯函数半在 `harness::compaction`（四层取值、`selectCut`、token 估算、摘要序列化与提示），
+   任务半在 `tasks::compaction`。**不新建 crate**：它属于 `Pi/Durable` 的既有任务面。
+   选摘要范围、算 token 都照上游 `packages/durable/src/harness/compaction.ts` 与
+   `packages/ai/src/utils/estimate.ts`（`CHARS_PER_TOKEN = 3.5`；已测量的 assistant 用
+   `Usage::context_tokens()`，**不动 `pi-ai` 的计数器本身**）。
+2. **两个归属，同一任务**：`owner` 有值 = 阻塞（生成在等它），摘要**直接 append**；没有
+   owner = 会话自有（`compact()` 手动 / 阈值后台），摘要走 **D1 的 `admit`**（`SubmissionDraft::Write`
+   with `requestId = compaction:<taskId>`）。于是「空闲立即放置 / 忙则下一回合边界 / 切点早于
+   活动范围起点结算 `stale`」**一条都不用重写** —— D1 的 `admit` 与 `plan_boundary` 已经是这套语义，
+   多个摘要同时在飞时由 `plan_boundary` 的 `is_stale`（target < 已放置的 head）判，**切得最远的那条
+   生效**（spec §8.7）。`requestId` 让崩溃重进的第二次准入幂等（上游同一条）。
+3. **阻塞压缩与 `waiting` 一次提交**：`spawn_blocking()` 用 C4 的 `TaskRuntime::spawn_children`
+   把「建子任务 + `waiting.on` + `pi.live.compactions` + checkpoint 里的 `compacted`」
+   写在同一批里。否则崩溃会落在「建了任务、生成还没等它」之间，重进 `prepare` 会再建一条、
+   两条都直接 append 摘要。
+4. **摘要的准入走 C4 决策里点名的接法**：`harness::submissions::admit` 是 Session 级，
+   任务侧拿到的是 `TaskRuntime`。D2 动手时还没有任务侧投影，本票先加了一个会话级
+   `TaskRuntime::admit(conversation, draft)`；合并集成线时 **#158 落了更好的那版**
+   `admit(draft, extra)`（准入写与任务自己的一批 `extra` 同一次提交、且过 run 的 abort 门），
+   于是删掉本票那份、压缩改用 #158 的（`place` 的「删状态 / 清失败 / 记账」与准入同批）。
+5. **四层取值逐字照抄**上游 `compactionPolicy`：会话 `modelOverrides[key]` → 全局
+   `modelOverrides[key]` → 会话字段 → 全局；同层会话胜全局；例外是会话自己的 `enabled: false`
+   也胜过全局 model override。`configure()` 对非整数 / 负数 token 抛 400（上游 `RangeError` 的
+   对应物，**整份 patch 不落**）。子会话与 fork 继承（fork 拷 `pi.agent.compaction`）。
+6. **`beforeCompact` 接线**：`select` 相位在范围选定、摘要之前先问 C4 的
+   `HookAsk::before_compact`（第一个决策获胜，普通 throw 记诊断后继续、abort 传播），
+   没有 hook 表时退回 `GenerationBackend::before_compact` 这条接缝（判据的假 backend 用它）。
+   扩展进程侧协议仍归 C4。
+7. **溢出永远不直接重试**：provider 报上下文过长 → 压缩一次 → 重试一次；第二次仍溢出即
+   `model_error`。阻塞压缩失败 → 生成**不发请求**、输入结算 `unanswered` + `model_error` +
+   detail `Compaction failed: <error>`（`Compaction was aborted` 是它的 aborted 变体）；
+   没东西可压 / 被 `decline` → 请求照常发。
+8. **错误别一律报成 `Closed`**：`commit_from_host` / `host_commit` 以前把任何
+   `TaskHostError::Command(_)` 映射成 `CommitError::Closed`，于是任何提交被拒在任务里都显示
+   「session is closed」。现在只有真 `SessionError::Closed` 是 `Closed`，其余带原消息
+   （`TaskError::Shape`）。改这一条的直接收益：本票排查一个 id 冲突时不用猜。
+
+**偏离 / 未做（老实记）**：
+
+- **溢出错误的那条 assistant entry 不落库**：上游在开压缩前 `appendAssistant(tx, …, message)`。
+  本库 `prepare` 要求上下文以 `user` / `toolResult` 结尾，把一条空的 error assistant 留在
+  活动范围里会让重试直接 `nothing_to_answer`；所以这里不落（`pi.live.runFailure` 照旧记）。
+  等「上下文尾部约束」换个位置时再对齐。
+- **阈值估算没把「本次请求计划的 `pi.system` 段」算进去**（上游 `estimateContext(view, planned)`）。
+  段渲染在 C5 的宿主层，`prepare` 这里拿不到 `planned`；差值是每轮段文本的估算量。判据里窗口
+  都留了余量，不会因此抖动。
+- **摘要花费的记账口是临时的**：写 `pi.usage.models["provider/modelId"]`（与上游
+  `recordUsage` 同形），但 `pi.usage` 文档不在时**跳过**（没有 id 可建）。D3 #152 落地后按它的
+  写入口对齐，这一段就该只剩「调一个函数」。
+- `pi.compaction` 手动压缩**没有 `/v1/*` 端点**：端点归插件模块（`docs/magento2-migration.md`），
+  本票只落库面 `tasks::compaction::compact(instructions?)`。
+- **会话自有摘要的「准入 + 终态」仍分两次提交**：`rt.admit(draft, extra)` 一次（含删状态 / 清失败
+  / 记账），`rt.finish(outcome)` 再一次。崩溃落在中间时靠 `requestId = compaction:<taskId>` 的
+  准入幂等 + 重跑 `select`/`summarize` 收敛，不会重复落 entry。等 #158 决策里那条
+  「`admit` 带 `NextState` 的变体」落地后合成一次（阻塞压缩已经是同一次：`spawn_blocking`）。
+
+**反悔点**：
+
+- 出现**多个写者**能在忙会话里 append（现在是单写者 + `admit` 准入）→ 摘要的放置改为上游那种
+  强制准入（本库已经是准入，无需改）。
+- `estimateContext` 的偏差让阈值压缩在真实会话里频繁误触发 / 不触发 → 把 `planned` 段算进去，
+  或改成「上次请求的实测 usage 直接当估算」。
+- D3 #152 决定 `pi.usage` 的文档 id / 形状与本票不同 → 只改 `tasks::compaction::record_usage`
+  一处，别在两处记账。

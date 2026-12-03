@@ -1036,3 +1036,26 @@ id 也铸掉并**落库**（占位行或一次 `next_id` 保留提交），或�
 **#158 后记**：`turn.rs` 不再用那套算术——起轮改问 `resolve_live_document`（候选被占就铸新的），
 答案 entry 由 final boundary mint。`submit_message` 仍回 `assistant_entry_id` / `live_id`（客户端兼容），
 所以这条缺陷本身没修，只少了两个消费者。
+
+## 2026-12-18 · `#151`：任何提交被拒在任务里都显示「session is closed」
+
+**症状**：生成的终态是 `{"status":"faulted","error":{"message":"session is closed"}}`，但会话
+明明开着、跑得好好的；真正的原因是提交被存储拒了（例如 `ID 656 already belongs to task`）。
+
+**根因**：`commit_from_host` / `host_commit` 把 `TaskHostError::Command(_)` 一律映射成
+`CommitError::Closed`，把原消息丢了。
+
+**解**：只有 `CommandError::Session(SessionError::Closed)` 是 `Closed`，其余按
+`TaskError::Shape(原消息)` 带出来（`#151` 已改）。
+
+## 2026-12-18 · `#151`：答案 entry id 预铸时别落在「下一次 mint 出来的号」上
+
+**症状**：`ID <n> already belongs to task` / `IdAlreadyBelongs`，任务被 fault；n 正好是答案
+entry 的 id。
+
+**根因**：entry / task / submission 共用一条 id 序列（`Storage::next_id`），调用方预铸的答案
+id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 铸到的号就撞上它。同一个坑在
+`#155` 记过一次（`entry_id + 2` 的算术保留）。
+
+**解**：预铸 id 要么走 `mint_id()` 同一条线（生产路径），要么从 `Storage::next_id()` 留出足够
+距离（判据里用 `+50`）或干脆用负 id（`mint_id` 只向前走）。别手写「刚好下一个」的数。

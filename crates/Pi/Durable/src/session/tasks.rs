@@ -1583,7 +1583,11 @@ fn closed() -> TaskHostError {
 fn host_commit(error: TaskHostError) -> CommitError {
     match error {
         TaskHostError::Task(error) => CommitError::Task(error),
-        TaskHostError::Command(_) => CommitError::Closed,
+        // 会话真关了才是 `Closed`；其它命令错误带上原消息（否则排查时只看到「session is closed」）。
+        TaskHostError::Command(crate::session::commands::CommandError::Session(
+            crate::session::SessionError::Closed,
+        )) => CommitError::Closed,
+        TaskHostError::Command(error) => CommitError::Task(TaskError::Shape(error.to_string())),
     }
 }
 

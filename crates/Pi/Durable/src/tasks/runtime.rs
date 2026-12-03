@@ -214,6 +214,21 @@ impl TaskRuntime {
             .await
     }
 
+    /// 建一条子任务（压缩）。
+    pub async fn create_task(
+        &self,
+        new: crate::session::tasks::NewTask,
+    ) -> Result<TaskRecord, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_create_task(new).await
+    }
+
+    /// 提交一批不绑当前任务状态的写（压缩状态落 `pi.live`）。
+    pub async fn commit_writes(&self, writes: Vec<crate::StorageWrite>) -> Result<(), CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_commit_writes(writes).await
+    }
+
     /// 只提交下一状态。
     pub async fn commit_state(&self, next: NextState) -> Result<TaskRecord, CommitError> {
         self.commit(Some(next), Vec::new()).await
