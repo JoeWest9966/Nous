@@ -667,8 +667,8 @@ async fn place(
     extra: Vec<StorageWrite>,
 ) -> Result<(), String> {
     let now = rt.now_ms();
-    let entry_value = json!({
-        "kind": "pi.compaction",
+    // entry 的字段（`kind` 由 `EntryDraft` / `admit` 自己带，这里只给其余部分）。
+    let fields = json!({
         "head": first_kept,
         "model": [{
             "role": "user",
@@ -679,9 +679,8 @@ async fn place(
     });
 
     if task.owner.is_some() {
-        let outcome_entry = entry_value.clone();
         rt.commit_then(
-            vec![EntryDraft::new("pi.compaction", outcome_entry)],
+            vec![EntryDraft::new("pi.compaction", fields)],
             extra,
             |ids| {
                 let entry_id = ids.entries.first().copied().unwrap_or(0);
@@ -696,6 +695,8 @@ async fn place(
         return Ok(());
     }
 
+    let mut entry_value = fields;
+    entry_value["kind"] = json!("pi.compaction");
     let admitted = rt
         .admit(
             input.conversation,
@@ -781,6 +782,8 @@ where
                     task_id: child,
                     ..template
                 };
+                // `status_writes` 只在 JSON 序列化失败时报错（不可能：类型全是我们自己的），
+                // 这里没有可传播的去处 —— 退化成「live 里没这条状态」，任务与 waiting 照落。
                 status_writes(existing.as_ref(), live, conversation, status).unwrap_or_default()
             },
         )
