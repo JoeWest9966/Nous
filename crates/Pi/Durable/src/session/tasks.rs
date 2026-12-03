@@ -23,6 +23,7 @@ use std::sync::Arc;
 use serde_json::{json, Map, Value};
 
 use crate::harness::clock::Clock;
+use crate::harness::submissions::{self, AdmissionOutcome, RuntimeAdmissionError};
 use crate::session::commands::{commit_and_publish, CommandError};
 use crate::session::{Session, SessionError};
 use crate::storage::commit::ConversationQuery;
@@ -40,7 +41,7 @@ use crate::tasks::state::{
     self, BlockedReason, CommitError, JoinPolicy, NextState, TaskError, TaskStatus,
 };
 use crate::tasks::version::{self, Resolution, TaskDefinition, TaskMigrator};
-use crate::types::{AbortReason, TaskRecord};
+use crate::types::{AbortReason, SubmissionDraft, TaskRecord};
 use crate::{Id, ScanOrder, Storage, StorageError};
 
 /// 一条新任务的输入。上游 `Tx.createTask()` 的入参在记录面上的那部分。
@@ -563,6 +564,44 @@ impl TaskHost {
     /// `NextState::Terminal` 同一条路；单独列出来是因为 A2 的 fault / orphan 路径要直接写它。
     pub async fn terminate(&self, id: Id, outcome: Value) -> Result<TaskRecord, TaskHostError> {
         self.commit_state(id, NextState::Terminal { outcome }).await
+    }
+
+    /// **在任务自己的提交锁里准入一条 submission**（#158；上游 `admit(tx, draft)` 的投影）。
+    ///
+    /// `extra` 与准入写在同一批提交里：被拒（`Busy` / `Idle`）时**一条也不落**。任务记录本身
+    /// 不在这里改（仍 `running`）—— hook 任务可以用它放 write / follow-up / steer，再用自己的
+    /// 下一次提交结束自己。`abort_mark_rejects` 与 [`runtime_commit`](Self::runtime_commit)
+    /// 同一条 gate：run invocation 见到 durable abort mark 之后不得再写。
+    pub async fn runtime_admit(
+        &self,
+        id: Id,
+        draft: &SubmissionDraft,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+    ) -> Result<(AdmissionOutcome, TaskRecord), RuntimeAdmissionError> {
+        let mut guard = self.session.storage.lock().await;
+        let current = load_locked(&mut guard, id).map_err(host_commit)?;
+        let current_status = state::status(&current).map_err(CommitError::Task)?;
+        if current_status.is_terminal() {
+            return Err(CommitError::Terminal.into());
+        }
+        if abort_mark_rejects && current.abort_requested {
+            return Err(CommitError::AbortMarked.into());
+        }
+        let now = self.now_ms().max(0) as u64;
+        let conversation = current.conversation_id;
+        let (outcome, mut writes) = {
+            let storage = storage_mut(&mut guard).map_err(host_commit)?;
+            submissions::admit_locked(storage, conversation, draft, now)
+                .map_err(RuntimeAdmissionError::Admission)?
+        };
+        writes.extend(extra);
+        if !writes.is_empty() {
+            commit_and_publish(&self.session, &mut guard, writes)
+                .await
+                .map_err(|error| RuntimeAdmissionError::Commit(host_commit(TaskHostError::Command(error))))?;
+        }
+        Ok((outcome, current))
     }
 
     /// **一次 invocation 内的 gated 提交**（spec §5.1 `runtime.commit()`，票 #135 / A2）。

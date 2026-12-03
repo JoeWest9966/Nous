@@ -131,6 +131,7 @@ async fn a3_provider_backend_answers_and_counts_exactly_one_request() {
         model: json!({ "provider": "faux", "modelId": "echo" }),
         attempt: 1,
         prefill: None,
+        actor: None,
     };
     let outcome = generation::run_generation(
         session.clone(),

@@ -506,7 +506,7 @@ impl CommandSource for ReadOnlyCommands {
 ///
 /// ## 屏障（R7：「先接管、后点火」不能是空话）
 ///
-/// 返回前等**这一轮的第一次提交**落库：起轮的第一步 `seed_live` 会把
+/// 返回前等**这一轮的第一次提交**落库：起轮的第一步（`pi.generation` 的 `prepare`）会把
 /// `generation.startedAt` 写成「现在」，所以「`startedAt >= since_ms`」就是
 /// 「写者已经被拿过一次」的证据（另一个读口，不是读同一份内存变量）。带超时：
 /// 等不到就返回 `Err`（调用方打印并继续），不许把启动挂在这里。

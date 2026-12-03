@@ -970,3 +970,47 @@ user → 续跑 user → 答案，最后一条是 assistant。
 **解**：续跑段**总是**先 `rt.mint_id()` 铸答案 id、再在提交里铸续跑 `pi.user` entry（ids 天然
 递增）；第一段仍用 `input.entry_id`（A3 判据钉住）。
 
+## 2026-12-17 · 接线 #158：任务/entry 的 id 撞车
+
+**症状**：`wiring` 后轮次直接失败 `ID 11 already belongs to entry`，或任务 `faulted` 成
+`session is closed`（`host_commit` 把 CommandError 折成 Closed，原错误丢了）。
+
+**根因**：起轮先铸 generation 任务 id，而生产按 `entry_id + 2` 推的答案 id / 另一条 `Storage`
+句柄的内存 `next_id` 都还没让位；`Storage::mint_id` 只看打开时的分配器。
+
+**解**：答案 entry 改在 final boundary mint（`entry_id: 0`）；`mint_id` 每次先读库里的
+`next_id` 取较大者。判据见 `generation_hooks.rs::wiring_after_run_task_*` 与
+`turn_end_to_end.rs`。
+
+## 2026-12-17 · `scripts/check-desk.sh` 按已搬走的旧载荷写，烂了三周没人发现
+
+**症状**：`check-desk.sh` 在基线上就红（`capabilities.presets` 不存在、`PUT` 400、`roster.items`
+是空、`/v1/combos/Session-Template` 400），而它不在 `verify.sh` 里，所以没人跑、也没人改。
+
+**根因**：判据脚本写死了当时的形状：模块叫 `presets`（早拆成 `Presets` / `Presets-Admin` /
+`Combos`）、`PUT` 的 body 带 `spec`（现在 `preset.json` 的 `v` 在顶层、body 是扁平的）、名册键叫
+`items`（`wire.md` 里是 `presets`）、combos 的段是 `Session-Template`（只有 `Ultimate-Template`）。
+
+**解**：脚本按 `wire.md` 现行形状对齐（#158）；改了判据脚本就用 `sed` 弄脏一条期望值跑一次，
+必须变红 —— 否则「绿」只是没跑。
+
+## 2026-12-17 · `#155`：`submit_message` 的 `entry_id + 2 / + 3` 是算术保留，不落库
+
+**症状**：两条会话先后受理、任一轮次的第一次提交之前，先受理那一条的 turn 立刻失败：
+`live commit refused: Some(IdAlreadyBelongs { id: 6, table: Submission })`（submission 全收敛成
+`model_error`）。32 条并发对话时是常态，不是偶发。
+
+**根因**：`submit_message` 只 `mint_id()` 两次（user entry + submission），而
+`assistant_entry_id = entry_id + 2` / `live_id = entry_id + 3` 只是**调用方的算术**；`mint_id`
+只推内存里的 `next_id`，落库靠下一次提交的 `candidate_next_id_of`。于是提交之后 `next_id` 仍是
+`entry_id + 2`，第二条会话的 `submit` 正好铸走这两个号 —— 第一条 turn 的 `seed_live`
+（`DocumentCreate(live)`）与终态 Entry 就撞上别人的行。
+
+**解**：**另开票**（纯性能票 `#155` 不动写语义）。修法方向：准入时把 assistant entry / live 的
+id 也铸掉并**落库**（占位行或一次 `next_id` 保留提交），或者在 turn 的第一次提交里铸它们而不是
+由调用方算。在那之前，**判据与基准别用 `entry_id + 2`**：`group_commit_bench.rs` 用负 id
+（`mint_id` 只向前走，负 id 永远不会被铸到）绕开。
+
+**#158 后记**：`turn.rs` 不再用那套算术——起轮改问 `resolve_live_document`（候选被占就铸新的），
+答案 entry 由 final boundary mint。`submit_message` 仍回 `assistant_entry_id` / `live_id`（客户端兼容），
+所以这条缺陷本身没修，只少了两个消费者。
