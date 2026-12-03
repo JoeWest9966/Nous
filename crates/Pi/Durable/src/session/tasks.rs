@@ -2021,22 +2021,26 @@ fn settle_builtin(
                     now,
                 )?);
                 // §5.4 末段 / §8.3：故障 / 孤儿结算把**已提交的 partial** 落成一条 aborted
-                // `pi.assistant` entry（与 abort handler 同一条规矩），`generation` 键清掉 ——
-                // 半截正文不许只留在 live 里没人收。
-                if let Some(generation) = &state.generation {
-                    if let Some(message) = &generation.message {
-                        if let Some(object) = message.as_object() {
-                            let mut body = object.clone();
-                            body.insert("stopReason".to_string(), json!("aborted"));
-                            let entry_id =
-                                storage.mint_id().map_err(|error| TaskError::Shape(error.to_string()))?;
-                            writes.push(StorageWrite::Entry(json!({
-                                "id": entry_id,
-                                "conversationId": record.conversation_id,
-                                "kind": "pi.assistant",
-                                "model": [Value::Object(body)],
-                                "reason": "aborted",
-                            })));
+                // `pi.assistant` entry（与 abort handler 同一条规矩）：半截正文不许只留在
+                // live 里没人收。entry 的 `reason` 不盖（TerminalReason 里没有 aborted 这一
+                // 变体；「被中止」由 message 的 stopReason=aborted 表达，与 commands::cancel
+                // 的 user_cancel entry 同一条转录规矩）。
+                if status == "orphaned" || status == "faulted" {
+                    if let Some(generation) = &state.generation {
+                        if let Some(message) = &generation.message {
+                            if let Some(object) = message.as_object() {
+                                let mut body = object.clone();
+                                body.insert("stopReason".to_string(), json!("aborted"));
+                                let entry_id = storage
+                                    .mint_id()
+                                    .map_err(|error| TaskError::Shape(error.to_string()))?;
+                                writes.push(StorageWrite::Entry(json!({
+                                    "id": entry_id,
+                                    "conversationId": record.conversation_id,
+                                    "kind": "pi.assistant",
+                                    "model": [Value::Object(body)],
+                                })));
+                            }
                         }
                     }
                 }

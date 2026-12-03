@@ -840,22 +840,24 @@ impl Scheduler {
         // （`onAbort: "keep"` 留着、排队 write 留着）；取消任务**自己**的会话不撤 —— 级联从
         // 它之下开始。只在实际打了 mark 的 owner 上做（没写就不扫，避免每轮空扫）。
         if !cascade_empty {
-            let guard = self.session.storage.lock().await;
-            let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
-            let index = OwnershipIndex::load(storage).map_err(SchedulerError::from)?;
-            let owners: Vec<Id> = {
-                let mut owners = Vec::new();
+            // 先收清单再放锁：`withdraw_queued_inputs` 要抢同一把 storage 锁，持着锁调它
+            // 是死锁（tokio Mutex 不可重入）。
+            let targets: Vec<Id> = {
+                let guard = self.session.storage.lock().await;
+                let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+                let index = OwnershipIndex::load(storage).map_err(SchedulerError::from)?;
+                let mut targets = Vec::new();
                 for record in index.live() {
                     if has_intent(record) {
-                        owners.push(record.id);
+                        targets.extend(index.cascade_conversations(record.id));
                     }
                 }
-                owners
+                targets.sort_unstable();
+                targets.dedup();
+                targets
             };
-            for owner in owners {
-                for conversation in index.cascade_conversations(owner) {
-                    self.withdraw_queued_inputs(conversation).await?;
-                }
+            for conversation in targets {
+                self.withdraw_queued_inputs(conversation).await?;
             }
         }
         for (id, reason) in plan.failfast {

@@ -826,19 +826,31 @@ async fn seed_sleeping(
             owner: None,
             background: false,
             abandon_on_restart: false,
-            checkpoint,
+            checkpoint: checkpoint.clone(),
         })
         .await
         .unwrap();
     let signals = match signal {
         Some(name) => {
-            let token = pi_durable::tasks::signals::define_signal(name, 1, json!({}));
-            token.key("k").unwrap().into()
+            let token = pi_durable::tasks::signals::define_signal(name, 1, json!({}))
+                .expect("signal 定义合法");
+            vec![token.key("k").unwrap()]
         }
         None => vec![],
     };
+    // 睡眠只能从 running 提交（「一个 phase 以睡收尾」）：先 running 再 sleeping。
+    let _ = host
+        .commit_state_with(
+            task.id,
+            pi_durable::tasks::NextState::Running {
+                checkpoint: checkpoint.clone(),
+            },
+            Vec::new(),
+        )
+        .await
+        .unwrap();
     let next = pi_durable::tasks::NextState::Sleeping {
-        checkpoint: json!({ "phase": "retry", "attempt": 1 }),
+        checkpoint,
         until: until.map(|ms| ms as u64),
         signals,
     };
@@ -877,7 +889,7 @@ async fn fixspec_signals_only_sleep_parks_the_drive_without_spinning_or_blocking
     );
 
     // signal 投递（B2 deliver）→ ready_signal 变真 → 驱动续跑。
-    let token = pi_durable::tasks::signals::define_signal("sig", 1, json!({}));
+    let token = pi_durable::tasks::signals::define_signal("sig", 1, json!({})).expect("signal 定义合法");
     scheduler
         .host()
         .signal(task_id, &token, "k", json!("go"))

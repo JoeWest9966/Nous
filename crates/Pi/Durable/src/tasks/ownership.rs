@@ -166,11 +166,20 @@ impl OwnershipIndex {
     /// 一个取消 owner 的级联**到达的会话**（§5.4：级联之下的每个会话都像
     /// `Conversation.abort()` 一样撤排队输入）。与 [`mark_cascade`](Self::mark_cascade)
     /// 同一条遍历（非后台、不进别的意图 owner），但收的是遍历**到达**的会话（含被拥有
-    /// 的会话及其下再挂的会话）；取消任务**自己**的会话不在其中 —— 级联从它之下开始。
+    /// 的会话及其下再挂的会话）；取消任务**自己**的会话不在其中 —— 级联从它之下开始
+    /// （所以起点是 owner 的**子节点**，不是 owner 本身：owner 自己带取消意图，
+    /// 从它本身出发会连它自己的会话一起扫进去）。
     pub fn cascade_conversations(&self, owner: Id) -> Vec<Id> {
         let mut found: Vec<Id> = Vec::new();
         let mut seen: HashSet<Node> = HashSet::new();
-        let mut pending: Vec<Node> = vec![Node::Task(owner)];
+        let mut pending: Vec<Node> = Vec::new();
+        for conversation in self.owned_convs.get(&owner).cloned().unwrap_or_default() {
+            found.push(conversation);
+            pending.push(Node::Conv(conversation));
+        }
+        for child in self.owned_tasks.get(&owner).cloned().unwrap_or_default() {
+            pending.push(Node::Task(child));
+        }
         while let Some(node) = pending.pop() {
             if !seen.insert(node) {
                 continue;

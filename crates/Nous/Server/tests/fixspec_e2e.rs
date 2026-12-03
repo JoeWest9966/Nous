@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -18,7 +18,8 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use pi_ai::provider::Provider;
-use pi_ai::{Api, AssistantMessage, Content, Model, SimpleStreamOptions, StopReason, TextContentOrImage};
+use pi_ai::providers::faux::{FauxProvider, FauxScript};
+use pi_ai::{Api, AssistantMessage, Model};
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::{DocumentContent, StorageWrite};
 use nous_server::{router, AppState};
@@ -28,46 +29,76 @@ use tower::ServiceExt;
 
 // ── ① whenBusy 排队（进程内 router + 可控 provider） ─────────────────────────────
 
-/// 第一条流持 gate（测试不放行就不结束），第二条直接答。统计并发流数。
+/// 第一条流持 gate（测试不放行就不结束）；第二条只能在第一条**结束后**才开始。
+/// 统计并发流数与「第二条是否抢跑」。
 struct GateProvider {
-    first_started: TokioMutex<Option<()>>,
-    release: tokio::sync::Notify,
+    inner: Arc<dyn Provider>,
+    release: Arc<tokio::sync::Notify>,
     streams: AtomicUsize,
     concurrent: AtomicUsize,
     max_concurrent: AtomicUsize,
+    /// 第一条流结束没（第二条 stream_simple 必须等它）。
+    first_done: Mutex<bool>,
+    /// 第二条流在第一条结束前就开始了 = 并发双驱（fixspec ① 判据）。
+    raced: AtomicUsize,
 }
 
 #[async_trait]
 impl Provider for GateProvider {
-    fn models(&self) -> Vec<Model> {
-        vec![Model::new("echo", "Echo", Api::Faux, "faux", "http://localhost:0")]
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn models(&self) -> &[Model] {
+        self.inner.models()
     }
 
     async fn stream_simple(
         &self,
-        _model: &Model,
-        _context: &pi_ai::Context,
-        _options: &SimpleStreamOptions,
-    ) -> Result<AssistantMessage, pi_ai::ProviderError> {
+        model: &Model,
+        context: &pi_ai::Context,
+        options: &pi_ai::SimpleStreamOptions,
+    ) -> pi_ai::AssistantMessageEventStream {
         let concurrent = self.concurrent.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_concurrent.fetch_max(concurrent, Ordering::SeqCst);
         self.streams.fetch_add(1, Ordering::SeqCst);
-        let first = self.first_started.lock().await.is_none();
+        let first = !*self.first_done.lock().expect("first_done poisoned");
         if first {
-            *self.first_started.lock().await = Some(());
             // 持有 gate：第二条消息打进来时这一条还在飞 = 会话 busy。
-            loop {
-                if self.release.notified().await {
-                    break;
-                }
-            }
+            self.release.notified().await;
+        } else if !*self.first_done.lock().expect("first_done poisoned") {
+            // 第二条在第一条结束前就开始了 —— 并发双驱，记下来让断言红。
+            self.raced.fetch_add(1, Ordering::SeqCst);
+        }
+        let stream = self.inner.stream_simple(model, context, options).await;
+        if first {
+            *self.first_done.lock().expect("first_done poisoned") = true;
         }
         self.concurrent.fetch_sub(1, Ordering::SeqCst);
-        Ok(AssistantMessage {
-            content: vec![Content::Text(TextContentOrImage::Text("reply".into()))],
-            stop_reason: StopReason::Stop,
-            ..Default::default()
-        })
+        stream
+    }
+}
+
+fn gate_provider(release: Arc<tokio::sync::Notify>) -> Arc<GateProvider> {
+    let inner: Arc<dyn Provider> = FauxProvider::new(FauxScript::new().with_text("reply"));
+    Arc::new(GateProvider {
+        inner,
+        release,
+        streams: AtomicUsize::new(0),
+        concurrent: AtomicUsize::new(0),
+        max_concurrent: AtomicUsize::new(0),
+        first_done: Mutex::new(false),
+        raced: AtomicUsize::new(0),
+    })
+}
+
+impl GateProvider {
+    fn raced(&self) -> usize {
+        self.raced.load(Ordering::SeqCst)
+    }
+
+    fn max_concurrent(&self) -> usize {
+        self.max_concurrent.load(Ordering::SeqCst)
     }
 }
 
@@ -102,7 +133,7 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
     )
 }
 
-async fn fixture(tag: &str, provider: Arc<dyn Provider>) -> (Router, i64) {
+async fn fixture(tag: &str, provider: Arc<dyn Provider>) -> (Router, i64, PathBuf) {
     let db = temp_db(tag);
     let session = Arc::new(Session::open(&db).unwrap());
     let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
@@ -120,21 +151,15 @@ async fn fixture(tag: &str, provider: Arc<dyn Provider>) -> (Router, i64) {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    (app, created["id"].as_i64().unwrap())
+    (app, created["id"].as_i64().unwrap(), db)
 }
 
 /// ①：忙时第二条消息**排队**（不起第二条轮次），轮次结束后才答。
 #[tokio::test]
 async fn fixspec_when_busy_queue_answers_after_the_turn_not_concurrently() {
-    let release = tokio::sync::Notify::new();
-    let provider: Arc<dyn Provider> = Arc::new(GateProvider {
-        first_started: TokioMutex::new(None),
-        release: release.clone(),
-        streams: AtomicUsize::new(0),
-        concurrent: AtomicUsize::new(0),
-        max_concurrent: AtomicUsize::new(0),
-    });
-    let (app, id) = fixture("when-busy", provider).await;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let gate = gate_provider(release.clone());
+    let (app, id, db) = fixture("when-busy", gate.clone()).await;
 
     let (status, first) = call(
         &app,
@@ -145,23 +170,34 @@ async fn fixspec_when_busy_queue_answers_after_the_turn_not_concurrently() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{first}");
 
-    // 等第一条真的在飞（assistant entry / live 出现）—— busy 由 pi.live.run 定义。
+    // 等第一条真的在飞（pi.live.run 出现 = busy，由它定义）——只看 user entry 不够：
+    // run 是起轮后的 prepare 提交才写的。
     let mut busy = false;
     for _ in 0..200 {
-        let (_, entries) = call(
-            &app,
-            "GET",
-            &format!("/v1/sessions/{id}/entries?limit=100"),
-            None,
-        )
-        .await;
-        if entries["items"].as_array().map(|v| v.len()).unwrap_or(0) >= 1 {
-            busy = true;
-            break;
+        let storage = pi_durable::Storage::open_read_only(&db).unwrap();
+        let address = json!({
+            "kind": "pi.live",
+            "scope": { "kind": "conversation", "conversationId": id },
+        });
+        let found = storage
+            .find_document(&address, pi_durable::storage::documents::DocumentPoint::Current)
+            .unwrap();
+        if let Some(record) = found {
+            let doc = storage
+                .materialize(
+                    record["id"].as_i64().unwrap(),
+                    pi_durable::storage::documents::DocumentPoint::Current,
+                )
+                .unwrap()
+                .unwrap();
+            if doc.value.get("run").is_some_and(|run| !run.is_null()) {
+                busy = true;
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(busy, "第一条消息的 user entry 落库后才算受理");
+    assert!(busy, "第一条的 run 落库后才算忙（pi.live.run 定义 busy）");
 
     // busy 期间第二条（默认 whenBusy=queue）：排队 —— **不落 entry**（还没进转录）。
     let (status, second) = call(
@@ -185,11 +221,14 @@ async fn fixspec_when_busy_queue_answers_after_the_turn_not_concurrently() {
         .iter()
         .filter(|entry| entry["kind"] == json!("pi.user"))
         .collect();
-    assert_eq!(user_entries.len(), 1, "忙时第二条只排队，user entry 尚未落地（fixspec ①：不是并发起第二条轮次）");
-
+    assert_eq!(
+        user_entries.len(),
+        1,
+        "忙时第二条只排队，user entry 尚未落地（fixspec ①：不是并发起第二条轮次）"
+    );
     // 放行第一条 → 轮次结束 → final 边界放置第二条 → 第二条也答。
     release.notify_waiters();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let (_, entries) = call(
             &app,
@@ -219,6 +258,17 @@ async fn fixspec_when_busy_queue_answers_after_the_turn_not_concurrently() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    // ① 的核心断言：第二条轮次**没有**与第一条并发驱动同一份 pi.generation。
+    assert_eq!(
+        gate.raced(),
+        0,
+        "第二条流在第一条结束前就开始了 = 并发双驱（fixspec ①）"
+    );
+    assert_eq!(
+        gate.max_concurrent(),
+        1,
+        "任何时刻只有一条流在飞（串行，不是并发第二条 generation）"
+    );
 }
 
 // ── ⑤ 宿主循环（真起 nous-app） ─────────────────────────────────────────────────
@@ -293,7 +343,7 @@ fn curl(args: &[&str]) -> String {
 #[tokio::test]
 async fn fixspec_host_loop_reconciles_running_tasks_on_start() {
     let dir = std::env::temp_dir().join(format!(
-        "nous-fixspec-reconcile-{}-{}",
+        "nous-fixspec-reconcile-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -312,9 +362,10 @@ async fn fixspec_host_loop_reconciles_running_tasks_on_start() {
                     "conversationId": 1,
                     "kind": "pi.extension.demo",
                     "version": 1,
-                    "status": "running",
-                    "restarts": 0,
-                    "checkpoint": { "phase": "run" },
+                    "input": {},
+                    "background": false,
+                    "abortRequested": false,
+                    "state": { "status": "running" },
                 })),
             ],
             CommitOptions::default(),
@@ -344,7 +395,7 @@ async fn fixspec_host_loop_reconciles_running_tasks_on_start() {
 #[tokio::test]
 async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
     let dir = std::env::temp_dir().join(format!(
-        "nous-fixspec-sleep-{}-{}",
+        "nous-fixspec-sleep-{}-{:?}",
         std::process::id(),
         std::thread::current().id()
     ));
@@ -397,13 +448,6 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
                     "conversationId": 1,
                     "kind": "pi.generation",
                     "version": 3,
-                    "status": "sleeping",
-                    "restarts": 0,
-                    "checkpoint": {
-                        "phase": "retry",
-                        "attempt": 1,
-                        "until": now + 500,
-                    },
                     "input": {
                         "conversation": 1,
                         "live": 300,
@@ -416,6 +460,16 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
                             "role": "assistant",
                             "content": [{ "type": "text", "text": "半截回答" }],
                             "stopReason": "stop",
+                        },
+                    },
+                    "background": false,
+                    "abortRequested": false,
+                    "state": {
+                        "status": "sleeping",
+                        "checkpoint": {
+                            "phase": "retry",
+                            "attempt": 1,
+                            "until": now + 500,
                         },
                     },
                 })),
@@ -442,6 +496,7 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
                 100,
                 None,
             )
+            .unwrap()
             .unwrap()
             .items
             .iter()

@@ -356,44 +356,50 @@ async fn messages(
     };
     // #156：取值封闭（`wire.md` / `capabilities.agent.whenBusy`）：`queue`（默认）与
     // `followUp`（`queue` 的有界别名）走 D1 的 inbox/submission 准入；`steer` / `reject`
-    // 明确不支持 —— 400 并指向能力声明，绝不静默换成排队；非法值 400。
+    // **明确不支持** —— 400 并指向能力声明，绝不静默换成排队；非法值 400。
     //
-    // fixspec ①：忙时行为**不再在 server 手判**（那份封闭清单与 `Device/src/agent.rs`
-    // 重复）——忙不忙、排队还是落地，全部由 `submissions::admit` 按 `pi.live` 决定：
-    // 忙 → 排进 `pi.inbox`、202、不起轮（轮次结束时的 final 边界答它）；空闲 → 落地并起轮。
-    let queue_like = match &body.when_busy {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value))
-            if value == "queue" || value == "followUp" || value == "steer" || value == "reject" =>
-        {
-            match value.as_str() {
-                "steer" | "reject" => {
-                    return Err(ServerError::BadRequest(format!(
-                        "whenBusy={value} 还没实现；本进程收 queue / interrupt / followUp \
+    // fixspec ①：忙时行为**不在 server 手判** —— 路由只做 wire 层的取值封闭（这份清单与
+    // `Device/src/agent.rs` 的能力声明同源，改一处要改两处）。忙不忙、排队还是落地由
+    // `submissions::admit` 按 `pi.live` 决定：忙 → 排进 `pi.inbox`、202、不起轮（轮次
+    // 结束时的 final 边界答它）；空闲 → 落地并起轮。`whenBusy` 的三态（steer / followUp /
+    // reject）与 `onAbort` 的判定本体在 `pi-durable`（D1 #150 库面已全语义，HTTP 只开
+    // followUp 这一态 —— steer / reject 的 400 见 wire.md 与能力声明）。
+    let when_busy = match &body.when_busy {
+        None | Some(Value::Null) => pi_durable::types::WhenBusy::FollowUp,
+        Some(Value::String(value)) => match value.as_str() {
+            "queue" | "followUp" => pi_durable::types::WhenBusy::FollowUp,
+            "steer" | "reject" => {
+                return Err(ServerError::BadRequest(format!(
+                    "whenBusy={value} 还没实现；本进程收 queue / interrupt / followUp \
                  （见 /v1/capabilities 的 agent.whenBusy）"
-                    )))
-                }
-                _ => true,
+                )))
             }
-        }
-        Some(Value::String(value)) if value == "interrupt" => false,
+            "interrupt" => {
+                // #70：先停当前轮次（abort 会 cancel 同一个 token、写 user_cancel 终态），
+                // 再受理新的一条。停不掉就报错，不许「假装打断」。
+                if state.commands().busy(session).await? {
+                    state.commands().abort(session).await?;
+                }
+                pi_durable::types::WhenBusy::FollowUp
+            }
+            _ => {
+                return Err(ServerError::BadRequest(
+                    "whenBusy must be queue, interrupt or followUp".to_string(),
+                ))
+            }
+        },
         _ => {
             return Err(ServerError::BadRequest(
-                "whenBusy must be queue, interrupt or followUp".to_string(),
+                "whenBusy must be a string".to_string(),
             ))
         }
     };
-    if !queue_like && state.commands().busy(session).await? {
-        // #70：先停当前轮次（abort 会 cancel 同一个 token、写 user_cancel 终态），
-        // 再受理新的一条。停不掉就报错，不许「假装打断」。
-        state.commands().abort(session).await?;
-    }
     // #70：模型解析在**受理之前**。没有来源就 503，不许先 202 再沉默。
     let model = turn_model(&state, session, body.model.as_ref())?;
     // D1 #150 的准入：写 entry / submission / inbox 一次提交决定；忙时只是排队。
     let admission = state
         .commands()
-        .submit_input(session, body.content, body.request_id)
+        .submit_input(session, body.content, when_busy, body.request_id)
         .await?;
 
     // 受理后**只有真的起了一轮**才 spawn（空闲落地 / interrupt 停完当前轮）。忙时排队 ——

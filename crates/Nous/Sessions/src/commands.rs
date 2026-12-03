@@ -66,6 +66,9 @@ pub struct RenameResult {
 pub type PinResult = PinOutcome;
 
 /// `submit_input` 的结果：一条 input 的准入（fixspec ① —— server 不再手判忙闲）。
+///
+/// `live_id` 是**候选** live 文档 id（只有落地起轮时才有意义；排队时是 0）：起轮时由
+/// `pi-durable` 的 `resolve_live_document` 按地址 get-or-create，候选不可用就换新的。
 #[derive(Debug, Clone)]
 pub struct SubmitAdmission {
     pub submission_id: i64,
@@ -95,14 +98,19 @@ pub trait CommandSource: Send + Sync {
     /// fixspec ①：忙不忙、排队还是落地，全部由 `submissions::admit` 按 `pi.live` 决定 ——
     /// server 不再手判 `whenBusy`。忙（`pi.live.run` 在）→ submission `queued` + 进
     /// `pi.inbox`，不起轮；空闲 → 落地（entry + submission `placed`），调用方起轮。
-    /// `entry_id` 为 `None` = 只是排队（还没进转录）。
+    /// `entry_id` 为 `None` = 只是排队（还没进转录）。忙 + `reject` 由 `admit` 回
+    /// `AdmissionError::Busy`，适配器翻成 `SessionError::Conflict`（409）。
+    ///
+    /// `when_busy` 是 D1 的三态（`steer` / `followUp` / `reject`；wire 的 `queue` 就是
+    /// `followUp` 的别名），取值封闭性在路由层（wire 契约）。
     async fn submit_input(
         &self,
         session: i64,
         content: Value,
+        when_busy: pi_durable::types::WhenBusy,
         request_id: Option<String>,
     ) -> Result<SubmitAdmission> {
-        let _ = (session, content, request_id);
+        let _ = (session, content, when_busy, request_id);
         Ok(SubmitAdmission {
             submission_id: 0,
             entry_id: None,
@@ -110,8 +118,6 @@ pub trait CommandSource: Send + Sync {
             live_id: 0,
         })
     }
-
-    /// 一条 input 准入的结果（`submit_input`）。
 
     async fn abort(&self, session: i64) -> Result<()>;
 
@@ -292,42 +298,49 @@ impl CommandSource for DurableCommands {
         &self,
         session: i64,
         content: Value,
+        when_busy: pi_durable::types::WhenBusy,
         request_id: Option<String>,
     ) -> Result<SubmitAdmission> {
         // fixspec ①：准入走 D1 的 `submissions::admit` —— 忙（`pi.live.run` 在）排进
-        // `pi.inbox`（submission queued、不起轮），空闲落地（entry + placed、起轮）。
-        // server 不再手判忙闲；`whenBusy` 的取值封闭性在路由层（wire 契约）。
+        // `pi.inbox`（submission queued、不起轮），空闲落地（entry + placed、起轮）；
+        // `steer` / `followUp` / `reject` 三态与 `onAbort` 的判定全在 `pi-durable` 里，
+        // server 只转发。忙 + `reject` → `AdmissionError::Busy` → 409。
         let draft = pi_durable::types::SubmissionDraft::Input {
             content,
-            when_busy: Some(pi_durable::types::WhenBusy::FollowUp),
+            when_busy: Some(when_busy),
             when_idle: None,
             on_abort: None,
             entry: None,
             request_id,
             notify: None,
         };
-        let outcome = pi_durable::harness::submissions::admit(
-            &self.session,
-            session,
-            &draft,
-        )
-        .await
-        .map_err(|error| crate::error::SessionError::Conflict(error.to_string()))?;
-        // 落地时起轮要用一个 live 文档候选 id（文档本身由 `pi.generation` 建，
-        // 这里只先铸号；铸了不用也没事 —— 分配器只增不减）。
+        let outcome = pi_durable::harness::submissions::admit(&self.session, session, &draft)
+            .await
+            .map_err(|error| match error {
+                pi_durable::harness::submissions::AdmissionError::Busy(_)
+                | pi_durable::harness::submissions::AdmissionError::Idle(_) => {
+                    crate::error::SessionError::Conflict(error.to_string())
+                }
+                pi_durable::harness::submissions::AdmissionError::NotFound(_) => {
+                    crate::error::SessionError::NotFound(error.to_string())
+                }
+                pi_durable::harness::submissions::AdmissionError::BadRequest(message) => {
+                    crate::error::SessionError::BadRequest(message)
+                }
+                // 会话层自己的错误（closed / storage …）原样上抛。
+                pi_durable::harness::submissions::AdmissionError::Session(error) => {
+                    crate::error::SessionError::Internal(error.to_string())
+                }
+            })?;
+        // 落地时起轮要用一个 live 文档候选 id：走 `Session::mint_id`（#159 评审：
+        // 不许摸 `storage` 私有字段，也不许拿 entry_id 算术拼 —— 分配器共用命名空间，
+        // 算术保留会在两条会话先后受理时相撞）。文档本身由起轮时 get-or-create。
         let live_id = match outcome.entry {
-            Some(_) => {
-                let mut guard = self.session.storage.lock().await;
-                let storage = match guard.as_mut() {
-                    Some(storage) => storage,
-                    None => {
-                        return Err(crate::error::SessionError::Internal(
-                            "session is closed".to_string(),
-                        ))
-                    }
-                };
-                storage.mint_id().map_err(crate::error::SessionError::from)?
-            }
+            Some(_) => self
+                .session
+                .mint_id()
+                .await
+                .map_err(|error| crate::error::SessionError::Internal(error.to_string()))?,
             None => 0,
         };
         Ok(SubmitAdmission {

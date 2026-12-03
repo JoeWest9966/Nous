@@ -97,8 +97,12 @@ async fn load(scheduler: &Scheduler, id: i64) -> TaskRecord {
 }
 
 /// 忙会话场景（任意会话）：pi.live.run 指向一条活 generation + 一条 placed 的 input submission。
+/// 三样 id（live 文档 / user entry / submission）都现铸 —— 硬编码会与前面 mint 走的
+/// 任务 id 相撞（#159 评审：不用算术拼候选 id）。
 async fn busy_scene(session: &Session, conversation: i64, task_id: i64) {
-    let live_id = 900 + conversation;
+    let live_id = session.mint_id().await.expect("live 号");
+    let entry_id = session.mint_id().await.expect("entry 号");
+    let submission_id = session.mint_id().await.expect("submission 号");
     let outcome = session
         .commit(
             vec![
@@ -108,22 +112,22 @@ async fn busy_scene(session: &Session, conversation: i64, task_id: i64) {
                     content: DocumentContent::Base {
                         version: 0,
                         value: json!({
-                            "run": { "taskId": task_id, "inputs": [200], "turns": 0 },
+                            "run": { "taskId": task_id, "inputs": [submission_id], "turns": 0 },
                         }),
                     },
                 },
                 StorageWrite::Entry(json!({
-                    "id": 5,
+                    "id": entry_id,
                     "conversationId": conversation,
                     "kind": "pi.user",
                     "model": [{ "role": "user", "content": "hi", "timestamp": 0 }],
                 })),
                 StorageWrite::Submission(json!({
-                    "id": 200,
+                    "id": submission_id,
                     "conversationId": conversation,
                     "type": "input",
                     "status": "placed",
-                    "entry": 5,
+                    "entry": entry_id,
                 })),
             ],
             CommitOptions::default(),
@@ -261,15 +265,14 @@ async fn fixspec_background_abort_withdraws_every_reached_conversation() {
         .expect("建任务");
     busy_scene(&session, CONVERSATION, task.id).await;
 
-    // 会话 3 也是忙的（它才排得进队），并挂在任务 T 下 —— 行一次写完（会话行是
-    // INSERT，重复写会被拒），且要在会话 3 的任务创建之前。
-    conversation(&session, 3).await;
-    eprintln!("debug-bg: task2 id = {}", task.id);
+    // 会话 3 也是忙的（它才排得进队），并挂在任务 T 下：会话行是 INSERT（重复写会被拒），
+    // id 由 `Session::mint_id` 取 —— 显式写死 id 会撞任务 mint 走的号。
+    let conv3 = session.mint_id().await.expect("会话 3 的号");
     session
         .commit(
             vec![StorageWrite::Conversation(json!({
-                "id": 3,
-                "owner": { "taskId": task.id },
+                "id": conv3,
+                "owner": { "conversationId": CONVERSATION, "taskId": task.id },
             }))],
             CommitOptions::default(),
         )
@@ -278,14 +281,14 @@ async fn fixspec_background_abort_withdraws_every_reached_conversation() {
 
     let inner = scheduler
         .host()
-        .create(NewTask::new(3, "pi.generation", json!({ "phase": "request", "attempt": 1 })))
+        .create(NewTask::new(conv3, "pi.generation", json!({ "phase": "request", "attempt": 1 })))
         .await
         .expect("会话 3 的活任务");
-    busy_scene(&session, 3, inner.id).await;
+    busy_scene(&session, conv3, inner.id).await;
 
     let in_2 = queue_input(&session, &path, CONVERSATION, "会话 2 的", Some("fs-3".into()), None)
         .await;
-    let in_3 = queue_input(&session, &path, 3, "会话 3 的", Some("fs-4".into()), None).await;
+    let in_3 = queue_input(&session, &path, conv3, "会话 3 的", Some("fs-4".into()), None).await;
     let _ = (in_2, in_3);
 
     scheduler
@@ -300,8 +303,7 @@ async fn fixspec_background_abort_withdraws_every_reached_conversation() {
     assert_eq!(r3["status"], json!("unanswered"), "遍历到达的会话同样撤");
     assert_eq!(r3["reason"], json!("aborted"));
     assert!(queued_ids(&path, CONVERSATION).await.is_empty(), "会话 2 队列清空");
-    assert!(queued_ids(&path, 3).await.is_empty(), "会话 3 队列清空");
-    let _ = task;
+    assert!(queued_ids(&path, conv3).await.is_empty(), "会话 3 队列清空");
 }
 
 // ── 判据 ③-3：级联撤级联到达会话的排队输入；取消任务自己的会话不撤 ───────────────────
@@ -343,12 +345,14 @@ async fn fixspec_cascade_withdraws_reached_conversations_but_not_the_owners_own(
         .set_abort(owner.id, None)
         .await
         .expect("给 owner 打取消 mark");
-    // 级联目标：任务 C 在会话 3（由 O 拥有）—— 一行写完（会话行是 INSERT，重复写会被拒）。
+    // 级联目标：会话 3（由 O 拥有）—— 先 mint 号再写行（会话行是 INSERT，显式 id
+    // 撞上已 mint 的任务 id 会被拒）；要在会话 3 的任务创建之前。
+    let conv3 = session.mint_id().await.expect("会话 3 的号");
     session
         .commit(
             vec![StorageWrite::Conversation(json!({
-                "id": 3,
-                "owner": { "taskId": owner.id },
+                "id": conv3,
+                "owner": { "conversationId": CONVERSATION, "taskId": owner.id },
             }))],
             CommitOptions::default(),
         )
@@ -356,7 +360,7 @@ async fn fixspec_cascade_withdraws_reached_conversations_but_not_the_owners_own(
         .expect("会话 3 挂在 owner 下");
     scheduler
         .host()
-        .create(NewTask::new(3, "ext.worker", json!({ "phase": "run" })))
+        .create(NewTask::new(conv3, "ext.worker", json!({ "phase": "run" })))
         .await
         .expect("建级联目标");
     // 两个会话都得忙，排队输入才进 inbox（会话 2 用一条占位 generation 当 run）。
@@ -372,12 +376,12 @@ async fn fixspec_cascade_withdraws_reached_conversations_but_not_the_owners_own(
     busy_scene(&session, CONVERSATION, own_run.id).await;
     let inner = scheduler
         .host()
-        .create(NewTask::new(3, "pi.generation", json!({ "phase": "request", "attempt": 1 })))
+        .create(NewTask::new(conv3, "pi.generation", json!({ "phase": "request", "attempt": 1 })))
         .await
         .expect("会话 3 的占位 run");
-    busy_scene(&session, 3, inner.id).await;
+    busy_scene(&session, conv3, inner.id).await;
     // 排队输入：会话 3（级联到达）一条；会话 2（owner 自己的）一条。
-    let _in_3 = queue_input(&session, &path, 3, "排队", Some("fs-5".into()), None).await;
+    let _in_3 = queue_input(&session, &path, conv3, "排队", Some("fs-5".into()), None).await;
     let _in_2 = queue_input(&session, &path, CONVERSATION, "排队", Some("fs-6".into()), None).await;
 
     // 驱动一轮：reconcile 派生级联 mark（会话 3 的任务被标）→ 级联会话撤排队输入。
@@ -387,7 +391,7 @@ async fn fixspec_cascade_withdraws_reached_conversations_but_not_the_owners_own(
     let withdrawn_3 = {
         let storage = Storage::open_read_only(&path).unwrap();
         storage
-            .submissions(3)
+            .submissions(conv3)
             .unwrap()
             .into_iter()
             .find(|r| r.get("requestId").and_then(Value::as_str) == Some("fs-5"))
@@ -437,7 +441,6 @@ async fn fixspec_orphaned_generation_converts_committed_partial_into_an_aborted_
     session
         .commit(
             vec![
-                StorageWrite::Conversation(json!({ "id": CONVERSATION })),
                 StorageWrite::DocumentCreate {
                     id: 900,
                     record: pi_durable::harness::generation::live_record(900, CONVERSATION),
@@ -483,7 +486,7 @@ async fn fixspec_orphaned_generation_converts_committed_partial_into_an_aborted_
     let entries = {
         let storage = Storage::open_read_only(&path).unwrap();
         use pi_durable::{EntryQuery, ScanOrder};
-        storage
+        let scan = storage
             .scan_entries(
                 &EntryQuery {
                     conversation_id: CONVERSATION,
@@ -495,8 +498,11 @@ async fn fixspec_orphaned_generation_converts_committed_partial_into_an_aborted_
                 None,
             )
             .unwrap()
-            .unwrap()
-            .items
+            .unwrap();
+        if scan.items.is_empty() {
+            panic!("orphaned 结算没写 entry：entries 为空");
+        }
+        scan.items
     };
     let aborted = entries
         .iter()
@@ -532,6 +538,7 @@ async fn fixspec_orphaned_generation_retires_its_task_scoped_documents() {
     let path = temp_db("orphan-docs");
     let registry = Arc::new(StaticRegistry::new(Vec::<Arc<TaskSpec>>::new()));
     let (session, scheduler) = open(&path, registry).await;
+    conversation(&session, CONVERSATION).await;
     let task = scheduler
         .host()
         .create(NewTask::new(
@@ -580,6 +587,7 @@ async fn fixspec_orphaned_generation_retires_its_task_scoped_documents() {
     assert!(current.is_none(), "task-scoped 文档随 orphaned 一起退役");
 }
 
+/// busy_scene 的自检：写完之后按地址能读回 `pi.live`，且 `run.taskId` 指回那条任务。
 #[tokio::test]
 async fn fixspec_debug_busy_scene_reads_back() {
     let path = temp_db("debug-busy");
@@ -596,8 +604,6 @@ async fn fixspec_debug_busy_scene_reads_back() {
         .await
         .expect("建任务");
     busy_scene(&session, CONVERSATION, task.id).await;
-    let via_id = scheduler.read_document(900 + CONVERSATION).await.unwrap();
-    eprintln!("debug: via_id = {:?}", via_id.is_some());
     let storage = Storage::open_read_only(&path).unwrap();
     let address = json!({
         "kind": "pi.live",
@@ -605,13 +611,18 @@ async fn fixspec_debug_busy_scene_reads_back() {
     });
     let found = storage
         .find_document(&address, pi_durable::storage::documents::DocumentPoint::Current)
+        .unwrap()
+        .expect("pi.live 按地址读得回");
+    let doc = storage
+        .materialize(
+            found["id"].as_i64().unwrap(),
+            pi_durable::storage::documents::DocumentPoint::Current,
+        )
+        .unwrap()
         .unwrap();
-    eprintln!("debug: found = {:?}", found.is_some());
-    if let Some(record) = found {
-        let doc = storage
-            .materialize(record["id"].as_i64().unwrap(), pi_durable::storage::documents::DocumentPoint::Current)
-            .unwrap()
-            .unwrap();
-        eprintln!("debug: value = {}", doc.value);
-    }
+    assert_eq!(
+        doc.value["run"]["taskId"],
+        json!(task.id),
+        "busy_scene 写的 run 指向那条任务"
+    );
 }
