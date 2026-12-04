@@ -4466,3 +4466,36 @@ exclude 不追加 / 失败三不变 / 一次提交 / 并发），#164 的 `tests
 **不要**让读面另算一份。② 若 #167 要求 restore 非 omit 目标返回 200 + 稳定回执（而不是 400），
 把第 4 条改成 no-op 回执；工具组仍必须整组校验。③ 忙时 409 仍归 #167，但判定必须放进本命令
 这把写锁（不要放在 handler 里先查后写）。
+
+## 2026-12-24 · #166：entry 投影的 `contextExcluded` / `contextExcludedBy`（读面一份真相）
+
+承接 #165。本票只改读面投影（`crates/Pi/Durable/src/storage/sessions.rs::entry_item`），HTTP 端点
+仍归 #167。
+
+**决定**：
+
+1. **投影吃整条会话的有效 edit 表，不是这一页**：`entry_item(id, record, excluded)` 的第三个参数
+   由 `render_entries_query` / `render_entries_page_query` / `entry_items` 先算好再传
+   （`exclusions_query` / `fold_edits` / `exclusions`）。`render_entries_page_query` 因此多一次
+   会话级扫描（`json_extract(record,'$.edits') IS NOT NULL`，命中 `entries_by_conversation` 索引，
+   只回带 `edits` 的行）。判据：一页只装被排除的那条时，投影仍然说得出它被谁排除。
+2. **只看字段不看 kind**：有效 edit 表的条件是「这条 entry 有 `edits`」，不是
+   `kind = 'pi.context-edit'`。引擎的 latest-wins（`active_messages` / `context_view`）也不看 kind，
+   投影要是更窄，两边对「模型看见什么」会说两套话。代价是 SQL 不能靠 kind 少扫（仍然是索引内的
+   这条会话的行）。
+3. **latest-wins 的规则照抄 `active_messages`**：按 entry id 升序折，后来的覆盖先来的；只有 `omit`
+   进排除集，`replace`（restore 的写法）让目标回到 `false` / `null` —— 不是「谁取消过」。
+4. **两个键总是出现**（`false` / `null`），不搞「键缺席 = 没排除」：Desk 只消费引擎投影，不本地推导。
+5. **读面口径仍是 `WHERE conversation_id = ?`**（fork 祖先不在这条读面里），排除表也只算这条会话
+   的行。子会话的 edit 不回写父会话的投影；父会话的 edit 也不会伪装成子会话的行（那些行本来就不在
+   `items` 里）。fork 的「继承」由 durable 的 `active_messages` 证明，「不泄漏」由两边投影各说各的。
+
+**判据**：`crates/Pi/Durable/tests/context_projection.rs`（`ctx166_`：omit / restore / 同 target 最新
+赢 / 三条读面逐字段相同 / 单条页也带投影 / 重连 / fork 继承与不泄漏 / 带 `edits` 的非
+context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真源：`snapshot.entries` ==
+`/v1/entries` 那一页，重连后仍同形，且 `context.startEntryId` 不冒出第二个边界）。
+
+**反悔点**：① 若会话级 edit 扫描成为瓶颈（会话里有大量带 `edits` 的行），在 entries 表加
+`has_edits` 拆列并与 `conversation_id` 同索引；**别**在读面里缓存一份排除表。② 若 Desk 需要「谁取消
+的」审计灰态，再讨论让 restore 也带 `contextExcludedBy`（当前契约写死 `null`）。③ 若 fork 子会话
+开始展示父会话的行，排除表必须跟着扩到 fork 链 —— 那是契约改动，先改 `wire.md`。

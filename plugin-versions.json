@@ -1,6 +1,6 @@
 {
  "release": "0.1.50",
- "generatedAt": "2026-12-04T02:54:22Z",
+ "generatedAt": "2026-12-04T14:42:22Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -150,7 +150,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.6.0"
+   "version": "0.7.0"
   },
   {
    "name": "env",

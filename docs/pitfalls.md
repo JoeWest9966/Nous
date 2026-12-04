@@ -1158,3 +1158,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：`drop` 写锁 = 放弃临界区；`mint_id` 与提交也会被拆成两段。
 - 解：读 → 校验 → `mint_id` → `commit_and_publish(session, &mut guard, writes)` 全程不放手
   （#165 判据「并发状态变化不能绕过校验」）。
+
+## 2026-12-24 · entry 投影加字段：有效 edit 表必须由调用方算，别在 handler 里补
+
+- 症状：`/v1/entries` 有 `contextExcluded`，SSE 首帧的 `snapshot.entries` 没有（或两边对同一条给出
+  不同的 `contextExcludedBy`）。
+- 根因：`entry_item` 只吃单行，而排除集要**整条会话**的 edit 表；谁忘了先算表、谁在路由层补字段，
+  两条读法就漂成两种 JSON（分页版还多一个坑：只拿这一页的行折表）。
+- 解：`entry_item(id, record, &excluded)` 三个参数一个都不能省 —— 直查版 `exclusions_query`
+  （`json_extract(record,'$.edits')`）、导入版 `fold_edits`，同一条 latest-wins；#166 的判据钉着
+  三条读面（整段 / 分页 / 导出）逐字段相等。

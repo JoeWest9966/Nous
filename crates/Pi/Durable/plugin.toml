@@ -1,6 +1,6 @@
 name = "durable"
 vendor = "Pi"
-version = "0.6.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；0.6.0 = #139 B2 Signals：tasks/signals.rs（SignalToken / define_signal / deliver / wake_sleeping）+ TaskHost::signal / signal_writes / read_signal、NextState::Sleeping 带 signals、reserve 写 wake = 新公开面，minor；0.5.2 = #143 C0 进程内扩展注册表（`harness::registry`，§7.1 六条 Rules + 快照 + 订阅）= 新公开面，patch；0.5.1 = #145 C2：fork 按文档 fork 策略复制（asOf/current/initial）= 新行为，patch；0.5.0 = #133 A1 任务记录机器（tasks 模块 + TaskHost）= 新公开面，minor；0.4.4 = clippy 收口；#113 接管计划 = minor
+version = "0.7.0"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）；0.7.0 = #166 entry 投影新增 contextExcluded / contextExcludedBy（/v1/entries 与 snapshot.entries 同一份投影）= 客户端可见的字段新增，minor；0.6.0 = #139 B2 Signals：tasks/signals.rs（SignalToken / define_signal / deliver / wake_sleeping）+ TaskHost::signal / signal_writes / read_signal、NextState::Sleeping 带 signals、reserve 写 wake = 新公开面，minor；0.5.2 = #143 C0 进程内扩展注册表（`harness::registry`，§7.1 六条 Rules + 快照 + 订阅）= 新公开面，patch；0.5.1 = #145 C2：fork 按文档 fork 策略复制（asOf/current/initial）= 新行为，patch；0.5.0 = #133 A1 任务记录机器（tasks 模块 + TaskHost）= 新公开面，minor；0.4.4 = clippy 收口；#113 接管计划 = minor
 layer = "kernel"          # 必须 == docs/plugins.md 的 layer 列
 crate = "pi-durable"
 
