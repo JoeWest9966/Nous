@@ -1840,6 +1840,15 @@ pub async fn configure_session(
     if !value.is_object() {
         value = json!({});
     }
+    // `#160 D1`：`instructions` 只收字符串或 `null`（上游 `AgentState.instructions?: string | null`）。
+    // 坏了就整份拒：读的人（提示词注入）不能把「类型错」静默当成「没设」。
+    if let Some(next) = patch.get("instructions") {
+        if !next.is_null() && !next.is_string() {
+            return Err(CommandError::BadRequest(
+                "instructions must be a string or null".to_string(),
+            ));
+        }
+    }
     // `compaction` 的 token 数在这里 fail-fast：上游 `configure()` 对非整数 / 负数抛 `RangeError`，
     // 对应物就是 400（`BadRequest`）。不是整数的 JSON 在反序列化那一步就挂，不会静默变 0。
     if let Some(next) = patch.get("compaction") {

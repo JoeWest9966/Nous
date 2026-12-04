@@ -213,6 +213,15 @@ async fn d160_agent_instructions_is_the_last_tagged_section() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["instructions"], json!("Be terse."), "生效值回包：{body}");
 
+    // 类型错整份拒（400），且不改已生效的值。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{id}/config"),
+        Some(json!({ "instructions": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     let sections = turn_sections(&app, id, "d1").await;
     let keys: Vec<&String> = sections.as_object().expect("sections 是对象").keys().collect();
     assert_eq!(
