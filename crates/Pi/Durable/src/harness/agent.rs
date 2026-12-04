@@ -31,10 +31,11 @@ use crate::harness::registry::{Callers, RegistrySnapshot, ToolDecl};
 /// `pi.agent` 的文档 kind（conversation 作用域，`rewindable` / `asOf`）。
 pub const AGENT_DOC_KIND: &str = "pi.agent";
 
-/// 一条会话存在 `pi.agent` 里的**工具选择**（spec §2.2 `AgentState` 的工具面）。
+/// 一条会话存在 `pi.agent` 里的**选择**（spec §2.2 `AgentState`）。
 ///
-/// 只收本票管的两个字段：`tools`（启用哪些）与 `modelTools`（模型看见哪些）。`model` /
-/// `instructions` / `cwd` 不在这里 —— 它们与工具管道无关，读的人各不相同。
+/// 收本票要的三样：`tools`（启用哪些）、`modelTools`（模型看见哪些）、`instructions`
+/// （提示词最后那一段，spec §7.4）。`model` / `cwd` / `extensions` 不在这里 —— 它们与
+/// 提示词段表无关，读的人各不相同。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentState {
     /// 启用的工具：数组 = 恰好这些（按数组顺序）；`{remove}` = 全启用的去掉这些。
@@ -42,11 +43,15 @@ pub struct AgentState {
     /// 模型能调的子集：数组 = 恰好这些；`{remove, add}` = 全启用的去掉 `remove`，再按 `add`
     /// 顺序接上被装载的 `deferred`。
     pub model_tools: Option<ModelToolsFilter>,
+    /// agent 的 instructions（spec §2.2 / §7.1）。`None` = 没设（段表里没有 `instructions`），
+    /// `Some("")` = 明确设成空串（段出现，tag 里是空的）—— 与上游 `instructions !== undefined`
+    /// 同一条判据，不与「没设」混。
+    pub instructions: Option<String>,
 }
 
 impl AgentState {
     /// 从 `pi.agent` 文档值读。**缺席 = 全缺省**；认不出的形状是错（本地文档，fail-fast）。
-    /// 其它字段（`model` / `extensions` / `skills` …）原样忽略 —— 协议是哑的。
+    /// 其它字段（`model` / `cwd` / `skills` …）原样忽略 —— 协议是哑的。
     pub fn from_json(value: &Value) -> Result<Self, String> {
         let tools = match value.get("tools") {
             None | Some(Value::Null) => None,
@@ -56,9 +61,19 @@ impl AgentState {
             None | Some(Value::Null) => None,
             Some(value) => Some(ModelToolsFilter::parse(value)?),
         };
+        let instructions = match value.get("instructions") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text.clone()),
+            Some(other) => {
+                return Err(format!(
+                    "pi.agent.instructions must be a string or null: {other}"
+                ))
+            }
+        };
         Ok(Self {
             tools,
             model_tools,
+            instructions,
         })
     }
 }
@@ -325,6 +340,7 @@ mod tests {
                 tools.iter().map(|name| name.to_string()).collect(),
             )),
             model_tools,
+            instructions: None,
         }
     }
 
@@ -417,6 +433,7 @@ mod tests {
                     remove: vec!["bash".into()],
                     add: vec![],
                 }),
+                instructions: None,
             },
             enabled.clone(),
         );
@@ -429,6 +446,7 @@ mod tests {
                     remove: vec![],
                     add: vec!["edit".into()],
                 }),
+                instructions: None,
             },
             enabled,
         );
@@ -458,6 +476,7 @@ mod tests {
                     remove: vec![],
                     add: vec!["browser_open".into()],
                 }),
+                instructions: None,
             },
             enabled.clone(),
         );
@@ -551,6 +570,31 @@ mod tests {
         );
         let bad = AgentState::from_json(&json!({ "tools": "read" }));
         assert!(bad.is_err(), "认不出的形状 = 错（本地文档 fail-fast）");
+    }
+
+    /// `#160 D1`：`pi.agent.instructions` 的解析 —— 缺席 / `null` = 没设，串 = 设了
+    /// （空串也算设了），别的形状是错。
+    #[test]
+    fn d160_agent_state_parses_instructions() {
+        assert_eq!(AgentState::from_json(&json!({})).unwrap().instructions, None);
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": null })).unwrap().instructions,
+            None
+        );
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": "Be terse." })).unwrap().instructions,
+            Some("Be terse.".to_string())
+        );
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": "" })).unwrap().instructions,
+            Some(String::new()),
+            "空串是「设成空」，不是「没设」"
+        );
+        for bad in [json!(3), json!(["x"]), json!({ "text": "x" }), json!(true)] {
+            let error = AgentState::from_json(&json!({ "instructions": bad.clone() }))
+                .unwrap_err();
+            assert!(error.contains("instructions"), "{error}");
+        }
     }
 
     /// `callers` 的声明面解析：未知名字报错、重复去重、不写 = both。

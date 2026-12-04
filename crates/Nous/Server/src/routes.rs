@@ -75,8 +75,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 /// **这是全仓唯一写 `pi.system` 的地方**（C5 #148）：记录形状与增量都在
 /// `pi_durable::session::system`，这里只做三件应用层的事：
 ///
-/// 1. 拼出**期望段表**：扩展的段（按扩展顺序，同名就地覆盖）+ 模板/技能正文（`prompts`，
-///    排在最后 —— 上游把 agent instructions 放最后是同一条规矩）；
+/// 1. 拼出**扩展段**：扩展渲染的段（按扩展顺序）+ 模板/技能正文（`prompts`，接在扩展段
+///    之后）。**agent 的 `instructions` 不在这里拼** —— 它由
+///    [`system::desired_sections`](pi_durable::session::system::desired_sections) 统一放到
+///    段表**最后**、带 tag、不参与扩展段 wrapper（上游 §7.4 只有这一套规则）；
 /// 2. 从**已提交**的 `pi.system` 重放出 `shown`（同一个重放函数也喂给扩展的 `input.shown`）；
 /// 3. 算增量：内容与顺序都没变 → **零增量**，不新增 entry；变了 → 一条（重排时两条）。
 ///
@@ -108,6 +110,14 @@ async fn inject_system_sections(
             None => desired.push(("prompts".to_string(), text)),
         }
     }
+    // 3b. agent `instructions`（#160 D1）：段表最后、带 tag、扩展段 wrapper 碰不到它。
+    //     位置与优先级的规则只在 `system::desired_sections` 一处，这里不另立一条。
+    let instructions = match state.commands().instructions(session_id).await {
+        Ok(instructions) => instructions,
+        // 读不到（装配没有这条）按「没设」处理：不是「空值」。别把一轮提示词卡死。
+        Err(_) => None,
+    };
+    let desired = pi_durable::session::system::desired_sections(&desired, instructions.as_deref());
     if desired.is_empty() {
         return None;
     }

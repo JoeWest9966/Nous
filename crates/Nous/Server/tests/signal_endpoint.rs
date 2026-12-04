@@ -202,3 +202,119 @@ async fn b2_signal_endpoint_maps_the_five_results() {
 
     drop(session);
 }
+
+// ── #160 C：注册表是名字 / 版本 / schema 的唯一解析来源（HTTP 面） ─────────────────────
+
+#[tokio::test]
+async fn c160_the_signal_registry_wins_over_the_request_body() {
+    use pi_durable::tasks::signals::{SignalRegistry as _, StaticSignalRegistry};
+
+    let path = temp_db("registry");
+    let session = Arc::new(Session::open(&path).unwrap());
+    session
+        .commit(
+            vec![StorageWrite::Conversation(json!({ "id": 2 }))],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let clock = Arc::new(ManualClock::new(1_000));
+    let sleeping = seed_task(&session, &clock, 2, true).await;
+
+    // 注册表里的 `app.answer` 是 v2：schema 要 `tone`，归属 `chat-bridge`。
+    let registry = Arc::new(StaticSignalRegistry::empty());
+    registry
+        .publish(vec![pi_durable::tasks::signals::SignalDefinition::new(
+            "app.answer",
+            2,
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "tone": { "type": "string" },
+                },
+                "required": ["text", "tone"],
+            }),
+        )
+        .from_extension("chat-bridge")])
+        .unwrap();
+    assert_eq!(
+        registry.extension_of("app.answer").as_deref(),
+        Some("chat-bridge"),
+        "归属也从注册表解析"
+    );
+
+    let commands = DurableCommands::with_session(session.clone(), ObserverRegistry::new());
+    let state = AppState::durable_with_commands(
+        nous_server::ImportedSource::open(&path).unwrap(),
+        commands,
+    )
+    .with_signal_registry(registry.clone());
+    let app = router(state);
+
+    // 请求体自称 v1 + 空 schema：注册表说了算 → v2 的 schema 挡下（invalid / 400）。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{sleeping}/signal"),
+        Some(json!({
+            "signal": "app.answer", "version": 1, "key": "from-body",
+            "value": { "text": "x" }, "schema": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "注册表的 v2 schema 挡下 v1 形状：{body}");
+    assert_eq!(body["result"], json!("invalid"));
+
+    // 合 v2 schema → delivered，memo 记的是**注册表的**版本。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{sleeping}/signal"),
+        Some(json!({
+            "signal": "app.answer", "version": 1, "key": "from-registry",
+            "value": { "text": "x", "tone": "warm" }, "schema": {}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "合注册表的 schema：{body}");
+    assert_eq!(body["result"], json!("delivered"));
+    let stored = TaskHost::new(session.clone(), clock.clone())
+        .load(sleeping)
+        .await
+        .unwrap()
+        .unwrap();
+    let memo = stored
+        .memos
+        .as_ref()
+        .and_then(|memos| memos.get("pi.signal.app.answer/from-registry"))
+        .cloned()
+        .unwrap();
+    assert_eq!(memo["version"], json!(2), "写的是注册表的版本，不是请求体的 1");
+
+    // 没注册的名字：退回请求体的 version / schema（扩展外置形态，wire 里写明）。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/tasks/{sleeping}/signal"),
+        Some(json!({
+            "signal": "ext.unregistered", "version": 3, "key": "k",
+            "value": "anything", "schema": { "type": "string" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "未注册的名字仍接收（宿主自带 schema）：{body}");
+    assert_eq!(body["result"], json!("delivered"));
+    let stored = TaskHost::new(session.clone(), clock.clone())
+        .load(sleeping)
+        .await
+        .unwrap()
+        .unwrap();
+    let memo = stored
+        .memos
+        .as_ref()
+        .and_then(|memos| memos.get("pi.signal.ext.unregistered/k"))
+        .cloned()
+        .unwrap();
+    assert_eq!(memo["version"], json!(3), "兜底走请求体的版本");
+}

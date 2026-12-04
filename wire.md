@@ -449,7 +449,12 @@ cacheWrite / reasoning 分项和 cost。
 - 起轮时**一条** `pi.system` 承载本轮的系统提示词（C5 #148 起只有一个写入口）：模板/技能正文
   在 `sections.prompts`，扩展渲染的段**按 section key** 放进 `sections.<key>`（不是合并过的
   `sections.extensions`），值已按清单的 `tag` 包成 `<tag>\n…\n</tag>`（`tag` 为空则原样）。
-  同名段由后写者就地替换；模板/技能段永远排最后（上游把 agent instructions 放最后是同一条规矩）。
+  同名段由后写者就地替换。
+- **`instructions` 永远最后**（#160 D1，契约加法）：`POST /config` 的 `instructions`（字符串或
+  `null` 删除）落在 `pi.agent.instructions`，起轮时作为段表**最后一段** `sections.instructions`，
+  值带 tag（`<instructions>\n…\n</instructions>`）。顺序是：扩展段（按扩展序，同名就地替换）→
+  模板/技能 `prompts` → `instructions`。扩展不能声明这个 key（`instructions` 保留给 agent，
+  扩展运行时拒装）；它也不吃扩展段的 wrapper。`null` 之后段表里**没有**这一段（不是空值）。
   entry id = `entry_id + 4`；顺序变了要「先全删再全加」时是 `+4` / `+5` 两条。
   （整块 `+0..+5` 由 `submit_message` 在**受理时一次取号并落库**，调用方不许自己算偏移，
   见 `docs/decisions.md` 2026-12-19 / `#159`。）
@@ -597,11 +602,14 @@ cacheWrite / reasoning 分项和 cost。
 { "signal": "app.answer", "version": 1, "key": "answer", "value": { "text": "..." }, "schema": { "type": "object" } }
 ```
 
-- `signal`：signal 名，非空且不含 `/`。`version`：正整数，缺省 `1`。
+- `signal`：signal 名，非空且不含 `/`。
 - `key`：一次等待的键（空串 → `invalid`）。
-- `value`：任意 JSON。`schema`：可选 JSON Schema，给了就按它校验 `value`（不符 → `invalid`）。
-  **本票没有进程内 signal 注册表**（扩展住在进程外，signal 由宿主转投），所以 schema 由已鉴权的
-  宿主随请求给出；注册表落地后改为按 `signal` 名查表，不再从请求取 schema。
+- `value`：任意 JSON。
+- `version`：正整数，缺省 `1`；`schema`：可选 JSON Schema。**两者都只是兜底**：宿主装了这个名字的
+  signal 定义（`#160 C` 的注册表，upstream spec §5.7 `defineSignal`）时，**版本 / schema / `migrate` /
+  扩展归属一律以注册表为准**，请求体里的 `version` / `schema` 被忽略；只有宿主没装载这个名字
+  （扩展住在进程外、宿主手里没有它的定义）时才按请求体校验。因此同一个值在两种装配下的结果可以
+  不同 —— 以 `result` 为准，客户端不要自己按请求体的 schema 预判。
 
 回包 `{ "result": <结果> }`，`result` **逐字**是 upstream `SignalResult` 的五个值之一（HTTP 状态码
 只是这张表的镜像，客户端以 `result` 为准）：
@@ -658,7 +666,7 @@ cacheWrite / reasoning 分项和 cost。
 ### POST /v1/sessions/:id/config
 
 逐键覆盖会话配置：`readOnly` / `model`（`provider/modelId`）/ `thinkingLevel` / `skills` /
-`extensions` / `template`（单值或 `null`）/ `machine` / `cwd` / `compaction`。**未出现的键不动**；
+`extensions` / `template`（单值或 `null`）/ `machine` / `cwd` / `instructions` / `compaction`。**未出现的键不动**；
 `skills` / `extensions` 是相对增删，不是整份覆盖。换模型按新模型的 `thinkingLevels` 重新夹
 档位（`off` 一定要在表里，没有就退成 `off`）。回包是生效值，**并带 `id`（放在最前，就是路径里
 那条会话）** —— 客户端拿回包覆盖本地会话时靠它确认覆盖的是哪条；除 `id` 外的键与「只有生效值」

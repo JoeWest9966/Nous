@@ -28,8 +28,58 @@ use serde_json::{json, Value};
 use crate::session::entries::SYSTEM;
 use crate::{Id, StorageWrite};
 
+/// 这条 entry 是不是 `pi.system`（kind 字面量只在本模块出现，C5 判据按这一点扫）。
+pub fn is_system_entry(entry: &Value) -> bool {
+    entry.get("kind").and_then(Value::as_str) == Some(SYSTEM.kind())
+}
+
 /// 一条 `pi.system` entry 自己带来的段补丁：`key → Some(text)` 或 `key → None`（删除）。
 pub type Patch = Vec<(String, Option<String>)>;
+
+/// agent `instructions` 的保留段 key（spec §7.1 Rule 2 / §7.4）。扩展不能声明它 ——
+/// 注册表 [`crate::harness::registry::INSTRUCTIONS_KEY`] 是唯一来源，这里只是别名。
+pub const INSTRUCTIONS: &str = crate::harness::registry::INSTRUCTIONS_KEY;
+
+/// 段文本的 tag 包装（spec §7.4：`tag` 缺省或 `true` 时 `<key>\n...\n</key>`）。
+///
+/// 渲染本身在扩展进程里（`section(key, render, { tag })`）；本库只管**写进转录的最终
+/// 字符串**这一半，所以包装函数与重放 / diff 放在同一处。
+pub fn tagged(key: &str, text: &str) -> String {
+    format!("<{key}>\n{text}\n</{key}>")
+}
+
+/// **期望段表**（spec §7.4 步骤 3）：扩展段按**解析顺序**排，`instructions` 永远最后。
+///
+/// 规则只有这一处：
+///
+/// - `extension_sections` 是扩展（含模板 / 技能那类宿主段）**已经渲染好**的文本，按扩展序
+///   → 声明序；同名后者**就地替换**（不挪位置）；
+/// - 保留 key `instructions` 由 agent 独占：扩展段里出现的那个被丢掉（注册表本来也拒装），
+///   由 `instructions` 参数补在**末尾**；
+/// - `instructions` 带 tag（`<instructions>\n...\n</instructions>`），且**不参与段 wrapper**
+///   （wrapper 只装饰扩展段；agent 的 instructions 加在最后，没有目标可装饰）。
+///
+/// `None` = agent 没设 instructions：段表里也不该有它（不是「空值」，是「不出现」）。
+pub fn desired_sections(
+    extension_sections: &[(String, String)],
+    instructions: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut desired: Vec<(String, String)> = Vec::with_capacity(extension_sections.len() + 1);
+    for (key, text) in extension_sections {
+        if key == INSTRUCTIONS {
+            // 保留 key：扩展段让位给 agent 的 instructions（注册表已拒装，这里是纵深防御）。
+            continue;
+        }
+        match desired.iter_mut().find(|(name, _)| name == key) {
+            Some(slot) => slot.1 = text.clone(),
+            None => desired.push((key.clone(), text.clone())),
+        }
+    }
+    if let Some(text) = instructions {
+        desired.push((INSTRUCTIONS.to_string(), tagged(INSTRUCTIONS, text)));
+    }
+    desired
+}
 
 /// 一条 `pi.system` entry 里 `role: "system"` 的消息（消息可以不止一条）。
 fn system_messages(entry: &Value) -> impl Iterator<Item = &Value> {
@@ -44,10 +94,7 @@ fn system_messages(entry: &Value) -> impl Iterator<Item = &Value> {
 
 /// 一组 `pi.system` entry 按 entry id 升序（转录顺序）。
 fn ordered(entries: &[Value]) -> Vec<&Value> {
-    let mut ordered: Vec<&Value> = entries
-        .iter()
-        .filter(|entry| entry.get("kind").and_then(Value::as_str) == Some(SYSTEM.kind()))
-        .collect();
+    let mut ordered: Vec<&Value> = entries.iter().filter(|entry| is_system_entry(entry)).collect();
     ordered.sort_by_key(|entry| entry.get("id").and_then(Value::as_i64).unwrap_or(0));
     ordered
 }

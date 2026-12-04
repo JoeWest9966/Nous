@@ -669,6 +669,7 @@ async fn b4_tools_only_tools_are_callable_by_tools_but_never_offered_to_the_mode
     let state = AgentState {
         tools: None,
         model_tools: Some(ModelToolsFilter::Array(vec!["read".into()])),
+        instructions: None,
     };
     let agent = agent::resolve(&state, &snapshot, &["core".to_string()]);
     assert_eq!(agent.tools_names(), vec!["read"], "模型只见 modelTools 选中的子集");

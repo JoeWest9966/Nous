@@ -1253,21 +1253,24 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
     Ok(active_messages(&entries))
 }
 
-/// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息。
+/// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息（spec §2.1 步骤 1–10）。
 ///
-/// 三步（spec §2.1 / `context.ts` 的最小面）：
-///
-/// 1. **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
-///    压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
-///    （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
-///    规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
-///    上下文的第一条。
-/// 2. **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
-///    messages 替换（`ContextEdit`）。
-/// 3. **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组。
-///
-/// 这是 A4 从「全量拼接」改成的真实语义：工具 handoff 写一条 head=`self` 的 `pi.reset` 之后，
-/// 下一次请求就只看见交接文本 + 之后的 entry。
+/// - **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
+///   压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
+///   （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
+///   规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
+///   上下文的第一条。
+/// - **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
+///   messages 替换（`ContextEdit`）。
+/// - **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组（位置即语义：system 消息留在
+///   转录里的位置，第 10 步才允许把**第一条**提到最前）。
+/// - **排除不该进请求的 assistant 消息**：`aborted` / `error` / `deferred` 的 stop reason
+///   （spec §2.1 步骤 9）。
+/// - **工具结果归位**：每条 assistant 的结果按 call 顺序紧跟它，缺的补一条 error 结果
+///   （`missing_result`），没有前驱调用的结果丢掉（spec §2.1 步骤 7/8；provider 协议要求
+///   结果紧跟调用）。
+/// - **第一条 system 消息提到最前**：只在「它前面全是 user」或「它就是 baseline」时；其它
+///   位置上的 system 消息原地不动（挪了会改变它对模型的意义，spec §2.1 步骤 10）。
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
     let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
@@ -1306,14 +1309,19 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
         }
     }
     let mut messages = Vec::new();
-    for entry in active {
+    for entry in &active {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
         if let Some(edit) = edits.get(&id) {
             match edit.get("action").and_then(Value::as_str) {
                 Some("omit") => continue,
                 Some("replace") => {
                     if let Some(replacement) = edit.get("messages").and_then(Value::as_array) {
-                        messages.extend(replacement.iter().cloned());
+                        messages.extend(
+                            replacement
+                                .iter()
+                                .filter(|message| !excluded_assistant(message))
+                                .cloned(),
+                        );
                     }
                     continue;
                 }
@@ -1321,10 +1329,180 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
             }
         }
         if let Some(model) = entry.get("model").and_then(Value::as_array) {
-            messages.extend(model.iter().cloned());
+            messages.extend(
+                model
+                    .iter()
+                    .filter(|message| !excluded_assistant(message))
+                    .cloned(),
+            );
         }
     }
-    messages
+    let messages = order_tool_results(&messages);
+    let baseline = baseline_of(marker_id, entries, &edits);
+    lead_with_system(messages, &baseline)
+}
+
+/// 这些 stop reason 的 assistant 消息**不进未来的请求**（spec §2.1 步骤 9）。
+const EXCLUDED_STOP_REASONS: [&str; 3] = ["aborted", "error", "deferred"];
+
+fn role_of(message: &Value) -> &str {
+    message.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+fn excluded_assistant(message: &Value) -> bool {
+    role_of(message) == "assistant"
+        && message
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| EXCLUDED_STOP_REASONS.contains(&reason))
+}
+
+/// `baseline` 是「generation 写的那条**完整** system 消息」在活动上下文里的身份（spec §2.1
+/// 步骤 10 / §7.4）。没有 head 标记时它只在那条 `pi.system` 之前**没有任何 entry 带过 system
+/// 消息**时成立；有 head 标记时区间里的第一条 `pi.system` 就是 baseline。
+///
+/// 三态与上游 `findBaseline()` 一致：[`Baseline::Message`]（它）/ [`Baseline::None`]（这个区间
+/// 不可能有 baseline）/ [`Baseline::Pending`]（后面的 entry 才可能是，此刻不认任何消息）。
+#[derive(Clone, Debug, PartialEq)]
+enum Baseline {
+    Message(Value),
+    None,
+    Pending,
+}
+
+/// 一条 entry 自己（`model`）或它的 `replace` edit 是否带 system 消息（上游 `carriesSystemMessage`）。
+fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
+    let is_system = |message: &Value| role_of(message) == "system";
+    let own = entry
+        .get("model")
+        .and_then(Value::as_array)
+        .is_some_and(|model| model.iter().any(is_system));
+    if own {
+        return true;
+    }
+    let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+    edits.get(&id).is_some_and(|edit| {
+        edit.get("action").and_then(Value::as_str) == Some("replace")
+            && edit
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|messages| messages.iter().any(is_system))
+    })
+}
+
+fn baseline_of(
+    marker_id: Option<i64>,
+    entries: &[Value],
+    edits: &BTreeMap<i64, Value>,
+) -> Baseline {
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if marker_id.is_some_and(|marker| id <= marker) {
+            continue;
+        }
+        if crate::session::system::is_system_entry(entry) {
+            // 这条 entry 被 edit 改写（omit / replace）时，贡献出来的就不是它自己那条消息了：
+            // 上游拿对象身份比，必然不相等 → 与「不再是 baseline」同一条路。
+            if edits.contains_key(&id) {
+                return Baseline::None;
+            }
+            let first = entry
+                .get("model")
+                .and_then(Value::as_array)
+                .and_then(|model| model.iter().find(|message| role_of(message) == "system"))
+                .cloned();
+            return match first {
+                Some(message) => Baseline::Message(message),
+                None => Baseline::None,
+            };
+        }
+        if marker_id.is_none() && carries_system_message(entry, edits) {
+            return Baseline::None;
+        }
+    }
+    Baseline::Pending
+}
+
+/// spec §2.1 步骤 10：把**第一条** system 消息提到最前，只在它前面全是 user、或它就是
+/// baseline 时。别的 system 消息（assistant 之前那条等）原地不动。
+fn lead_with_system(messages: Vec<Value>, baseline: &Baseline) -> Vec<Value> {
+    let Some(index) = messages.iter().position(|message| role_of(message) == "system") else {
+        return messages;
+    };
+    if index == 0 {
+        return messages;
+    }
+    let is_baseline = matches!(baseline, Baseline::Message(message) if *message == messages[index]);
+    if !is_baseline && messages[..index].iter().any(|message| role_of(message) != "user") {
+        return messages;
+    }
+    let mut lead = Vec::with_capacity(messages.len());
+    lead.push(messages[index].clone());
+    lead.extend(messages[..index].iter().cloned());
+    lead.extend(messages[index + 1..].iter().cloned());
+    lead
+}
+
+/// 结果缺口的替身文案（上游 `MISSING_RESULT_TEXT`，逐字）。
+const MISSING_RESULT_TEXT: &str =
+    "Tool result unavailable: history ends before this call completed.";
+
+/// spec §2.1 步骤 7/8：assistant 的工具结果按 **call 顺序**紧跟它；缺的补 error 结果；
+/// 没有前驱调用的结果丢掉。
+fn order_tool_results(messages: &[Value]) -> Vec<Value> {
+    let mut ordered: Vec<Value> = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        if role_of(message) == "toolResult" {
+            continue;
+        }
+        ordered.push(message.clone());
+        if role_of(message) != "assistant" {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let calls: Vec<&Value> = content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        // 结果只从「这条 assistant 之后、下一条 assistant 之前」里取，同名 call 的第一条赢。
+        let mut results: BTreeMap<&str, &Value> = BTreeMap::new();
+        for candidate in &messages[index + 1..] {
+            if role_of(candidate) == "assistant" {
+                break;
+            }
+            if role_of(candidate) != "toolResult" {
+                continue;
+            }
+            if let Some(call_id) = candidate.get("toolCallId").and_then(Value::as_str) {
+                results.entry(call_id).or_insert(candidate);
+            }
+        }
+        for call in calls {
+            match call.get("id").and_then(Value::as_str).and_then(|id| results.get(id)) {
+                Some(result) => ordered.push((*result).clone()),
+                None => ordered.push(missing_result(call, message)),
+            }
+        }
+    }
+    ordered
+}
+
+/// 一条没有结果落库的调用的替身（spec §2.1 步骤 8；`isError` + `missing_result`）。
+fn missing_result(call: &Value, assistant: &Value) -> Value {
+    json!({
+        "role": "toolResult",
+        "toolCallId": call.get("id").cloned().unwrap_or(Value::Null),
+        "toolName": call.get("name").cloned().unwrap_or(Value::Null),
+        "content": [{ "type": "text", "text": MISSING_RESULT_TEXT }],
+        "isError": true,
+        "details": { "reason": "missing_result" },
+        "timestamp": assistant.get("timestamp").cloned().unwrap_or(json!(0)),
+    })
 }
 
 fn last_non_system_role(messages: &[Value]) -> Option<&str> {

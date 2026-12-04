@@ -99,8 +99,9 @@ pub use generation_hooks::{
 };
 pub use sleep::{due_sleeps, wake_of, wakeup_at, Wake};
 pub use signals::{
-    define_signal, deliver, signal_keys, SignalError, SignalKey, SignalResult, SignalState,
-    SignalToken,
+    define_signal, deliver, read_state, signal_keys, signal_migrator, RegistryError,
+    SignalAccessError, SignalDefinition, SignalError, SignalKey, SignalMigrator, SignalRegistry,
+    SignalResult, SignalState, SignalToken, StaticSignalRegistry,
 };
 pub use tool::{
     tool_registry, tool_spec, drive_to_stable, outcome_of, start, EmptyBackend, ResolvedTool,

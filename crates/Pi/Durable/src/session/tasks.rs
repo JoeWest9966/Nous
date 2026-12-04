@@ -34,7 +34,7 @@ use crate::tasks::runtime::{Committed, EntryDraft};
 use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
-use crate::tasks::signals::{self, SignalKey, SignalResult, SignalState, SignalToken};
+use crate::tasks::signals::{self, SignalKey, SignalRegistry, SignalResult, SignalState, SignalToken};
 use crate::tasks::ownership::OwnershipIndex;
 use crate::tasks::sleep::{self, Wake};
 use crate::tasks::state::{
@@ -147,6 +147,14 @@ pub enum TaskHostError {
 impl From<TaskError> for TaskHostError {
     fn from(error: TaskError) -> Self {
         Self::Task(error)
+    }
+}
+
+impl From<signals::SignalAccessError> for TaskHostError {
+    fn from(error: signals::SignalAccessError) -> Self {
+        // 短码留在文案里（`no_definition:` / `owner_unavailable:` …），判据与日志都按它读；
+        // 它绝不是 `missing_task` —— 那是「任务记录不存在」。
+        Self::Task(TaskError::Shape(error.to_string()))
     }
 }
 
@@ -363,6 +371,9 @@ pub struct TaskHost {
     session: Arc<Session>,
     clock: Arc<dyn Clock>,
     limit: RestartLimit,
+    /// signal 定义表（#160 C）：名字 / 版本 / schema / `migrate` / 归属的唯一解析来源。
+    /// `None` = 这个装配没接注册表，按 token 调的旧面照旧可用。
+    signals: Option<Arc<dyn SignalRegistry>>,
 }
 
 impl TaskHost {
@@ -373,12 +384,45 @@ impl TaskHost {
             session,
             clock,
             limit: RestartLimit::default(),
+            signals: None,
         }
     }
 
     pub fn with_restart_limit(mut self, limit: RestartLimit) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// 接上 signal 注册表（宿主装配一次；判据里注入带 `migrate` 的定义）。
+    pub fn with_signal_registry(mut self, registry: Arc<dyn SignalRegistry>) -> Self {
+        self.signals = Some(registry);
+        self
+    }
+
+    /// 当前接的 signal 注册表（`None` = 没接）。
+    pub fn signal_registry(&self) -> Option<Arc<dyn SignalRegistry>> {
+        self.signals.clone()
+    }
+
+    /// 装一批 signal 定义到注册表。没接注册表 → [`RegistryError::ReadOnly`]（诚实报，不假装装上了）。
+    pub fn publish_signals(
+        &self,
+        definitions: impl IntoIterator<Item = signals::SignalDefinition>,
+    ) -> Result<(), signals::RegistryError> {
+        let Some(registry) = &self.signals else {
+            return Err(signals::RegistryError::ReadOnly);
+        };
+        registry.publish(definitions.into_iter().collect())
+    }
+
+    /// 按名字解析出投递 / 读取用的 token（注册表是唯一来源）。
+    pub fn resolve_signal(&self, name: &str) -> Result<SignalToken, signals::SignalAccessError> {
+        match &self.signals {
+            Some(registry) => registry.token_or_error(name),
+            None => Err(signals::SignalAccessError::NoDefinition {
+                signal: name.to_string(),
+            }),
+        }
     }
 
     pub fn restart_limit(&self) -> RestartLimit {
@@ -600,6 +644,20 @@ impl TaskHost {
         Ok(delivery.result)
     }
 
+    /// **按名字投递**（#160 C）：token 从注册表解析，宿主 / 传输层不再自带一份版本与 schema。
+    ///
+    /// 名字没注册 → [`SignalAccessError::NoDefinition`]（不是 `not_found`：那是任务记录不存在）。
+    pub async fn signal_named(
+        &self,
+        id: Id,
+        name: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<SignalResult, TaskHostError> {
+        let token = self.resolve_signal(name)?;
+        self.signal(id, &token, key, value).await
+    }
+
     /// **`tx.signal()`**：在自己的 commit 里算好投递，**只构造不提交**，把任务记录写交回给调用点
     /// —— 调用点把它放在该 commit 的**第一个表写**之前（与上游「`tx.signal()` comes before the
     /// commit's first table write」一致；之后再做读会抛 `ReadAfterWrite`）。没有改变（
@@ -637,8 +695,12 @@ impl TaskHost {
     }
 
     /// **`readSignal()`**（spec §5.7 Reading）：读一个 key 已提交的状态，不等。没东西来时
-    /// `None`；过期是 [`SignalState::Expired`]；有值且版本相同、合 schema 是
-    /// [`SignalState::Value`]。版本不一致（没有 migrator 这一票）或不合 schema 报错。
+    /// `None`；过期是 [`SignalState::Expired`]；有值时版本相同 → schema 校验，版本更旧 →
+    /// token 的 `migrate` 迁到当前形状再校验（迁移是读时行为，不回写 memo、不重复投递 /
+    /// 唤醒），版本更新 → 报错。缺 `migrate`、迁移抛、迁移结果不合 schema、版本更新各自
+    /// 是**不同的错误**（[`crate::tasks::SignalAccessError`]），不与 `missing_task` 混：
+    /// 它们落在调用方（phase fault / `tool_error` / gate 拒），`missing_task` 只属于
+    /// 任务记录不存在那一种。
     pub async fn read_signal(
         &self,
         id: Id,
@@ -646,33 +708,20 @@ impl TaskHost {
         key: &str,
     ) -> Result<Option<SignalState>, TaskHostError> {
         let record = self.load(id).await?.ok_or(TaskError::MissingTask(id))?;
-        let name = token.memo_name(key);
-        let Some(entry) = state::memo(&record, &name).cloned() else {
-            return Ok(None);
-        };
-        if entry.get("expired").and_then(Value::as_bool) == Some(true) {
-            return Ok(Some(SignalState::Expired));
-        }
-        let Some(value) = entry.get("value").cloned() else {
-            return Ok(None);
-        };
-        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(0);
-        if version != token.version() {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} is version {version}; token is version {} (no migrator in this ticket)",
-                token.name(),
-                token.version()
-            ))
-            .into());
-        }
-        if !signals::value_matches_schema(token, &value) {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} does not match its schema",
-                token.name()
-            ))
-            .into());
-        }
-        Ok(Some(SignalState::Value(value)))
+        signals::read_state(&record, token, key)
+            .map_err(|error| TaskError::Shape(error.to_string()).into())
+    }
+
+    /// **按名字 `readSignal()`**（#160 C）：token 从注册表解析（版本 / schema / `migrate` / 归属），
+    /// 其余同 [`read_signal`](Self::read_signal)。名字没注册 → `no_definition`。
+    pub async fn read_signal_named(
+        &self,
+        id: Id,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<SignalState>, TaskHostError> {
+        let token = self.resolve_signal(name)?;
+        self.read_signal(id, &token, key).await
     }
 
     /// 这条会话现在的宿主唤醒点（上游 `Harness.wake()` 的记录面版本，B1 子集）。

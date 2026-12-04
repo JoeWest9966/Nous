@@ -1158,3 +1158,18 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   `stream_messages` 的消息解析一旦从「静默丢」改成「显式失败」，这条消息让所有后续请求
   都当传输错误重试。
 - 解：兜底消息补全零值字段（`api:"pi-messages"`）；合成消息会进转录就必须是可解析形状。
+
+## 2026-12-23 · `pi.system` 判据扫到别处的 kind 字面量
+
+- 症状：`c5_only_one_pi_system_write_entry` 红 —— `tasks/generation.rs` 里多了一处
+  `SYSTEM.kind()`（只是判 kind，不造记录），被「唯一写入口」的扫法当成第二个写者。
+- 根因：判据按 `SYSTEM.kind()` / `"kind":"pi.system"` 扫全仓，分不清「造记录」与「认记录」。
+- 解：认 kind 走 `session::system::is_system_entry()`（字面量只留在 system.rs），不在
+  调用点再写一次 `SYSTEM.kind()`。
+
+## 2026-12-23 · `/v1/sessions/:id/entries` 是 id 降序，`.rev().find()` 拿到最旧的
+
+- 症状：`#160 D` 的 Server 判据第二次改 `instructions` 后读回的还是旧值。
+- 根因：该端点按 id 降序返回；`items.iter().rev().find(kind=="pi.system")` 取的是**最旧**的
+  那条，段补丁（`{instructions: null}`）也要按 id 最大那条重放才是生效值。
+- 解：判据里一律 `max_by_key(id)` 后走 `system::replay_sections()`，不看数组天然序。

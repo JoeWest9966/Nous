@@ -76,6 +76,10 @@ pub struct AppState {
     /// #123：附件库（`<data>/resources/`）。`None` = 这个进程没装配存储：
     /// `/v1/resources*` 回 503、`capabilities.resources.upload` 为 false（不说谎）。
     resources: Option<Arc<nous_sessions::resources::ResourceStore>>,
+    /// #160 C：signal 定义表（名字 / 版本 / schema / `migrate` / 归属的唯一解析来源）。
+    /// 默认是空表：`POST /v1/tasks/:id/signal` 对没注册的名字退回请求体自带的 version / schema
+    /// （扩展外置形态）；宿主 / 判据装配定义后按名字查表。
+    signals: Arc<pi_durable::tasks::signals::StaticSignalRegistry>,
     /// 模块运行时覆盖集（L2）：一份 RwLock，启动读一次盘，所有 handler 共享。
     module_toggles: Arc<nous_device::toggles::ModuleToggles>,
     /// 启动期折好的 (method, path) → module 表，middleware 请求期只查它。
@@ -117,6 +121,7 @@ impl AppState {
             combos: self.combos.clone(),
             combo_action: self.combo_action.clone(),
             resources: self.resources.clone(),
+            signals: self.signals.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: self.route_owners.clone(),
         };
@@ -155,6 +160,7 @@ impl AppState {
             combos: None,
             combo_action: None,
             resources: None,
+            signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         })
@@ -218,6 +224,7 @@ impl AppState {
             combos: None,
             combo_action: None,
             resources: None,
+            signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         });
@@ -245,6 +252,19 @@ impl AppState {
 
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub
+    }
+
+    /// #160 C：signal 定义表。装配根 / 判据往里装定义，`POST /v1/tasks/:id/signal` 按名查它。
+    pub fn signals(&self) -> &Arc<pi_durable::tasks::signals::StaticSignalRegistry> {
+        &self.signals
+    }
+
+    /// 换入一份 signal 定义表（宿主装配一次；判据注入带 `migrate` 的定义）。
+    pub fn with_signal_registry(
+        self: Arc<Self>,
+        registry: Arc<pi_durable::tasks::signals::StaticSignalRegistry>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| this.signals = registry.clone())
     }
 
     /// 换入真编目：默认 catalog 是空的，宿主填进来才有内容。

@@ -111,6 +111,7 @@ fn b4_tools_callable_and_deferred_are_three_different_tables() {
         model_tools: Some(pi_durable::harness::agent::ModelToolsFilter::Array(vec![
             "read".into(),
         ])),
+        instructions: None,
     });
     assert_eq!(narrowed.tools_names(), vec!["read"]);
     assert_eq!(
