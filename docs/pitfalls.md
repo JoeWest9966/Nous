@@ -1104,3 +1104,10 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：两条管道 —— `(host, ext_in)` 走测试→扩展，`(ext_out, ext_reply)` 走扩展→测试；
   `run_on(ext_in, ext_out, …)`，测试写 `host`、读 `ext_reply`。一模一样的坑也适用于
   任何「一问一答」的进程内替身。
+
+## 2026-12-21 · `Storage` 的写方法要 `&mut self`，`Audit` 的 Option 面不能只用 `as_ref`
+- 症状：`Audit::storage` 从 `&Storage` 改成 `Option` 后，probe 路径编译报
+  「cannot borrow as mutable」，即使 `Audit` 的方法拿的是 `&mut self`。
+- 根因：`mint_id` / `commit` 是 `&mut Storage`，`self.storage.as_ref()` 只给 `&Storage`。
+- 解：写路径用 `as_mut()`（`probe_storage(&mut self)`）；只读的 `entries_of` / `document_view`
+  继续 `as_ref()`，别把整个 `Audit` 的读面也改成 `&mut`。
