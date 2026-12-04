@@ -892,6 +892,10 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
 - 顶层 `contract` 从 1 升到 **2**（`whenBusy` 加了 `followUp` 别名、`agent` 是加法块；
   老客户端不读 `agent`，行为不变）。
 - 块里的值按功能票落地推进；**未实现就写 `false`，不写「大概能用」。**
+- 客户端读**缺省**（老引擎没有这一格）时按 `false`：入口关，不许猜成可用。
+  所以 `features.contextExclusions` 只出现在实现了排除 / 恢复的发行版上；
+  它必须是**布尔**（`true` / `false`），形状判据在
+  `crates/Nous/Server/tests/context_edit_sse.rs`（`ctx168_the_capability_gate_is_a_boolean_and_the_route_is_registered`）。
 - 扩展的可观察状态：`pi.ext` 文档 + `POST /v1/extensions/reload` 之后注册表重新发布
   （能力表在 reload 后**不变**：它描述发行版，不描述某次装载）。
 
