@@ -185,6 +185,30 @@ impl Harness {
         Ok(result)
     }
 
+    /// **按名字投递**（#160 C）：token 从 `TaskHost` 接的 signal 注册表解析 —— 名字 / 版本 /
+    /// schema / `migrate` / 归属只有那一个来源。名字没注册 → `no_definition`（不是 `not_found`）。
+    pub async fn signal_named(
+        &self,
+        task_id: Id,
+        name: &str,
+        key: &str,
+        value: serde_json::Value,
+    ) -> Result<SignalResult, TaskHostError> {
+        let result = self.host.signal_named(task_id, name, key, value).await?;
+        self.refresh().await?;
+        Ok(result)
+    }
+
+    /// **按名字 `readSignal()`**（#160 C）。只读：不改 `wake()`。
+    pub async fn read_signal_named(
+        &self,
+        task_id: Id,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<crate::tasks::signals::SignalState>, TaskHostError> {
+        self.host.read_signal_named(task_id, name, key).await
+    }
+
     /// 宿主 alarm 到点 / 收到唤醒：把到点的睡眠列出来（调度据此让它们可跑），并刷新 `wake()`
     /// 通知宿主。幂等。真正的 phase 续跑由 [`TaskHost::reserve`] 完成（A2 调度器接管）。
     pub async fn resume(&self) -> Result<Vec<Id>, TaskHostError> {

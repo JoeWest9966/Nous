@@ -87,6 +87,13 @@ pub trait Host {
     /// 任务提交点（signal 投递走它，`#139 B2`）。`None` = 只读 / 未装配存储。
     /// 宿主每次现造一个（`TaskHost::new` 只是包一层 `Arc<Session>` + 钟，很轻）。
     fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>>;
+
+    /// signal 定义表（`#160 C`，spec §5.7）：名字 / 版本 / schema / `migrate` / 归属的**唯一
+    /// 解析来源**。`None` = 这个装配没接注册表，`POST /v1/tasks/:id/signal` 退回请求体自带的
+    /// version / schema（wire 里写明的扩展外置形态）。
+    fn signal_registry(&self) -> Option<Arc<dyn pi_durable::tasks::signals::SignalRegistry>> {
+        None
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -118,6 +125,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>> {
         (**self).task_host()
     }
+    fn signal_registry(&self) -> Option<Arc<dyn pi_durable::tasks::signals::SignalRegistry>> {
+        (**self).signal_registry()
+    }
 }
 
 async fn sessions<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
@@ -145,8 +155,8 @@ struct SignalBody {
     version: i64,
     key: String,
     value: Value,
-    /// 可选 JSON Schema。本票没有进程内 signal 注册表，schema 由已鉴权的宿主随请求给出
-    /// （`wire.md` 写明）；给了就按它校验 `value`。
+    /// 可选 JSON Schema / 版本：**只在宿主没有这个名字的注册定义时**兜底（扩展外置形态）。
+    /// 注册表里有的名字以注册表为准（`#160 C`，wire 里写明）。
     #[serde(default)]
     schema: Option<Value>,
 }
@@ -184,12 +194,20 @@ async fn deliver_signal<H: Host>(
     let task_id = raw_id.parse::<i64>().map_err(|_| {
         SessionError::BadRequest(format!("task id is not a number: {raw_id:?}"))
     })?;
-    let token = pi_durable::tasks::signals::define_signal(
-        body.signal,
-        body.version,
-        body.schema.unwrap_or_else(|| json!({})),
-    )
-    .map_err(|error| SessionError::BadRequest(error.to_string()))?;
+    // #160 C：注册表里有的名字，**版本 / schema / migrate / 归属都只看它**；请求体自带的
+    // version / schema 只在「宿主还没装载这个名字」时兜底（扩展进程外置、宿主没有定义）。
+    let registered = host
+        .signal_registry()
+        .and_then(|registry| registry.token(&body.signal));
+    let token = match registered {
+        Some(token) => token,
+        None => pi_durable::tasks::signals::define_signal(
+            body.signal,
+            body.version,
+            body.schema.unwrap_or_else(|| json!({})),
+        )
+        .map_err(|error| SessionError::BadRequest(error.to_string()))?,
+    };
     let task_host = host.task_host().ok_or_else(|| {
         SessionError::ServiceUnavailable("signals need a durable session".to_string())
     })?;

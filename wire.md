@@ -597,11 +597,14 @@ cacheWrite / reasoning 分项和 cost。
 { "signal": "app.answer", "version": 1, "key": "answer", "value": { "text": "..." }, "schema": { "type": "object" } }
 ```
 
-- `signal`：signal 名，非空且不含 `/`。`version`：正整数，缺省 `1`。
+- `signal`：signal 名，非空且不含 `/`。
 - `key`：一次等待的键（空串 → `invalid`）。
-- `value`：任意 JSON。`schema`：可选 JSON Schema，给了就按它校验 `value`（不符 → `invalid`）。
-  **本票没有进程内 signal 注册表**（扩展住在进程外，signal 由宿主转投），所以 schema 由已鉴权的
-  宿主随请求给出；注册表落地后改为按 `signal` 名查表，不再从请求取 schema。
+- `value`：任意 JSON。
+- `version`：正整数，缺省 `1`；`schema`：可选 JSON Schema。**两者都只是兜底**：宿主装了这个名字的
+  signal 定义（`#160 C` 的注册表，upstream spec §5.7 `defineSignal`）时，**版本 / schema / `migrate` /
+  扩展归属一律以注册表为准**，请求体里的 `version` / `schema` 被忽略；只有宿主没装载这个名字
+  （扩展住在进程外、宿主手里没有它的定义）时才按请求体校验。因此同一个值在两种装配下的结果可以
+  不同 —— 以 `result` 为准，客户端不要自己按请求体的 schema 预判。
 
 回包 `{ "result": <结果> }`，`result` **逐字**是 upstream `SignalResult` 的五个值之一（HTTP 状态码
 只是这张表的镜像，客户端以 `result` 为准）：
