@@ -199,6 +199,10 @@ pub trait CommandSource: Send + Sync {
     /// #83：一条会话选中的技能名，**按选中顺序**（pi.agent 文档）。
     async fn skills(&self, session: i64) -> Result<Vec<String>> { let _ = session; Ok(Vec::new()) }
 
+    /// #160 D1：agent 的 `instructions`（`pi.agent.instructions`，spec §2.2 / §7.4）。
+    /// `None` = 没设；`Some("")` = 明确设成空串（段出现，tag 里空）。
+    async fn instructions(&self, session: i64) -> Result<Option<String>> { let _ = session; Ok(None) }
+
     /// 启动时处理孤儿（整机崩/重启留下的）。**只在组装根里调一次**，不是端点。
     ///
     /// 放在这条 trait 上是为了让**同一个 `Session` 写者**做这件事：另开一个 `Session`
@@ -417,6 +421,13 @@ impl CommandSource for DurableCommands {
     async fn skills(&self, session: i64) -> Result<Vec<String>> {
         pi_durable::session::commands::session_skills(&self.session, session)
             .await.map_err(command_error)
+    }
+
+    async fn instructions(&self, session: i64) -> Result<Option<String>> {
+        pi_durable::session::commands::agent_state(&self.session, session)
+            .await
+            .map(|state| state.instructions)
+            .map_err(command_error)
     }
 
     async fn reclaim_orphans(&self, now_ms: u64, limits: TakeoverLimits) -> Result<ScanOutcome> {

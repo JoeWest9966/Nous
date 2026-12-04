@@ -1856,6 +1856,7 @@ pub async fn configure_session(
         "template",
         "machine",
         "cwd",
+        "instructions",
         "compaction",
     ] {
         // #83：`skills` / `extensions` 的请求值是 {add,remove} patch，不是生效值本身；

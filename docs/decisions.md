@@ -4451,3 +4451,35 @@ beforeProviderRequest 替换 body 真到 provider）+ retry 分类器单测（`n
    **不落** error entry（库层 #136 既有行为，spec §8.3 说「append the error entry and sleep」）
    —— 归 durable 层后续票，不在 B 的生产接缝里顺手改；③ `with_max_turns` 同
    `with_tool_backend`，只该出现在判据里。
+
+## 2026-12-23 · #160 C/D：signal 注册表与 `instructions` / 请求上下文余量
+
+1. **signal 定义表是唯一解析来源**（§5.7）：`SignalRegistry` / `StaticSignalRegistry` 持名字 /
+   版本 / schema / `migrate` / 归属扩展，`TaskHost` / `Harness` 加 `signal_named` /
+   `read_signal_named` / `resolve_signal`，`POST /v1/tasks/:id/signal` 注册表优先、未注册才
+   退回请求体（wire.md 同步）。「归属扩展进程不可达」与「定义缺失」是注册表的事实，不是读
+   错误：进程不在时 `migrate` 直接摘掉，旧版本值读报 `owner_unavailable`，同版本值照读
+   （迁移是扩展代码，读同一版本不需要它）。两种都不混成 `missing_task` —— 那是「任务记录
+   不存在」。
+2. **迁移是读时行为，不回写 memo**：`readSignal` 每次按当前 token 版本迁，投递 / 唤醒只看
+   「key 上有没有值」，所以重开 / 重放不重复投递、不重复唤醒。反悔点：若将来要缓存迁移结果，
+   必须先证明「memo 版本前进」不会让一个仍在等旧版本的读者拿到 `newer_stored`。
+3. **`instructions` 是 agent 独占的段**（§7.1 / §7.4）：`system::desired_sections` 是段表顺序
+   的唯一实现 —— 扩展段（同名就地替换）→ 模板/技能 `prompts` → `instructions` 最后，带 tag，
+   扩展段 wrapper 不适用。`pi.agent.instructions` 经 `POST /config` 落库（`null` 删除）。
+   没有另立「模板/技能就是 instructions」的第二套规则：`prompts` 留在原 key（wire 既有契约），
+   agent 的 `instructions` 与它是两段。
+4. **§2.1 步骤 6–10 在 `generation::active_messages` 里落地**：工具结果按 call 顺序紧跟调用、
+   缺结果补 `missing_result` error 结果、无前驱的结果丢弃、`aborted`/`error`/`deferred`
+   assistant 不进请求、baseline 的第一条 system 消息提到最前（其它 system 原地不动）。
+   baseline 的身份用**值相等**近似上游的对象身份；被 edit 改写的 `pi.system` 不算 baseline
+   （与上游「贡献出来的不是那条消息」同一条路）。
+5. **没做的另一半（留给后续票，别读成已对齐）**：head rebaseline 的 `ContextEdit` 批量
+   omit；`toolsAdded` / `toolsRemoved` 的请求工具表 diff（本仓 `pi.system` 只有 sections）；
+   扩展进程起落时 `set_extension_available` 的生产调用点（今天只有判据与宿主装配会调）。
+
+**反悔点**：① `owner_available` 的缺省实现是「有归属也回可达」，只读注册表不追踪进程就不
+该假装不可达；接真扩展 worker 时在起落处调 `StaticSignalRegistry::set_extension_available`；
+② `instructions` 的 `Some("")` 按上游照常出现（`<instructions>\n\n</instructions>`），若产品
+觉得空段是噪音，改 `desired_sections` 一处即可；③ baseline 「值相等」在
+「replace 成逐字相同消息」的极端情形会与上游对象身份判断分叉，判据钉的是常见路径。

@@ -449,7 +449,12 @@ cacheWrite / reasoning 分项和 cost。
 - 起轮时**一条** `pi.system` 承载本轮的系统提示词（C5 #148 起只有一个写入口）：模板/技能正文
   在 `sections.prompts`，扩展渲染的段**按 section key** 放进 `sections.<key>`（不是合并过的
   `sections.extensions`），值已按清单的 `tag` 包成 `<tag>\n…\n</tag>`（`tag` 为空则原样）。
-  同名段由后写者就地替换；模板/技能段永远排最后（上游把 agent instructions 放最后是同一条规矩）。
+  同名段由后写者就地替换。
+- **`instructions` 永远最后**（#160 D1，契约加法）：`POST /config` 的 `instructions`（字符串或
+  `null` 删除）落在 `pi.agent.instructions`，起轮时作为段表**最后一段** `sections.instructions`，
+  值带 tag（`<instructions>\n…\n</instructions>`）。顺序是：扩展段（按扩展序，同名就地替换）→
+  模板/技能 `prompts` → `instructions`。扩展不能声明这个 key（`instructions` 保留给 agent，
+  扩展运行时拒装）；它也不吃扩展段的 wrapper。`null` 之后段表里**没有**这一段（不是空值）。
   entry id = `entry_id + 4`；顺序变了要「先全删再全加」时是 `+4` / `+5` 两条。
   （整块 `+0..+5` 由 `submit_message` 在**受理时一次取号并落库**，调用方不许自己算偏移，
   见 `docs/decisions.md` 2026-12-19 / `#159`。）
@@ -661,7 +666,7 @@ cacheWrite / reasoning 分项和 cost。
 ### POST /v1/sessions/:id/config
 
 逐键覆盖会话配置：`readOnly` / `model`（`provider/modelId`）/ `thinkingLevel` / `skills` /
-`extensions` / `template`（单值或 `null`）/ `machine` / `cwd` / `compaction`。**未出现的键不动**；
+`extensions` / `template`（单值或 `null`）/ `machine` / `cwd` / `instructions` / `compaction`。**未出现的键不动**；
 `skills` / `extensions` 是相对增删，不是整份覆盖。换模型按新模型的 `thinkingLevels` 重新夹
 档位（`off` 一定要在表里，没有就退成 `off`）。回包是生效值，**并带 `id`（放在最前，就是路径里
 那条会话）** —— 客户端拿回包覆盖本地会话时靠它确认覆盖的是哪条；除 `id` 外的键与「只有生效值」
