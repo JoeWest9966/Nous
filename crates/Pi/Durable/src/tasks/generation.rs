@@ -450,7 +450,10 @@ fn stored_tool_result(
     if message.get("toolCallId").and_then(Value::as_str) != Some(call_id) {
         return None;
     }
-    let usage = message.get("usage").cloned().filter(|usage| !usage.is_null());
+    let usage = message
+        .get("usage")
+        .cloned()
+        .filter(|usage| !usage.is_null());
     Some((message, usage))
 }
 
@@ -2506,8 +2509,7 @@ fn tools_checkpoint(
     });
     if phase == PHASE_TOOLS {
         if controls.iter().any(Option::is_some) {
-            checkpoint["controls"] =
-                serde_json::to_value(controls).unwrap_or(Value::Null);
+            checkpoint["controls"] = serde_json::to_value(controls).unwrap_or(Value::Null);
         }
     } else {
         checkpoint["terminate"] = json!(terminate);
@@ -2623,11 +2625,10 @@ async fn phase_tools(
             continue;
         }
 
-        let result = backend
-            .execute_tool_with(call_id, name, arguments)
-            .await;
+        let result = backend.execute_tool_with(call_id, name, arguments).await;
         controls[index] = result.control.clone();
-        let usage_writes = record_tool_usage(rt, &[(name.to_string(), result.usage.clone())]).await?;
+        let usage_writes =
+            record_tool_usage(rt, &[(name.to_string(), result.usage.clone())]).await?;
         // 结果消息本身也带上工具自报的 usage（spec §8.4），记账由提交点并进 `pi.usage.tools`。
         let mut message = json!({
             "role": "toolResult",
