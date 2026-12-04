@@ -219,7 +219,7 @@ async fn a160_every_model_tool_call_leaves_a_pi_tool_task_record() {
 use async_trait::async_trait;
 use pi_durable::harness::registry::ToolDecl;
 use pi_durable::tasks::effect::Replay;
-use pi_durable::tasks::hooks::{Decision, HookClass, StaticToolHooks, ToolHook, ToolHookRegistry};
+use pi_durable::tasks::hooks::{Decision, HookClass, StaticToolHooks, ToolHook};
 use pi_durable::tasks::tool::{NestedCallOptions, ToolBackend, ToolRun, ToolRunRequest};
 
 /// 占位工具：让工具名进 `ToolSet`（`agent.offers` 按名字查表；真执行走注入的
@@ -449,6 +449,7 @@ struct NestedSlotAudit {
 }
 
 impl pi_durable::session::CommitObserver for NestedSlotAudit {
+    fn end(&self, _end: &pi_durable::session::publish::WatchEnd) {}
     fn advance(
         &self,
         publication: &pi_durable::session::CommitPublication,
@@ -541,7 +542,7 @@ async fn a160_nested_execute_tool_uses_nested_call_host_in_production() {
     let seen = backend.seen.lock().unwrap().clone();
     assert_eq!(
         seen,
-        vec!["\"inner-a\"".to_string(), "\"inner-b\"".to_string()],
+        vec!["\"inner-1\"".to_string(), "\"inner-2\"".to_string()],
         "调用方拿到嵌套调用的 structuredOutput"
     );
     // 父子 durable identity：三条 pi.tool 任务（outer + 两个 inner），子任务 callId =
