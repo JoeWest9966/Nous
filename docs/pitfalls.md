@@ -1115,3 +1115,21 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 症状：`ToolSlot.entry` 想「结果 entry 与槽收尾同一次提交」，但 `d4_between_two_tools_…` 变红。
 - 根因：一轮所有结果攒到最后一次提交，第二个工具 running 时第一个还挂着 `running`，工具之间不是 base。
 - 解：结果 entry 改成**每调用一次提交**（`phase_tools` 的 `commit_then`），槽 `done + entry` 与它同批；`controls` 进 checkpoint 供中途崩溃重算。
+
+## 2026-12-22 · 同一批里对**同一个文档**写两次：第二次基于库里的旧值，把第一次的改动静默改回去
+
+- 症状：`abort_conversation(background: true)` 撤排队输入时，被 abort 的会话里那条提交还是
+  `queued`（另一个会话正常撤了）。测试 `fixspec_background_abort_withdraws_every_reached_conversation` 红。
+- 根因：`withdraw_locked` 每次都从**库里**读 inbox 文档与 submission；目标会话清单里同一会话出现
+  两次（`vec![conversation]` 加上 `scope_conversations` 的返回），两次写落在**同一批**里 —— 第二次
+  是用旧值算的，写进去就把第一次的改动覆盖回去了。
+- 解：把清单 `sort_unstable + dedup`（每个文档每批只写一次）。同一条也适用于任何「一批里对同一
+  地址两次写」的地方：`Storage` 的批内读不看你刚加的 pending 写。
+
+## 2026-12-22 · `signal.end()` 之后 runtime 操作报 `Ended`，不是 `AbortMarked`
+
+- 症状：写 abort 判据时以为「abort 赢」会拿到 `CommitError::AbortMarked`，实际拿到 `Ended`。
+- 根因：四步 abort 的第二步是 `signal + join`：`stop_invocation` 先 `signal.end()`（invocation
+  结束），handler 下一次 runtime 操作就撞 `gate()` → `Ended`；`AbortMarked` 只在 mark 已落库、
+  signal 还没到时出现。
+- 解：判据里「决策被丢弃」接受三种：`AbortMarked` / `Retry` / `Ended`（都不写）；不要只认一种。

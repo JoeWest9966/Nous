@@ -66,12 +66,20 @@ pub struct Storage {
     closed: bool,
     /// 模拟一次「存储往返」要多久，见 [`Storage::set_commit_latency`]。默认 `None` = 不模拟。
     commit_latency: Option<std::time::Duration>,
+    /// **世界印章**：最近一次真落库的 seq（没有提交过就是 0）。
+    ///
+    /// 决策区（[`crate::session::Session::commit_with`]）拿它当乐观并发的前置条件：
+    /// 决策读世界时记下它，提交时比对 —— 不相等就说明这中间有别的提交落了库，
+    /// 决策基于的世界已经不存在，整条决策作废（一个字都不写）。
+    ///
+    /// 只在 `commit` 真写了批（`seqs` 非空）之后推进：被拒的批 / 空批不改变世界。
+    world: Seq,
 }
 
 impl Storage {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let store = SqliteStore::open_writer(path)?;
-        let (next_id, _) = store.metadata()?;
+        let (next_id, next_seq) = store.metadata()?;
         let next_id = next_id.parse::<i64>().map_err(|_| {
             StorageError::Shape(format!("durable_metadata.next_id is not a number: {next_id:?}"))
         })?;
@@ -82,16 +90,17 @@ impl Storage {
             cache: Mutex::new(DocumentCache::new()),
             closed: false,
             commit_latency: None,
+            // `next_seq` 是「下一个要分配」的，所以「已提交的最后一个」是它减一。
+            world: next_seq.saturating_sub(1),
         })
     }
 
     pub fn open_read_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let store = SqliteStore::open_read_only(path)?;
-        let next_id = store
+        let (next_id, next_seq) = store
             .metadata()
-            .ok()
-            .and_then(|(next_id, _)| next_id.parse::<i64>().ok())
-            .unwrap_or(1);
+            .map(|(next_id, next_seq)| (next_id.parse::<i64>().unwrap_or(1), next_seq))
+            .unwrap_or((1, 0));
         Ok(Self {
             store,
             next_id,
@@ -99,6 +108,7 @@ impl Storage {
             cache: Mutex::new(DocumentCache::new()),
             closed: false,
             commit_latency: None,
+            world: next_seq.saturating_sub(1),
         })
     }
 
@@ -256,6 +266,12 @@ impl Storage {
         self.next_id
     }
 
+    /// 世界印章：最近一次真落库的 seq。决策区用它做乐观并发的前置条件
+    /// （见 [`crate::session::Session::commit_with`]）。
+    pub fn world(&self) -> Seq {
+        self.world
+    }
+
     /// 取一**块**连续 id，返回首个（块是 `first .. first + count`）。
     ///
     /// 与 [`mint_id`](Self::mint_id) 同一条序列、同样**不落盘**：下一次 [`commit`](Self::commit)
@@ -393,6 +409,9 @@ impl Storage {
 
         self.base_next_id = self.base_next_id.max(candidate_next_id);
         self.next_id = self.next_id.max(candidate_next_id);
+        if let Some(last) = seqs.last() {
+            self.world = self.world.max(*last);
+        }
         // `COMMIT` 已经返回：现在叫回执，落盘的东西才是「已落盘」。
         for (index, seq) in seqs.iter().enumerate() {
             receive(index, *seq);

@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 
 use crate::types::TaskRecord;
 use crate::Id;
+use crate::Seq;
 
 use super::signals::SignalKey;
 
@@ -283,6 +284,12 @@ pub enum CommitError {
     NotRunning(TaskStatus),
     /// run 模式的任务带了 durable abort mark：这一次提交必须被拒（abort 落地后同一次 run 不得再写）。
     AbortMarked,
+    /// 决策区的前置条件不再成立：`based_on` 之后世界又落了库（别的提交），这条决策基于的世界
+    /// 已经不存在。**一个写都没落**，调用方重新读世界再决策（#159 第 4 条）。
+    Retry {
+        based_on: Seq,
+        current: Seq,
+    },
     /// 记录语义错误（形状 / 版本等）。
     Task(TaskError),
 }
@@ -295,6 +302,10 @@ impl std::fmt::Display for CommitError {
             Self::Terminal => f.write_str("task is terminal"),
             Self::NotRunning(status) => write!(f, "task is not running ({})", status.as_str()),
             Self::AbortMarked => f.write_str("task has a durable abort mark"),
+            Self::Retry { based_on, current } => write!(
+                f,
+                "the decision was made on world seq {based_on} but the session is now at {current}; retry it"
+            ),
             Self::Task(error) => write!(f, "{error}"),
         }
     }

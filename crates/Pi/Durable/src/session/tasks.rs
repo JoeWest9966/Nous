@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use crate::harness::clock::Clock;
 use crate::harness::submissions::{self, AdmissionOutcome, RuntimeAdmissionError};
 use crate::session::commands::{commit_and_publish, CommandError};
-use crate::session::{Session, SessionError};
+use crate::session::{Session, SessionError, WorldStamp};
 use crate::storage::commit::ConversationQuery;
 use crate::storage::documents::DocumentPoint;
 use crate::storage::scans::{DocumentQuery, TaskQuery};
@@ -89,6 +89,52 @@ pub enum ReserveOutcome {
     },
     /// 连续被掐断到 `restartLimit`，扩展 kind 不再跑：已写终态 `faulted`。
     Settled(TaskRecord),
+}
+
+/// 预留的**决策结果**：该写什么 + 写完之后的结果面。
+///
+/// [`TaskHost::reserve_plan`] 产出它，[`TaskHost::reserve`] 在同一把锁里直接提交，
+/// 调度器的决策区（`Scheduler::run_task`）则把它放进 `Session::commit_with` 的应用段。
+#[derive(Debug)]
+pub(crate) enum ReservePlan {
+    Running {
+        record: TaskRecord,
+        writes: Vec<StorageWrite>,
+    },
+    Blocked {
+        record: TaskRecord,
+        reason: BlockedReason,
+        message: String,
+    },
+    Settled {
+        record: TaskRecord,
+        writes: Vec<StorageWrite>,
+    },
+}
+
+impl ReservePlan {
+    pub(crate) fn writes(&self) -> &[StorageWrite] {
+        match self {
+            ReservePlan::Running { writes, .. } | ReservePlan::Settled { writes, .. } => writes,
+            ReservePlan::Blocked { .. } => &[],
+        }
+    }
+
+    pub(crate) fn into_outcome(self) -> ReserveOutcome {
+        match self {
+            ReservePlan::Running { record, .. } => ReserveOutcome::Running(record),
+            ReservePlan::Blocked {
+                record,
+                reason,
+                message,
+            } => ReserveOutcome::Blocked {
+                record,
+                reason,
+                message,
+            },
+            ReservePlan::Settled { record, .. } => ReserveOutcome::Settled(record),
+        }
+    }
 }
 
 /// 任务提交点的失败。
@@ -658,6 +704,7 @@ impl TaskHost {
     /// - 任务终态 → [`CommitError::Terminal`]；
     /// - `abort_mark_rejects` 且记录带 durable abort mark → [`CommitError::AbortMarked`]
     ///   （**结构性 gate**：mark 出现后同一次 run 不得再提交，不靠调用方自觉）；
+    /// - 决策区印章不再成立（#159 第 4 条）→ [`CommitError::Retry`]；
     /// - `next` 是 `Terminal` 但下面还有活的普通自有工作 → 改写成 `Completing`（spec §5.5 hold），
     ///   真的 `Terminal` 则同一次事务里退役任务域文档；
     /// - `extra` 的其它写与任务记录**同一批**提交。
@@ -668,6 +715,23 @@ impl TaskHost {
         extra: Vec<StorageWrite>,
         abort_mark_rejects: bool,
     ) -> Result<TaskRecord, CommitError> {
+        self.runtime_commit_at(id, next, extra, abort_mark_rejects, None)
+            .await
+    }
+
+    /// 同 [`runtime_commit`](Self::runtime_commit)，但带**决策区印章**：`based_on` 之后世界又落了库
+    /// 就整条作废（[`CommitError::Retry`]，一个写都不落）。
+    ///
+    /// 记录面的硬 gate（终态 / abort 标记）先判：abort 赢了就拿到 [`CommitError::AbortMarked`]
+    /// 而不是 `Retry` —— 否则调用方会一直重决策一条已经被掐断的任务。
+    pub async fn runtime_commit_at(
+        &self,
+        id: Id,
+        next: Option<NextState>,
+        extra: Vec<StorageWrite>,
+        abort_mark_rejects: bool,
+        based_on: Option<WorldStamp>,
+    ) -> Result<TaskRecord, CommitError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
         let current_status = state::status(&current).map_err(CommitError::Task)?;
@@ -676,6 +740,16 @@ impl TaskHost {
         }
         if abort_mark_rejects && current.abort_requested {
             return Err(CommitError::AbortMarked);
+        }
+        if let Some(based_on) = based_on {
+            let storage = storage_mut(&mut guard).map_err(host_commit)?;
+            let current_world = WorldStamp::of(storage);
+            if current_world != based_on {
+                return Err(CommitError::Retry {
+                    based_on: based_on.0,
+                    current: current_world.0,
+                });
+            }
         }
         let mut writes = Vec::new();
         let mut staged = current.clone();
@@ -1112,24 +1186,53 @@ impl TaskHost {
     ) -> Result<ReserveOutcome, TaskHostError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id)?;
-        if state::status(&current)?.is_terminal() {
+        let plan = {
+            let storage = storage_mut(&mut guard)?;
+            self.reserve_plan(storage, &current, definition, migrator)?
+        };
+        let writes = plan.writes().to_vec();
+        if !writes.is_empty() {
+            commit_and_publish(&self.session, &mut guard, writes).await?;
+        }
+        Ok(plan.into_outcome())
+    }
+
+    /// 预留的**决策部分**（纯读 + 纯计算，不提交）：按这份定义把记录解析成「该写什么」。
+    ///
+    /// 拆出来是为了让调度器把它放进**决策区**（[`crate::session::Session::commit_with`]）：
+    /// 读世界与落库之间不能有第二条写线插进来，否则「预留这条」这个决策可能基于一份已经
+    /// 不再成立的世界（例如扫描时还没 abort 标记、提交时已经有了）。
+    ///
+    /// `storage` 与 `current` 必须出自**同一版世界**：认账的印章比对照 Emp 在决策区里做。
+    pub(crate) fn reserve_plan(
+        &self,
+        storage: &mut Storage,
+        current: &TaskRecord,
+        definition: Option<&TaskDefinition>,
+        migrator: Option<&dyn TaskMigrator>,
+    ) -> Result<ReservePlan, TaskHostError> {
+        let id = current.id;
+        if state::status(current)?.is_terminal() {
             return Err(TaskError::Shape(format!("task {id} is already terminal")).into());
         }
 
         // 到上限先结算：内置任务自己结束，扩展到上限由这里 faulted。
-        if limit::cut_off_too_often(self.limit, &current)
+        if limit::cut_off_too_often(self.limit, current)
             && !self.limit.ends_itself(&current.kind)
         {
             let staged = machine::with_state(
-                &current,
+                current,
                 json!({
                     "status": "terminal",
-                    "outcome": limit::restart_limit_outcome(&current),
+                    "outcome": limit::restart_limit_outcome(current),
                 }),
             )?;
-            let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
-            self.write_record(&mut guard, &staged).await?;
-            return Ok(ReserveOutcome::Settled(staged));
+            let staged = machine::stamp_lifecycle(&staged, Some(current), self.now_ms());
+            let writes = vec![task_write(&staged)?];
+            return Ok(ReservePlan::Settled {
+                record: staged,
+                writes,
+            });
         }
 
         // 定义必须真的是这个 kind 的（上游按 `TaskRecord.kind` 查注册表）。
@@ -1138,14 +1241,14 @@ impl TaskHost {
             Some(_) => None,
             None => None,
         };
-        match version::resolve(&current, definition, migrator) {
-            Resolution::Blocked { reason, message } => Ok(ReserveOutcome::Blocked {
-                record: current,
+        match version::resolve(current, definition, migrator) {
+            Resolution::Blocked { reason, message } => Ok(ReservePlan::Blocked {
+                record: current.clone(),
                 reason,
                 message,
             }),
             Resolution::Ready(migrated) => {
-                version::check_migrated(&current, &migrated)?;
+                version::check_migrated(current, &migrated)?;
                 let staged = match state::status(&migrated)? {
                     TaskStatus::Sleeping => {
                         // 能醒（有 signal-ready 的值 / 到点）就把 wake 写下来；否则这可能是
@@ -1159,10 +1262,7 @@ impl TaskHost {
                         }
                     }
                     TaskStatus::Waiting => {
-                        let wake = {
-                            let storage = storage_mut(&mut guard)?;
-                            waiting_wake(storage, &migrated)?
-                        };
+                        let wake = waiting_wake(storage, &migrated)?;
                         match wake {
                             Some(wake) => machine::reserve_parked(&migrated, wake, None)?,
                             // 等条件未满足：可能是 abort 预留（abort handler 不等 join），退回旧行为。
@@ -1171,9 +1271,12 @@ impl TaskHost {
                     }
                     _ => machine::reserve_state(&migrated)?,
                 };
-                let staged = machine::stamp_lifecycle(&staged, Some(&current), self.now_ms());
-                self.write_record(&mut guard, &staged).await?;
-                Ok(ReserveOutcome::Running(staged))
+                let staged = machine::stamp_lifecycle(&staged, Some(current), self.now_ms());
+                let writes = vec![task_write(&staged)?];
+                Ok(ReservePlan::Running {
+                    record: staged,
+                    writes,
+                })
             }
         }
     }
@@ -1683,7 +1786,11 @@ fn storage_mut(guard: &mut Option<Storage>) -> Result<&mut Storage, TaskHostErro
 }
 
 fn load_locked(guard: &mut Option<Storage>, id: Id) -> Result<TaskRecord, TaskHostError> {
-    let storage = storage_mut(guard)?;
+    load_in(storage_mut(guard)?, id)
+}
+
+/// 从**当前持锁的**存储里读一条任务记录（决策区的应用段用；`None` 当缺失）。
+pub(crate) fn load_in(storage: &Storage, id: Id) -> Result<TaskRecord, TaskHostError> {
     match storage.task(id)? {
         None => Err(TaskError::MissingTask(id).into()),
         Some(value) => Ok(record_of(value, id)?),
@@ -1699,6 +1806,10 @@ fn record_of(value: Value, id: Id) -> Result<TaskRecord, TaskError> {
 fn to_value(record: &TaskRecord) -> Result<Value, TaskError> {
     serde_json::to_value(record)
         .map_err(|error| TaskError::Shape(format!("task {} cannot be encoded: {error}", record.id)))
+}
+
+fn task_write(record: &TaskRecord) -> Result<StorageWrite, TaskHostError> {
+    Ok(StorageWrite::Task(to_value(record)?))
 }
 
 /// 一条 `waiting` 任务现在能不能醒、醒来的 `wake`（spec §5.6 Wakes 的 `tasks` 那条）。

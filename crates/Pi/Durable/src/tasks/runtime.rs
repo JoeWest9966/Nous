@@ -133,6 +133,44 @@ impl TaskRuntime {
         self.signal.ended()
     }
 
+    /// **决策区印章**：handler 在「读世界」之前取它，然后 `await` 外部世界（慢审批 / 子任务 /
+    /// 网络），最后用 [`commit_if_unchanged`](Self::commit_if_unchanged) 落决策。
+    ///
+    /// 决策读的是**已提交**世界（提交是串行的，读到的一致）。
+    pub async fn world(&self) -> Result<crate::session::WorldStamp, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_world().await
+    }
+
+    /// 同 [`commit`](Self::commit)，但带决策区印章：读世界之后有别的提交落了库（abort、信号投递、
+    /// 别的轮次的状态推进）就 `Err(CommitError::Retry)`，**一个写都不落**。
+    ///
+    /// 记录面的硬 gate 先判：任务已经 abort / 终态时拿到的是 `AbortMarked` / `Terminal` /
+    /// `NotRunning`，不是 `Retry` —— 已经掐断的调用不需要重新决策。
+    pub async fn commit_if_unchanged(
+        &self,
+        based_on: crate::session::WorldStamp,
+        next: Option<NextState>,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<TaskRecord, CommitError> {
+        self.gate()?;
+        if self.mode == InvocationMode::Abort {
+            if let Some(next) = &next {
+                if matches!(
+                    next,
+                    NextState::Waiting { .. } | NextState::Sleeping { .. }
+                ) {
+                    return Err(CommitError::Task(crate::tasks::state::TaskError::Shape(
+                        "an abort handler cannot wait or sleep".to_string(),
+                    )));
+                }
+            }
+        }
+        self.scheduler
+            .runtime_commit_at(self.task_id, self.mode, Some(based_on), next, extra)
+            .await
+    }
+
     /// Harness 钟现在几毫秒（注入钟，不读 `SystemTime`）。
     pub fn now_ms(&self) -> i64 {
         self.scheduler.now_ms()
