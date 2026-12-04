@@ -2287,6 +2287,8 @@ pub async fn restore_conversation(
 // `continue` 的生命周期），重放要回的是一份四字段回执（含 `entryIds`，submissions 的行里没有
 // 地方放）。回执落在会话作用域的单例文档 `qrd3wh.context-edits` 的 `requests` 键里 —— 与
 // `qrd3wh.unread` 同一形状、同一条写者线；`qrd3wh.sessions` 里的 `names` / `pins` 不跟着重写。
+// `requests` 按**会话 id** 分桶：幂等键是会话级的（与 submissions 的 `requestId` 同作用域），
+// 两个会话各用同一个 `r1` 互不相干。
 //
 // **跨 submission type 冲突照抄 `admit_locked` 的规则与文案**：同一个 `requestId` 已经在
 // submissions 里属于别的 type → 400。方向是「别的提交占了这个锚」→ 命令拒；命令自己的回执
@@ -2359,8 +2361,14 @@ pub async fn set_context_exclusions(
         if !anchor_value.is_object() {
             anchor_value = json!({});
         }
-        let mut requests = anchor_value
+        let conversation_key = request.conversation.to_string();
+        let mut anchors = anchor_value
             .get("requests")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut requests = anchors
+            .get(&conversation_key)
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -2432,7 +2440,8 @@ pub async fn set_context_exclusions(
         let stored = serde_json::to_value(&receipt)
             .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
         requests.insert(request_id.clone(), stored);
-        anchor_value["requests"] = Value::Object(requests);
+        anchors.insert(conversation_key, Value::Object(requests));
+        anchor_value["requests"] = Value::Object(anchors);
 
         let mut writes = vec![StorageWrite::Entry(json!({
             "id": entry_id,

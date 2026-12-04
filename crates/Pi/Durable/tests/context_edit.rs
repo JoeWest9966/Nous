@@ -13,12 +13,18 @@
 //! 4. 空数组 / 空 requestId / 不在本会话的目标 → 明确校验错误，**且不留半成品**。
 //! 5. 无 `model` 的展示 / 控制 entry 不能作为 restore 的内容来源。
 //!
-//! ## 负向哨兵
+//! ## 负向哨兵（2026-12-22 实测：下面三条变异都让套件变红）
 //!
-//! - `ctx164_the_same_request_id_lands_one_entry_and_replays_the_first_receipt`：第二次带**不同**
-//!   目标重放，断言 entry 数不变、`active_messages` 仍看得见第二个目标 —— 去掉查重这一步必红。
-//! - 所有校验失败用例都断言 entry 数与「锚不存在」（下一次真请求仍能落）—— 把校验挪到写之后必红。
-//! - `ctx164_restore_refuses_a_target_without_model`：把 `model` 缺省当成空数组放过必红。
+//! - 去掉 `targets.dedup()` → `ctx164_batch_exclude_dedupes_and_uses_canonical_order` 红
+//!   （`entryIds` 变 `[10, 12, 12]`）。
+//! - 去掉"重放前查锚"那段 → `ctx164_the_same_request_id_…` / `…_survives_a_reopened_session`
+//!   红（第二次请求又铸了一条 entry）。
+//! - 把 restore 的"缺 `model`"当成空数组放过 → `ctx164_restore_refuses_a_target_without_model`
+//!   红（空 `replace` 静默落地）。
+//! - 把幂等锚的"按会话分桶"改成全局一个桶 → `ctx164_a_request_id_is_scoped_to_its_own_session`
+//!   红（会话 2 的同名 requestId 被当成会话 1 的重放，`entryIds` 回 `[10]` 而不是 `[20]`）。
+//!
+//! 另外所有校验失败用例都断言 entry 数与"锚不存在"（下一次真请求仍能落）—— 把校验挪到写之后必红。
 //!
 //! 判据名带 `ctx164_` 前缀。库面测试一律用独立临时库，不碰 `fixtures/agent.sqlite`。
 
@@ -113,12 +119,12 @@ fn request(action: ContextEditAction, ids: &[i64], request_id: &str) -> ContextE
     }
 }
 
-fn all_entries(path: &PathBuf) -> Vec<Value> {
+fn all_entries_in(path: &PathBuf, conversation: i64) -> Vec<Value> {
     let storage = Storage::open_read_only(path).unwrap();
     let page = storage
         .scan_entries(
             &EntryQuery {
-                conversation_id: CONVERSATION,
+                conversation_id: conversation,
                 min_entry_id: None,
                 max_entry_id: None,
                 order: Some(ScanOrder::Ascending),
@@ -129,6 +135,10 @@ fn all_entries(path: &PathBuf) -> Vec<Value> {
         .unwrap()
         .unwrap();
     page.items
+}
+
+fn all_entries(path: &PathBuf) -> Vec<Value> {
+    all_entries_in(path, CONVERSATION)
 }
 
 fn context_edits(entries: &[Value]) -> Vec<Value> {
@@ -155,8 +165,12 @@ fn message_texts(messages: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn active_texts_in(path: &PathBuf, conversation: i64) -> Vec<String> {
+    message_texts(&active_messages(&all_entries_in(path, conversation)))
+}
+
 fn active_texts(path: &PathBuf) -> Vec<String> {
-    message_texts(&active_messages(&all_entries(path)))
+    active_texts_in(path, CONVERSATION)
 }
 
 fn usage_document(path: &PathBuf) -> (i64, Value) {
@@ -373,6 +387,40 @@ async fn ctx164_the_same_request_id_lands_one_entry_and_replays_the_first_receip
 }
 
 #[tokio::test]
+async fn ctx164_a_request_id_is_scoped_to_its_own_session() {
+    let (session, path) = seeded("anchor-scope").await;
+    session
+        .commit(
+            vec![
+                StorageWrite::Conversation(json!({ "id": 2 })),
+                StorageWrite::Entry(json!({
+                    "id": 20,
+                    "conversationId": 2,
+                    "kind": "pi.user",
+                    "model": [{ "role": "user", "content": "other", "timestamp": 1 }],
+                })),
+            ],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 负向哨兵：锚如果不按会话分桶，第二次会被当成重放，回执指向会话 1 的 entry。
+    let first =
+        set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1")).await.unwrap();
+    let mut other = request(ContextEditAction::Exclude, &[20], "r1");
+    other.conversation = 2;
+    let second = set_context_exclusions(&session, other).await.unwrap();
+
+    assert_eq!(first.entry_ids, vec![10]);
+    assert_eq!(second.entry_ids, vec![20], "另一个会话的同名 requestId 是独立请求");
+    assert_ne!(first.entry_id, second.entry_id);
+
+    assert_eq!(active_texts_in(&path, 2), Vec::<String>::new(), "会话 2 的唯一一条被排除");
+    assert_eq!(active_texts(&path), vec!["two", "three"], "会话 1 的遮罩不受影响");
+}
+
+#[tokio::test]
 async fn ctx164_the_receipt_survives_a_reopened_session() {
     let (session, path) = seeded("replay-reopen").await;
     let first =
@@ -522,4 +570,8 @@ async fn ctx164_the_edit_entry_round_trips_through_storage() {
         .find(|entry| entry["id"] == json!(outcome.entry_id))
         .unwrap();
     assert_eq!(listed, record);
+    // 类型面也认：generation 的 `entries_in` 走 `EntryRecord` 反序列化，edits 形状必须过。
+    let typed: pi_durable::types::EntryRecord = serde_json::from_value(record.clone()).unwrap();
+    assert!(entries::CONTEXT_EDIT.is(&typed));
+    assert_eq!(typed.edits.unwrap().len(), 2);
 }

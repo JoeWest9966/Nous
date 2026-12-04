@@ -4404,6 +4404,8 @@ compaction 的 `context_view` 消费，但生产写侧没有入口；#164 补写
 3. **一次请求只追加一条 entry**：不删历史、不记 usage、不碰 `pi.usage` 文档。
 4. **幂等锚住会话作用域单例文档 `qrd3wh.context-edits` 的 `requests` 键**（与
    `qrd3wh.unread` 同形状、同一条写者线；不重写 `qrd3wh.sessions` 的 `names` / `pins`）。
+   `requests` 按**会话 id** 分桶，幂等键与会话级 submissions 的 `requestId` 同作用域
+   （两个会话各用 `r1` 互不相干）。
    理由：回执是四字段 `{requestId, status, entryId, entryIds}`，而 submissions 行的
    `SubmissionFields` 没有放 `entryIds` 的地方；本命令也不产生 submission（它不是一个
    `input` / `write` / `continue` 的生命周期），硬塞一条会让 reset 之类的 `write` 重放错回执。
