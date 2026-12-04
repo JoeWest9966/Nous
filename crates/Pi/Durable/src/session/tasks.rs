@@ -637,8 +637,12 @@ impl TaskHost {
     }
 
     /// **`readSignal()`**（spec §5.7 Reading）：读一个 key 已提交的状态，不等。没东西来时
-    /// `None`；过期是 [`SignalState::Expired`]；有值且版本相同、合 schema 是
-    /// [`SignalState::Value`]。版本不一致（没有 migrator 这一票）或不合 schema 报错。
+    /// `None`；过期是 [`SignalState::Expired`]；有值时版本相同 → schema 校验，版本更旧 →
+    /// token 的 `migrate` 迁到当前形状再校验（迁移是读时行为，不回写 memo、不重复投递 /
+    /// 唤醒），版本更新 → 报错。缺 `migrate`、迁移抛、迁移结果不合 schema、版本更新各自
+    /// 是**不同的错误**（[`crate::tasks::SignalReadError`]），不与 `missing_task` 混：
+    /// 它们落在调用方（phase fault / `tool_error` / gate 拒），`missing_task` 只属于
+    /// 任务记录不存在那一种。
     pub async fn read_signal(
         &self,
         id: Id,
@@ -646,33 +650,8 @@ impl TaskHost {
         key: &str,
     ) -> Result<Option<SignalState>, TaskHostError> {
         let record = self.load(id).await?.ok_or(TaskError::MissingTask(id))?;
-        let name = token.memo_name(key);
-        let Some(entry) = state::memo(&record, &name).cloned() else {
-            return Ok(None);
-        };
-        if entry.get("expired").and_then(Value::as_bool) == Some(true) {
-            return Ok(Some(SignalState::Expired));
-        }
-        let Some(value) = entry.get("value").cloned() else {
-            return Ok(None);
-        };
-        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(0);
-        if version != token.version() {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} is version {version}; token is version {} (no migrator in this ticket)",
-                token.name(),
-                token.version()
-            ))
-            .into());
-        }
-        if !signals::value_matches_schema(token, &value) {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} does not match its schema",
-                token.name()
-            ))
-            .into());
-        }
-        Ok(Some(SignalState::Value(value)))
+        signals::read_state(&record, token, key)
+            .map_err(|error| TaskError::Shape(error.to_string()).into())
     }
 
     /// 这条会话现在的宿主唤醒点（上游 `Harness.wake()` 的记录面版本，B1 子集）。

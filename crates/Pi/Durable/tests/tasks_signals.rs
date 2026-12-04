@@ -562,3 +562,322 @@ fn b2_define_signal_rejects_bad_name_or_version() {
     let token = answer();
     assert!(token.key("").is_err());
 }
+
+// ── #160 C：旧版本 signal 的迁移（spec §5.7 Reading）─────────────────────────────────
+//
+// 判据（票面）：迁移成功 / 校验失败 / 定义缺失 / 版本更新各自结算，不混成 `missing_task`；
+// 重开 / 重放按当前 token 版本恢复；迁移不重复投递、不重复唤醒。
+
+/// v1 → v2 的 `{text}` → `{text, tone}` 迁移：补一个 `tone` 字段。
+fn answer_v2_with_migrator() -> SignalToken {
+    define_signal(
+        "app.answer",
+        2,
+        json!({
+            "type": "object",
+            "properties": {
+                "text": { "type": "string" },
+                "tone": { "type": "string" },
+            },
+            "required": ["text", "tone"],
+        }),
+    )
+    .expect("合法 signal")
+    .with_migrator(signals::signal_migrator(|value, from| {
+        assert_eq!(from, 1, "fromVersion 逐字传给 migrator");
+        let text = value.get("text").and_then(Value::as_str).ok_or("v1 值没有 text")?;
+        Ok(json!({ "text": text, "tone": "plain" }))
+    }))
+}
+
+#[tokio::test]
+async fn c160_an_old_version_value_migrates_on_read_and_is_idempotent() {
+    let path = temp_db("migrate");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (session, host) = open_host(&path, clock.clone());
+    conversation(&session, 2).await;
+    let task = started_task(&clock, &host, 2).await;
+
+    // 用 v1 投进一个值（旧代码存的 memo）。
+    let v1 = answer();
+    host.signal(task.id, &v1, "answer", json!({ "text": "42" }))
+        .await
+        .unwrap();
+    // v2 token（带 migrator）读：拿到当前版本的形状。
+    let v2 = answer_v2_with_migrator();
+    match host.read_signal(task.id, &v2, "answer").await.unwrap() {
+        Some(SignalState::Value(value)) => {
+            assert_eq!(value, json!({ "text": "42", "tone": "plain" }), "读时迁到当前形状")
+        }
+        other => panic!("应当读到迁移后的值，得到 {other:?}"),
+    }
+    // 迁移是读时行为：memo 里存的仍是 v1 的原文（不回写、幂等）。
+    let stored = host.load(task.id).await.unwrap().unwrap();
+    let memo = stored
+        .memos
+        .as_ref()
+        .and_then(|m| m.get("pi.signal.app.answer/answer"))
+        .cloned()
+        .unwrap();
+    assert_eq!(memo.get("version"), Some(&json!(1)), "不回写 memo");
+    assert_eq!(memo.get("value"), Some(&json!({ "text": "42" })));
+    // 第二次读 = 同一个结果（重放恢复，幂等）。
+    assert_eq!(
+        host.read_signal(task.id, &v2, "answer").await.unwrap(),
+        Some(SignalState::Value(json!({ "text": "42", "tone": "plain" })))
+    );
+
+    // 重开库（重放）：同一批 memos，v2 token 照旧按当前版本恢复。
+    drop(host);
+    drop(session);
+    let (session, host) = open_host(&path, clock.clone());
+    assert_eq!(
+        host.read_signal(task.id, &v2, "answer").await.unwrap(),
+        Some(SignalState::Value(json!({ "text": "42", "tone": "plain" })))
+    );
+    // 迁移不重复投递：再投一次同 key 仍是 duplicate（值还在，没被迁移路径消费）。
+    let harness = Harness::new(host.clone(), Default::default());
+    assert_eq!(
+        harness.signal(task.id, &v2, "answer", json!({ "text": "x", "tone": "y" })).await.unwrap(),
+        SignalResult::Duplicate,
+        "旧值迁移不等于清掉 key：重投还是 duplicate"
+    );
+
+    drop(host);
+    drop(session);
+}
+
+#[tokio::test]
+async fn c160_migration_does_not_rewake_or_double_deliver() {
+    let path = temp_db("migrate-wake");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (session, host) = open_host(&path, clock.clone());
+    conversation(&session, 2).await;
+    let task = started_task(&clock, &host, 2).await;
+
+    // v1 投值 → 睡在该 key 上 → 醒来（消费）→ v2 读走迁移值，全程只有一次唤醒。
+    let v1 = answer();
+    host.signal(task.id, &v1, "answer", json!({ "text": "42" }))
+        .await
+        .unwrap();
+    let until = 1_000 + 4 * 60 * 60 * 1_000;
+    host.sleep_signals(task.id, vec![v1.key("answer").unwrap()], Some(until), json!({ "phase": "answered" }))
+        .await
+        .unwrap();
+    assert!(host.wake().await.unwrap().active, "有未消费的值 = 能动");
+    let resumed = running(host.reserve(task.id, Some(&definition("pi.agent")), None).await.unwrap());
+    assert_eq!(
+        tasks::wake(&resumed),
+        Some(&json!({ "reason": "signal", "signal": "app.answer", "key": "answer" })),
+        "旧版本的值照样唤醒（唤醒只看 key 上有没有值，不看版本）"
+    );
+    // v2 读（迁移），然后同 key 再睡：被拒（one wait per key）。
+    let v2 = answer_v2_with_migrator();
+    host.read_signal(task.id, &v2, "answer").await.unwrap();
+    let result = host
+        .sleep_signals(task.id, vec![v2.key("answer").unwrap()], Some(until + 1), json!({}))
+        .await;
+    assert!(result.is_err(), "消费过的 key 不能再睡：{result:?}");
+    // 再醒一次不会发生：wake 仍不是 active（任务 running，无睡眠）。
+    let wake = host.wake().await.unwrap();
+    assert!(!wake.active, "迁移不重复唤醒：{wake:?}");
+
+    drop(host);
+    drop(session);
+}
+
+#[tokio::test]
+async fn c160_migration_outcomes_are_distinct_not_missing_task() {
+    let path = temp_db("migrate-errors");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (session, host) = open_host(&path, clock.clone());
+    conversation(&session, 2).await;
+    let task = started_task(&clock, &host, 2).await;
+    let v1 = answer();
+    host.signal(task.id, &v1, "answer", json!({ "text": "42" }))
+        .await
+        .unwrap();
+    let stored = host.load(task.id).await.unwrap().unwrap();
+
+    // 定义缺失（token 没带 migrate）。
+    let no_migrator = define_signal("app.answer", 2, json!({ "type": "object" })).unwrap();
+    match signals::read_state(&stored, &no_migrator, "answer") {
+        Err(error @ signals::SignalReadError::NoMigrator { .. }) => {
+            assert_eq!(error.code(), "no_migrator");
+            assert!(error.to_string().contains("no migrator"));
+        }
+        other => panic!("定义缺失应是 NoMigrator，得到 {other:?}"),
+    }
+    // 任务还在：错误绝不是 missing_task（load 得到的是同一条记录）。
+    assert!(host.load(task.id).await.unwrap().is_some());
+
+    // 迁移抛了。
+    let throwing = define_signal("app.answer", 2, json!({ "type": "object" }))
+        .unwrap()
+        .with_migrator(signals::signal_migrator(|_value, _from| Err("boom".to_string())));
+    match signals::read_state(&stored, &throwing, "answer") {
+        Err(error @ signals::SignalReadError::MigrationFailed { .. }) => {
+            assert_eq!(error.code(), "migration_failed");
+            assert!(error.to_string().contains("boom"));
+        }
+        other => panic!("迁移抛了应是 MigrationFailed，得到 {other:?}"),
+    }
+
+    // 迁移结果不合当前 schema。
+    let invalid = define_signal("app.answer", 2, json!({ "type": "string" }))
+        .unwrap()
+        .with_migrator(signals::signal_migrator(|_value, _from| Ok(json!({ "text": "ok" }))));
+    match signals::read_state(&stored, &invalid, "answer") {
+        Err(error @ signals::SignalReadError::MigratedInvalid { .. }) => {
+            assert_eq!(error.code(), "migrated_invalid");
+        }
+        other => panic!("迁移结果不合 schema 应是 MigratedInvalid，得到 {other:?}"),
+    }
+
+    // 存的版本比 token 新。
+    match signals::read_state(&stored, &answer(), "answer") {
+        Err(error @ signals::SignalReadError::NewerStored { .. }) => {
+            // v1 token 读 v1 存的值其实是同版本 —— 这里换成 v2 存 / v1 读。
+            panic!("不应到这：v1 token 读 v1 值是合法的，得到 {error:?}");
+        }
+        Ok(value) => {
+            // v1 读 v1：走通，顺带钉住同版本合法路径。
+            assert_eq!(value, Some(SignalState::Value(json!({ "text": "42" }))));
+        }
+        other => panic!("{other:?}"),
+    }
+    let v2_token_no_migrate = define_signal("app.answer", 2, json!({ "type": "object" })).unwrap();
+    // 先用 v2 投一个值到新 key，再用 v1 读 → NewerStored。
+    host.signal(task.id, &v2_token_no_migrate, "second", json!({ "a": 1 }))
+        .await
+        .unwrap();
+    let stored2 = host.load(task.id).await.unwrap().unwrap();
+    match signals::read_state(&stored2, &answer(), "second") {
+        Err(error @ signals::SignalReadError::NewerStored { stored: 2, token: 1, .. }) => {
+            assert_eq!(error.code(), "newer_stored");
+        }
+        other => panic!("token 比存的旧应是 NewerStored，得到 {other:?}"),
+    }
+
+    // read_signal 面上：四种错误都报得出来，而且不是 MissingTask。
+    for (token, code) in [
+        (&no_migrator, "no_migrator"),
+        (&throwing, "migration_failed"),
+        (&invalid, "migrated_invalid"),
+    ] {
+        let error = host.read_signal(task.id, token, "answer").await.unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(code), "{code} 的错误要带自己的短码：{text}");
+    }
+
+    drop(host);
+    drop(session);
+}
+
+// ── #160 C：signal 注册表（名字 / 版本 / schema / 归属的唯一解析来源）────────────────
+
+#[test]
+fn c160_signal_registry_validates_at_publish_and_resolves_by_name() {
+    use signals::{RegistryError, SignalDefinition, SignalRegistry, StaticSignalRegistry};
+
+    // 装载期校验：坏名字 / 坏版本 / 坏 schema / 同名重复各拒一次，整批不落地。
+    assert!(matches!(
+        StaticSignalRegistry::new([SignalDefinition::new("a/b", 1, json!({}))]),
+        Err(RegistryError::BadDefinition(_))
+    ));
+    assert!(matches!(
+        StaticSignalRegistry::new([SignalDefinition::new("app.answer", 0, json!({}))]),
+        Err(RegistryError::BadDefinition(_))
+    ));
+    assert!(matches!(
+        StaticSignalRegistry::new([SignalDefinition::new("app.answer", 1, json!({ "type": "nonsense" }))]),
+        Err(RegistryError::BadDefinition(_))
+    ));
+    let dup = || {
+        StaticSignalRegistry::new([
+            SignalDefinition::new("app.answer", 1, json!({})),
+            SignalDefinition::new("app.answer", 2, json!({})),
+        ])
+    };
+    assert!(matches!(dup(), Err(RegistryError::Duplicate(_))));
+
+    // 合法装载：归属、token、扩展归属都从这一个来源解析。
+    let registry = StaticSignalRegistry::new([
+        SignalDefinition::new("app.answer", 2, json!({ "type": "object" }))
+            .from_extension("chat-bridge"),
+        SignalDefinition::new("pi.submission-settled", 1, json!({})),
+    ])
+    .expect("合法装载");
+    let resolved = registry.resolve("app.answer").unwrap();
+    assert_eq!(resolved.version, 2);
+    assert!(resolved.migrate.is_none());
+    assert_eq!(registry.extension_of("app.answer").as_deref(), Some("chat-bridge"));
+    assert_eq!(registry.extension_of("pi.submission-settled"), None, "内置没有归属");
+    assert!(registry.resolve("nope").is_none(), "没注册的名字解析不到");
+
+    // token 从定义构造：名字 / 版本 / schema（含 migrate）一次到位。
+    let token = registry.token("app.answer").unwrap();
+    assert_eq!(token.name(), "app.answer");
+    assert_eq!(token.version(), 2);
+    assert!(registry.token("nope").is_none());
+
+    // 重发同名 = 替换（扩展重载自己的定义）。
+    registry
+        .publish([SignalDefinition::new("app.answer", 3, json!({ "type": "object" }))])
+        .unwrap();
+    assert_eq!(registry.resolve("app.answer").unwrap().version, 3);
+}
+
+// ── #160 C：结果域与 deadline / abort / terminal 的组合 ─────────────────────────────
+
+#[tokio::test]
+async fn c160_delivery_results_combine_with_deadline_abort_and_terminal() {
+    let path = temp_db("combos");
+    let clock = Arc::new(ManualClock::new(1_000));
+    let (session, host) = open_host(&path, clock.clone());
+    conversation(&session, 2).await;
+
+    // 组合 A：terminal closed —— 终态任务上投递 = closed。
+    let task = started_task(&clock, &host, 2).await;
+    host.terminate(task.id, json!({ "status": "completed", "result": {} }))
+        .await
+        .unwrap();
+    assert_eq!(
+        host.signal(task.id, &answer(), "answer", json!({ "text": "x" })).await.unwrap(),
+        SignalResult::Closed
+    );
+
+    // 组合 B：abort-marked closed。
+    let task = started_task(&clock, &host, 2).await;
+    host.set_abort(task.id, None).await.unwrap();
+    assert_eq!(
+        host.signal(task.id, &answer(), "answer", json!({ "text": "x" })).await.unwrap(),
+        SignalResult::Closed
+    );
+
+    // 组合 C：invalid（值不合 schema）× duplicate：先投合法值，再投坏值 —— duplicate 在前
+    // （步骤 3 先于值校验？不：invalid（步骤 2）先于 duplicate（步骤 3））。
+    let task = started_task(&clock, &host, 2).await;
+    assert_eq!(
+        host.signal(task.id, &answer(), "answer", json!({ "text": 42 })).await.unwrap(),
+        SignalResult::Invalid,
+        "不合 schema 的值是 invalid"
+    );
+    host.signal(task.id, &answer(), "answer", json!({ "text": "ok" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        host.signal(task.id, &answer(), "answer", json!({ "text": 42 })).await.unwrap(),
+        SignalResult::Duplicate,
+        "key 上已有值：连坏值也是 duplicate（duplicate 先看 key，不看新值）"
+    );
+
+    // 组合 D：not_found。
+    assert_eq!(
+        host.signal(999, &answer(), "answer", json!({ "text": "x" })).await.unwrap(),
+        SignalResult::NotFound
+    );
+
+    drop(host);
+    drop(session);
+}
