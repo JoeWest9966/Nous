@@ -1182,3 +1182,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   可能比它小也可能大（判据夹具里的 300 就比它大），顺序变成 user → 答案 → 最后一条是 assistant。
 - 解：续跑的答案 id 一律由提交点 `mint_id()` 先铸（再在提交里铸 `pi.user`）；successor 的
   `input.entry_id` 用 `0` 哨兵，表示「自己答上时再铸」。
+
+## 2026-12-24 · 连发两条消息时第二条永远留在 `pi.inbox` 里没人放
+
+- 症状：`faux_scenarios` 的 `multi-message` 只出现一条 `message_end`，第二条 submission 停在
+  `queued`；两条 POST 之间隔 0.5 秒就绿。
+- 根因：final 边界「先读 `pi.inbox` + 活动范围，再提交」，准入是另一条提交，能在这两步之间插
+  进来；边界照旧按「inbox 空」提交，排队项再也没人放。
+- 解：边界改成决策区（读之前取 `WorldStamp`，`commit_if_unchanged` 不成立就重读重算）；
+  `postTools` 边界同样是这个形状，接 wire steer（#159）时必须一起改。

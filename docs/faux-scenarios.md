@@ -13,27 +13,58 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 
 ## 目录（票面第 6 节的 11 条）
 
-| # | 名字 | 来源 | 能画什么 |
-|---|---|---|---|
-| 1 | `multi-message` | provider | 连发两条消息，两条 `message_end`（`entryId` 不同） |
-| 2 | `afterrun` | 状态 | `pi.live.run.afterRun.tasks` + 活 `pi.afterRun` 任务；答已经落库、会话仍忙 |
-| 3 | `retry-poll-limit` | 状态 | `generation.retry` / `deferred.pollAt` / `run.turns=5` / `runFailure.reason=turn_limit` |
-| 4 | `park` | 状态 | 工具槽 `sleeping` / `waiting`；任务 `sleeping`（带 signal 键）与 `waiting`（`policy:any`） |
-| 5 | `approval` | 状态 | 审批门：等着的键、已到未消费的键、过期值（不进快照）；工具槽 `sleeping` |
-| 6 | `nested` | 状态 | 父工具 + 两个嵌套槽（`parentCallId` / `taskId` / `output` / `summary`） |
-| 7 | `steer-followup` | 状态 | `pi.inbox` 的 steer / followUp 顺序、`run.inputs`、`submissions` 的 `requestId` |
-| 8 | `reset-handoff` | 状态 | `context.startEntryId` 落在 `pi.reset`（handoff 正文在 entry 里），旧 entry 仍在 |
-| 9 | `compaction` | 状态 | `live.compactions` / `compactionFailure` / `pi.compaction` entry 与 `firstKept` 边界 |
-| 10 | `recovered` | 状态 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清（扩展那一半看 `pi.ext` 文档 / `/v1/extensions`，本场景不伪造扩展进程） |
-| 11 | `slow-stream` | provider | 40 token/s 的长回答：多帧 `message_update`，客户端可自己验慢消费者 |
+| # | 名字 | 来源 | 证据 | 能画什么 |
+|---|---|---|---|---|
+| 1 | `multi-message` | provider | 真行为驱动 | 连发两条消息，两条 `message_end`（`entryId` 不同） |
+| 2 | `afterrun` | 状态 | 静态状态布景 | `pi.live.run.afterRun.tasks` + 活 `pi.afterRun` 任务；答已经落库、会话仍忙 |
+| 3 | `retry-poll-limit` | 状态 | 静态状态布景 | `generation.retry` / `deferred.pollAt` / `run.turns=5` / `runFailure.reason=turn_limit` |
+| 4 | `park` | 状态 | 静态状态布景 | 工具槽 `sleeping` / `waiting`；任务 `sleeping`（带 signal 键）与 `waiting`（`policy:any`） |
+| 5 | `approval` | 状态 | 静态状态布景 | 审批门：等着的键、已到未消费的键、过期值（不进快照）；工具槽 `sleeping` |
+| 6 | `nested` | 状态 | 静态状态布景 | 父工具 + 两个嵌套槽（`parentCallId` / `taskId` / `output` / `summary`） |
+| 7 | `steer-followup` | 状态 + provider | 布景 + 真行为驱动 | `pi.inbox` 的 steer / followUp 顺序、`run.inputs`、`submissions` 的 `requestId`；`POST /messages`（忙 → 排队）与 `POST /abort`（keep 留着 / 其余撤）**真跑** |
+| 8 | `reset-handoff` | 状态 | 静态状态布景 | `context.startEntryId` 落在 `pi.reset`（handoff 正文在 entry 里），旧 entry 仍在 |
+| 9 | `compaction` | 状态 | 静态状态布景 | `live.compactions` / `compactionFailure` / `pi.compaction` entry 与 `firstKept` 边界 |
+| 10 | `recovered` | 状态 | 静态状态布景 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清（扩展那一半看 `pi.ext` 文档 / `/v1/extensions`，本场景不伪造扩展进程） |
+| 11 | `slow-stream` | provider | 真行为驱动 | 40 token/s 的长回答：多帧 `message_update`，客户端可自己验慢消费者 |
 
-**诚实边界**：`状态` 场景给的是**形状**，不是引擎把状态跑过去的过程（park / 审批 / 压缩 /
-steer / reset 的转移动本体在 `#133–#155`）。真崩溃中间态（半截正文 + 未收尾提交）由
-`crates/Nous/Sessions/tests/turn_resume_orphans.rs` 在真重启上验，不在这里伪造。
+**证据那一列怎么读（`#160` F5）**：只有「真行为驱动」能当**功能本体 / 恢复语义通过**的证据；
+「静态状态布景」只证明「客户端要画的那个形状存在」，转移动本身由 #133–#155 各自的判据与
+`scripts/verify.sh` 的 kill -9 矩阵负责。这一列与 `nous_server::scenarios::CATALOG` 的
+`Evidence` 逐字对照，有判据守着（`every_scenario_labels_its_evidence_and_the_doc_agrees`）。
+
+## 场景 7 的 inbox 由真准入写（`#160` F2 / F3）
+
+`pi.inbox` 的项**不是**手写的目标状态：种子先放「会话正在跑」的布景（`pi.live.run` 与一条活
+`pi.generation`），然后走 `harness::submissions::admit` —— 与 `POST /messages` 同一条生产准入
+路径 —— 写两条排队输入：
+
+- 一条 `{"mode":"steer","onAbort":"keep"}`（abort 时留着）；
+- 一条 `{"mode":"followUp"}`（默认 `withdraw`，abort 时撤回）。
+
+客户端据此能跑的两条真链路（`crates/Nous/Server/tests/faux_scenarios.rs` 里都有）：
+
+1. `POST /v1/sessions/1/messages`（`whenBusy: "queue"`，忙时）→ 202 `queued`，新项进
+   `pi.inbox.items[]` **队尾**；
+2. `POST /v1/sessions/1/abort` → job：`onAbort:"keep"` 的那条还留在 `items[]` 里，另外两条的
+   submission 结算成 `unanswered` / `reason:"aborted"`。
+
+**队列顺序的唯一真相是 `pi.inbox.items[]` 的数组顺序**（`wire.md` 首帧那一节）：`submissions[]`
+按 id 升序只是稳定顺序，客户端按 `id` 关联，不从它的下标推「下一条会答谁」。`pi.inbox` 没有
+增量帧 —— 队列变了就重连拿一份新 `snapshot`（替换基线）再画。
+
+## 首帧与 SSE 帧的夹具（`#160` F4）
+
+`fixtures/desk-79/` 里是**真进程产出的**首帧（每个场景一份 `*.first-frame.json`）与
+provider/驱动场景的帧序列（`*.frames.jsonl`）。生成器是
+`scripts/capture-desk-frames.sh`（起真进程、真 HTTP、真 SSE，跑完 kill 掉），判据在
+`crates/Nous/Server/tests/desk_frames.rs`：既校验夹具本身的形状，也真起进程比对**键集**——
+夹具与引擎漂了就是红。Desk 侧只读这些 JSON 与 `wire.md`，不需要读 Rust 类型。
 
 ## 判据
 
 - `crates/Nous/Server/tests/faux_scenarios.rs`：逐条起真进程、读 SSE 首帧、按场景断言；
-  `multi-message` / `slow-stream` 还断言帧序列；未知名字断言拒绝启动。
-- `nous_server::scenarios::CATALOG` 的 11 条与票面编号一一对应（单元测试）。
+  `multi-message` / `slow-stream` 还断言帧序列，`steer-followup` 断言准入 / abort 的真链路；
+  未知名字断言拒绝启动。
+- `nous_server::scenarios::CATALOG` 的 11 条与票面编号一一对应，`Evidence` 与本文表一致
+  （单元测试）。
 - 能力块（`/v1/capabilities.agent`）说明这些场景对应的功能是否已实现 —— 场景不改变能力声明。

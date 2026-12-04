@@ -3948,7 +3948,7 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
 同一个任务），不再造第二个身份。
 
 **决定 2：首帧快照在同一个读事务里取全量，`seq` 是切点。**
-`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 = 队列顺序）、
+`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 —— **不是**队列顺序，见 #160 F1 的追改）、
 `documents`（会话作用域当前值）、`signals`（等待键 + early signal）、`context`（reset/handoff/
 compaction 边界）全部内嵌。不内嵌任何要靠第二个 GET 去对账的东西。终态任务不进快照：线上调度器
 心跳有十几万行，按库龄增长的首帧不是一个客户端基线。
@@ -4528,3 +4528,29 @@ turns / 输入仍打开）、`e160_a_crash_after_the_handover_resumes_the_succes
 ② successor 任务在库里是**只增**的：长 `onYield` 循环会按段数留下 `pi.generation` 记录
 （旧实现只有一条）—— 客户端的任务列表要能接受这一点；
 ③ `pi.live.run.first` 沿用第一段的值（上游同样只搬 `taskId`）。
+
+## 2026-12-24 · #160 F：队列顺序的唯一真相是 `pi.inbox.items[]`，final 边界进决策区
+
+1. **队列顺序不来自 `submissions` 的数组**（推翻 #156 的写法）。`snapshot.submissions[]` 按
+   `id` 升序，只是稳定顺序；客户端按 `id` 与 `pi.inbox.items[]`（= submission id）**关联**，
+   顺序一律读那份文档的**数组顺序**。`wire.md` 首帧一节补了 `InboxItem` 的字段表
+   （`{mode, id, content, entry?, onAbort?}`）与「没有增量帧、重连拿替换基线」。
+2. **faux 场景 7 的 inbox 由真准入写**：种子只放「会话正在跑」的布景（`pi.live.run` + 一条活
+   `pi.generation`），排队项走 `harness::submissions::admit`（与 `POST /messages` 同一条路）；
+   验收侧再真发一条（忙 → 排队）与一次 `POST /abort`（`onAbort: "keep"` 留着、其余撤成
+   `unanswered`/`aborted`）。旧的 `{kind, submissionId, requestId}` 手写形状删除 —— 那不是
+   `InboxItem`，客户端照它写会与真引擎分叉。
+3. **每条场景标注「真行为驱动 / 静态状态布景」**（`scenarios::Evidence` + `docs/faux-scenarios.md`
+   的表，两边逐字对照有判据守着）。布景不是功能本体 / 恢复语义的证据。
+4. **final 边界进决策区**（顺带修掉一个输入可能丢失的竞态）：边界原先「先读 `pi.inbox` 与活动
+   范围、再提交」，而准入是**另一条提交** —— 它能在两者之间插进来一条排队输入，于是边界照旧
+   按「inbox 空」提交，那条输入永远留在 `pi.inbox` 里没人放。现在先取 `WorldStamp`、写时
+   `commit_if_unchanged`，世界变了就重读重算（最多 5 次，重试只烧 id 不落写）。
+   **可观察差异**：`faux_scenarios` 的 `multi-message` 连发两条不再是「第二条丢在 inbox 里」
+   （修前必现，修后两条各一条 `message_end`）。
+
+**反悔点**：① `submissions[]` 的 id 升序仍是契约（稳定顺序不能改成任意序）；② 边界重试用尽
+会让 run faulted（带 `final boundary kept racing …` 文本）—— 真出现说明有第三个写者在同一会话
+上高频率提交，先查那条线；③ **`postTools` 边界（steer 的落点）同一个形状的竞态还在**：
+HTTP 今天没有 steer 入口（`#159` 拥有 wire steer），接上之前它不可达，接的人必须把它也搬进
+决策区。

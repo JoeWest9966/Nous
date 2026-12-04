@@ -115,6 +115,30 @@ fn frames(raw: &str) -> Vec<Value> {
         .collect()
 }
 
+/// 首帧里 `pi.inbox` 的 `items[]`（队列顺序 = 数组顺序，`#160` F1）。
+fn inbox_items(snapshot: &Value) -> Vec<Value> {
+    snapshot["documents"]
+        .as_array()
+        .map(|documents| documents.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .find(|document| document["kind"] == json!("pi.inbox"))
+        .map(|document| {
+            document["value"]["items"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+/// 不带 body 的 POST（`POST /v1/sessions/:id/abort` 的契约就是无 body）。
+fn post_empty(url: &str) -> (String, String) {
+    let out = curl(&["-w", "\n%{http_code}", "-X", "POST", url]);
+    let (payload, code) = out.rsplit_once('\n').expect("curl 带 http_code");
+    (code.trim().to_string(), payload.to_string())
+}
+
 /// 读 1 秒 SSE（snapshot 立刻到；场景状态不许等轮次）。
 fn snapshot(server: &Server, session: i64) -> (Value, Vec<Value>) {
     let path = server.dir().join("sse.json");
@@ -212,18 +236,41 @@ fn check(scenario: &str, snapshot: &Value) {
             assert_eq!(nested[1]["status"], json!("done"));
         }
         "steer-followup" => {
-            let inbox = snapshot["documents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|document| document["kind"] == json!("pi.inbox"))
-                .expect("pi.inbox");
-            assert_eq!(inbox["value"]["items"][0]["kind"], json!("steer"));
-            assert_eq!(inbox["value"]["items"][1]["kind"], json!("followUp"));
+            // `#160` F2：inbox 项是**真 `InboxItem` 形状** `{mode, id, content, entry?, onAbort?}`；
+            // 旧夹具手写的 `{kind, submissionId, requestId}` 一个键都不许留。
+            let items = inbox_items(snapshot);
+            assert_eq!(items.len(), 2, "两条排队输入：{items:#?}");
+            assert_eq!(items[0]["mode"], json!("steer"));
+            assert_eq!(items[0]["content"], json!("wait, answer this instead"));
+            assert_eq!(items[0]["onAbort"], json!("keep"), "abort 时要留下来的那条");
+            assert!(items[0]["id"].is_i64(), "队列项的身份是 id");
+            assert_eq!(items[1]["mode"], json!("followUp"));
+            assert!(
+                items[1].get("onAbort").is_none(),
+                "默认是 withdraw，不写这个键：{}",
+                items[1]
+            );
+            for item in &items {
+                for wrong in ["kind", "submissionId", "requestId"] {
+                    assert!(
+                        item.get(wrong).is_none(),
+                        "`{wrong}` 不是 InboxItem 的字段：{item}"
+                    );
+                }
+            }
+            // 队列顺序 = 数组顺序；submissions 按 id 关联（不是靠数组顺序推队列）。
             let submissions = snapshot["submissions"].as_array().unwrap();
-            assert_eq!(submissions[0]["requestId"], json!("req-steer"));
-            assert_eq!(submissions[1]["requestId"], json!("req-follow"));
-            assert_eq!(snapshot["live"]["run"]["inputs"], json!([51, 52]));
+            let by_request = |request: &str| {
+                submissions
+                    .iter()
+                    .find(|record| record["requestId"] == json!(request))
+                    .unwrap_or_else(|| panic!("submission {request}：{submissions:?}"))
+            };
+            assert_eq!(items[0]["id"], by_request("req-steer")["id"]);
+            assert_eq!(items[1]["id"], by_request("req-follow")["id"]);
+            assert_eq!(by_request("req-steer")["status"], json!("queued"));
+            assert_eq!(by_request("req-follow")["status"], json!("queued"));
+            assert_eq!(snapshot["live"]["run"]["inputs"], json!([12]), "run 的输入是那条 placed 提交");
         }
         "reset-handoff" => {
             assert_eq!(snapshot["context"]["boundary"]["kind"], json!("pi.reset"));
@@ -283,6 +330,56 @@ fn every_state_scenario_serves_its_shape_over_real_sse() {
         let session = session_of(&server);
         let (first, _) = snapshot(&server, session);
         check(scenario.name, &first);
+    }
+}
+
+/// 场景 7（`#160` F3）：inbox 与 abort 的 keep/withdraw 都由**生产路径**驱动 ——
+/// 准入写队列（`POST /messages`）、abort 撤队（`POST /abort`），不是启动时预写一张目标状态。
+#[test]
+fn the_steer_followup_scenario_is_driven_by_admission_and_abort() {
+    let server = Server::start("steer-followup");
+    let session = session_of(&server);
+    let (first, _) = snapshot(&server, session);
+    let items = inbox_items(&first);
+    assert_eq!(items.len(), 2, "种子里的两条排队输入：{items:#?}");
+
+    // 1. 忙时会话再接一条：真 HTTP 准入把它排到**队尾**（顺序 = 数组顺序）。
+    let (code, body) = post_json(
+        &server.url(&format!("/v1/sessions/{session}/messages")),
+        json!({ "content": "one more", "requestId": "req-http", "whenBusy": "queue" }),
+    );
+    assert_eq!(code, "202", "忙时受理：{body}");
+    assert_eq!(body["status"], json!("queued"), "{body}");
+    let (second, _) = snapshot(&server, session);
+    let items = inbox_items(&second);
+    assert_eq!(items.len(), 3, "准入真把项写进 pi.inbox：{items:#?}");
+    assert_eq!(items[2]["id"], body["submissionId"], "队尾 = 刚受理的那条");
+    assert_eq!(items[2]["mode"], json!("followUp"));
+    assert_eq!(items[2]["content"], json!("one more"));
+
+    // 2. abort（生产路径）：`onAbort: "keep"` 的那条留着，其余撤成 unanswered/aborted。
+    let (code, _) = post_empty(&server.url(&format!("/v1/sessions/{session}/abort")));
+    assert_eq!(code, "200");
+    let (third, _) = snapshot(&server, session);
+    let items = inbox_items(&third);
+    assert_eq!(items.len(), 1, "只留 onAbort:keep 的那条：{items:#?}");
+    assert_eq!(items[0]["mode"], json!("steer"));
+    assert_eq!(items[0]["content"], json!("wait, answer this instead"));
+    let submissions = third["submissions"].as_array().unwrap().clone();
+    let by_request = |request: &str| {
+        submissions
+            .iter()
+            .find(|record| record["requestId"] == json!(request))
+            .unwrap_or_else(|| panic!("submission {request}：{submissions:?}"))
+    };
+    assert_eq!(by_request("req-steer")["status"], json!("queued"), "keep 的留着");
+    for withdrawn in ["req-follow", "req-http"] {
+        assert_eq!(
+            by_request(withdrawn)["status"],
+            json!("unanswered"),
+            "{withdrawn} 被 abort 撤回"
+        );
+        assert_eq!(by_request(withdrawn)["reason"], json!("aborted"));
     }
 }
 
@@ -382,6 +479,132 @@ fn the_slow_stream_scenario_emits_incremental_frames_before_the_end() {
     }
     assert!(updates >= 2, "慢流要多帧增量（实测 {updates}）");
     assert!(ended, "慢流最终要收尾（message_end）");
+}
+
+// ── `#160` F4：Desk #79 的真首帧 / 帧序列夹具 ─────────────────────────
+
+/// `fixtures/desk-79/` 的绝对路径（生成器：`scripts/capture-desk-frames.sh`）。
+fn desk_fixture(name: &str, suffix: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../fixtures/desk-79")
+        .join(format!("{name}.{suffix}"))
+}
+
+fn desk_first_frame(name: &str) -> Value {
+    let path = desk_fixture(name, "first-frame.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "{} 读不出来（{error}）；先跑 scripts/capture-desk-frames.sh",
+            path.display()
+        )
+    });
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{} 不是 JSON：{error}", path.display()))
+}
+
+fn desk_frames(name: &str) -> Vec<Value> {
+    let path = desk_fixture(name, "frames.jsonl");
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} 读不出来（{error}）", path.display()));
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).expect("帧是 JSON"))
+        .collect()
+}
+
+fn object_keys(value: &Value) -> Vec<String> {
+    let mut keys: Vec<String> = value
+        .as_object()
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort_unstable();
+    keys
+}
+
+/// 夹具本身必须是**真快照基线**：信封 + 稳定身份 + `entries` 唯一且新的在前。
+#[test]
+fn every_desk_fixture_is_a_snapshot_baseline_with_stable_identities() {
+    for scenario in nous_server::scenarios::CATALOG {
+        let name = scenario.name;
+        let frame = desk_first_frame(name);
+        assert_eq!(frame["type"], json!("snapshot"), "{name}: 首帧是 snapshot");
+        assert_eq!(frame["sessionId"], json!(1), "{name}: 每帧挂会话");
+        assert!(frame["seq"].as_i64().unwrap_or(0) >= 1, "{name}: 切点 seq");
+        assert_eq!(frame["session"]["id"], json!(1), "{name}: session 是那一条");
+        for key in ["entries", "tasks", "submissions", "documents"] {
+            assert!(frame[key].is_array(), "{name}: 基线要有 {key} 数组");
+        }
+
+        let entries = frame["entries"].as_array().unwrap();
+        let ids: Vec<i64> = entries
+            .iter()
+            .map(|entry| entry["id"].as_i64().expect("entry.id 是数字"))
+            .collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(ids.len(), unique.len(), "{name}: 基线里 entry id 不许重复");
+        assert!(
+            ids.windows(2).all(|pair| pair[0] > pair[1]),
+            "{name}: entries 是新的在前（id 降序）：{ids:?}"
+        );
+        for task in frame["tasks"].as_array().unwrap() {
+            assert!(task["id"].is_i64(), "{name}: 任务身份是 taskId：{task}");
+        }
+        for submission in frame["submissions"].as_array().unwrap() {
+            assert!(
+                submission["id"].is_i64(),
+                "{name}: 提交身份是 submissionId：{submission}"
+            );
+        }
+        for document in frame["documents"].as_array().unwrap() {
+            assert!(document["kind"].is_string(), "{name}: 文档要有 kind");
+            assert!(
+                document.get("value").is_some(),
+                "{name}: 文档给的是当前值（不是 delta）：{document}"
+            );
+        }
+
+        let frames = desk_frames(name);
+        assert_eq!(frames[0]["type"], json!("snapshot"), "{name}: 帧序列以快照开头");
+        assert!(!frames.is_empty(), "{name}: 帧序列不许空");
+        for frame in &frames {
+            assert_eq!(frame["sessionId"], json!(1), "{name}: 每帧挂会话");
+            assert!(frame["seq"].as_i64().unwrap_or(0) >= 1, "{name}: 每帧挂 seq");
+        }
+        // provider 驱动的场景必须真出过答案帧；慢流还要有增量帧。
+        if scenario.evidence == nous_server::scenarios::Evidence::Driven {
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame["type"] == json!("message_end")),
+                "{name}: 真行为驱动却连一条 message_end 都没有"
+            );
+        }
+        if name == "slow-stream" {
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame["type"] == json!("message_update")),
+                "慢流场景要有 message_update"
+            );
+        }
+    }
+}
+
+/// 夹具与引擎漂了就是红：真起进程，比首帧的**键集**。
+#[test]
+fn the_checked_in_desk_fixtures_still_match_the_engine() {
+    for name in ["park", "steer-followup"] {
+        let fixture = desk_first_frame(name);
+        let server = Server::start(name);
+        let session = session_of(&server);
+        let (live, _) = snapshot(&server, session);
+        assert_eq!(
+            object_keys(&fixture),
+            object_keys(&live),
+            "{name}: 首帧的顶层键集与 fixtures/desk-79 不一致 —— 重新跑 scripts/capture-desk-frames.sh"
+        );
+    }
 }
 
 /// 场景名写错时进程**拒绝启动**，不许静默跑一个空场景。

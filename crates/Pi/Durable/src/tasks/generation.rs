@@ -660,20 +660,92 @@ async fn settle_boundary(
     Ok(writes)
 }
 
+/// final 边界最多重来几次：见 [`apply_final_boundary`] 的决策区说明。
+const BOUNDARY_ATTEMPTS: u32 = 5;
+
+/// 一次边界尝试的结果：写完 / 世界变了重来 / 真错。
+enum BoundaryAttempt {
+    Done,
+    Retry,
+    Failed(String),
+}
+
 /// **final 边界**（spec §6）：答案 entry + 结算本轮输入 + 放下排队项 +
 /// （有选中 user 时）**同一提交**里起后继 generation。
 ///
 /// `answer_entry` 为 `None` 表示答案 entry **已经**落过（`yield` 相位里它先落、任务再决定它是否
 /// 成立），这一次只放边界。后继任务的 `pi.live.run` 指向它、`inputs` 是选中的 user submission；
 /// `run_generation` 会继续驱动它。没有选中 user 时删掉 `run`，会话回到 idle。
+///
+/// ## 为什么是**决策区**（先取世界印章、写时比对、不等就重来）
+///
+/// 边界要读三样东西（`pi.inbox`、活动范围 head、`pi.live`），再把「放哪些项 + 结算哪些输入 +
+/// 起不起后继」写成**一次**提交。准入（`harness::submissions::admit`，`POST /messages` 走它）
+/// 是**另一条提交**：它能在「边界读完 inbox」与「边界落库」之间插进来一条排队的用户输入。
+/// 那时边界照旧提交「inbox 空的结论」，排队项就永远留在 `pi.inbox` 里没人放 —— 用户的话丢了
+/// （`#160` F：`faux_scenarios` 的 `multi-message` 连发两条即复现）。
+///
+/// 上游用事务解决（读与写同一个 `tx`）；本库的提交是一批写，所以用同一条纪律：读之前取
+/// `WorldStamp`，提交时 `commit_if_unchanged` —— 世界变了就**一个写都不落**，重读重算。
+/// 重试会烧掉几个 entry / 任务 id（`mint_id` 只推进内存分配器，不落盘），没有别的副作用。
 async fn apply_final_boundary(
+    rt: &TaskRuntime,
+    input: &GenerationInput,
+    model: &Value,
+    answer_entry: Option<Value>,
+    answer_id: Id,
+    last: Option<Id>,
+) -> Result<(), String> {
+    for attempt in 0..BOUNDARY_ATTEMPTS {
+        // 印章必须先于任何读：它不是「读过之后再看一眼」，而是「这些读属于哪一版世界」。
+        let stamp = rt.world().await.map_err(|error| error.to_string())?;
+        match final_boundary_once(rt, stamp, input, model, &answer_entry, answer_id, last).await {
+            BoundaryAttempt::Done => return Ok(()),
+            BoundaryAttempt::Retry if attempt + 1 < BOUNDARY_ATTEMPTS => continue,
+            BoundaryAttempt::Retry => {
+                return Err(format!(
+                    "final boundary kept racing with a concurrent admission {BOUNDARY_ATTEMPTS} times"
+                ))
+            }
+            BoundaryAttempt::Failed(message) => return Err(message),
+        }
+    }
+    Err("final boundary made no attempt".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn final_boundary_once(
+    rt: &TaskRuntime,
+    stamp: crate::session::WorldStamp,
+    input: &GenerationInput,
+    model: &Value,
+    answer_entry: &Option<Value>,
+    answer_id: Id,
+    last: Option<Id>,
+) -> BoundaryAttempt {
+    match build_final_boundary(rt, input, model, answer_entry.clone(), answer_id, last).await {
+        Err(message) => BoundaryAttempt::Failed(message),
+        Ok((writes, outcome)) => match rt
+            .commit_if_unchanged(stamp, Some(NextState::Terminal { outcome }), writes)
+            .await
+        {
+            Ok(_) => BoundaryAttempt::Done,
+            Err(crate::tasks::state::CommitError::Retry { .. }) => BoundaryAttempt::Retry,
+            Err(error) => BoundaryAttempt::Failed(error.to_string()),
+        },
+    }
+}
+
+/// 算一次边界的全部写 + outcome（`final_boundary_once` 的纯前半，不提交）。
+#[allow(clippy::too_many_arguments)]
+async fn build_final_boundary(
     rt: &TaskRuntime,
     input: &GenerationInput,
     model: &Value,
     answer_entry: Option<Value>,
     mut answer_id: Id,
     last: Option<Id>,
-) -> Result<(), String> {
+) -> Result<(Vec<StorageWrite>, Value), String> {
     let now = rt.now_ms().max(0) as u64;
     let task_id = rt.task_id();
     let inbox = rt
@@ -794,10 +866,7 @@ async fn apply_final_boundary(
         result["last"] = json!(last);
     }
     let outcome = json!({ "status": "completed", "result": result });
-    rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), writes)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok((writes, outcome))
 }
 
 /// 把 run 以「没答上」结束（失败/终态）：删 run/generation，写 runFailure。

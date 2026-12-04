@@ -1,0 +1,124 @@
+{
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "generation": {
+          "attempt": 3,
+          "deferred": {
+            "pollAt": 1700000009000
+          },
+          "retry": {
+            "at": 1700000005000,
+            "error": "rate limited"
+          },
+          "startedAt": 1700000000000
+        },
+        "run": {
+          "first": 12,
+          "inputs": [
+            11
+          ],
+          "taskId": 70,
+          "turns": 5
+        },
+        "runFailure": {
+          "inputs": [
+            11
+          ],
+          "reason": "turn_limit",
+          "taskId": 70
+        }
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": 11,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "keep going",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "keep going"
+    }
+  ],
+  "live": {
+    "generation": {
+      "attempt": 3,
+      "deferred": {
+        "pollAt": 1700000009000
+      },
+      "retry": {
+        "at": 1700000005000,
+        "error": "rate limited"
+      },
+      "startedAt": 1700000000000
+    },
+    "run": {
+      "first": 12,
+      "inputs": [
+        11
+      ],
+      "taskId": 70,
+      "turns": 5
+    },
+    "runFailure": {
+      "inputs": [
+        11
+      ],
+      "reason": "turn_limit",
+      "taskId": 70
+    }
+  },
+  "seq": 1,
+  "session": {
+    "archived": null,
+    "busy": "sleeping",
+    "id": 1,
+    "last": {
+      "id": 11,
+      "kind": "pi.user",
+      "text": "keep going"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000000
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": false,
+      "conversationId": 1,
+      "id": 70,
+      "input": {},
+      "kind": "pi.generation",
+      "state": {
+        "checkpoint": {
+          "phase": "retry"
+        },
+        "status": "sleeping",
+        "until": 1700000005000
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}

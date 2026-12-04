@@ -510,6 +510,7 @@ cacheWrite / reasoning 分项和 cost。
 | run | `pi.live.run.taskId`（generation 的任务；**没有**单独的 `runId`） |
 | 任务 | `taskId`（`task_failed.taskId`、快照 `tasks[].id`、`live.compactions[].taskId` …） |
 | 提交 / 输入 | `submissionId`、`requestId`（幂等锚） |
+| 队列项 | `pi.inbox.items[].id`（= submission id）；**顺序 = 数组顺序**，不是 id |
 | 工具调用 | `callId`；嵌套调用再加 `parentCallId`（=`<父 callId>/<key>` 的前缀） |
 | 消息 / entry | `messageId`（= entry id）、`entryId`（`entry.id`） |
 
@@ -530,10 +531,33 @@ cacheWrite / reasoning 分项和 cost。
 | `entries` | entry 历史，**新的在前**；唯一的时间源 | 同前 |
 | `live` | **完整 `pi.live`**：`run`（`taskId` / `inputs` / `turns` / `first` / `afterRun` / `yield`）、`generation`（`attempt` / `startedAt` / `message` / `retry` / `deferred`）、`tools`、`nestedTools`、`compactions`、`compactionFailure`、`runFailure` | 加法键 |
 | `tasks` | 活的 `tasks` 记录（`status != "terminal"`），id 升序 | 加法键 |
-| `submissions` | 还没收场的提交（`queued` / `placed` / `unanswered`），**id 升序 = 队列顺序** | 加法键 |
+| `submissions` | 还没收场的提交（`queued` / `placed` / `unanswered`），按 id 升序（**只是稳定顺序**：队列顺序不看这个数组，见下） | 加法键 |
 | `documents` | 会话作用域文档的当前值 `[{documentId, kind, key, value}]`（`pi.inbox` / `pi.agent` …） | 加法键 |
 | `signals` | 还没消费 / 没过期的等待键：`{taskId, signal, version?, key, deadline?, arrived}`。`arrived:true` = 值已到、任务还没消费（early signal） | 加法键 |
 | `context` | 当前上下文起点：`{startEntryId, boundary:{entryId, kind, head}}`。`pi.reset` 的 `head` 是自己；`pi.compaction` 的 `head` 是第一条保留的 entry（库里渲染成 `parent`）；两者都没有 = `startEntryId:null`（从第一条起） | 加法键 |
+
+**队列顺序的唯一真相是 `pi.inbox.items[]` 的数组顺序**（`#160` F1）。`documents` 里
+`kind == "pi.inbox"` 的那份是排队项的**有序数组**，客户端按数组顺序画「接下来会答哪几条」：
+
+```json
+{ "documentId": 110, "kind": "pi.inbox", "value": { "items": [
+  { "mode": "steer",    "id": 51, "content": "wait, answer this instead", "onAbort": "keep" },
+  { "mode": "followUp", "id": 52, "content": "then summarise the diff" }
+] } }
+```
+
+- `mode`：`steer`（插进当前 run 的下一步，工具轮边界放）/ `followUp`（排在 run 之后，final
+  边界放）/ `write`（被动写一条 entry，`entry` 是草稿）。
+- `id`：这一项的**身份**，= 对应的 `submissionId`。用 `submissions[]` 里的记录做**按 id
+  关联**（拿 `status` / `requestId` / 错误原因），**不要**用 `submissions[]` 的数组顺序推队列
+  顺序 —— 那个数组按 id 升序，只是稳定顺序。
+- `content`：用户输入（字符串，或 `pi-ai` 的段落数组）。
+- `entry`（可选）：被放置 entry 的 `{kind, data}`（缺席 = `pi.user`）。
+- `onAbort`（可选）：只有 `"keep"` 会出现 —— 会话 abort 时这一项**留着**排队；缺席 = `withdraw`
+  （abort 时撤回，对应 submission 结算 `unanswered` / reason `aborted`）。
+
+未知键原样透传（协议是哑的）。这份文档**没有**增量帧：队列变化在 SSE 上不可见，重连拿一份
+新 `snapshot`（它是替换基线）就是读到它的唯一方式。
 
 **`pi.live` 的 park / 结果槽（`#159` 第 3 条，全部是加法键）**：
 

@@ -8,6 +8,10 @@
 //!   但客户端要画的状态机今天就得有确定形状可跑。夹具只写库，之后照样是真 HTTP + SSE。
 //! - `Both`：两者都要（状态 + 脚本）。
 //!
+//! 每条场景另有一个 [`Evidence`]（`#160` F5）：**真行为驱动**（轮次 / 准入 / abort 真跑过）
+//! 还是**静态状态布景**（只证明形状）。布景不能当「功能本体或恢复语义通过」的证据；这一列
+//! 在 `docs/faux-scenarios.md` 的表里与 [`CATALOG`] 逐字对照（有判据守着）。
+//!
 //! 入口是一个环境变量：`NOUS_FAUX_SCENARIO=<name>`（名字见 [`CATALOG`]）。不设 = 零行为变化。
 //! 场景**不是产品功能**：它只在验收进程里开，判据是 `crates/Nous/Server/tests/faux_scenarios.rs`。
 //!
@@ -17,8 +21,14 @@
 //! `docs/faux-scenarios.md`。新增场景 = 往 [`CATALOG`] 加一行 + 一个 `seed_*` 分支。
 
 use pi_durable::session::{CommitOptions, Session};
+use pi_durable::types::{OnAbort, SubmissionDraft, WhenBusy};
 use pi_durable::{DocumentContent, StorageWrite};
 use serde_json::{json, Value};
+
+/// 场景 7 的名字：它比别的场景多一步 —— inbox 走真准入写（[`seed_steer_followup`]）。
+const STEER_FOLLOWUP: &str = "steer-followup";
+/// 夹具里固定的「现在」（epoch ms）。
+const NOW_MS: i64 = 1_700_000_000_000;
 
 /// 场景数据从哪来。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +41,31 @@ pub enum Source {
     Both,
 }
 
+/// 这条场景的证据强度（`#160` F5）：验收时它是「真行为驱动」还是「静态状态布景」。
+///
+/// 两者**不能混为一谈**：布景只证明「客户端要画的那个形状存在」，不证明状态机的转移动本身
+/// （那些由 #133–#155 各自的判据 + `scripts/verify.sh` 的 kill -9 矩阵负责）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    /// 真轮次 / 真准入 / 真 abort 跑出来的：断言的是**引擎行为**。
+    Driven,
+    /// 启动时写库的布景：只证明形状。
+    Fixture,
+    /// 有些是布景、关键那一半由真路径驱动（场景 7）。
+    Mixed,
+}
+
+impl Evidence {
+    /// 场景文档里用的那个词（`docs/faux-scenarios.md` 的「证据」列逐字用它）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Evidence::Driven => "真行为驱动",
+            Evidence::Fixture => "静态状态布景",
+            Evidence::Mixed => "布景 + 真行为驱动",
+        }
+    }
+}
+
 /// 一条场景的目录项。`covers` 直接对票面第 6 节的 11 条编号。
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
@@ -39,21 +74,23 @@ pub struct Scenario {
     /// 票面第 6 节的第几条（1..=11）。
     pub covers: u8,
     pub source: Source,
+    /// 这条场景能证明到哪一层（`#160` F5）。
+    pub evidence: Evidence,
 }
 
 /// 11 条场景。顺序就是票面第 6 节的顺序。
 pub const CATALOG: &[Scenario] = &[
-    Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider },
-    Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State },
-    Scenario { name: "retry-poll-limit", title: "retry / deferred poll / turn_limit", covers: 3, source: Source::State },
-    Scenario { name: "park", title: "sleeping / waiting / park / interrupted", covers: 4, source: Source::State },
-    Scenario { name: "approval", title: "审批 allow / deny / expire / duplicate / closed", covers: 5, source: Source::State },
-    Scenario { name: "nested", title: "nested tools 与输出 append / set", covers: 6, source: Source::State },
-    Scenario { name: "steer-followup", title: "steer / followUp + abort keep/withdraw", covers: 7, source: Source::State },
-    Scenario { name: "reset-handoff", title: "reset / handoff", covers: 8, source: Source::State },
-    Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State },
-    Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State },
-    Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider },
+    Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider, evidence: Evidence::Driven },
+    Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "retry-poll-limit", title: "retry / deferred poll / turn_limit", covers: 3, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "park", title: "sleeping / waiting / park / interrupted", covers: 4, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "approval", title: "审批 allow / deny / expire / duplicate / closed", covers: 5, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "nested", title: "nested tools 与输出 append / set", covers: 6, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "steer-followup", title: "steer / followUp + abort keep/withdraw", covers: 7, source: Source::Both, evidence: Evidence::Mixed },
+    Scenario { name: "reset-handoff", title: "reset / handoff", covers: 8, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider, evidence: Evidence::Driven },
 ];
 
 /// `NOUS_FAUX_SCENARIO` 的读取口（空串 = 没设）。只给组装根用。
@@ -129,16 +166,6 @@ fn user_entry(id: i64, text: &str, at: i64) -> StorageWrite {
     )
 }
 
-fn submission(id: i64, status: &str, request_id: &str) -> StorageWrite {
-    StorageWrite::Submission(json!({
-        "id": id,
-        "conversationId": SESSION,
-        "type": "input",
-        "status": status,
-        "requestId": request_id,
-    }))
-}
-
 /// `placed` 的 input 必须带它那条 entry（提交矩阵）；`queued` 不能带。
 fn placed_submission(id: i64, entry: i64, request_id: &str) -> StorageWrite {
     StorageWrite::Submission(json!({
@@ -149,20 +176,6 @@ fn placed_submission(id: i64, entry: i64, request_id: &str) -> StorageWrite {
         "entry": entry,
         "requestId": request_id,
     }))
-}
-
-fn document(id: i64, kind: &str, value: Value) -> StorageWrite {
-    StorageWrite::DocumentCreate {
-        id,
-        record: json!({
-            "id": id,
-            "kind": kind,
-            "scope": { "kind": "conversation", "conversationId": SESSION },
-            "history": "latest",
-            "fork": "current",
-        }),
-        content: DocumentContent::Base { version: 0, value },
-    }
 }
 
 /// 一个场景的整批写：会话 + （可选）状态 + 一条提交。
@@ -186,16 +199,63 @@ pub async fn seed(session: &Session, name: &str) -> Result<bool, String> {
     }
     let mut writes = vec![StorageWrite::Conversation(json!({ "id": SESSION }))];
     writes.extend(state_writes(scenario.name));
-    session
+    let outcome = session
         .commit(writes, CommitOptions::default())
         .await
         .map_err(|error| format!("seed {}: {error}", scenario.name))?;
+    // 拒绝是**安静的**（`CommitOutcome::refused`，不是 `Err`）：漏掉这一条，一条被拒的种子
+    // 会留下一个空场景 —— 那正是「空跑的绿」。
+    if let Some(refusal) = outcome.refused {
+        return Err(format!("seed {}: {refusal:?}", scenario.name));
+    }
+    // `#160` F3：`pi.inbox` **由生产准入路径写出来**（`harness::submissions::admit`，与
+    // `POST /messages` 同一条路），不是启动时手写一张目标状态。
+    if scenario.name == STEER_FOLLOWUP {
+        seed_steer_followup(session).await?;
+    }
     Ok(true)
+}
+
+/// 场景 7 的 inbox 由**真准入**写：会话先是一轮在跑的 run（`pi.live.run` 指着 70），
+/// 两条输入因此排队 —— 一条 `steer` 且 `onAbort: keep`，一条默认（`withdraw`）。
+///
+/// 为什么不在夹具里手写 `{kind, submissionId, requestId}`：那不是 `InboxItem` 的形状
+/// （`{mode, id, content, entry?, onAbort?}`），客户端照它写就会与真引擎分叉。
+async fn seed_steer_followup(session: &Session) -> Result<(), String> {
+    let now = NOW_MS.unsigned_abs();
+    for (request_id, content, when_busy, on_abort) in [
+        (
+            "req-steer",
+            "wait, answer this instead",
+            WhenBusy::Steer,
+            Some(OnAbort::Keep),
+        ),
+        ("req-follow", "then summarise the diff", WhenBusy::FollowUp, None),
+    ] {
+        let draft = SubmissionDraft::Input {
+            content: json!(content),
+            when_busy: Some(when_busy),
+            when_idle: None,
+            on_abort,
+            entry: None,
+            request_id: Some(request_id.to_string()),
+            notify: None,
+        };
+        let outcome = pi_durable::harness::submissions::admit(session, SESSION, &draft, now)
+            .await
+            .map_err(|error| format!("seed {STEER_FOLLOWUP} ({request_id}): {error}"))?;
+        debug_assert_eq!(
+            outcome.status,
+            pi_durable::types::SubmissionStatus::Queued,
+            "忙会话上的输入只能进队列"
+        );
+    }
+    Ok(())
 }
 
 /// 每条场景的状态夹具。`Provider` 场景只有空的会话，轮次由 faux 脚本驱动。
 fn state_writes(name: &str) -> Vec<StorageWrite> {
-    let now = 1_700_000_000_000_i64;
+    let now = NOW_MS;
     match name {
         // 1 / 11：真轮次，不需要状态。
         "multi-message" | "slow-stream" => Vec::new(),
@@ -312,23 +372,23 @@ fn state_writes(name: &str) -> Vec<StorageWrite> {
             user_entry(11, "run the script", now),
         ],
 
-        // 7：steer 已在当前 run 里、followUp 排在后面；abort 的 keep 语义看 `inputs`。
+        // 7：**inbox 走真准入写**（见 [`seed_steer_followup`]）。这里只放「会话正在跑」的布景：
+        // `pi.live.run` 指着 70，于是两条提交在准入时都只能排队；一条 `onAbort: keep`。
+        // 排队项本身**不**在这里写 —— 手写 `{kind, submissionId, requestId}` 是旧形状
+        // （`#160` F2）。abi 行为：`POST /v1/sessions/1/messages`（忙 → 排队）与
+        // `POST /v1/sessions/1/abort`（keep 留着 / 其余撤）都是生产的真路径。
         "steer-followup" => vec![
             live_write(json!({
-                "run": { "taskId": 70, "inputs": [51, 52], "turns": 1, "first": 11,
-                         "yield": { "answer": 11, "tasks": [] } },
+                "run": { "taskId": 70, "inputs": [12], "turns": 1, "first": 11 },
                 "generation": { "attempt": 1, "startedAt": now }
             })),
-            document(
-                110,
-                "pi.inbox",
-                json!({ "items": [
-                    { "kind": "steer", "submissionId": 51, "requestId": "req-steer" },
-                    { "kind": "followUp", "submissionId": 52, "requestId": "req-follow" }
-                ] }),
+            task(
+                70,
+                "pi.generation",
+                json!({ "status": "running", "checkpoint": { "phase": "request" } }),
+                None,
             ),
-            placed_submission(51, 11, "req-steer"),
-            submission(52, "queued", "req-follow"),
+            placed_submission(12, 11, "req-first"),
             user_entry(11, "first", now),
         ],
 
@@ -418,6 +478,40 @@ mod tests {
                 assert!(writes.is_empty(), "{} 是纯 provider 场景", scenario.name);
             } else {
                 assert!(!writes.is_empty(), "{} 缺状态夹具", scenario.name);
+            }
+        }
+    }
+
+    /// `#160` F5：11 条逐条标注「真行为驱动 / 静态状态布景」，且**文档表与目录一致**。
+    ///
+    /// 为什么拿 `include_str!` 比：这一列是给 Desk 与验收看的结论，最容易在改场景时只说一半
+    /// （布景被当成「功能本体通过」）。文档与代码有一边漂了，这条就红。
+    #[test]
+    fn every_scenario_labels_its_evidence_and_the_doc_agrees() {
+        let doc = include_str!("../../../../docs/faux-scenarios.md");
+        for scenario in CATALOG {
+            let row = doc
+                .lines()
+                .find(|line| line.starts_with(&format!("| {}", scenario.covers)))
+                .unwrap_or_else(|| panic!("文档缺场景 {} 那一行", scenario.covers));
+            assert!(row.contains(scenario.name), "第 {} 行的名字不对：{row}", scenario.covers);
+            assert!(
+                row.contains(scenario.evidence.label()),
+                "第 {} 行（{}）要把证据写成「{}」：{row}",
+                scenario.covers,
+                scenario.name,
+                scenario.evidence.label()
+            );
+        }
+        // 布景不许自称「真行为驱动」：来源与证据不能自相矛盾。
+        for scenario in CATALOG {
+            if scenario.evidence == Evidence::Driven {
+                assert_eq!(
+                    scenario.source,
+                    Source::Provider,
+                    "{} 说是真行为驱动，来源却是状态夹具",
+                    scenario.name
+                );
             }
         }
     }

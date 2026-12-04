@@ -1,0 +1,155 @@
+{
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "generation": {
+          "attempt": 1,
+          "startedAt": 1700000000000
+        },
+        "run": {
+          "inputs": [
+            11
+          ],
+          "taskId": 70,
+          "turns": 1
+        },
+        "tools": [
+          {
+            "callId": "call-sleep",
+            "name": "wait",
+            "status": "sleeping",
+            "taskId": 71
+          },
+          {
+            "callId": "call-join",
+            "name": "join",
+            "status": "waiting",
+            "taskId": 72
+          }
+        ]
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": 11,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "wait for ci",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "wait for ci"
+    }
+  ],
+  "live": {
+    "generation": {
+      "attempt": 1,
+      "startedAt": 1700000000000
+    },
+    "run": {
+      "inputs": [
+        11
+      ],
+      "taskId": 70,
+      "turns": 1
+    },
+    "tools": [
+      {
+        "callId": "call-sleep",
+        "name": "wait",
+        "status": "sleeping",
+        "taskId": 71
+      },
+      {
+        "callId": "call-join",
+        "name": "join",
+        "status": "waiting",
+        "taskId": 72
+      }
+    ]
+  },
+  "seq": 1,
+  "session": {
+    "archived": null,
+    "busy": "waiting",
+    "id": 1,
+    "last": {
+      "id": 11,
+      "kind": "pi.user",
+      "text": "wait for ci"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000000
+  },
+  "sessionId": 1,
+  "signals": [
+    {
+      "arrived": false,
+      "deadline": 1700000060000,
+      "key": "ci-1",
+      "signal": "ci.done",
+      "taskId": 71
+    }
+  ],
+  "submissions": [],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": true,
+      "conversationId": 1,
+      "id": 71,
+      "input": {},
+      "kind": "pi.tool",
+      "state": {
+        "checkpoint": {
+          "phase": "call"
+        },
+        "signals": [
+          {
+            "key": "ci-1",
+            "signal": "ci.done"
+          }
+        ],
+        "status": "sleeping",
+        "until": 1700000060000
+      },
+      "version": 1
+    },
+    {
+      "abortRequested": false,
+      "background": true,
+      "conversationId": 1,
+      "id": 72,
+      "input": {},
+      "kind": "pi.tool",
+      "state": {
+        "checkpoint": {
+          "phase": "call"
+        },
+        "on": [
+          71
+        ],
+        "policy": "any",
+        "status": "waiting"
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}
