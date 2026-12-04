@@ -25,6 +25,8 @@
 //!   红（会话 2 的同名 requestId 被当成会话 1 的重放，`entryIds` 回 `[10]` 而不是 `[20]`）。
 //! - 拿掉 `admit_locked` 的反向查锚（只查 submissions）→
 //!   `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request` 红（`/messages` 照常受理）。
+//! - 把 `entryIds` 空的 schema 校验挪回判忙之后 →
+//!   `ctx167_an_empty_entry_list_is_a_bad_request_even_while_busy` 红（变成 409）。
 //!
 //! 另外所有校验失败用例都断言 entry 数与"锚不存在"（下一次真请求仍能落）—— 把校验挪到写之后必红。
 //!
@@ -730,4 +732,21 @@ async fn ctx167_a_replay_is_answered_even_while_the_session_is_busy() {
         .unwrap();
     assert_eq!(replay, first, "重放逐字段等于第一次回执");
     assert_eq!(all_entries(&path).len(), entries_after_first, "重放不新增 entry");
+}
+
+#[tokio::test]
+async fn ctx167_an_empty_entry_list_is_a_bad_request_even_while_busy() {
+    let (session, path) = seeded("busy-empty").await;
+    make_busy(&session).await;
+    let before = all_entries(&path).len();
+
+    // body 的纯 schema 错误先于判忙：忙不改变「这个请求本身不合法」的事实。
+    let message = is_bad_request(
+        set_context_exclusions(&session, request(ContextEditAction::Exclude, &[], "r1")).await,
+    );
+    assert!(
+        message.contains("entryIds"),
+        "空数组必须说清是 entryIds，实际：{message}"
+    );
+    assert_eq!(all_entries(&path).len(), before, "被拒的请求不留半成品");
 }
