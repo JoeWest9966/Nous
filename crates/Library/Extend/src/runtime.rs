@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -14,9 +15,11 @@ use nous_ext_sdk::frame::PROTOCOL;
 use nous_ext_sdk::manifest::Manifest;
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::registry::{
-    builtin_tasks, ExtensionSpec, PromptSection, Registry, SectionAspect, ToolAspect, ToolDecl,
-    WrapDecl,
+    builtin_tasks, ExtensionSpec, HookRegistration, PromptSection, Registry, SectionAspect,
+    ToolAspect, ToolDecl, WrapDecl,
 };
+use pi_durable::tasks::generation_hooks::GenerationHookRegistry;
+use pi_durable::tasks::hooks::ToolHookRegistry;
 use serde_json::{json, Value};
 
 use crate::audit::{Audit, AuditEvent, ExtensionState, Provenance, ToolReceipt};
@@ -24,6 +27,7 @@ use crate::clock::SystemClock;
 use crate::config::RuntimeConfig;
 use crate::error::{ExtError, ExtResult, FailureClass};
 use crate::handle;
+use crate::hooks::{self, HookAsk};
 use crate::manifest::{self, Artifact, LoadedManifest};
 use crate::nameplate::Nameplates;
 use crate::spawn::{ProcExt, SpawnSpec};
@@ -57,6 +61,10 @@ pub struct Extension {
     pub version: String,
     /// 扩展自报的状态 schema 版本（C2 #145；来自握手回复的 `stateVersion`）。
     pub state_version: u32,
+    /// #159：清单声明的 hook（路由依据）与握手自报实现的 hook（实现事实）。
+    /// 两边不一致时记诊断；**路由以清单为准**。
+    pub hooks_declared: Vec<String>,
+    pub hooks_impl: Vec<String>,
     pub uid: Option<u32>,
 }
 
@@ -72,7 +80,9 @@ impl Extension {
 /// aspect 已在清单装载时校验过枚举，这里只做字符串 → 枚举的映射）。工具束目前为空 ——
 /// 握手只自报内容派生的名牌（skill:<名>），**不广播工具名**；工具归属由调用方给
 /// （`call_tool_selected(extension, …)`），注册表的工具束留给 agent 侧解析
-/// （[`RegistrySnapshot::resolve_tool`]）接线时填。hook 目前为空（C3 #146 与 A3/A2 供应）。
+/// （[`RegistrySnapshot::resolve_tool`]）接线时填。hook 来自清单的 `hooks` 声明
+/// （#159：九个名字 → HookRegistration，按 hook 归的任务：beforeTool / afterTool →
+/// `pi.tool`，其余七种 → `pi.generation`，beforeCompact → `pi.compaction`）。
 /// 这是**纯函数**：只读 `loaded` / `nameplates`，不碰进程。
 pub(crate) fn project_extension(
     loaded: &LoadedManifest,
@@ -84,6 +94,11 @@ pub(crate) fn project_extension(
     }
     for section in &loaded.manifest.sections {
         spec = spec.with_section(PromptSection::new(section.key.clone()));
+    }
+    // #159：声明的 hook 进注册表（未声明的不路由；未知名字在清单装载时已拒）。
+    for hook in loaded.manifest.hook_names() {
+        let task = hook_task_of(hook);
+        spec = spec.with_hook(HookRegistration::for_hook(task, hook));
     }
     for wrap in &loaded.manifest.wraps {
         // 清单装载时已校验：目标恰好一个、aspect 在枚举里、text 按 aspect 要求。名字 ↔ 枚举
@@ -107,6 +122,16 @@ pub(crate) fn project_extension(
         spec = spec.with_wrap(decl);
     }
     spec
+}
+
+/// 一个 hook 名归哪个任务（spec §7.2：hook 按任务分发；进程外模型按清单声明路由）。
+fn hook_task_of(hook: &str) -> &'static str {
+    match hook {
+        "beforeCompact" => "pi.compaction",
+        // beforeTool / afterTool → pi.tool；其余七种 → pi.generation。
+        "beforeTool" | "afterTool" => "pi.tool",
+        _ => "pi.generation",
+    }
 }
 
 /// 一轮 section 装配的产物。
@@ -180,6 +205,21 @@ pub struct ToolOutcome {
     /// `None`。将来接 durable 结果时写进 `durationMs`；任务层自己的 `durationMs`（startedAt →
     /// 结果提交，含 park 整段）是另一个数，两者不互相覆盖。
     pub duration_ms: Option<u64>,
+}
+
+/// 审计面怎么建（#159 ②）：probe / 独立进程走 `config.db` 自己开库；
+/// 生产走宿主注入的会话提交线（`Session::commit`，不给 `nous.db` 开第二写者）。
+fn make_audit(config: &RuntimeConfig) -> Option<Arc<Mutex<Audit>>> {
+    // 宿主注入的提交线优先：生产只走这一条（`Session::commit`，同一把写锁）。
+    // `config.db` 是 probe / 独立进程自己开库的路 —— 两个都设时也**不许**再开第二个
+    // 写者，所以它排在后面，且只在宿主没给时才用。
+    if let Some(factory) = &config.session_sinks {
+        return Some(Arc::new(Mutex::new(Audit::with_host(factory.clone()))));
+    }
+    if let Some(path) = &config.db {
+        return Some(Arc::new(Mutex::new(Audit::open(path).expect("open audit db"))));
+    }
+    None
 }
 
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
@@ -256,9 +296,7 @@ pub struct Runtime {
 impl Runtime {
     /// 建一个运行时。**不启动扩展**；`start_all()` 才是装载。
     pub fn new(config: RuntimeConfig) -> Arc<Self> {
-        let audit = config.db.as_ref().map(|path| {
-            Arc::new(Mutex::new(Audit::open(path).expect("open audit db")))
-        });
+        let audit = make_audit(&config);
         let audit_conversation = audit
             .as_ref()
             .map(|audit| audit.lock().expect("audit").conversation)
@@ -294,9 +332,7 @@ impl Runtime {
 
     /// 带推送钩子的构造。
     pub fn new_with_push(config: RuntimeConfig, push: Option<PushHook>) -> Arc<Self> {
-        let audit = config.db.as_ref().map(|path| {
-            Arc::new(Mutex::new(Audit::open(path).expect("open audit db")))
-        });
+        let audit = make_audit(&config);
         let audit_conversation = audit
             .as_ref()
             .map(|audit| audit.lock().expect("audit").conversation)
@@ -360,6 +396,18 @@ impl Runtime {
     /// 进程内扩展注册表（C0 #143）。调度器 / hook 分发（A2 / C3）从这里取快照、订阅唤醒。
     pub fn registry(&self) -> Arc<Registry> {
         self.registry.clone()
+    }
+
+    /// 工具类 hook 注册表（#159）：`pi.tool` 的 `beforeTool` / `afterTool` 帧路由。
+    /// 按装载序收声明了工具类 hook 且实现了它们的扩展；未声明的不被调用。
+    /// 要 `Arc<Runtime>` 的调用点（组装根 / 判据）才调它 —— 注册表持有进程的 Arc。
+    pub fn tool_hooks(self: &Arc<Self>) -> Arc<dyn ToolHookRegistry> {
+        hooks::RuntimeToolHooks::new(self.clone())
+    }
+
+    /// generation hook 注册表（#159）：七种 hook 的帧路由 + `hookTask` 任务面。
+    pub fn generation_hooks(self: &Arc<Self>) -> Arc<dyn GenerationHookRegistry> {
+        hooks::RuntimeGenerationHooks::new(self.clone())
     }
 
     pub fn state_of(&self, name: &str) -> Option<ExtState> {
@@ -468,6 +516,41 @@ impl Runtime {
             })?;
         let names = handshake.names;
         let state_version = handshake.state_version;
+        // #159：清单声明 vs 握手自报 —— 路由以清单为准，两边不一致都记诊断（不静默）：
+        // - 声明了但没实现：那个 hook 不路由（没有 handler 可问）；
+        // - 实现了但没声明：同样不路由（清单是路由依据）。
+        let hooks_declared = loaded.manifest.hooks.clone();
+        let hooks_impl = handshake
+            .hooks
+            .iter()
+            .filter(|hook| pi_durable::harness::registry::HOOK_NAMES.contains(&hook.as_str()))
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect::<Vec<String>>();
+        let declared: BTreeSet<String> = hooks_declared.iter().cloned().collect();
+        for hook in &hooks_declared {
+            if !hooks_impl.contains(hook) {
+                self.diagnostics.lock().expect("diag").record(
+                    &name,
+                    "hook",
+                    "declared-missing",
+                    &format!("清单声明了 hook {hook}，但扩展握手未自报实现 —— 该 hook 不被路由"),
+                    now_ms(),
+                );
+            }
+        }
+        for hook in &hooks_impl {
+            if !declared.contains(hook) {
+                self.diagnostics.lock().expect("diag").record(
+                    &name,
+                    "hook",
+                    "undeclared",
+                    &format!("扩展实现了 hook {hook}，但清单未声明 —— 未声明的 hook 不被调用"),
+                    now_ms(),
+                );
+            }
+        }
 
         // 名牌冲突：后装载的拒载并指名双方，先装的照常工作（EX-59）。
         if let Err(conflict) = self
@@ -501,6 +584,8 @@ impl Runtime {
             nameplates: names,
             crash_count: 0,
             state_version,
+            hooks_declared,
+            hooks_impl,
         };
         // 重启后状态来自提交（计数归零，状态仍在，EX-61）。
         if let Some(audit) = &self.audit {
@@ -956,6 +1041,14 @@ impl Runtime {
         ext.process = Some(process.clone());
         ext.nameplates = names;
         ext.state_version = handshake.state_version;
+        ext.hooks_impl = handshake
+            .hooks
+            .iter()
+            .filter(|hook| {
+                pi_durable::harness::registry::HOOK_NAMES.contains(&hook.as_str())
+            })
+            .cloned()
+            .collect();
         Ok(process)
     }
 
@@ -1515,6 +1608,86 @@ impl Runtime {
         Ok(outcome)
     }
 
+    /// 问一次扩展 hook（#159）：发一帧 `kind:"hook"`，等一帧 `kind:"hookResult"`。
+    ///
+    /// 复用 PROTOCOL 4 的 state / snapshot / memo 通道（同 section / tool 帧）；hook 只读
+    /// 它们，不返回新状态（**hook 无 commit 权**，回答里的 state 宿主不落库）。回包：
+    /// [`HookAsk::Decision`]（决策 JSON；`None` = 通过 / 观察者无动作）、
+    /// [`HookAsk::Ordinary`]（扩展普通 throw，宿主记 onReport 后继续）、
+    /// [`HookAsk::Aborted`]（abort 错误永远传播）。
+    /// [`ExtError`] = 超时 / 崩溃 / 写失败 —— 由调用方按 [`HookClass`] 分流
+    /// （gate fail-closed / observer fail-open）。
+    pub fn ask_hook(
+        &self,
+        name: &str,
+        hook: &str,
+        conversation: i64,
+        input: Value,
+    ) -> ExtResult<HookAsk> {
+        let arc = self
+            .extension(name)
+            .ok_or_else(|| ExtError::Spawn(format!("unknown extension {name}")))?;
+        let _ = arc;
+        let process = self.ensure_process(name)?;
+        let call = self.next_call();
+        let rx = process.register(call);
+        // C2 #145：已提交 state + 注入钟 snapshot 进帧（同 tool 帧）。
+        let committed = self.committed_state(conversation, name);
+        self.check_state_version(name, committed.as_ref())?;
+        let state = committed.map(|state| state.to_json()).unwrap_or(Value::Null);
+        let snapshot = self.snapshot_for(conversation, name);
+        let frame = json!({
+            "call": call,
+            "kind": "hook",
+            "hook": hook,
+            "input": input,
+            "state": state,
+            "snapshot": snapshot,
+            "memo": {},
+        });
+        self.record_frame(&frame);
+        process.send(&frame)?;
+        let timeout = Duration::from_millis(self.config.limits.hook_timeout_ms);
+        let reply = match rx.recv_timeout(timeout) {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(message)) => {
+                process.unregister(call);
+                return Err(ExtError::HardLimit {
+                    class: FailureClass::Crash,
+                    detail: format!("reason={message}"),
+                });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                process.unregister(call);
+                return Err(ExtError::HardLimit {
+                    class: FailureClass::Crash,
+                    detail: "reason=进程死了且没回 hook 应答".to_string(),
+                });
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                process.unregister(call);
+                return Err(ExtError::HardLimit {
+                    class: FailureClass::Timeout,
+                    detail: format!("reason=hook timeout {hook}"),
+                });
+            }
+        };
+        process.unregister(call);
+        if reply.get("kind").and_then(Value::as_str) != Some("hookResult") {
+            return Err(ExtError::HardLimit {
+                class: FailureClass::Error,
+                detail: format!("reason=unexpected hook reply: {reply}"),
+            });
+        }
+        if reply.get("abort").and_then(Value::as_bool) == Some(true) {
+            return Ok(HookAsk::Aborted);
+        }
+        if let Some(message) = reply.get("error").and_then(Value::as_str) {
+            return Ok(HookAsk::Ordinary(message.to_string()));
+        }
+        Ok(HookAsk::Decision(reply.get("decision").cloned()))
+    }
+
     /// 取消一次调用（走**同一条** host→ext 管道，不是第二个通道）。
     pub fn cancel(&self, name: &str, call_id: u64) -> ExtResult<()> {
         let process = self
@@ -1903,6 +2076,15 @@ impl Runtime {
         ext.crash_count = 0;
         ext.version = ext.loaded.manifest.version.clone();
         ext.state_version = handshake.state_version;
+        ext.hooks_declared = ext.loaded.manifest.hooks.clone();
+        ext.hooks_impl = handshake
+            .hooks
+            .iter()
+            .filter(|hook| {
+                pi_durable::harness::registry::HOOK_NAMES.contains(&hook.as_str())
+            })
+            .cloned()
+            .collect();
         let hash = ext.loaded.hash.clone();
         let handles = ext.loaded.manifest.handles.clone();
         drop(ext);
@@ -2567,6 +2749,7 @@ mod c0_registry_tests {
                 .collect(),
             handles: Vec::new(),
             wraps: Vec::new(),
+            hooks: Vec::new(),
             summary: None,
             category: None,
         };

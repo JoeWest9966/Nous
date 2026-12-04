@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::tasks::effect::ToolResultEntry;
@@ -50,7 +51,7 @@ pub fn approval_unavailable(name: &str) -> String {
 }
 
 /// 一次嵌套调用的父身份（spec §7.2 `ToolHookCall.parent`）。模型发起的调用没有它。
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ParentCall {
     pub task_id: Id,
     pub call_id: String,

@@ -7,7 +7,7 @@
 //!   `harness_live.rs`），本文件补「工具之间必为 base」的**线上**断言；
 //! - 节流只管进度不管状态：状态转换的提交不被时间闸住。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use pi_ai::providers::faux::{FauxProvider, FauxScript};
@@ -338,6 +338,7 @@ async fn d4_a_60s_tool_shows_running_within_1s_and_grows_output_while_it_runs() 
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
 
@@ -463,6 +464,7 @@ async fn d4_between_two_tools_the_live_document_is_a_complete_base() {
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
 
@@ -528,5 +530,136 @@ async fn d4_between_two_tools_the_live_document_is_a_complete_base() {
         snapshots.last().unwrap().is_empty(),
         "轮结束删 tools：{:?}",
         snapshots.last().unwrap()
+    );
+}
+
+/// `#159` 第 3 条：`ToolSlot.entry` 与那条 `pi.tool-result` 必须**同一次提交**，
+/// 且任何时候都不许出现「槽说 done、entry 缺席」。
+#[derive(Default)]
+struct SlotEntryAudit {
+    /// `pi.tool-result` entry id → 它在哪次提交里落库。
+    entry_seq: std::sync::Mutex<HashMap<i64, i64>>,
+    /// 每次提交里看到的 done 槽：`(seq, callId, entry)`。
+    done_slots: std::sync::Mutex<Vec<(i64, String, Option<i64>)>>,
+}
+
+impl pi_durable::session::CommitObserver for SlotEntryAudit {
+    fn advance(
+        &self,
+        publication: &pi_durable::session::CommitPublication,
+        _context: &pi_durable::session::publish::Context,
+    ) {
+        let mut results = Vec::new();
+        for change in &publication.changes {
+            if let pi_durable::session::CommitChange::Entry(record) = change {
+                if record.kind == "pi.tool-result" {
+                    results.push(record.id);
+                }
+            }
+        }
+        if !results.is_empty() {
+            let mut entry_seq = self.entry_seq.lock().unwrap();
+            for id in results {
+                entry_seq.insert(id, publication.seq);
+            }
+        }
+        let mut done = self.done_slots.lock().unwrap();
+        for change in &publication.changes {
+            if let pi_durable::session::CommitChange::Document(
+                pi_durable::session::DocumentCommitChange::Change { value, .. },
+            ) = change
+            {
+                for slot in value
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if slot.get("status").and_then(Value::as_str) == Some("done") {
+                        done.push((
+                            publication.seq,
+                            slot.get("callId")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            slot.get("entry").and_then(Value::as_i64),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    fn end(&self, _end: &pi_durable::session::publish::WatchEnd) {}
+}
+
+#[tokio::test]
+async fn s159_the_tool_slot_entry_is_committed_with_its_pi_tool_result() {
+    let path = temp_db("s159-tool-slot-entry");
+    let registry = pi_durable::session::ObserverRegistry::new();
+    let session = Arc::new(Session::with_observers(
+        Storage::open(&path).unwrap(),
+        registry.clone(),
+    ));
+    session
+        .commit(
+            vec![StorageWrite::Conversation(json!({ "id": 1 }))],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let submission = submit(&session, "use one tool").await;
+
+    let clock = Arc::new(ManualClock::new(3_000_000));
+    let tool: Arc<dyn AgentTool> = Arc::new(QuickTool {
+        clock: clock.clone(),
+        ticks: 1,
+        name: "quick_audit",
+    });
+    let mut tools = BTreeMap::new();
+    tools.insert("quick_audit".to_string(), tool);
+    let provider = FauxProvider::new(
+        FauxScript::new()
+            .with_tool_call("quick_audit", json!({}))
+            .with_text("done"),
+    );
+    let runtime = TurnRuntime {
+        providers: provider.clone(),
+        tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
+        clock: clock.clone(),
+        generation_hooks: None,
+    };
+    let driver = HarnessTurnDriver::new(session.clone(), runtime);
+    let audit = Arc::new(SlotEntryAudit::default());
+    registry.attach(audit.clone());
+
+    let outcome = driver
+        .run(TurnRequest {
+            conversation: 1,
+            submission,
+            entry_id: 200,
+            live: 100,
+            model: provider.default_model().clone(),
+            context: Context::new(Vec::new()),
+            attempt: 1,
+            prefill: None,
+        })
+        .await
+        .expect("一轮跑完");
+    assert_eq!(outcome.tool_calls.len(), 1);
+
+    let done = audit.done_slots.lock().unwrap().clone();
+    assert!(!done.is_empty(), "至少有一次提交看见 done 槽");
+    assert!(
+        done.iter().all(|(_, _, entry)| entry.is_some()),
+        "槽说 done 就必须带 entry：{done:?}"
+    );
+    let (seq, call_id, entry) = done.last().cloned().unwrap();
+    let entry = entry.unwrap();
+    assert!(!call_id.is_empty(), "槽上要有这次调用的 callId");
+    assert_eq!(
+        audit.entry_seq.lock().unwrap().get(&entry).copied(),
+        Some(seq),
+        "ToolSlot.entry 与 pi.tool-result 必须同一次提交"
     );
 }

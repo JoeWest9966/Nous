@@ -60,7 +60,7 @@ use crate::tasks::limit;
 use crate::tasks::runtime::TaskRuntime;
 use crate::tasks::scheduler::Scheduler;
 use crate::tasks::signals::{SignalKey, SignalState, SignalToken};
-use crate::tasks::state::{checkpoint, status, JoinPolicy, NextState, TaskStatus};
+use crate::tasks::state::{checkpoint, status, CommitError, JoinPolicy, NextState, TaskStatus};
 use crate::types::TaskRecord;
 use crate::Id;
 
@@ -69,6 +69,9 @@ pub const TOOL_TASK: &str = "pi.tool";
 
 /// `pi.tool` 的定义版本。B3（park）取 4，C3（gate）取 1 —— **取两者更高者** 4。
 pub const TOOL_TASK_VERSION: i64 = 4;
+
+/// gate 决策区的重试上限（#159 第 4 条）：世界一直往前走时明确失败，不无限自旋。
+pub const GATE_DECISION_ATTEMPTS: usize = 8;
 
 /// 相位名（checkpoint 的 `phase` 字段）。
 pub const PHASE_CALL: &str = "call";
@@ -1268,65 +1271,121 @@ async fn phase_call(
         ..call
     };
 
-    // beforeTool 链。
-    let before = match run_before_chain(&hooks, call.clone(), &snapshot, &api).await {
-        Ok(before) => before,
-        Err(HookError::Aborted(message)) => return Err(message),
-        Err(HookError::Ordinary(message)) => {
-            // 理论上 run_before_chain 已把普通 throw 变成 block；兜底。
-            let result = harness_error_result("blocked", format!("Tool call blocked: {message}"));
-            return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
-                .await;
+    // ── 决策区（#159 第 4 条）────────────────────────────────────────────
+    //
+    // `beforeTool` 链可能 await 外部世界（慢审批 / 扩展进程往返），它答的是「这条调用该
+    // 怎么办」这个**决策**。决策在写线外跑，落库时用 `commit_if_unchanged(印章)`：世界在
+    // 决策之后变了（信号投递 / abort / 别的轮次推进），这次提交整条作废（`Retry`），从头
+    // 重跑一次链 —— 审批读的始终是「它跑的时候的世界」（spec §7.2）。被 abort 掐断则是
+    // **丢弃**（`AbortMarked` / `Ended`），不是重试。
+    for _ in 0..GATE_DECISION_ATTEMPTS {
+        // 已经掐断 / 终态：决策作废，不跑外部链。
+        match rt.get_task(rt.task_id()).await.map_err(|error| error.to_string())? {
+            None => return Ok(()),
+            Some(record) => {
+                if record.abort_requested
+                    || matches!(status(&record), Ok(TaskStatus::Terminal))
+                {
+                    return Ok(());
+                }
+            }
         }
-    };
-    let call = before.call;
-    match before.decision {
-        Decision::Block(text) => {
-            let result = harness_error_result("blocked", format!("Tool call blocked: {text}"));
-            return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
-                .await;
+        // 印章在读世界**之前**取：这两步之间落了库就是一次保守的重试。
+        let based_on = rt.world().await.map_err(|error| error.to_string())?;
+
+        // beforeTool 链（外部世界）。
+        let before = match run_before_chain(&hooks, call.clone(), &snapshot, &api).await {
+            Ok(before) => before,
+            Err(HookError::Aborted(message)) => return Err(message),
+            Err(HookError::Ordinary(message)) => {
+                // 理论上 run_before_chain 已把普通 throw 变成 block；兜底。
+                let result = harness_error_result("blocked", format!("Tool call blocked: {message}"));
+                return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
+                    .await;
+            }
+        };
+        let call = before.call;
+        match before.decision {
+            Decision::Block(text) => {
+                let result = harness_error_result("blocked", format!("Tool call blocked: {text}"));
+                return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
+                    .await;
+            }
+            Decision::Sleep(gate) => match park_at_gate(
+                rt, &backend, &hooks, task, &call, &snapshot, &api, gate, based_on,
+            )
+            .await?
+            {
+                GateOutcome::Settled => return Ok(()),
+                GateOutcome::Retry => continue,
+            },
+            Decision::Pass | Decision::ReplaceArguments(_) => {}
         }
-        Decision::Sleep(gate) => {
-            return park_at_gate(rt, &backend, &hooks, task, &call, &snapshot, &api, gate).await;
+
+        // 再 validate（参数可能被替换过）。
+        let final_arguments = match backend.validate(&tool, &call.arguments) {
+            Ok(arguments) => arguments,
+            Err(message) => {
+                let result = harness_error_result("invalid", message);
+                return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
+                    .await;
+            }
+        };
+
+        // intent：提交 execute checkpoint（之后 beforeTool 永不再跑）。槽在同一次提交里进
+        // `running`（spec §8.2：状态转换自带一次提交，不被节流闸住）；嵌套调用的槽顺带换成
+        // 实际跑的实参。
+        let key = idempotency_key(task);
+        let checkpoint = effect::execute_checkpoint(final_arguments.clone(), tool.replay, key);
+        let extra = start_slot_writes(
+            rt,
+            task,
+            &call.call_id,
+            parsed.nested.is_some(),
+            final_arguments.as_object(),
+        )
+        .await?;
+        match rt
+            .commit_if_unchanged(based_on, Some(NextState::Running { checkpoint }), extra)
+            .await
+        {
+            Ok(_) => {}
+            Err(CommitError::Retry { .. }) => continue,
+            // 决策被掐断 / 任务已经不在这一刻的世界里：丢弃，让 run 循环按 mark 收尾。
+            Err(CommitError::AbortMarked)
+            | Err(CommitError::Ended)
+            | Err(CommitError::Terminal)
+            | Err(CommitError::NotRunning(_)) => return Ok(()),
+            Err(error) => return Err(error.to_string()),
         }
-        Decision::Pass | Decision::ReplaceArguments(_) => {}
+
+        let call = ToolCall {
+            arguments: final_arguments,
+            ..call
+        };
+        return run_and_finish(&backend, &hooks, task, rt, &call, &snapshot, &api, Resumed::default())
+            .await;
     }
+    Err(format!(
+        "Tool call {} kept being re-decided: the world moved {GATE_DECISION_ATTEMPTS} times while the gate chain ran",
+        call.call_id
+    ))
+}
 
-    // 再 validate（参数可能被替换过）。
-    let final_arguments = match backend.validate(&tool, &call.arguments) {
-        Ok(arguments) => arguments,
-        Err(message) => {
-            let result = harness_error_result("invalid", message);
-            return settle(rt, &backend, &hooks, task, &call, &snapshot, &api, result, ToolOutcome::Completed)
-                .await;
-        }
-    };
-
-    // intent：提交 execute checkpoint（之后 beforeTool 永不再跑）。槽在同一次提交里进 `running`
-    // （spec §8.2：状态转换自带一次提交，不被节流闸住）；嵌套调用的槽顺带换成实际跑的实参。
-    let key = idempotency_key(task);
-    let checkpoint = effect::execute_checkpoint(final_arguments.clone(), tool.replay, key);
-    let extra = start_slot_writes(
-        rt,
-        task,
-        &call.call_id,
-        parsed.nested.is_some(),
-        final_arguments.as_object(),
-    )
-    .await?;
-    rt.commit(Some(NextState::Running { checkpoint }), extra)
-        .await
-        .map_err(|error| error.to_string())?;
-
-    let call = ToolCall {
-        arguments: final_arguments,
-        ..call
-    };
-    run_and_finish(&backend, &hooks, task, rt, &call, &snapshot, &api, Resumed::default()).await
+/// 一次 gate 决策的结局：落了 / 世界变了要重决策。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateOutcome {
+    /// 已经落了提交（睡在 gate 上），或者落成了错误结果（`invalid_park`）。
+    Settled,
+    /// 决策之后世界又落了库：一个写都没落，相位从头重跑一次 gate 链。
+    Retry,
 }
 
 /// 在一个 gate 上挂起：任务提交 `sleeping`、checkpoint `{phase:"call"}`。非法 park（既无
 /// `until` 又无 signals）走 `invalid_park`，像 block 一样结算。
+///
+/// `based_on` 是 gate 链**之前**取的决策区印章：这个 `sleeping` 决策基于那版世界；世界变了
+/// （信号投递 / abort / 别的提交）就不落这条决策，交回 [`GateOutcome::Retry`]。
 #[allow(clippy::too_many_arguments)]
 async fn park_at_gate(
     rt: &TaskRuntime,
@@ -1337,7 +1396,8 @@ async fn park_at_gate(
     snapshot: &Value,
     api: &dyn HookApi,
     gate: GateSleep,
-) -> Result<(), String> {
+    based_on: crate::session::WorldStamp,
+) -> Result<GateOutcome, String> {
     if !gate.is_valid() {
         let result = harness_error_result(
             "invalid_park",
@@ -1347,7 +1407,8 @@ async fn park_at_gate(
             ),
         );
         return settle(rt, backend, hooks, task, call, snapshot, api, result, ToolOutcome::Completed)
-            .await;
+            .await
+            .map(|()| GateOutcome::Settled);
     }
     let checkpoint = json!({ "phase": PHASE_CALL });
     let parsed = tool_input(task)?;
@@ -1365,14 +1426,23 @@ async fn park_at_gate(
         until: gate.until,
         signals: gate.signals,
     };
-    match rt.commit(Some(next), extra).await {
-        Ok(_) => Ok(()),
+    match rt.commit_if_unchanged(based_on, Some(next), extra).await {
+        Ok(_) => Ok(GateOutcome::Settled),
+        Err(CommitError::Retry { .. }) => Ok(GateOutcome::Retry),
+        // 决策被掐断 / 任务已经不在这一刻的世界里：丢弃，交回 run 循环按 mark 收尾。
+        Err(CommitError::AbortMarked)
+        | Err(CommitError::Ended)
+        | Err(CommitError::Terminal)
+        | Err(CommitError::NotRunning(_)) => Ok(GateOutcome::Settled),
         Err(error) => {
+            // 睡眠 / 等待的规则被 commit 拒绝：`invalid_park`（spec §7.3）。
             let result = harness_error_result(
                 "invalid_park",
                 format!("Tool call {} cannot wait at its gates: {error}", call.call_id),
             );
-            settle(rt, backend, hooks, task, call, snapshot, api, result, ToolOutcome::Completed).await
+            settle(rt, backend, hooks, task, call, snapshot, api, result, ToolOutcome::Completed)
+                .await
+                .map(|()| GateOutcome::Settled)
         }
     }
 }

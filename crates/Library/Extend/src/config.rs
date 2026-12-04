@@ -3,8 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nous_ext_sdk::manifest::SectionDecl;
+
+use crate::sink::SessionSinkFactory;
 
 /// 一个句柄的**值**：应用层配置里的一处目录（可选：只交付列出的条目）。
 ///
@@ -58,6 +61,9 @@ pub struct Limits {
     pub diag_dedup_ms: u64,
     /// 同一扩展在窗口内多次写，合并成一次装载。
     pub reload_debounce_ms: u64,
+    /// 一次 hook 询问的等回包上限（毫秒，#159）。超时按 HookClass 分流：
+    /// gate fail-closed / observer fail-open，并记一次失败（连续到阈值进段熔断）。
+    pub hook_timeout_ms: u64,
 }
 
 impl Default for Limits {
@@ -74,6 +80,7 @@ impl Default for Limits {
             failure_threshold: 3,
             diag_dedup_ms: 60_000,
             reload_debounce_ms: 200,
+            hook_timeout_ms: 2_000,
         }
     }
 }
@@ -102,7 +109,10 @@ impl Default for Isolation {
 }
 
 /// 宿主的全部可配置面。
-#[derive(Debug, Clone)]
+///
+/// 不 derive `Debug`：`session_sinks` 是 trait 对象（宿主注入的提交线），没有稳定的
+/// 可打印形状；要诊断就打印 `db` / `session_sinks.is_some()`。
+#[derive(Clone)]
 pub struct RuntimeConfig {
     /// 扩展目录的根：下面一个目录一个扩展（`nous.json` 在里面）。
     pub exts_root: PathBuf,
@@ -113,7 +123,16 @@ pub struct RuntimeConfig {
     /// 运行时数据目录（诊断、重载计数这类**可丢**的东西）。
     pub data_dir: PathBuf,
     /// 审计提交落哪个库。`None` = 只跑内存（不落提交，仅判据的载体场景会用）。
+    ///
+    /// **probe / 独立进程路径**。生产装配不设它 —— 那条路会给 `nous.db` 开第二个写者；
+    /// 生产走 [`session_sinks`]（宿主注入的 `Session::commit`）。
     pub db: Option<PathBuf>,
+    /// 宿主注入的会话提交线（#159 ②）：`session_id -> CommitSink`。
+    ///
+    /// 生产装配设它（`nous-sessions` 的 `SessionSinkFactory`，写走 `pi_durable::Session::commit`
+    /// —— 与 `pi.system` 段、`pi.tool-result` 同一把写锁、同一次提交）；probe / 独立进程
+    /// 不设（走 `db` 那条自己开库的路）。
+    pub session_sinks: Option<Arc<dyn SessionSinkFactory>>,
     /// 宿主兼容的 target triple 列表（不是相等，EX-50）。
     pub host_triples: Vec<String>,
     pub limits: Limits,
@@ -128,6 +147,7 @@ impl RuntimeConfig {
             handles: BTreeMap::new(),
             data_dir: std::env::temp_dir(),
             db: None,
+            session_sinks: None,
             // EX-50 要的是「这个产物能不能在这台机器上跑」，不是字符串相等。
             // 同一架构上 `-musl` 产物是静态链接的，任何 Linux 内核都跑得动（部署的
             // 内核自己就是 musl 编出来的）；`-gnu` 产物只要能跑起内核的这台机器就认。

@@ -320,6 +320,7 @@ async fn measure(latency_ms: u64, model_latency_ms: u64, runs_per_conversation: 
                 providers: provider.clone(),
                 tools: tools.clone(),
                 clock: Arc::new(TickingClock),
+              generation_hooks: None,
             };
             HarnessTurnDriver::new(session.clone(), runtime)
         })

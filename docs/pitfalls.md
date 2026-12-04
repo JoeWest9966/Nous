@@ -1093,3 +1093,43 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 **根因**：准入只铸 user entry + submission 两个号，`+2..+5` 是调用方的算术，库里没人认账。
 **解**：`SubmitIds::reserve` 一次取 6 号、准入那次提交把水位推过整块（`Storage::reserve_ids`）；
 端点 / 触发器改取 `system_entry_id` / `live_id`。判据 `tests/submit_reservation.rs`（32 并发）。
+
+## 2026-12-21 · 单条 socketpair 上跑 `run_on` 的进程内判据：读端会抢自己的写
+
+- 症状：`run_on` 的进程内管道判据里，测试读到的是**自己刚写的请求帧**（reply == request），
+  或挂死等一帧永远不来的回包。
+- 根因：`UnixStream::pair()` 两端各自双工；一条管道上「测试写 / 扩展读」与「扩展写 / 测试读」
+  四个角色挤两个 fd —— 测试的同步 `read_frame` 和 `run_on` 的 reader 线程**抢同一批帧**，
+  测试先抢到就是自己的写；两端都读同一端时另一端的回包永远读不到。
+- 解：两条管道 —— `(host, ext_in)` 走测试→扩展，`(ext_out, ext_reply)` 走扩展→测试；
+  `run_on(ext_in, ext_out, …)`，测试写 `host`、读 `ext_reply`。一模一样的坑也适用于
+  任何「一问一答」的进程内替身。
+
+## 2026-12-21 · `Storage` 的写方法要 `&mut self`，`Audit` 的 Option 面不能只用 `as_ref`
+- 症状：`Audit::storage` 从 `&Storage` 改成 `Option` 后，probe 路径编译报
+  「cannot borrow as mutable」，即使 `Audit` 的方法拿的是 `&mut self`。
+- 根因：`mint_id` / `commit` 是 `&mut Storage`，`self.storage.as_ref()` 只给 `&Storage`。
+- 解：写路径用 `as_mut()`（`probe_storage(&mut self)`）；只读的 `entries_of` / `document_view`
+  继续 `as_ref()`，别把整个 `Audit` 的读面也改成 `&mut`。
+
+- 症状：`ToolSlot.entry` 想「结果 entry 与槽收尾同一次提交」，但 `d4_between_two_tools_…` 变红。
+- 根因：一轮所有结果攒到最后一次提交，第二个工具 running 时第一个还挂着 `running`，工具之间不是 base。
+- 解：结果 entry 改成**每调用一次提交**（`phase_tools` 的 `commit_then`），槽 `done + entry` 与它同批；`controls` 进 checkpoint 供中途崩溃重算。
+
+## 2026-12-22 · 同一批里对**同一个文档**写两次：第二次基于库里的旧值，把第一次的改动静默改回去
+
+- 症状：`abort_conversation(background: true)` 撤排队输入时，被 abort 的会话里那条提交还是
+  `queued`（另一个会话正常撤了）。测试 `fixspec_background_abort_withdraws_every_reached_conversation` 红。
+- 根因：`withdraw_locked` 每次都从**库里**读 inbox 文档与 submission；目标会话清单里同一会话出现
+  两次（`vec![conversation]` 加上 `scope_conversations` 的返回），两次写落在**同一批**里 —— 第二次
+  是用旧值算的，写进去就把第一次的改动覆盖回去了。
+- 解：把清单 `sort_unstable + dedup`（每个文档每批只写一次）。同一条也适用于任何「一批里对同一
+  地址两次写」的地方：`Storage` 的批内读不看你刚加的 pending 写。
+
+## 2026-12-22 · `signal.end()` 之后 runtime 操作报 `Ended`，不是 `AbortMarked`
+
+- 症状：写 abort 判据时以为「abort 赢」会拿到 `CommitError::AbortMarked`，实际拿到 `Ended`。
+- 根因：四步 abort 的第二步是 `signal + join`：`stop_invocation` 先 `signal.end()`（invocation
+  结束），handler 下一次 runtime 操作就撞 `gate()` → `Ended`；`AbortMarked` 只在 mark 已落库、
+  signal 还没到时出现。
+- 解：判据里「决策被丢弃」接受三种：`AbortMarked` / `Retry` / `Ended`（都不写）；不要只认一种。

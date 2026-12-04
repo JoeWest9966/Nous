@@ -19,7 +19,7 @@ use pi_ai::{Content, Context, Message, Model, TextContentOrImage};
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::generation::{self, StreamRequest};
 use pi_durable::harness::live::{
-    self, admit_tool_slots, append_tool_output, end_tool_slots, finish_tool_slot, set_tool_output,
+    self, admit_tool_slots, append_tool_output, end_tool_slots, set_tool_output,
     start_tool_slot, unoffer_tool_slot, SlotProgress, ToolSlot, ToolStatus,
 };
 use pi_durable::session::{CommitOptions, Session};
@@ -122,17 +122,11 @@ impl ProviderBackend {
             None => Ok(self.tools()),
         }
     }
-}
 
-#[async_trait]
-impl GenerationBackend for ProviderBackend {
-    fn resolve_model(&self, _model: &Value) -> Option<Value> {
-        Some(json!({ "provider": self.model.provider, "modelId": self.model.id }))
-    }
-
-    async fn stream(
+    /// 真正发一次请求：系统段（body 外）+ 消息数组（可能被 hook 替换）+ 工具表。
+    /// [`GenerationBackend::stream`] 与 [`GenerationBackend::stream_body`] 的公共后半段。
+    async fn stream_messages(
         &self,
-        _model: &Value,
         messages: Vec<Value>,
         prefill: Option<String>,
     ) -> Result<Value, String> {
@@ -166,6 +160,47 @@ impl GenerationBackend for ProviderBackend {
         .await
         .map_err(|error| error.to_string())?;
         serde_json::to_value(&assistant).map_err(|error| error.to_string())
+    }
+}
+
+#[async_trait]
+impl GenerationBackend for ProviderBackend {
+    fn resolve_model(&self, _model: &Value) -> Option<Value> {
+        Some(json!({ "provider": self.model.provider, "modelId": self.model.id }))
+    }
+
+    async fn stream(
+        &self,
+        _model: &Value,
+        messages: Vec<Value>,
+        prefill: Option<String>,
+    ) -> Result<Value, String> {
+        self.stream_messages(messages, prefill).await
+    }
+
+    /// C4 偏离 2 / #159：`beforeProviderRequest` 的真 provider 接缝 —— 把「pi-ai 建好
+    /// 请求体」投影成 JSON body（`{model, messages}`：消息数组是可替换区，系统段与工具表
+    /// 在 body 外、由 [`stream_body`](Self::stream_body) 在发出时注入）。组合函数在建好之后、
+    /// 发出之前问这条链，替换只对这一次请求生效。
+    fn build_provider_request(&self, model: &Value, messages: &[Value]) -> Value {
+        json!({ "model": model, "messages": messages })
+    }
+
+    /// 发一次请求。`body` 已经过 `beforeProviderRequest` 链（`messages` 可能被扩展替换）
+    /// —— 替换后的数组原样进 provider，系统段与工具表仍由宿主注入。
+    async fn stream_body(
+        &self,
+        model: &Value,
+        body: Value,
+        prefill: Option<String>,
+    ) -> Result<Value, String> {
+        let messages = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let _ = model;
+        self.stream_messages(messages, prefill).await
     }
 
     async fn fetch_deferred(&self, _model: &Value, _handle: Value) -> Result<Value, String> {
@@ -216,7 +251,25 @@ impl GenerationBackend for ProviderBackend {
             return Ok(());
         }
         commit_live_change(&self.session, self.live, |snapshot| {
-            admit_tool_slots(self.live, snapshot, &slots)
+            // 崩溃重开会再次走到 `tools` 相位：已有的槽按 `callId` 认，不重复入场
+            // （`#159` 第 3 条：槽上的 `entry` 是复用已提交结果的锚）。
+            let existing: Vec<&str> = snapshot
+                .value
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|slot| slot.get("callId").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let missing: Vec<ToolSlot> = slots
+                .iter()
+                .filter(|slot| !existing.contains(&slot.progress.call_id.as_str()))
+                .cloned()
+                .collect();
+            admit_tool_slots(self.live, snapshot, &missing)
         })
         .await
     }
@@ -227,15 +280,12 @@ impl GenerationBackend for ProviderBackend {
         name: &str,
         arguments: Value,
     ) -> ToolExecution {
-        // 请求里没提供这个工具（spec §7.3）：槽标 `unoffered`（与收尾同一次提交），不跑工具。
+        // 请求里没提供这个工具（spec §7.3）：槽只标 `unoffered`，不跑工具；`done` 与结果
+        // entry 由 `pi.generation` 的提交点同批写（`#159` 第 3 条）。
         // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]` —— 工具之间的调用不走这条门。
         let offered = match self.agent().await {
             Ok(agent) => agent.offers(name),
             Err(error) => {
-                let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                    finish_tool_slot(self.live, snapshot, call_id, None)
-                })
-                .await;
                 return ToolExecution::error(error);
             }
         };
@@ -249,19 +299,10 @@ impl GenerationBackend for ProviderBackend {
         let tools = match self.call_tools() {
             Ok(tools) => tools,
             Err(error) => {
-                // 槽没跑过（pending → done，不进 running）：状态转换照样自带一次提交。
-                let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                    finish_tool_slot(self.live, snapshot, call_id, None)
-                })
-                .await;
                 return ToolExecution::error(format!("environment error: {error}"));
             }
         };
         let Some(tool) = tools.get(name) else {
-            let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                finish_tool_slot(self.live, snapshot, call_id, None)
-            })
-            .await;
             return ToolExecution::error(format!("unknown tool: {name}"));
         };
         // pending → running：一次提交，不被节流闸住（D4 #153）。
@@ -287,10 +328,8 @@ impl GenerationBackend for ProviderBackend {
             .await;
         // 终局 flush（等在飞的那次落定，再补最后一截），然后 running → done。
         publisher.stop_and_flush().await;
-        let _ = commit_live_change(&self.session, self.live, |snapshot| {
-            finish_tool_slot(self.live, snapshot, call_id, None)
-        })
-        .await;
+        // 收尾（`done` + 结果 `entry`）由 `pi.generation` 的提交点与那条 `pi.tool-result`
+        // 同一次提交写（`#159` 第 3 条）；这里只停下进度发布器。
         match executed {
             Ok(result) => {
                 let terminate = result.terminate;

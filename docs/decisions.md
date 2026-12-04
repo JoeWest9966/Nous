@@ -4210,3 +4210,179 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 - 存储按 id 段计费或按 id 段分配（远端 store 的常见形状）；
 - `wire.md` 不再承诺 `entry_id + 4`（那时端点层自己 `mint_id` + `commit` 才是唯一形状）。
 
+
+## 2026-12-21 · #159 ①：进程外 hook 帧（C3/C4 的共同偏离落地）
+
+**背景**：C3 #146 / C4 #147 都记着「进程外 hook 帧未接」——语义与组合全在 `pi-durable`
+（`ToolHook` / `GenerationHook` 接缝），传输层没把帧送到扩展进程。本票把九种 hook 的
+帧往返接上：清单声明 → 注册表路由 → 发帧等回包 → 组合函数照旧。
+
+**决定**：
+
+1. **能力声明分两层，路由以清单为准**：`nous.json` 新增 `hooks: [九个名字之一…]`
+   （SDK `Manifest` + 装载校验：未知名字 / 重复声明一律拒载，不静默忽略）。握手应答
+   自报「本进程实现了哪些」（SDK `Extension::declared_hooks()`）。两边都要才路由：
+   声明了没实现 → 装载时记 `declared-missing` 诊断、该 hook 不路由；实现了没声明 →
+   记 `undeclared` 诊断、同样不路由（未声明的 hook 不得被调用）。名字权威在
+   `pi_durable::harness::registry::HOOK_NAMES`，SDK 镜像由跨 crate 判据钉住逐字一致。
+2. **帧形状**：PROTOCOL 不动（4）。host→ext 一帧 `{call, kind:"hook", hook, input,
+   state, snapshot, memo}`，ext→host 一帧 `{call, kind:"hookResult", decision}`；
+   `error` = 普通 throw（宿主 onReport 后继续），`abort:true` = abort 错误（永远传播）。
+   `state` / `snapshot` / `memo` 通道复用 tool / section 帧的投影（注入钟、已提交
+   `pi.ext`、任务 memo；memo 今天为空 —— hook 的 `api.memo()` / `readSignal()` /
+   `entry()` 往返通道未投影，按任务派生键的幂等纪律留给后续票）。**hook 无 commit 权**：
+   回答里的 `state` 宿主不落库。
+3. **SDK 是纯函数式**：每种 hook 一个 trait（`BeforeToolHook` / `AfterToolHook` /
+   七种 generation），裸函数 / 闭包直接可用；只读 `HookContext`（state / snapshot /
+   memo / 代读内容），返回决策，不持跨调用可变状态、不取进程时钟。决策形状照 spec
+   §7.2：beforeTool 改参数 / block / sleep（`{signal, key}` 数组）；beforeRequest /
+   beforeProviderRequest 替换链；afterResponse 全观察；onYield first-result-wins；
+   afterTools / afterRun 拼接任务；beforeCompact first-decision-wins。
+4. **组合语义零改动**：参数替换链、第一个 block/sleep 短路、afterTool 吃每个结果、
+   fail-closed/分、abort 传播全在 `pi-durable` 的组合函数里；进程外实现只是把
+   `ToolHook` / `GenerationHook` 的实现换成「发帧 + 等回包」（`library-extend` 的
+   `RuntimeToolHooks` / `RuntimeGenerationHooks`，按装载序收声明且实现的扩展）。
+5. **失败分流照 C3**：超时（`Limits.hook_timeout_ms`，默认 2s）/ 崩溃 / 写失败按
+   `HookClass` 分流 —— gate 类（beforeTool）fail-closed（block「审批扩展不可用…」），
+   observer 类 fail-open（跳过、run 继续）；两种都记一次失败（段 `hook`），连续到阈值
+   进段熔断，之后 `tripped()` 短路不发帧。
+6. **C4 偏离 2 补齐**：`ProviderBackend` 覆写 `build_provider_request`（把 pi-ai 的
+   请求体投影成 `{model, messages}` —— 消息数组是可替换区，系统段与工具表在 body 外）
+   与 `stream_body`（替换后的 messages 原样进 provider）。`beforeProviderRequest`
+   于是真 provider 下生效（判据：假 provider 收到改后 body）。
+7. **生产接线**：`TurnRuntime.generation_hooks`（`None` = `NoGenerationHooks`，行为
+   同接线前）；组装根 `main` 把扩展运行时装配提前到 `assemble` 之前并注入。工具类
+   hook 经 `Runtime::tool_hooks()` 给 `pi.tool` 任务路径（生产轮次的工具仍走后端直执行，
+   嵌套 / park 路径走任务）。
+
+**边界 / 已知偏离**：
+
+- `HookApi` 的 `readSignal` / `memo` / `doc` / `entry` / `entries` 在进程外模型下未投影
+  （帧里 `memo` 恒空）—— gate 的 signal 读取在 durable 任务侧重跑链时用宿主 api，
+  扩展侧读 signal 值要另起往返帧（后续票）。
+- 段 / observer 类熔断的 fail-open 复用 C3 的既有语义；hook 段熔断的阈值与段熔断共用
+  `failure_threshold`。
+- 样例扩展 `exts/hooks`（probe 驱动 mode）随产物编进 workspace；`judge.sh` 的 exts
+  编译名单加了 `-p exts-hooks`。
+
+**反悔点**：帧往返若成为热路径（每消息一次扩展问）且延迟预算不够，回到「宿主侧缓存
+hook 决策」或把 gate 类 hook 收敛为装载期声明（deny 清单，#149 C6 的同一条思路）。
+
+## 2026-12-21 · #159 ②：`pi.ext` 的生产提交线 = 宿主 `Session`（C2 #145 偏离落地）
+
+**决定**：扩展的「写提交」从 `library_extend::audit` 里抽成宿主注入的
+`CommitSink`（`crates/Library/Extend/src/sink.rs`），`Audit` 只调它：
+
+1. **生产**（`nous_server::extensions::assemble_extensions`）注入
+   `nous_sessions::ext_store::SessionSinks` —— 写走 `pi_durable::Session::commit`，
+   与 `pi.system` 段、`pi.tool-result` **同一把写锁、同一次提交**；`pi.ext` 文档与
+   tool-result 仍在一个 commit（C2 纪律）。扩展运行时不再给 `nous.db` 开第二个写者。
+2. **probe / 独立进程**（`RuntimeConfig::db`）保留自己开库那条路，形状不变；
+   两个都设时**宿主优先**（宁可不开库，也不出现第二个写者）。
+3. 读投影每调用现开 `Storage::open_read_only`（与 `ImportedSource` 同口径）：幂等扫描与
+   `pi.ext` / `pi.agent` 读到的永远是**已提交**的那份，`kill -9` 后也一致。
+4. **装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计不进会话回放域**（C5 #148 决定 4）：
+   宿主路径没有私库，`commit_event` / `commit_section_removal` 明确报错，调用点忽略错误；
+   `latest_states()` 在宿主路径恒空。生产上这些生命周期事实留在进程内（崩溃计数、注册表），
+   不搬进 `pi.ext` 边上的 entry。
+5. 幂等：Session 路径的键是 `(会话, call)`（C2/C1）—— 同一次调用重放复用既有 result，
+   不涨 `commit_seq`、不涨文档 revision、不落第二条。`(event, name, manifestHash)`
+   仍是 probe 路径 `pi.extension` 审计的键，未受这条接线影响。
+6. **id 逐条 `mint_id`**，不做 `base + i` 算术保留（`ensure_system` 的多段写也一样）：
+   并发提交会在两次取号之间拿走中间号，算术保留会和别的会话撞 id（#159 第 5 条的同一教训）。
+
+**为什么不是直接把 `nous.db` 路径塞进 `RuntimeConfig::db`**：那正是这条偏离的形状 ——
+扩展运行时自己 `Storage::open` 同一份库，等于两个写连接。`Session` 是全库唯一写者
+（`docs/storage.md`），要接的是「写」这件事，不是文件路径。
+
+**判据**：`crates/Nous/Server/tests/pi_ext_production.rs`（真 `AppState` + 真 `Session` +
+真扩展进程 + 真 SQLite：同 commit / 重放 / kill -9 重开 / `pi.extension` 0 条）与
+`crates/Nous/Server/tests/pi_ext_single_writer.rs`（源码扫描：`library-extend` 生产段
+只有 `Audit::open` 一处开库、宿主 sink 只 `open_read_only`、装配点只注入
+`session_sinks` 不设 `config.db`）。
+
+**反悔点**：① 生命周期审计需要跨重启（熔断状态要留）时，接一份**独立**的审计库
+（不是 `nous.db`，也不是会话文档），`Audit` 再长一个 `lifecycle: Option<Storage>` 面；
+② 若扩展到「一会话一个 `Session`」，只改 `SessionSinkFactory::sink_for` 一处；
+③ HTTP 上出现「调一次扩展工具」的入口（#159 第 3 条 / `nestedTools`）之后，
+`pi_ext_production` 应从进程内调用升级成真 `nous-app` + HTTP 的判据（装配函数已经是同一个，
+不需要再复制配置）。
+
+## 2026-12-21 · #159 第 3 条：`pi.live` 的 sleeping / waiting 槽与 `ToolSlot.entry`
+
+**拍板**：`pi.live` 这一层只加**加法字段**，不改老键语义：
+
+1. `generation.sleeping = {until?, reason}`：生成任务自己的睡眠（`retry` / `deferred`）。写入点
+   在 `pi.generation` 提交 `NextState::Sleeping` 的**同一次提交**；醒来那次提交删掉。旧文档
+   没有这个键，`Option + default` 读成「没在睡」，不是坏数据。
+2. `generation.waiting = {on: [taskId], policy?}`：生成任务在等 hook 子任务（`yield` /
+   `afterTools` / `afterRun`）。`on` 与 `NextState::Waiting` 同一次提交写入；全部终态或 run
+   收尾时删掉。它不替代工具槽的 `status`：工具 park 仍写 `tools[].status` /
+   `nestedTools[].status` 的 `sleeping` / `waiting`。
+3. `tools[].entry`：每调用结果 entry 的 id。**与 `pi.tool-result` 同一次提交**写入（`phase_tools`
+   的 `commit_then` 里把结果 entry 的 id 回填到槽），不再由 backend 的 `execute_tool_with` 先
+   把槽收尾。这样「槽说 done」与「库里有结果」不可分割。
+4. 回放：`phase_tools` 先读 `tools[].entry`，找到那条已提交的 `pi.tool-result`（id / kind /
+   `toolCallId` 三者都对）就复用它，不调 backend；找不到就重跑一次（replay-safe 的幂等键兜住
+   副作用）。`begin_tool_round` 对已有槽按 `callId` 去重，崩溃重开不会长出第二排槽。
+5. 读口：SSE 首帧的 `snapshot.live`（与 `conversation_live_query` 的同一套 `pi_chord` 重放）
+   自动带出新键 —— 不为新槽另开查询，也不新增 SSE 事件。桌面端据 `sleeping.until` /
+   `waiting.on` 显示「睡到什么时候 / 在等谁」。
+
+**为什么**：B3/B4 已把工具槽的生命周期落在 live 上，但生成层的 park 只写任务记录；「正在等
+评审任务」「等退避」在 live 上不可见。`ToolSlot.entry` 则把 A4 的「最小轮次没有每调用 entry」
+这件事补成真的每调用结果 entry，让崩溃重开有可复用的锚。
+
+**反悔点**：若将来的并行调度让「生成等工具任务」成为常态，`waiting.on` 会同时列工具任务；
+那时把 `tools[]` 与 `waiting.on` 的对应关系写进 `wire.md`，不要在客户端算。若 `reason` 需要
+更多值（例如 `compaction`），只加值、不改形状。
+
+## 2026-12-22 · #159 第 4 条：`Session::commit_with` 决策区 + invocation 的 `signal + join`（兑现 A2 的反悔点）
+
+**背景**：A2（#135）签字时明确记了偏离 ——「invocation 在 `run_task` 里同步跑到停；不补
+`commit_with`；写者变多之后再补」。C0 注册表订阅、A3 的 `pi.live` 写者、D4 的投影提交都已在，
+写者确实变多了（扩展进程、信号投递、HTTP abort 三条线都能在一条 Decide→Write 之间插进来）。
+本票把这个反悔点兑现。
+
+**决定**：
+
+1. **决策区的形态是「乐观并发」，不是上游的 `Tx` overlay**。`Session::commit_with(key, decide)`
+   分两段：`decide` 在写线**外**跑（可 await 外部世界），拿一个 [`WorldStamp`]（= 最近一次真落库
+   的 `seq`，`Storage` 在每次真提交后推进一格）；`Decision::apply` 在写线**内**跑一次：印章不等
+   就整条作废（`Applied::Retry`，一个写都不落），相等就把「检查前置条件 + 应用决策」做成一次
+   提交。`Session` 的公开面不动（`pub(crate)`，`tests/session.rs` 的七条不变）。
+2. **不做按 key 的读集**。上游的决策区按 key 记读集（任务记录 / 所有权节点下的活工作 / 取消意图
+   集合），本库的决策几乎全是**扫一遍**（`OwnershipIndex` 就是上游那类宽 key），按 key 的表在这里
+   会退化成一张随写随改的表。全局印章 + 重试在语义上是它的**超集**（上游「读了某个未发布的写就
+   重跑」→ 这里「任何写落了库就重跑」）；代价是无关提交让决策多跑一次，而决策本来就必须幂等
+   （spec §5.4 / §7.2 对 region 与 hook 的要求）。`key` 只当决策区的名字（诊断），不当 gate。
+3. **哪些决策进了决策区**：`Scheduler::run_task` 的预留（`TaskHost::reserve_plan` 抽成纯决策）、
+   `reconcile` 的 abandon / 级联 / failFast 标记**加**级联到达会话的撤排队输入（同一批）、
+   `abort_conversation` 的撤输入 + 标记、`pi.tool` `call` 相位的 `beforeTool` 链
+   （`TaskRuntime::world` + `commit_if_unchanged`；世界变了就重跑一次链 —— 审批读到的是「它跑的
+   时候的世界」，最多 `GATE_DECISION_ATTEMPTS` 次后明确失败）。
+   **没进**的：`finalize_completing` / `commit_orphaned` / `finish_tool` / `memo` —— 它们本来就
+   是「一把锁里重读 + 重判 + 一次提交」，结构上已经是决策区，再包一层只会重复那份判据。
+4. **invocation 仍是「调用方 await 的内联执行」，但登记在一张在飞表里**（`InFlight`：
+   mode / signal / finished）。这样不需要把 handler future 变成 `Send`（现在也不是），却拿到了
+   `signal + join`：`abort_task` / `abort_conversation` 先落 mark（不等 handler），再
+   `stop_invocation` 通知它收尾、**在锁外**等 handler 返回，然后才起 abort invocation；
+   `close()` 通知所有在飞的 invocation（不等：挂着的 handler 不该挂住 close）。
+   顺带钉住一条一直缺的判据：**同一任务同一时刻只有一条驱动线**（两个并发的 `run_once` 不会把
+   同一个 handler 跑两遍）。
+5. **abort 赢的三种「丢弃」都算数**：`AbortMarked`（mark 已落库）、`Retry`（世界变了但 mark 还没
+   被这条记录看到）、`Ended`（`signal.end()` 已经把这次 invocation 结束）。三者都**一个字不写**；
+   `TaskRuntime::commit_if_unchanged` 先判记录面的硬 gate，再判印章 —— 已经被掐断的任务拿不到
+   `Retry`（否则调用方会对着一条 abort 过的记录反复重决策）。
+
+**判据**：`crates/Pi/Durable/tests/commit_with.rs`（四条：慢 handler 期间 abort 不被挡 + 真的
+join、世界变了重决策、悬挂 invocation 重启收敛、两条驱动线只跑一遍 handler）；
+`src/session/mod.rs` 的 `decision_tests`（慢决策不挡提交、两并发决策只生效一条、不半提交）。
+
+**反悔点**：① 若某个决策真的需要「按 key 的细粒度 gate」（例如两个不同任务的决策被无关提交
+拖着重试到不可接受），先给 `Storage` 加一张 `key → 最后写 seq` 的表，再扩大读集 —— 不要改成
+「决策拿着锁等外部世界」。② 若 handler future 需要跨线程 spawn（真常驻调度器），先解决
+`&dyn TaskMigrator` 等非 `Send` 借用，再把这层换成 `tokio::spawn` + 真 `AbortHandle`；现在
+内联 + 表是**语义等价**的，换的时候 `InFlight` 的 signal/finished 就是那个接口。
+③ 若某天要做「决策期间读到未发布写就等它发布」，那是存储层 group commit 的事（`docs/bench-commit.md`），
+不要在 `commit_with` 上再叠一层。

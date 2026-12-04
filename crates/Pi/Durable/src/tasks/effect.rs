@@ -19,6 +19,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::storage::writes::StorageWrite;
@@ -211,7 +212,7 @@ fn decide(arguments: Value, replay: Replay, idempotency_key: String) -> Result<R
 }
 
 /// 一条工具结果的输入形状（不含 id / 时间戳 / 耗时——那些由提交点补）。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolResultEntry {
     pub tool_call_id: String,
     pub tool_name: String,

@@ -69,6 +69,7 @@ pub use report::{
 pub use graph::{TaskGraph, TaskGraphNode, TaskGraphState};
 pub use ownership::{has_intent, OwnershipIndex};
 pub use runtime::{Committed, EntryDraft, InvocationMode, InvocationSignal, TaskRuntime};
+pub use crate::session::WorldStamp;
 pub use scheduler::{
     AbortOutcome, Scheduler, SchedulerError, TaskInspection,
 };

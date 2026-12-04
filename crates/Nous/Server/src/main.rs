@@ -29,7 +29,6 @@ use std::process::ExitCode;
 use axum::Router;
 use pi_durable::storage::{adopt_legacy_copy, SqliteStore};
 use pi_durable::StorageError;
-use nous_env::EXTEND;
 use nous_server::{auth, refusal, router, AppState, DurableCommands, SessionObserver};
 use nous_server::refusal::{decide_refusal, EXIT_ERROR, EXIT_REFUSED};
 #[allow(unused_imports)]
@@ -39,33 +38,6 @@ use std::path::Path;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4789";
 const DEFAULT_DB: &str = "./nous.db";
-
-/// #81: 扩展运行时装配。源码根走 #63 的 NOUS_EXTEND (一处解析),
-/// 产物根与源码根并列 (ext-probe 沙盒形状: exts/ 与 artifacts/ 同级).
-/// 源码根名不是 exts 时退化为根下 artifacts/ (兼容简单布局).
-fn assemble_extensions(state: Arc<AppState>) -> Arc<AppState> {
-    let root = EXTEND.resolve();
-    let artifacts = root
-        .parent()
-        .filter(|_| root.file_name().is_some_and(|name| name == "exts"))
-        .map(|parent| parent.join("artifacts"))
-        .unwrap_or_else(|| root.join("artifacts"));
-    let mut config = library_extend::RuntimeConfig::new(root.clone(), artifacts);
-    config.handles.insert(
-        "skills".to_string(),
-        library_extend::HandleValue::dir(nous_env::SKILLS.resolve()),
-    );
-    config.handles.insert(
-        "prompts".to_string(),
-        library_extend::HandleValue::dir(nous_env::PROMPTS.resolve()),
-    );
-    let runtime = library_extend::Runtime::new(config);
-    // 一个扩展坏了只记诊断, 主进程照常监听 (EX-66).
-    runtime.start_all();
-    // #84：管理面的垃圾站住在进程 workdir/data 下，不在私库里（不随发布走）。
-    let trash = std::path::PathBuf::from("data").join("extend-trash");
-    state.with_ext(runtime).with_ext_admin(root.clone(), trash)
-}
 
 /// epoch 毫秒（fire 与观测的时钟入口；store 层零时钟，时间都由这里传入）。
 fn now_ms() -> i64 {
@@ -366,6 +338,10 @@ async fn run() -> Result<(), RunError> {
         );
     }
 
+    // #81: 扩展运行时在组装根**之前**装配完（hook 帧路由要从它建；观测/重载都打同一个实例）。
+    // 放在 `assemble` 之前：TurnRuntime 的 generation hook 注册表由扩展运行时的装载序决定。
+    let state = nous_server::extensions::assemble_extensions(state, &db);
+
     // 组装根：这里构造 provider / tool 两张注册表，交给 sessions 的轮次驱动器。
     // 只装配、不绑定监听；真轮次由命令层构造 TurnRequest 时调用 driver.run。
     // 它和写命令**共用同一个 `Session`**（`session.clone()`）—— 另开一条就是第二个写者。
@@ -373,7 +349,9 @@ async fn run() -> Result<(), RunError> {
         std::env::current_dir()?,
         &nous_server::runtime::ProcessEnvValues,
         session,
-    )?;
+        // #159：进程外扩展的 generation hook 帧路由（未装配扩展 = None，行为同接线前）。
+        state.ext().cloned(),
+    )?;;
     // 只有 faux 装配才在点火后自动跑一轮（和 `POST /messages` 同一条规矩：真 provider
     // 的轮次由各自的生成路径负责，这里拿 faux Model 硬跑一轮会产出一条假回复）。
     let trigger_driver = if faux { Some(assembled.driver.clone()) } else { None };
@@ -423,9 +401,6 @@ async fn run() -> Result<(), RunError> {
             Err(error) => eprintln!("nous-server: 宿主循环启动失败：{error}"),
         }
     }
-
-    // #81: 扩展运行时在监听之前装配完; 后续观测/重载都打同一个实例.
-    let state = assemble_extensions(state);
 
     // #57：Nous 自己的库（`nous-plugins.db`：triggers/fires，往后是审计与别的插件数据），
     // 点火走的是上面那条同一个 Session。路径推导和 `--triggers` 共用一个函数

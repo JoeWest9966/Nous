@@ -24,6 +24,7 @@ pub use nous_sessions::{coalesce, commands, hub, observer, project, records, sou
 pub mod auth;
 pub mod clock;
 pub mod error;
+pub mod extensions;
 pub mod host;
 pub mod meta;
 pub mod models;

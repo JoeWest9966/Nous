@@ -1,6 +1,6 @@
 {
  "release": "0.1.50",
- "generatedAt": "2026-12-02T19:43:21Z",
+ "generatedAt": "2026-12-04T02:54:22Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -40,7 +40,7 @@
   {
    "name": "Extend",
    "crate": "library-extend",
-   "version": "0.14.0"
+   "version": "0.15.0"
   },
   {
    "name": "Extend-Probe",
@@ -100,7 +100,7 @@
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.13.0"
+   "version": "0.14.0"
   },
   {
    "name": "Skill",
