@@ -144,6 +144,70 @@ impl From<StorageError> for SessionError {
     }
 }
 
+/// 世界印章：一次真落库推进一格（= 那一批的 `seq`）。
+///
+/// **乐观并发的前置条件**。决策区（[`Session::commit_with`]）在**读世界时**记下它，在**提交时**
+/// 比对：不相等就说明中间有别的提交落了库，这条决策读到的世界已经不存在 —— 整条作废，
+/// 一个字都不写（[`Applied::Retry`]），调用方重新读世界再决策。
+///
+/// 为什么是全局 seq 而不是上游那种按 key 记的读集：本库的决策几乎都是**扫一遍**（`OwnershipIndex`
+/// 就是上游「所有权节点下的活工作」那一类宽 key），一个按 key 的读集在这里会退化成一张随写随改的
+/// 表；单个写者互斥（`Session.storage`）让「全局印章 + 重试」在语义上是它的超集（上游「读了某个
+/// 未发布的写就等它发布再重跑」→ 这里「任何写落了库就重跑」）。代价是无关提交会让决策多跑一次 ——
+/// 决策必须本来就幂等（spec §5.4 / §7.2 的要求），所以这是安全的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct WorldStamp(pub(crate) Seq);
+
+impl WorldStamp {
+    pub(crate) fn of(storage: &Storage) -> Self {
+        Self(storage.world())
+    }
+}
+
+/// 一次**决策**：决策本身在写线外算完（[`Decision`] 带着它读到的世界），要写的东西在写线内
+/// **一次**落库。
+///
+/// `apply` 拿到锁内的 `&mut Storage`：世界已验证没变，所以它读到的记录与决策时一致；
+/// 它要交回**一批**写与一个结果（要铸 id 就在这里铸，随同一批落库）。
+pub(crate) struct Decision<T, F>
+where
+    F: FnOnce(&mut Storage) -> Result<(Vec<StorageWrite>, T), SessionError>,
+{
+    based_on: WorldStamp,
+    apply: F,
+}
+
+impl<T, F> Decision<T, F>
+where
+    F: FnOnce(&mut Storage) -> Result<(Vec<StorageWrite>, T), SessionError>,
+{
+    pub(crate) fn new(based_on: WorldStamp, apply: F) -> Self {
+        Self { based_on, apply }
+    }
+}
+
+/// 决策区的结果。**只有这两种**：落了（值 + 提交回执），或世界变了（什么都没写）。
+#[derive(Debug)]
+pub(crate) enum Applied<T> {
+    Committed {
+        value: T,
+        outcome: CommitOutcome,
+    },
+    /// 决策读到的世界已经不是提交时的世界：一个写都没落，调用方重新决策。
+    Retry {
+        /// 决策区的名字（诊断用；`commit_with` 的入参原样带回）。
+        key: String,
+        based_on: WorldStamp,
+        current: WorldStamp,
+    },
+}
+
+impl<T> Applied<T> {
+    pub(crate) fn committed(&self) -> bool {
+        matches!(self, Applied::Committed { .. })
+    }
+}
+
 /// 一条会话的公开面：提交、关、等它关、读一份文档、读一条 entry。
 ///
 /// ## 为什么不是「一次调用一个回调」
@@ -206,48 +270,135 @@ impl Session {
         if guard.is_none() {
             return Err(SessionError::Closed);
         }
+        let committed = self.commit_locked(&mut guard, batch);
+        drop(guard);
+        match committed {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => Err(self.fail_session(error).await),
+        }
+    }
+
+    /// 世界印章（当前已提交的最后一版）。决策区拿它当乐观并发的前置条件。
+    ///
+    /// 读它也走存储锁：印章与「读到的记录」必须出自同一版世界，否则决策区的比较就是假的。
+    pub(crate) async fn world(&self) -> Result<WorldStamp, SessionError> {
+        let guard = self.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SessionError::Closed)?;
+        Ok(WorldStamp::of(storage))
+    }
+
+    /// **决策区**（spec §4 「decisions stay serialized on the line while their storage overlaps」/
+    /// §5.4；A2 #135 的偏离在 #159 第 4 条收口）。
+    ///
+    /// 两段：
+    ///
+    /// 1. `decide` 在写线**外**跑 —— 它可以 await 外部世界（慢审批 / 子任务 / 网络），
+    ///    期间别的提交（abort、另一轮次的状态推进）照常落库，不被挡；
+    /// 2. `Decision::apply` 在写线**内**跑一次：先比对 [`WorldStamp`]，不相等就整条作废
+    ///    （[`Applied::Retry`]，一个字都不写）；相等时把「检查前置条件 + 应用决策」做成
+    ///    **一次**提交。
+    ///
+    /// `key` 是决策区的名字（哪一处决策），随 [`Applied::Retry`] 带回做诊断 —— 本库**不**做按 key
+    /// 的细粒度 gate：理由见 [`WorldStamp`]。
+    pub(crate) async fn commit_with<T, F, Fut>(
+        &self,
+        key: &str,
+        decide: Fut,
+    ) -> Result<Applied<T>, SessionError>
+    where
+        Fut: std::future::Future<Output = Result<Decision<T, F>, SessionError>>,
+        F: FnOnce(&mut Storage) -> Result<(Vec<StorageWrite>, T), SessionError>,
+    {
+        // ① 锁外：决策（可 await 外部世界）。
+        let decision = decide.await?;
+        // ② 锁内：验世界 → 应用 → 一次落库 + 发布（与 `commit` 同一条路径）。
+        let mut guard = self.storage.lock().await;
+        let current = match guard.as_ref() {
+            Some(storage) => WorldStamp::of(storage),
+            None => return Err(SessionError::Closed),
+        };
+        if current != decision.based_on {
+            return Ok(Applied::Retry {
+                key: key.to_string(),
+                based_on: decision.based_on,
+                current,
+            });
+        }
+        let (writes, value) = match guard.as_mut() {
+            Some(storage) => (decision.apply)(storage)?,
+            None => return Err(SessionError::Closed),
+        };
+        if writes.is_empty() {
+            return Ok(Applied::Committed {
+                value,
+                outcome: CommitOutcome {
+                    stored: 0,
+                    refused: None,
+                    publication: None,
+                },
+            });
+        }
+        let committed = self.commit_locked(&mut guard, writes);
+        drop(guard);
+        match committed {
+            Ok(outcome) => Ok(Applied::Committed { value, outcome }),
+            Err(error) => Err(self.fail_session(error).await),
+        }
+    }
+
+    /// 把一批写交给**当前持锁的**存储，并发布。锁由调用方持有；失败时把存储从 `guard` 里
+    /// **取走并关掉**（存储失败会把会话关掉，上游同一语义）。
+    fn commit_locked(
+        &self,
+        guard: &mut tokio::sync::MutexGuard<'_, Option<Storage>>,
+        batch: Vec<StorageWrite>,
+    ) -> Result<CommitOutcome, SessionError> {
         let committed = {
-            let storage = guard.as_mut().expect("checked above");
+            let storage = guard.as_mut().ok_or(SessionError::Closed)?;
             storage.commit(&[batch], |_, _| {})
         };
         let result = match committed {
             Ok(result) => result,
             Err(error) => {
-                // 存储失败 → 会话自己关掉（上游同一语义）。先放掉锁再收场，否则 `settle` 会撞锁。
                 let storage = guard.take();
-                drop(guard);
                 if let Some(mut storage) = storage {
                     let _ = storage.close();
                 }
-                self.end_all(&WatchEnd::Failed {
-                    error: error.to_string(),
-                });
-                self.settle(SessionEnd::Failed {
-                    error: error.to_string(),
-                })
-                .await;
                 return Err(SessionError::Storage(error));
             }
         };
-        let outcome = match result.batches.first() {
-            None => CommitOutcome {
+        match result.batches.first() {
+            None => Ok(CommitOutcome {
                 stored: result.stored,
                 refused: result.refused,
                 publication: None,
-            },
+            }),
             Some(batch) => {
                 let publication = publication_of(batch)?;
                 // 在释放锁之前发布：提交是串行的， 发布的顺序就是落库的顺序。
                 self.observers.publish(&publication, &Context::new());
-                CommitOutcome {
+                Ok(CommitOutcome {
                     stored: result.stored,
                     refused: result.refused,
                     publication: Some(publication),
-                }
+                })
             }
-        };
-        drop(guard);
-        Ok(outcome)
+        }
+    }
+
+    /// 存储失败后的收场：结束观察者 + 写 settle 点。**调用方必须先放掉存储锁**，
+    /// 否则 `settle` 会撞锁（本函数自己不再摸存储）。
+    async fn fail_session(&self, error: SessionError) -> SessionError {
+        if let SessionError::Storage(ref error) = error {
+            self.end_all(&WatchEnd::Failed {
+                error: error.to_string(),
+            });
+            self.settle(SessionEnd::Failed {
+                error: error.to_string(),
+            })
+            .await;
+        }
+        error
     }
 
     /// 关会话：密封入场、等**在飞的提交走完**、然后关存储。幂等。
@@ -481,4 +632,209 @@ fn typed<T: serde::de::DeserializeOwned>(
     serde_json::from_value(record.clone()).map_err(|error| {
         SessionError::Shape(format!("stored {what} record does not fit its type: {error}"))
     })
+}
+
+// ── 判据：决策区（#159 第 4 条） ─────────────────────────────────────────────
+//
+// `commit_with` 是 `pub(crate)`（公开面判据 `tests/session.rs` 只认那七条），所以决策区的
+// 单元判据放在这里；调度器层面的判据在 `tests/commit_with.rs`。
+#[cfg(test)]
+mod decision_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    use serde_json::json;
+
+    use super::*;
+
+    static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_db(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "nous-s159d-unit-{tag}-{}-{}.sqlite",
+            std::process::id(),
+            NEXT_DB.fetch_add(1, Ordering::SeqCst)
+        ));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+        path
+    }
+
+    fn conversation(id: i64) -> StorageWrite {
+        StorageWrite::Conversation(json!({ "id": id }))
+    }
+
+    fn user_entry(id: i64, conversation_id: i64) -> StorageWrite {
+        StorageWrite::Entry(json!({
+            "id": id,
+            "conversationId": conversation_id,
+            "kind": "pi.user",
+            "model": [{ "role": "user", "content": "hi", "timestamp": 1 }],
+        }))
+    }
+
+    /// **判据 1**：决策（慢审批）在写线外跑 —— 它挂着的时候，同一条会话的提交不被挡。
+    ///
+    /// 反例（这就是红）：决策与提交共用一把锁、决策拿着锁等外部世界 —— `commit` 会一直等到
+    /// 决策算完。这里的断言是「提交先完成，决策后拿到 `Retry`」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s159d_a_suspended_decision_does_not_block_a_commit() {
+        let session = Arc::new(Session::open(temp_db("slow")).expect("打开库"));
+        session
+            .commit(vec![conversation(1)], CommitOptions::default())
+            .await
+            .expect("建会话");
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let committed = Arc::new(tokio::sync::Notify::new());
+
+        let deciding = session.clone();
+        let commit_done = committed.clone();
+        let decision = async move {
+            // 决策读世界：印章 + 决策依据（这里只记印章）。
+            let based_on = deciding.world().await.expect("取印章");
+            entered_tx.send(()).expect("报进入");
+            // 「慢审批」：等外部世界。**不持锁**。
+            release_rx.await.expect("等放行");
+            deciding
+                .commit_with("test:slow", async move {
+                    Ok(Decision::new(based_on, |_storage: &mut Storage| {
+                        Ok((vec![user_entry(900, 1)], ()))
+                    }))
+                })
+                .await
+                .expect("决策区")
+        };
+
+        let committing = session.clone();
+        let commit = async move {
+            entered_rx.await.expect("等决策进入");
+            let outcome = committing
+                .commit(vec![user_entry(901, 1)], CommitOptions::default())
+                .await
+                .expect("提交不被决策挡");
+            commit_done.notify_one();
+            // 提交落了之后才放行决策（判据看的是「决策作废」）。
+            release_tx.send(()).expect("放行决策");
+            outcome
+        };
+
+        let (applied, outcome) = tokio::join!(decision, commit);
+        assert_eq!(outcome.stored, 1, "提交真的落库了");
+        match applied {
+            Applied::Retry {
+                key,
+                based_on,
+                current,
+            } => {
+                assert_eq!(key, "test:slow");
+                assert!(current > based_on, "世界确实往前走了：{based_on:?} → {current:?}");
+            }
+            Applied::Committed { .. } => panic!("世界已经变了，决策必须整条作废（Retry）"),
+        }
+        // **不半提交**：决策那条 entry 不在库里，先完成的那条在。
+        assert!(
+            session.get_entry(901).await.expect("读 entry").is_some(),
+            "先完成的提交在库里"
+        );
+        assert!(
+            session.get_entry(900).await.expect("读 entry").is_none(),
+            "作废的决策一个写都没落"
+        );
+    }
+
+    /// **判据 2**：两个并发决策基于同一版世界 —— 恰好一条生效，另一条明确拿到 `Retry`，
+    /// 库里不会出现互相覆盖的半决策。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn s159d_two_decisions_on_one_world_commit_exactly_once() {
+        let session = Arc::new(Session::open(temp_db("twice")).expect("打开库"));
+        session
+            .commit(vec![conversation(1)], CommitOptions::default())
+            .await
+            .expect("建会话");
+        // 两条决策都基于**同一版**世界。
+        let world = session.world().await.expect("取印章");
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel::<i64>(2);
+
+        let decide = |entry: i64, release: Arc<tokio::sync::Notify>| {
+            let session = session.clone();
+            let entered_tx = entered_tx.clone();
+            async move {
+                entered_tx.send(entry).await.expect("报进入");
+                // 两条都读到同一版世界、都还没提交，等主线程一起放行。
+                release.notified().await;
+                session
+                    .commit_with("test:gate", async move {
+                        Ok(Decision::new(world, move |_storage: &mut Storage| {
+                            Ok((vec![user_entry(entry, 1)], entry))
+                        }))
+                    })
+                    .await
+                    .expect("决策区")
+            }
+        };
+
+        let release_a = Arc::new(tokio::sync::Notify::new());
+        let release_b = Arc::new(tokio::sync::Notify::new());
+        let first = decide(910, release_a.clone());
+        let second = decide(911, release_b.clone());
+        let both = async { tokio::join!(first, second) };
+        tokio::pin!(both);
+        let mut entered = 0;
+        while entered < 2 {
+            tokio::select! {
+                _ = entered_rx.recv() => entered += 1,
+                out = &mut both => panic!("两条决策都该先挂住等放行，结果提前返回：{out:?}"),
+            }
+        }
+        release_a.notify_one();
+        release_b.notify_one();
+        let (a, b) = both.await;
+
+        let committed = [&a, &b].iter().filter(|applied| applied.committed()).count();
+        let retried = [&a, &b]
+            .iter()
+            .filter(|applied| matches!(applied, Applied::Retry { .. }))
+            .count();
+        assert_eq!(committed, 1, "恰好一条决策生效");
+        assert_eq!(retried, 1, "另一条明确拿到 Retry（不是覆盖）");
+        let stored = usize::from(session.get_entry(910).await.expect("读").is_some())
+            + usize::from(session.get_entry(911).await.expect("读").is_some());
+        assert_eq!(stored, 1, "库里只有一条 entry，没有半决策");
+        let after = session.world().await.expect("印章");
+        assert!(after > world, "世界只前进了一格（一次提交）");
+    }
+
+    /// **判据 3**：决策的写**要么全落要么全不落** —— 批里有一条被拒，整批不落。
+    #[tokio::test]
+    async fn s159d_a_decision_never_lands_half_of_its_batch() {
+        let session = Arc::new(Session::open(temp_db("atomic")).expect("打开库"));
+        session
+            .commit(vec![conversation(1)], CommitOptions::default())
+            .await
+            .expect("建会话");
+        let based_on = session.world().await.expect("取印章");
+        let applied = session
+            .commit_with("test:atomic", async move {
+                Ok(Decision::new(based_on, |_storage: &mut Storage| {
+                    // 同一批里：一个合法的新会话 + 一个撞已有会话 id 的写（被拒）。
+                    Ok((vec![conversation(7), conversation(1)], ()))
+                }))
+            })
+            .await
+            .expect("决策区");
+        let Applied::Committed { outcome, .. } = applied else {
+            panic!("世界没变，决策应当落库（被拒也是落库的回执）");
+        };
+        assert!(outcome.refused.is_some(), "批里有一条被拒");
+        assert_eq!(outcome.stored, 0, "整批一段都没落");
+        let guard = session.storage.lock().await;
+        let storage = guard.as_ref().expect("存储还在");
+        assert!(
+            storage.conversation(7).expect("读会话").is_none(),
+            "合法的那条也没落（不半提交）"
+        );
+    }
 }
