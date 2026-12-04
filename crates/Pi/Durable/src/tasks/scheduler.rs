@@ -207,6 +207,15 @@ impl Finished {
 /// 一条待打的取消标记：目标任务 + 可选的 `restart` 原因。
 type Mark = (Id, Option<AbortReason>);
 
+/// 一次 reconcile pass 算出来的、要落库的动作（决策段产出，应用段消费）。
+struct ReconcilePlan {
+    abandon: Vec<Mark>,
+    cascade: Vec<Mark>,
+    failfast: Vec<Mark>,
+    finalize: Vec<Id>,
+    withdrawals: Vec<Id>,
+}
+
 /// 一次 reconcile 决策**应用之后**剩下要做的：`completing` 的收尾（各自锁内决策），
 /// 以及这批标记有没有真的写。`finalize` 故意不并进那批：它要重判「自有工作排干没」。
 struct ReconcileOutcome {
@@ -459,7 +468,8 @@ impl Scheduler {
     /// 1. mark 先落（durable）—— 这一条**不等** handler，所以慢审批 / 慢工具期间 abort 也不会被挡；
     /// 2. `signal + join` 在跑的那次 invocation（[`stop_invocation`](Self::stop_invocation)）：
     ///    通知它收尾、在**锁外**等 handler 返回（不泄漏挂着的任务，也不在锁内等）；
-    /// 3–4. owned 工作排干之后起 abort invocation，它提交终态 outcome。
+    /// 3. owned 工作排干之后起 abort invocation，它提交终态 outcome。
+    ///
     pub async fn abort_task(self: &Arc<Self>, id: Id) -> Result<AbortOutcome, SchedulerError> {
         let Some(record) = self.host.load(id).await? else {
             return Err(SchedulerError::Message(format!("task {id} does not exist")));
@@ -517,6 +527,7 @@ impl Scheduler {
         let now = now_ms.max(0) as u64;
         let mut reached: Vec<Id> = Vec::new();
         let mut committed = false;
+        let mut last_retry: Option<(String, crate::session::WorldStamp, crate::session::WorldStamp)> = None;
         for _ in 0..DECISION_ATTEMPTS {
             let applied = self
                 .session
@@ -597,14 +608,28 @@ impl Scheduler {
                     committed = true;
                     break;
                 }
-                Applied::Retry { .. } => continue,
+                Applied::Retry {
+                    key,
+                    based_on,
+                    current,
+                } => {
+                    last_retry = Some((key, based_on, current));
+                    continue;
+                }
             }
         }
         if !committed {
-            return Err(SchedulerError::Message(
-                "abort conversation: the world kept moving; the marking decision was not applied"
-                    .to_string(),
-            ));
+            let detail = match last_retry {
+                Some((key, based_on, current)) => format!(
+                    "{key}: based_on={} current={}",
+                    based_on.0, current.0
+                ),
+                None => "no attempt ran".to_string(),
+            };
+            return Err(SchedulerError::Message(format!(
+                "abort conversation: the world kept moving {DECISION_ATTEMPTS} times; \
+                 the marking decision was not applied ({detail})"
+            )));
         }
         // 在跑的那些 invocation 先「signal + join」，再让它们跑 abort handler。
         for id in &reached {
@@ -910,7 +935,7 @@ impl Scheduler {
             .session
             .commit_with("scheduler:reconcile", async {
                 let based_on = self.session.world().await?;
-                let plan: (Vec<Mark>, Vec<Mark>, Vec<Mark>, Vec<Id>, Vec<Id>) = {
+                let plan: ReconcilePlan = {
                     let guard = self.session.storage.lock().await;
                     let storage = guard
                         .as_ref()
@@ -1010,7 +1035,13 @@ impl Scheduler {
                         withdrawals = targets;
                     }
 
-                    (abandon, cascade, failfast, finalize, withdrawals)
+                    ReconcilePlan {
+                        abandon,
+                        cascade,
+                        failfast,
+                        finalize,
+                        withdrawals,
+                    }
                 };
                 Ok(Decision::new(
                     based_on,
@@ -1018,7 +1049,13 @@ impl Scheduler {
                         (Vec<StorageWrite>, ReconcileOutcome),
                         crate::session::SessionError,
                     > {
-                        let (abandon, cascade, failfast, finalize, withdrawals) = plan;
+                        let ReconcilePlan {
+                            abandon,
+                            cascade,
+                            failfast,
+                            finalize,
+                            withdrawals,
+                        } = plan;
                         let mut writes = Vec::new();
                         let mut marked = 0usize;
                         for (id, reason) in abandon.into_iter().chain(cascade).chain(failfast) {
