@@ -1287,7 +1287,7 @@ async fn phase_call(
     // ── 决策区（#159 第 4 条）────────────────────────────────────────────
     //
     // `beforeTool` 链可能 await 外部世界（慢审批 / 扩展进程往返），它答的是「这条调用该
-    // 怎么办」这个**决策**。决策在写线外跑，落库时用 `commit_if_unchanged(印章)`：世界在
+    // 怎么办」这个**决策**。决策在写线外跑，落库时用 `commit_if_conversation_unchanged(印章)`：世界在
     // 决策之后变了（信号投递 / abort / 别的轮次推进），这次提交整条作废（`Retry`），从头
     // 重跑一次链 —— 审批读的始终是「它跑的时候的世界」（spec §7.2）。被 abort 掐断则是
     // **丢弃**（`AbortMarked` / `Ended`），不是重试。
@@ -1303,8 +1303,9 @@ async fn phase_call(
                 }
             }
         }
-        // 印章在读世界**之前**取：这两步之间落了库就是一次保守的重试。
-        let based_on = rt.world().await.map_err(|error| error.to_string())?;
+        // 印章在读世界**之前**取：这两步之间落了库就是一次保守的重试（会话级，`#160` E 收尾：
+        // 别的会话提交不作废这条决策）。
+        let based_on = rt.conversation_world().await.map_err(|error| error.to_string())?;
 
         // beforeTool 链（外部世界）。
         let before = match run_before_chain(&hooks, call.clone(), &snapshot, &api).await {
@@ -1359,7 +1360,7 @@ async fn phase_call(
         )
         .await?;
         match rt
-            .commit_if_unchanged(based_on, Some(NextState::Running { checkpoint }), extra)
+            .commit_if_conversation_unchanged(based_on, Some(NextState::Running { checkpoint }), extra)
             .await
         {
             Ok(_) => {}
@@ -1409,7 +1410,7 @@ async fn park_at_gate(
     snapshot: &Value,
     api: &dyn HookApi,
     gate: GateSleep,
-    based_on: crate::session::WorldStamp,
+    based_on: crate::session::ConversationStamp,
 ) -> Result<GateOutcome, String> {
     if !gate.is_valid() {
         let result = harness_error_result(
@@ -1439,7 +1440,7 @@ async fn park_at_gate(
         until: gate.until,
         signals: gate.signals,
     };
-    match rt.commit_if_unchanged(based_on, Some(next), extra).await {
+    match rt.commit_if_conversation_unchanged(based_on, Some(next), extra).await {
         Ok(_) => Ok(GateOutcome::Settled),
         Err(CommitError::Retry { .. }) => Ok(GateOutcome::Retry),
         // 决策被掐断 / 任务已经不在这一刻的世界里：丢弃，交回 run 循环按 mark 收尾。

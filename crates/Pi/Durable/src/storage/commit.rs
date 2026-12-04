@@ -761,6 +761,99 @@ pub(crate) fn resolve_copies(
 }
 
 /// 预先算好一批写会碰到的文档动作（`prepareDocumentActions` 的可失败版）。
+/// 会话级世界印章的一次推进：碰了哪一条会话，还是摸不准要全作废
+/// （见 [`Storage::conversation_world`](super::Storage::conversation_world)）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ConversationBump {
+    One(Id),
+    All,
+}
+
+/// 一批写碰了哪条会话：
+/// - `entry` / `task` / `submission` / `conversation` 记录自带 `conversationId`；
+/// - 会话域文档的 `record.scope` 自带；`DocumentChange` / `Retire` 只有 id，
+///   会话要从库里的文档行解（行在本批 apply 之前还在，调用点保证了这个顺序）；
+/// - 会话域 / 任务域文档、解不出来的记录 → [`ConversationBump::All`]（保守退化全库作废）。
+/// - 一批同时碰多条会话（多条 conversation 记录）也 → `All`：窄化只服务「不同会话互不干扰」
+///   这个目标，一批里同碰多条时不再区分。
+pub(crate) fn conversation_bump(
+    executor: &dyn SqliteExecutor,
+    schema: &SqliteSchema,
+    writes: &[StorageWrite],
+) -> Result<ConversationBump> {
+    let mut seen: Option<Id> = None;
+    let mut lookup: Vec<Id> = Vec::new();
+    fn record_scope(record: &Value) -> Option<Id> {
+        record
+            .get("scope")
+            .filter(|scope| scope.get("kind") == Some(&Value::String("conversation".to_string())))
+            .and_then(|scope| scope.get("conversationId"))
+            .and_then(Value::as_i64)
+    }
+    for write in writes {
+        let conversation = match write {
+            StorageWrite::Entry(record) | StorageWrite::Task(record) => record
+                .get("conversationId")
+                .and_then(Value::as_i64),
+            StorageWrite::Submission(record) => record
+                .get("conversationId")
+                .and_then(Value::as_i64),
+            StorageWrite::Conversation(record) => record.get("id").and_then(Value::as_i64),
+            StorageWrite::ConversationPurge { id } => Some(*id),
+            StorageWrite::DocumentCreate { record, .. }
+            | StorageWrite::DocumentCopy { record, .. } => record_scope(record),
+            StorageWrite::DocumentChange { id, .. } | StorageWrite::DocumentRetire { id } => {
+                lookup.push(*id);
+                continue;
+            }
+        };
+        let Some(conversation) = conversation else {
+            return Ok(ConversationBump::All);
+        };
+        seen = match seen {
+            Some(previous) if previous != conversation => return Ok(ConversationBump::All),
+            _ => Some(conversation),
+        };
+    }
+    if lookup.is_empty() {
+        return Ok(seen.map(ConversationBump::One).unwrap_or(ConversationBump::All));
+    }
+    // 没在写里直接解出的文档：从库里读 scope。行不存在（本批新建后续批次又改？创建总在同
+    // 一批里带 record，不会单独 Change）也作全作废处理。
+    let params: Vec<Cell> = lookup.iter().map(|id| Cell::Integer(*id)).collect();
+    let rows = read_rows(
+        executor,
+        &format!(
+            "SELECT record FROM {} WHERE id IN (SELECT value FROM json_each(?))",
+            schema.table("documents")
+        ),
+        &params,
+    )?;
+    let mut resolved: Vec<Id> = Vec::with_capacity(lookup.len());
+    for row in &rows {
+        let record = row
+            .get("record")
+            .and_then(Cell::as_str)
+            .map(parse_json)
+            .transpose()?
+            .ok_or_else(|| StorageError::Shape("document row has no record".to_string()))?;
+        match record_scope(&record) {
+            Some(conversation) => resolved.push(conversation),
+            None => return Ok(ConversationBump::All),
+        }
+    }
+    if resolved.len() != lookup.len() {
+        return Ok(ConversationBump::All);
+    }
+    for conversation in resolved {
+        seen = match seen {
+            Some(previous) if previous != conversation => return Ok(ConversationBump::All),
+            _ => Some(conversation),
+        };
+    }
+    Ok(seen.map(ConversationBump::One).unwrap_or(ConversationBump::All))
+}
+
 pub fn prepare(writes: &[StorageWrite]) -> Result<std::result::Result<HashMap<Id, DocumentAction>, Refusal>> {
     match prepare_document_actions(writes) {
         Ok(actions) => Ok(Ok(actions)),

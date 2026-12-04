@@ -164,6 +164,33 @@ impl WorldStamp {
     }
 }
 
+/// 会话级世界印章（`#160` E 收尾）：[`WorldStamp`] 的会话范围版。
+///
+/// `epoch` 是「全作废」水位（会话域 / 任务域文档这类摸不准碰谁的写会推它）；`seq` 是这条
+/// 会话最后被碰的那一批。两者任一前进，拿旧印章的决策在提交时就失配（重试，一个写不落）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConversationStamp {
+    pub(crate) conversation: Id,
+    pub(crate) epoch: Seq,
+    pub(crate) seq: Seq,
+}
+
+impl ConversationStamp {
+    pub(crate) fn of(storage: &Storage, conversation: Id) -> Self {
+        let (epoch, seq) = storage.conversation_world(conversation);
+        Self { conversation, epoch, seq }
+    }
+}
+
+/// 决策区印章的两种范围：全库（[`WorldStamp`]）或单会话（[`ConversationStamp`]）。
+/// 用哪种由决策读什么决定：只读一条会话的东西（final 边界 / 工具 gate）用会话级，
+/// 跨会话扫的决策用全库。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StampCheck {
+    World(WorldStamp),
+    Conversation(ConversationStamp),
+}
+
 /// 一次**决策**：决策本身在写线外算完（[`Decision`] 带着它读到的世界），要写的东西在写线内
 /// **一次**落库。
 ///
@@ -286,6 +313,17 @@ impl Session {
         let guard = self.storage.lock().await;
         let storage = guard.as_ref().ok_or(SessionError::Closed)?;
         Ok(WorldStamp::of(storage))
+    }
+
+    /// 会话级世界印章（`#160` E 收尾）：只追踪「这条会话被碰过没有」，跨会话的提交不作废
+    /// 它 —— 多会话并发时全库印章会把彼此的重试预算烧光。读它同样走存储锁。
+    pub(crate) async fn conversation_world(
+        &self,
+        conversation: Id,
+    ) -> Result<ConversationStamp, SessionError> {
+        let guard = self.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SessionError::Closed)?;
+        Ok(ConversationStamp::of(storage, conversation))
     }
 
     /// **决策区**（spec §4 「decisions stay serialized on the line while their storage overlaps」/

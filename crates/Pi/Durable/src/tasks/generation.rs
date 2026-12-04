@@ -677,16 +677,19 @@ enum BoundaryAttempt {
 /// 成立），这一次只放边界。后继任务的 `pi.live.run` 指向它、`inputs` 是选中的 user submission；
 /// `run_generation` 会继续驱动它。没有选中 user 时删掉 `run`，会话回到 idle。
 ///
-/// ## 为什么是**决策区**（先取世界印章、写时比对、不等就重来）
+/// ## 为什么是**决策区**（先取会话级印章、写时比对、不等就重来）
 ///
-/// 边界要读三样东西（`pi.inbox`、活动范围 head、`pi.live`），再把「放哪些项 + 结算哪些输入 +
-/// 起不起后继」写成**一次**提交。准入（`harness::submissions::admit`，`POST /messages` 走它）
-/// 是**另一条提交**：它能在「边界读完 inbox」与「边界落库」之间插进来一条排队的用户输入。
-/// 那时边界照旧提交「inbox 空的结论」，排队项就永远留在 `pi.inbox` 里没人放 —— 用户的话丢了
-/// （`#160` F：`faux_scenarios` 的 `multi-message` 连发两条即复现）。
+/// 边界要读三样东西（`pi.inbox`、活动范围 head、`pi.live`）—— 都是**本会话**的，再把
+/// 「放哪些项 + 结算哪些输入 + 起不起后继」写成**一次**提交。准入（`harness::submissions::admit`，
+/// `POST /messages` 走它）是**另一条提交**：它能在「边界读完 inbox」与「边界落库」之间插进来
+/// 一条排队的用户输入。那时边界照旧提交「inbox 空的结论」，排队项就永远留在 `pi.inbox` 里
+/// 没人放 —— 用户的话丢了（`#160` F：`faux_scenarios` 的 `multi-message` 连发两条即复现）。
 ///
 /// 上游用事务解决（读与写同一个 `tx`）；本库的提交是一批写，所以用同一条纪律：读之前取
-/// `WorldStamp`，提交时 `commit_if_unchanged` —— 世界变了就**一个写都不落**，重读重算。
+/// **会话级** `ConversationStamp`（`#160` E 收尾），提交时比对 —— 本会话被碰（或全作废水位
+/// 前进）才作废重来。印章是会话级的：多会话并发时（32 条轮次同时收尾），全库印章会让
+/// 彼此无关的提交烧掉对方的重试预算，把能完成的轮次判死。
+///
 /// 重试会烧掉几个 entry / 任务 id（`mint_id` 只推进内存分配器，不落盘），没有别的副作用。
 async fn apply_final_boundary(
     rt: &TaskRuntime,
@@ -698,13 +701,14 @@ async fn apply_final_boundary(
 ) -> Result<(), String> {
     for attempt in 0..BOUNDARY_ATTEMPTS {
         // 印章必须先于任何读：它不是「读过之后再看一眼」，而是「这些读属于哪一版世界」。
-        let stamp = rt.world().await.map_err(|error| error.to_string())?;
+        let stamp = rt.conversation_world().await.map_err(|error| error.to_string())?;
         match final_boundary_once(rt, stamp, input, model, &answer_entry, answer_id, last).await {
             BoundaryAttempt::Done => return Ok(()),
             BoundaryAttempt::Retry if attempt + 1 < BOUNDARY_ATTEMPTS => continue,
             BoundaryAttempt::Retry => {
                 return Err(format!(
-                    "final boundary kept racing with a concurrent admission {BOUNDARY_ATTEMPTS} times"
+                    "final boundary kept racing with a concurrent write to conversation {} {} times",
+                    input.conversation, BOUNDARY_ATTEMPTS
                 ))
             }
             BoundaryAttempt::Failed(message) => return Err(message),
@@ -716,7 +720,7 @@ async fn apply_final_boundary(
 #[allow(clippy::too_many_arguments)]
 async fn final_boundary_once(
     rt: &TaskRuntime,
-    stamp: crate::session::WorldStamp,
+    stamp: crate::session::ConversationStamp,
     input: &GenerationInput,
     model: &Value,
     answer_entry: &Option<Value>,
@@ -726,7 +730,7 @@ async fn final_boundary_once(
     match build_final_boundary(rt, input, model, answer_entry.clone(), answer_id, last).await {
         Err(message) => BoundaryAttempt::Failed(message),
         Ok((writes, outcome)) => match rt
-            .commit_if_unchanged(stamp, Some(NextState::Terminal { outcome }), writes)
+            .commit_if_conversation_unchanged(stamp, Some(NextState::Terminal { outcome }), writes)
             .await
         {
             Ok(_) => BoundaryAttempt::Done,

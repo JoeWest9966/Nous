@@ -142,14 +142,46 @@ impl TaskRuntime {
         self.scheduler.runtime_world().await
     }
 
+    /// **会话级决策区印章**（`#160` E 收尾）：决策只读这条会话的东西时用它 —— 跨会话的提交
+    /// 不作废它（多会话并发时全库印章会把彼此的重试预算烧光）。同 [`commit_if_unchanged`] 的
+    /// 用法，配 [`commit_if_conversation_unchanged`](Self::commit_if_conversation_unchanged)。
+    pub async fn conversation_world(
+        &self,
+    ) -> Result<crate::session::ConversationStamp, CommitError> {
+        self.gate()?;
+        self.scheduler.runtime_conversation_world(self.conversation_id).await
+    }
+
     /// 同 [`commit`](Self::commit)，但带决策区印章：读世界之后有别的提交落了库（abort、信号投递、
     /// 别的轮次的状态推进）就 `Err(CommitError::Retry)`，**一个写都不落**。
     ///
     /// 记录面的硬 gate 先判：任务已经 abort / 终态时拿到的是 `AbortMarked` / `Terminal` /
     /// `NotRunning`，不是 `Retry` —— 已经掐断的调用不需要重新决策。
+    /// 同 [`commit_if_conversation_unchanged`](Self::commit_if_conversation_unchanged)，但用全库
+    /// 印章：跨会话扫的决策用这个。
     pub async fn commit_if_unchanged(
         &self,
         based_on: crate::session::WorldStamp,
+        next: Option<NextState>,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<TaskRecord, CommitError> {
+        self.commit_checked(crate::session::StampCheck::World(based_on), next, extra).await
+    }
+
+    /// 会话级版的 [`commit_if_unchanged`](Self::commit_if_unchanged)：印章只覆盖本会话 ——
+    /// 别的会话提交不作废这次决策；本会话被碰（或全作废水位前进）才 `Retry`。
+    pub async fn commit_if_conversation_unchanged(
+        &self,
+        based_on: crate::session::ConversationStamp,
+        next: Option<NextState>,
+        extra: Vec<crate::StorageWrite>,
+    ) -> Result<TaskRecord, CommitError> {
+        self.commit_checked(crate::session::StampCheck::Conversation(based_on), next, extra).await
+    }
+
+    async fn commit_checked(
+        &self,
+        based_on: crate::session::StampCheck,
         next: Option<NextState>,
         extra: Vec<crate::StorageWrite>,
     ) -> Result<TaskRecord, CommitError> {
