@@ -280,7 +280,8 @@ impl GenerationBackend for ProviderBackend {
         name: &str,
         arguments: Value,
     ) -> ToolExecution {
-        // 请求里没提供这个工具（spec §7.3）：槽标 `unoffered`（与收尾同一次提交），不跑工具。
+        // 请求里没提供这个工具（spec §7.3）：槽只标 `unoffered`，不跑工具；`done` 与结果
+        // entry 由 `pi.generation` 的提交点同批写（`#159` 第 3 条）。
         // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]` —— 工具之间的调用不走这条门。
         let offered = match self.agent().await {
             Ok(agent) => agent.offers(name),

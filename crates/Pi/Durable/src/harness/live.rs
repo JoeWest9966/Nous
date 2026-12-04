@@ -828,8 +828,9 @@ pub fn set_tool_output(
 
 /// 把槽标成 `unoffered`（spec §7.3：请求里没提供这个工具）。任务不跑，结果由调用方写错误结果。
 ///
-/// 这是**加法字段**（上游 `unoffered?: true`）且与收尾同一次提交：客户端在这一次提交里就看到
-/// 「这次调用没被提供」，不会先看到 `running` 再消失。
+/// 这是**加法字段**（上游 `unoffered?: true`）。这里**只标 `unoffered`，不进 `done`**：
+/// `done` 与结果 entry 必须同一次提交（`#159` 第 3 条），所以收尾留给 `finish_tool_slots`；
+/// 否则会出现「槽说完成、库里还没有 `pi.tool-result`」的半截态。
 pub fn unoffer_tool_slot(
     live: Id,
     snapshot: &crate::StoredDocument,
@@ -844,12 +845,6 @@ pub fn unoffer_tool_slot(
         .set(
             &[Seg::key("tools"), Seg::index(index), Seg::key("unoffered")],
             Value::Bool(true),
-        )
-        .map_err(|error| HarnessError::Ops(error.to_string()))?;
-    draft
-        .set(
-            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
-            Value::String("done".into()),
         )
         .map_err(|error| HarnessError::Ops(error.to_string()))?;
     Ok(Some(delta_write(live, snapshot, draft)?))
