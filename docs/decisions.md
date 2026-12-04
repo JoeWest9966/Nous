@@ -4531,3 +4531,39 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 语义」，改它会波及 inbox 的所有排队判定）。② 若 400 的 `gaps` 上要加「建议一起选」的 id 全集，
 先改 `wire.md` 与 `ToolGroupGap`，再让 Desk 跟。③ 若读面要「谁排除的」（审计人），那是
 `pi.context-edit` entry 的 `actor`，不是新字段。
+
+## 2026-12-25 · #168：context-edit 的 SSE 面「零新增事件族」、一帧算灰态、取材取证走 FakeBackend
+
+承接 #164–#167。本票只做**验证面**（内核半边）：SSE 帧、重连快照、能力门、faux 场景，
+以及「排除后模型取材真的变了」的端到端判据。
+
+**决定**：
+
+1. **`pi.context-edit` 复用现有 `entry_appended`，不新增事件族**。`project::entry_events` 的
+   `_ =>` 分支本来就把「其余 kind」投影成单条 `entry_appended`，载荷是**库里的原始 record**
+   （所以 `edits` 一定完整：`omit` 只有 `target`，`replace` 连 `messages` 一起）。
+   新增一族事件等于让每个客户端都要多一条 fixture、多一次兼容分支，而它承载的语义
+   （「history 里多了一条定稿 entry」）跟别的 entry 完全一样。判据：
+   `crates/Nous/Server/tests/context_edit_sse.rs::ctx168_the_exclusion_rides_the_existing_entry_appended_frame`
+   （断言这一批**恰一帧**、类型封闭、`edits` 逐字节）。
+2. **一帧足够画灰态；`snapshot` 只负责重连 / resync**。客户端拿 `entry_appended.entry.edits`
+   的 `omit` target 集合就能算出与重连快照相同的 `contextExcluded` 集（latest-wins 在客户端
+   同样是「后到覆盖先到」）。**不允许**为了画灰态再发一次 `GET /v1/entries` —— 那会让
+   「帧到了但状态没到」变成常态。判据：`ctx168_one_frame_paints_the_same_gray_state_as_a_reconnect`
+   把「帧算出的集」与「重连快照的集」逐 id 比较。
+3. **合帧纪律不动**：`entry_appended` 不是增量帧，`coalesce` 只合 `message_update`，
+   遇到状态转换帧先冲刷缓冲。这一条不新写实现，只靠「一次 POST 恰一帧」的断言 +
+   既有 `sse_backpressure` / `client_contract` 判据不回归。
+4. **「取材变了」只在 `FakeBackend` 层取证**，不在 faux 场景里。`NOUS_PROVIDER=faux` 的假 provider
+   不记录请求（只有脚本队列），拿它证明「模型没看见那条 message」是空转。所以
+   `crates/Pi/Durable/tests/context_edit_generation.rs` 用真 `generation` 任务 +
+   `FakeBackend::requests()`（每次请求的 `messages` 全量留档）断言 exclude 后正文缺席、
+   restore 后逐字回来；faux 场景（`context-edit`）只覆盖客户端可见的 SSE / 快照 / 能力门。
+5. **faux 场景追加一条 `context-edit`（`covers: 0`）**，不挤进 #156 §6 的 11 条编号：
+   那张表是那张票的验收清单，追加场景显式标 `0` 并在单元测试里列名，防止「悄悄多一条」。
+
+**反悔点**：① 若客户端真实需要「帧里直接带 `contextExcluded`」（省掉本地 edit 表），那是
+`entry_appended` 载荷换投影面的契约变更 —— 先改 `wire.md` 与 Desk 夹具，别在 Server 里
+给这一帧补字段。② 若将来要让服务端在帧上「合并多次 exclude」，必须先证明客户端能接受
+一条帧里出现多个 `edits` 段（现在一帧一 entry，`edits` 属于那个 entry）。③ 若 faux 场景
+需要演「忙时 409」，得先在场景夹具里造 `pi.live.run`，再走 `park` 那条路；本票不伪造。

@@ -1183,3 +1183,17 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：判忙写在幂等锚之前 —— 重放路径被当成新请求。
 - 解：顺序钉死「会话存在 → 锚命中回执 → 判忙 → 校验」；`ctx167_a_replay_is_answered_even_while_the_session_is_busy`
   用负向哨兵守着（把判忙挪到锚之前，这条必红）。
+
+## 2026-12-25 · 拿 faux 场景证明「模型取材变了」是空转
+
+- 症状：`NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=…` 的判据全绿，但没人能说出 provider 到底
+  收到了什么；把 `active_messages` 的 `omit => continue` 删掉，场景判据照样绿。
+- 根因：faux provider 只有脚本队列，**不记录请求**；场景看的是 SSE / 快照，不是取材。
+- 解：取材取证只走 `FakeBackend::requests()`（`crates/Pi/Durable/tests/context_edit_generation.rs`）；
+  场景那层只声明它覆盖 SSE / 快照 / 能力门。
+
+## 2026-12-25 · `scan_entries` 新的在前，别把下标当时间顺序
+
+- 症状：想断言「exclude 在前、restore 在后」，按下标取到反的，判据红在 `action` 上。
+- 根因：`Storage::scan_entries` 的默认顺序是新的在前（`/v1/entries` 同一口径）。
+- 解：涉及「先后」时先按 `id` 升序排一次，再断言（而且顺序本来就该由 id 表达，不由数组位置）。
