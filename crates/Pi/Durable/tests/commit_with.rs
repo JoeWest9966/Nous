@@ -18,10 +18,16 @@ use std::sync::{Arc, Mutex};
 use pi_durable::harness::clock::{Clock, ManualClock};
 use pi_durable::session::tasks::NewTask;
 use pi_durable::session::{CommitOptions, Session};
+use async_trait::async_trait;
+use pi_durable::tasks::hooks::{Decision as HookDecision, GateSleep, HookApi, HookClass, ToolCall};
+use pi_durable::tasks::tool::{
+    tool_registry, ResolvedTool, ToolBackend, ToolExecutionResult, ToolRun, ToolRunRequest,
+    ToolTaskInput, TOOL_TASK_VERSION,
+};
 use pi_durable::tasks::{
     status, AbortHandler, CommitError, FnAbort, FnPhase, HandlerFut, InvocationMode, NextState,
-    PhaseHandler, RestartLimit, Scheduler, StaticRegistry, TaskRegistry, TaskRuntime, TaskSpec,
-    TaskStatus,
+    PhaseHandler, Replay, RestartLimit, Scheduler, StaticRegistry, StaticToolHooks, TaskRegistry,
+    TaskRuntime, TaskSpec, TaskStatus, ToolHook,
 };
 use pi_durable::types::TaskRecord;
 use pi_durable::{DocumentContent, StorageWrite};
@@ -570,4 +576,173 @@ async fn s159d_two_drivers_never_run_one_handler_twice() {
     let record = record(&scheduler, _id).await;
     assert_eq!(state_of(&record), TaskStatus::Terminal);
     let _ = InvocationMode::Run;
+}
+
+// ── 判据 2（工具 gate 这一处）：慢审批期间世界变了 → 相位重跑 gate 链，按新世界重新决策 ────────
+
+/// 一次「慢审批」：先等外部世界，再读审批文档决定放行还是挂起。
+struct SlowGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    asked: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolHook for SlowGate {
+    fn name(&self) -> &str {
+        "s159d.slow-approval"
+    }
+
+    fn class(&self) -> HookClass {
+        HookClass::Gate
+    }
+
+    fn tripped(&self) -> bool {
+        false
+    }
+
+    async fn before_tool(
+        &self,
+        _call: &ToolCall,
+        _snapshot: &Value,
+        api: &dyn HookApi,
+    ) -> Result<HookDecision, pi_durable::tasks::HookError> {
+        let asked = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        if asked == 1 {
+            self.entered.notify_one();
+            // 审批很慢：等外部世界（不持任何锁）。
+            self.release.notified().await;
+        }
+        // 决策读的是**现在**的世界：审批文档在就是放行，否则睡在 gate 上等审批。
+        let approved = api
+            .doc("s159d.approval")
+            .await
+            .map_err(pi_durable::tasks::HookError::Ordinary)?
+            .is_some();
+        Ok(if approved {
+            HookDecision::Pass
+        } else {
+            HookDecision::Sleep(GateSleep {
+                until: Some(9_999),
+                signals: Vec::new(),
+            })
+        })
+    }
+}
+
+struct CountingTool {
+    execs: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolBackend for CountingTool {
+    fn replay(&self, _tool: &str) -> Replay {
+        Replay::Safe
+    }
+
+    fn resolve(&self, name: &str) -> Option<ResolvedTool> {
+        Some(ResolvedTool {
+            name: name.to_string(),
+            replay: Replay::Safe,
+        })
+    }
+
+    async fn execute(&self, _request: ToolRunRequest) -> Result<ToolRun, String> {
+        self.execs.fetch_add(1, Ordering::SeqCst);
+        Ok(ToolRun::Result(ToolExecutionResult::text("ran")))
+    }
+}
+
+#[tokio::test]
+async fn s159d_the_tool_gate_reasks_after_the_world_moves() {
+    let path = temp_db("gate");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let asked = Arc::new(AtomicUsize::new(0));
+    let execs = Arc::new(AtomicUsize::new(0));
+
+    let hook = Arc::new(SlowGate {
+        entered: entered.clone(),
+        release: release.clone(),
+        asked: asked.clone(),
+    });
+    let registry: Arc<dyn TaskRegistry> = tool_registry(
+        Arc::new(CountingTool {
+            execs: execs.clone(),
+        }),
+        StaticToolHooks::new(vec![hook]),
+    );
+
+    let session = Arc::new(Session::open(&path).expect("打开库"));
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_000));
+    let scheduler = Scheduler::open_scoped(
+        session.clone(),
+        clock,
+        registry,
+        RestartLimit::default(),
+    )
+    .await
+    .expect("打开调度器");
+    conversation(&session, 1).await;
+    let input = ToolTaskInput::new("call-1", "bash", json!({ "command": "rm -rf /" }), Replay::Safe);
+    let id = scheduler
+        .host()
+        .create(NewTask {
+            version: TOOL_TASK_VERSION,
+            input: input.to_input(),
+            ..NewTask::new(1, "pi.tool", json!({ "phase": "call" }))
+        })
+        .await
+        .expect("建工具任务")
+        .id;
+
+    let run = scheduler.run_once();
+    tokio::pin!(run);
+    tokio::select! {
+        _ = entered.notified() => {}
+        finished = &mut run => panic!("run 提前结束：{finished:?}"),
+    }
+    // 慢审批期间审批落了库（世界变了）：这次 gate 决策基于旧世界，必须整条作废。
+    session
+        .commit(
+            vec![StorageWrite::DocumentCreate {
+                id: 6,
+                record: json!({
+                    "id": 6,
+                    "kind": "s159d.approval",
+                    "scope": { "kind": "conversation", "conversationId": 1 },
+                    "history": "latest",
+                    "fork": "current",
+                }),
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: json!({ "allow": true }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .expect("审批落库");
+    release.notify_one();
+    run.await.expect("run");
+
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "世界变了 → 相位重跑一次 gate 链（审批读的是它跑时的世界）"
+    );
+    assert_eq!(execs.load(Ordering::SeqCst), 1, "重新决策后放行并跑一次工具");
+    let stored = record(&scheduler, id).await;
+    assert_eq!(
+        state_of(&stored),
+        TaskStatus::Terminal,
+        "没有留在 gate 上：{:?}",
+        stored.state
+    );
+    assert_eq!(outcome_status(&stored), "completed");
+    assert!(
+        stored.state["outcome"]["result"]["entryId"].is_i64(),
+        "结果 entry 与终态同一次提交：{:?}",
+        stored.state
+    );
 }
