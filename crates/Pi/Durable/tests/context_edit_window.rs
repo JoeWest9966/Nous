@@ -696,7 +696,7 @@ async fn ctx165_a_batch_lands_as_exactly_one_commit() {
 }
 
 #[tokio::test]
-async fn ctx165_concurrent_requests_cannot_bypass_validation() {
+async fn ctx165_concurrent_half_group_batches_leave_no_half_product() {
     let (session, path) = seeded("concurrent").await;
     let session = Arc::new(session);
     let before = all_entries(&path).len();

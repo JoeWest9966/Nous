@@ -488,7 +488,8 @@ cacheWrite / reasoning 分项和 cost。
 
 - `action` 封闭两值：`exclude`（追加 `omit`）/ `restore`（追加 `replace`）。别的值 **400**。
 - `entryIds` 必填、非空；乱序 / 重复都收，服务端去重后按**升序**（规范顺序）落库与回执。
-- `requestId` **必填**（会话级幂等锚，与 `POST /messages` 共用同一个名字空间）。
+- `requestId` **必填**（会话级幂等锚，与 `POST /messages` **共用同一个名字空间**：两个方向都查
+  —— `/messages` 的准入也拒一个已经属于 context edit 的 `requestId`，反之亦然）。
 - 加法字段可带：未知键一律忽略（协议哑，服务端不加 `deny_unknown_fields`）。
 
 成功 **200**：
@@ -498,14 +499,16 @@ cacheWrite / reasoning 分项和 cost。
 ```
 
 - `entryId` 是这次追加的 `pi.context-edit` entry；`0` = 这一批没有任何状态变化
-  （例如重复 exclude 已排除的目标），因此没有铸 entry，只有幂等锚更新。
+  （例如重复 exclude 已排除的目标），因此没有铸 entry，只有幂等锚更新。`0` 是本端点唯一
+  的非真实 id 哨兵值；其余情况一定是库里真实存在的 entry id。
 - `entryIds` 是**请求**去重后的规范顺序；真正改变的子集藏在 entry 的 `edits` 里
   （`/v1/entries` 的 `items[]` 不带 `edits`，要读审计原文就走 SSE 的 `entry_appended`，
   或看目标的 `contextExcluded` / `contextExcludedBy`）。
 
 幂等：同 `requestId` 重放**原样**返回第一次的这份回执，不新增 entry（`## 幂等回执的提交边界`
 那条总口径，本端点不另立规则）。重放**先于判忙**：一次已经成功的写不会因为重试时会话正忙
-被换成 409。
+被换成 409。锚**不淘汰**（没有过期窗口）：同一会话里的旧 `requestId` 永远可重放；将来要加
+保留窗口就是破坏性变更，先改这一句。
 
 错误：
 
@@ -520,6 +523,8 @@ cacheWrite / reasoning 分项和 cost。
 - `gaps` 是机器可读的缺口表，一条一格：
   `[{callId, selectedEntryId, missingEntryId}]` —— 这一批选了谁、同组还缺谁。**不要**去解析
   `error` 字符串里的 id。
+- **优先级**：body 的纯 schema 错误（含 `entryIds` 空）在判忙之前返回 400；目标校验在判忙
+  之后，所以一个 body 合法但目标不合法、且会话正忙的请求拿到的是 409。
 - 409 的判定与 `POST /messages` 的 `whenBusy` **不是**同一套：那一套是「忙就排队」，
   这里是「忙就拒绝」。理由：排除动作改变的是**下一轮**的取材，轮到一半改它只会让人看不懂
   这一轮的答案。要反悔很简单 —— 这一轮结束后重发（`requestId` 仍可复用来判重）。

@@ -4567,3 +4567,49 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 给这一帧补字段。② 若将来要让服务端在帧上「合并多次 exclude」，必须先证明客户端能接受
 一条帧里出现多个 `edits` 段（现在一帧一 entry，`edits` 属于那个 entry）。③ 若 faux 场景
 需要演「忙时 409」，得先在场景夹具里造 `pi.live.run`，再走 `park` 那条路；本票不伪造。
+
+## 2026-12-26 · #163 评审修复：compaction 判据、requestId 双向唯一、latest-wins 抽公共实现
+
+承接 `integration/issue-163-context-edit` 的 code-review（`/opt/_notes/issue-163/review-kernel.md`）。
+本票只改评审指出的缺口，不扩功能面。
+
+**决定**：
+
+1. **compaction 摘要的 exclude 判据落到端到端**（评审 P-1）：`tests/compaction.rs` 的
+   `ctx168_compaction_summary_omits_excluded_content` / `…_uses_restored_content` 不给
+   `context_view` 打桩，而是真起 `pi.compaction` 任务、用 `FakeBackend::summary_inputs()` 留档
+   `summarize` 收到的整批消息，断言被 omit 的正文缺席、未排除正文仍在；restore 用跨 entry 的
+   `omit` → `replace` 证明 latest-wins 与 replace 分支。删掉 `contribution` 的 omit / replace
+   分支会直接变红（文件头已写入负向哨兵）。
+2. **`requestId` 名字空间改成双向唯一**（评审 P-2）：`wire.md` 说的是「与 `/messages` 共用同一个
+   名字空间」，所以 `admit_locked`（以及同为公开命令面的 `submit_message`）在查 submissions
+   之前补一次 `qrd3wh.context-edits` 锚读
+   （`session::commands::context_edit_receipt_for`）。先 context edit 再用同一个 `requestId`
+   发 `/messages` 现在也是 400；没有新增表，也没有第二份写通道。反方向判据
+   `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request`。
+3. **纯 schema 校验先于判忙**（评审 P-3）：`entryIds` 空在抢写锁后、判忙前返回 400，避免
+   忙时把 body 错误说成 409。目标校验仍在判忙之后，`wire.md` 的错误表补了这条优先级。
+4. **窗口上限多取一条判溢出**（评审 P-4）：`active_window` 用 `TRANSCRIPT_ENTRY_LIMIT + 1`
+   扫描再截断，`capped` 不再把「恰好 1000 条」当成超窗。
+5. **不写假的临界区判据**（评审 P-5）：并发测试改名为
+   `ctx165_concurrent_half_group_batches_leave_no_half_product`，它证明的是「两条半组批量并发
+   也不留半成品」，不是「校验与提交同一把锁」——后者没有确定性接缝可插，硬写只会得到一个
+   必然绿的假判据。
+6. **latest-wins 抽成唯一实现**（评审 S-5）：新增 `harness::edits`（`effective_edits` +
+   `head_start`），模型取材 / 压缩取材 / 读面投影 / 写面窗口四处调用同一份。四份各写一遍时
+   改一处忘三处不会有任何判据变红；这与 #166 反悔点 ①「若两边出现分歧，把窗口抽成公共函数」
+   同向，提前结掉。投影仍保留自己的 `fold_edits` 包装（只为了那一段的文档与调用点局部性）。
+7. **`entryId: 0` 保留为唯一非真实 id 哨兵**（评审 P-7）：`wire.md` 已写明「0 = 没有状态变化」，
+   这里再补一句「其余情况一定是真实 entry id」，不改形状。
+8. **能力门 `false` 归 Desk 夹具**（评审 P-8）：内核造不出「老引擎缺这一格」的现场
+   （`wire.md` 已写缺省即关），`#168` 的 `true` 判据留在内核，`false` 由 Desk 端夹具覆盖。
+9. **Device 版本补涨**（评审 S-1）：`0.15.1 = #167 capabilities 加法键 contextExclusions`
+   （加法键 → patch，K9 判例）；`plugin-versions.json` 由 `--write-json` 重生成。
+
+**判据**：`cargo test --workspace`（远端编译机）；新增 `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request`、
+`ctx168_compaction_summary_omits_excluded_content`、`ctx168_compaction_summary_uses_restored_content`，
+`ctx165_concurrent_half_group_batches_leave_no_half_product` 为改名不删判据。
+
+**反悔点**：① 若 `admit_locked` 的这次反向文档读成为提交热点，把锚并进 submissions（新增 type
+或 `request_ids` 表）——**不要**在两个方向各缓存一份。② 若将来给锚加保留窗口，先改 `wire.md`
+（那里现在明确写「不淘汰」），再加淘汰实现。

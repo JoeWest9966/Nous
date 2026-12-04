@@ -54,7 +54,9 @@ DocumentCommitChange::{ Change{record, conversation_id, version, value, ops}, Re
 
 `Entry` 那一格的具体落点（`nous-sessions/src/project.rs::entry_events`）：`pi.user` → `message_start`
 + `entry_appended`，`pi.assistant` → `message_end`，**其余 kind（含 `pi.context-edit`）→ 单条
-`entry_appended`**，载荷是库里的原始 record。所以上下文排除不新增事件族，也不需要改这张表。反过来，`#22` 也不能根据 `changes.is_empty()` 判断
+`entry_appended`**，载荷是库里的原始 record。所以上下文排除不新增事件族，也不需要改这张表。
+
+反过来，`#22` 也不能根据 `changes.is_empty()` 判断
 「安静」—— `Entry` 变化照样要发 `message_end` / `entry_appended`。
 
 ## 2 op → `MessageChange`（实现在 `crates/pi-durable/src/harness/project.rs`）

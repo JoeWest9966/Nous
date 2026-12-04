@@ -7,6 +7,7 @@ pub mod abort;
 pub mod agent;
 pub mod clock;
 pub mod compaction;
+pub mod edits;
 pub mod generation;
 pub mod inbox;
 pub mod json;
