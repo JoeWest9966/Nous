@@ -17,15 +17,17 @@
 //!
 //! ## 与上游的两处结构差（有意，写在这里免得下一个人按上游做错）
 //!
-//! 1. **没有 `Tx`、也没有决策区 overlay**。上游的决策区「读到未发布的写就等它发布再重跑」长在
-//!    `commitWith` 上；本库没有 `Tx`，所以每个决策都是「拿一次存储锁、扫一遍、算出该写什么、
-//!    放锁、再逐条提交」。因为**驱动是串行的**（`run_once` 一次跑一轮、同一时刻至多一个写者），
-//!    这个窗口今天观察不到；`docs/pitfalls.md` 记一条，等 C0/写者变多时补 `commit_with`。
-//! 2. **invocation 是「同步跑到停」而不是常驻 tokio task**。上游 handler 在 Session 线外跑、abort
-//!    时 `signal + join`；本库把一次 invocation 在 `run_task` 里跑到它自然停（park / terminal /
-//!    fault / 撞 abort mark），**四步 abort 协议**仍然成立：mark 先落，run 循环每个 phase 前重读、
-//!    一旦见到 mark 就 `signal.end()` 并不再提交；owned 工作排干后才起 abort invocation。结构性
-//!    gate 在 [`TaskHost::runtime_commit`]（run 模式带 mark → 拒绝），不靠调用方自觉。
+//! 1. **决策区是 `Session::commit_with`，不是 `Tx` 的 overlay**（#159 第 4 条收了口）。上游的
+//!    决策区「读到未发布的写就等它发布再重跑」长在 `commitWith` 上；本库没有 `Tx`，落成**乐观
+//!    并发**：决策（含 `await` 外部世界）在写线外跑，提交时比对世界印章，不相等就整条作废
+//!    （`Applied::Retry`，一个字都不写），调用方重新决策。预留 / 标记 / 撤排队输入 / 工具 gate
+//!    都走这条路径；「读一遍世界再逐条提交」的窗口不再存在。
+//! 2. **invocation 登记在内存表里，abort 走 `signal + join`**（#159 第 4 条）。每个在跑的
+//!    invocation 记 `{mode, signal, finished}`（[`InFlight`]）：同一任务同一时刻只有一条驱动线
+//!    （两个 `run_once` 不会把同一个 handler 跑两遍），abort **先落 mark**（不等 handler），再
+//!    通知它收尾、**在锁外**等 handler 返回，然后才起 abort invocation。`close()` 通知所有在飞
+//!    的 invocation 收尾。**不是**常驻 tokio task：invocation 仍由调用方 await 推进（这样也不需要
+//!    `Send`），但表里的 `signal` / `finished` 让别的调用点能通知与 join 它。
 //!
 //! ## 边界（票面原话）
 //!

@@ -4336,3 +4336,53 @@ hook 决策」或把 gate 类 hook 收敛为装载期声明（deny 清单，#149
 **反悔点**：若将来的并行调度让「生成等工具任务」成为常态，`waiting.on` 会同时列工具任务；
 那时把 `tools[]` 与 `waiting.on` 的对应关系写进 `wire.md`，不要在客户端算。若 `reason` 需要
 更多值（例如 `compaction`），只加值、不改形状。
+
+## 2026-12-22 · #159 第 4 条：`Session::commit_with` 决策区 + invocation 的 `signal + join`（兑现 A2 的反悔点）
+
+**背景**：A2（#135）签字时明确记了偏离 ——「invocation 在 `run_task` 里同步跑到停；不补
+`commit_with`；写者变多之后再补」。C0 注册表订阅、A3 的 `pi.live` 写者、D4 的投影提交都已在，
+写者确实变多了（扩展进程、信号投递、HTTP abort 三条线都能在一条 Decide→Write 之间插进来）。
+本票把这个反悔点兑现。
+
+**决定**：
+
+1. **决策区的形态是「乐观并发」，不是上游的 `Tx` overlay**。`Session::commit_with(key, decide)`
+   分两段：`decide` 在写线**外**跑（可 await 外部世界），拿一个 [`WorldStamp`]（= 最近一次真落库
+   的 `seq`，`Storage` 在每次真提交后推进一格）；`Decision::apply` 在写线**内**跑一次：印章不等
+   就整条作废（`Applied::Retry`，一个写都不落），相等就把「检查前置条件 + 应用决策」做成一次
+   提交。`Session` 的公开面不动（`pub(crate)`，`tests/session.rs` 的七条不变）。
+2. **不做按 key 的读集**。上游的决策区按 key 记读集（任务记录 / 所有权节点下的活工作 / 取消意图
+   集合），本库的决策几乎全是**扫一遍**（`OwnershipIndex` 就是上游那类宽 key），按 key 的表在这里
+   会退化成一张随写随改的表。全局印章 + 重试在语义上是它的**超集**（上游「读了某个未发布的写就
+   重跑」→ 这里「任何写落了库就重跑」）；代价是无关提交让决策多跑一次，而决策本来就必须幂等
+   （spec §5.4 / §7.2 对 region 与 hook 的要求）。`key` 只当决策区的名字（诊断），不当 gate。
+3. **哪些决策进了决策区**：`Scheduler::run_task` 的预留（`TaskHost::reserve_plan` 抽成纯决策）、
+   `reconcile` 的 abandon / 级联 / failFast 标记**加**级联到达会话的撤排队输入（同一批）、
+   `abort_conversation` 的撤输入 + 标记、`pi.tool` `call` 相位的 `beforeTool` 链
+   （`TaskRuntime::world` + `commit_if_unchanged`；世界变了就重跑一次链 —— 审批读到的是「它跑的
+   时候的世界」，最多 `GATE_DECISION_ATTEMPTS` 次后明确失败）。
+   **没进**的：`finalize_completing` / `commit_orphaned` / `finish_tool` / `memo` —— 它们本来就
+   是「一把锁里重读 + 重判 + 一次提交」，结构上已经是决策区，再包一层只会重复那份判据。
+4. **invocation 仍是「调用方 await 的内联执行」，但登记在一张在飞表里**（`InFlight`：
+   mode / signal / finished）。这样不需要把 handler future 变成 `Send`（现在也不是），却拿到了
+   `signal + join`：`abort_task` / `abort_conversation` 先落 mark（不等 handler），再
+   `stop_invocation` 通知它收尾、**在锁外**等 handler 返回，然后才起 abort invocation；
+   `close()` 通知所有在飞的 invocation（不等：挂着的 handler 不该挂住 close）。
+   顺带钉住一条一直缺的判据：**同一任务同一时刻只有一条驱动线**（两个并发的 `run_once` 不会把
+   同一个 handler 跑两遍）。
+5. **abort 赢的三种「丢弃」都算数**：`AbortMarked`（mark 已落库）、`Retry`（世界变了但 mark 还没
+   被这条记录看到）、`Ended`（`signal.end()` 已经把这次 invocation 结束）。三者都**一个字不写**；
+   `TaskRuntime::commit_if_unchanged` 先判记录面的硬 gate，再判印章 —— 已经被掐断的任务拿不到
+   `Retry`（否则调用方会对着一条 abort 过的记录反复重决策）。
+
+**判据**：`crates/Pi/Durable/tests/commit_with.rs`（四条：慢 handler 期间 abort 不被挡 + 真的
+join、世界变了重决策、悬挂 invocation 重启收敛、两条驱动线只跑一遍 handler）；
+`src/session/mod.rs` 的 `decision_tests`（慢决策不挡提交、两并发决策只生效一条、不半提交）。
+
+**反悔点**：① 若某个决策真的需要「按 key 的细粒度 gate」（例如两个不同任务的决策被无关提交
+拖着重试到不可接受），先给 `Storage` 加一张 `key → 最后写 seq` 的表，再扩大读集 —— 不要改成
+「决策拿着锁等外部世界」。② 若 handler future 需要跨线程 spawn（真常驻调度器），先解决
+`&dyn TaskMigrator` 等非 `Send` 借用，再把这层换成 `tokio::spawn` + 真 `AbortHandle`；现在
+内联 + 表是**语义等价**的，换的时候 `InFlight` 的 signal/finished 就是那个接口。
+③ 若某天要做「决策期间读到未发布写就等它发布」，那是存储层 group commit 的事（`docs/bench-commit.md`），
+不要在 `commit_with` 上再叠一层。
