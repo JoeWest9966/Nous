@@ -276,14 +276,48 @@ impl PromptSection {
 }
 
 /// 一个 hook 注册：按**任务名**匹配（spec §7.2）。handler 本体归 C3，C0 只记它挂哪个任务。
+///
+/// #159 进程外 hook 帧：扩展在清单里声明提供哪些 hook（九个名字之一），注册表按它路由
+/// —— **未声明的 hook 不被调用**（不静默忽略）。`hook` 为空表示「该任务的全部 hook」
+/// （内置注册 / 判据里的旧形状），非空时必须是 [`hook_names`] 里的一个。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookRegistration {
     pub task: String,
+    pub hook: String,
+}
+
+/// 九个 hook 的声明名（spec §7.2 Hooks 表；单一来源，SDK 镜像这份由跨 crate 判据钉住）。
+pub const HOOK_NAMES: [&str; 9] = [
+    "beforeTool",
+    "afterTool",
+    "beforeRequest",
+    "beforeProviderRequest",
+    "afterResponse",
+    "onYield",
+    "afterTools",
+    "afterRun",
+    "beforeCompact",
+];
+
+/// 九个 hook 名（规范序；SDK 镜像由跨 crate 判据比对逐字一致）。
+pub fn hook_names() -> Vec<&'static str> {
+    HOOK_NAMES.to_vec()
 }
 
 impl HookRegistration {
     pub fn new(task: impl Into<String>) -> Self {
-        Self { task: task.into() }
+        Self {
+            task: task.into(),
+            hook: String::new(),
+        }
+    }
+
+    /// 注册某一个具体的 hook（扩展清单声明的九个名字之一）。
+    pub fn for_hook(task: impl Into<String>, hook: impl Into<String>) -> Self {
+        Self {
+            task: task.into(),
+            hook: hook.into(),
+        }
     }
 }
 
@@ -517,6 +551,10 @@ pub enum RegistryError {
     TaskAlreadyInstalled { task: String, extension: String },
     /// 内置任务名彼此重复（装配期错误）。
     DuplicateBuiltin { task: String },
+    /// #159：hook 声明名不在九个里（未声明的 hook 不得被路由，未知名字直接拒）。
+    InvalidHookName { extension: String, hook: String },
+    /// #159：同一 (task, hook) 重复声明。
+    DuplicateHook { extension: String, task: String, hook: String },
 }
 
 impl std::fmt::Display for RegistryError {
@@ -540,6 +578,14 @@ impl std::fmt::Display for RegistryError {
                 write!(f, "task {task} of extension {extension} is already installed")
             }
             RegistryError::DuplicateBuiltin { task } => write!(f, "duplicate built-in task {task}"),
+            RegistryError::InvalidHookName { extension, hook } => write!(
+                f,
+                "hook {hook:?} of extension {extension} is not one of the nine hook names"
+            ),
+            RegistryError::DuplicateHook { extension, task, hook } => write!(
+                f,
+                "extension {extension} registers hook {hook:?} of task {task} twice"
+            ),
         }
     }
 }
@@ -925,6 +971,24 @@ fn validate_extension(extension: &ExtensionSpec) -> Result<(), RegistryError> {
             return Err(RegistryError::DuplicateSection {
                 extension: extension.name().to_string(),
                 key: section.key.clone(),
+            });
+        }
+    }
+    // #159：hook 声明名必须是九个之一（空 = 该任务全部 hook，旧形状）；同一 (task, hook)
+    // 重复 = duplicate。未知名字在这里拒，**不静默忽略**。
+    let mut seen_hooks = BTreeSet::new();
+    for registration in extension.hooks() {
+        if !registration.hook.is_empty() && !HOOK_NAMES.contains(&registration.hook.as_str()) {
+            return Err(RegistryError::InvalidHookName {
+                extension: extension.name().to_string(),
+                hook: registration.hook.clone(),
+            });
+        }
+        if !seen_hooks.insert((registration.task.clone(), registration.hook.clone())) {
+            return Err(RegistryError::DuplicateHook {
+                extension: extension.name().to_string(),
+                task: registration.task.clone(),
+                hook: registration.hook.clone(),
             });
         }
     }

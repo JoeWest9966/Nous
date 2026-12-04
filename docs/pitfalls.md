@@ -1093,3 +1093,14 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 **根因**：准入只铸 user entry + submission 两个号，`+2..+5` 是调用方的算术，库里没人认账。
 **解**：`SubmitIds::reserve` 一次取 6 号、准入那次提交把水位推过整块（`Storage::reserve_ids`）；
 端点 / 触发器改取 `system_entry_id` / `live_id`。判据 `tests/submit_reservation.rs`（32 并发）。
+
+## 2026-12-21 · 单条 socketpair 上跑 `run_on` 的进程内判据：读端会抢自己的写
+
+- 症状：`run_on` 的进程内管道判据里，测试读到的是**自己刚写的请求帧**（reply == request），
+  或挂死等一帧永远不来的回包。
+- 根因：`UnixStream::pair()` 两端各自双工；一条管道上「测试写 / 扩展读」与「扩展写 / 测试读」
+  四个角色挤两个 fd —— 测试的同步 `read_frame` 和 `run_on` 的 reader 线程**抢同一批帧**，
+  测试先抢到就是自己的写；两端都读同一端时另一端的回包永远读不到。
+- 解：两条管道 —— `(host, ext_in)` 走测试→扩展，`(ext_out, ext_reply)` 走扩展→测试；
+  `run_on(ext_in, ext_out, …)`，测试写 `host`、读 `ext_reply`。一模一样的坑也适用于
+  任何「一问一答」的进程内替身。

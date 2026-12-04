@@ -4210,3 +4210,60 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 - 存储按 id 段计费或按 id 段分配（远端 store 的常见形状）；
 - `wire.md` 不再承诺 `entry_id + 4`（那时端点层自己 `mint_id` + `commit` 才是唯一形状）。
 
+
+## 2026-12-21 · #159 ①：进程外 hook 帧（C3/C4 的共同偏离落地）
+
+**背景**：C3 #146 / C4 #147 都记着「进程外 hook 帧未接」——语义与组合全在 `pi-durable`
+（`ToolHook` / `GenerationHook` 接缝），传输层没把帧送到扩展进程。本票把九种 hook 的
+帧往返接上：清单声明 → 注册表路由 → 发帧等回包 → 组合函数照旧。
+
+**决定**：
+
+1. **能力声明分两层，路由以清单为准**：`nous.json` 新增 `hooks: [九个名字之一…]`
+   （SDK `Manifest` + 装载校验：未知名字 / 重复声明一律拒载，不静默忽略）。握手应答
+   自报「本进程实现了哪些」（SDK `Extension::declared_hooks()`）。两边都要才路由：
+   声明了没实现 → 装载时记 `declared-missing` 诊断、该 hook 不路由；实现了没声明 →
+   记 `undeclared` 诊断、同样不路由（未声明的 hook 不得被调用）。名字权威在
+   `pi_durable::harness::registry::HOOK_NAMES`，SDK 镜像由跨 crate 判据钉住逐字一致。
+2. **帧形状**：PROTOCOL 不动（4）。host→ext 一帧 `{call, kind:"hook", hook, input,
+   state, snapshot, memo}`，ext→host 一帧 `{call, kind:"hookResult", decision}`；
+   `error` = 普通 throw（宿主 onReport 后继续），`abort:true` = abort 错误（永远传播）。
+   `state` / `snapshot` / `memo` 通道复用 tool / section 帧的投影（注入钟、已提交
+   `pi.ext`、任务 memo；memo 今天为空 —— hook 的 `api.memo()` / `readSignal()` /
+   `entry()` 往返通道未投影，按任务派生键的幂等纪律留给后续票）。**hook 无 commit 权**：
+   回答里的 `state` 宿主不落库。
+3. **SDK 是纯函数式**：每种 hook 一个 trait（`BeforeToolHook` / `AfterToolHook` /
+   七种 generation），裸函数 / 闭包直接可用；只读 `HookContext`（state / snapshot /
+   memo / 代读内容），返回决策，不持跨调用可变状态、不取进程时钟。决策形状照 spec
+   §7.2：beforeTool 改参数 / block / sleep（`{signal, key}` 数组）；beforeRequest /
+   beforeProviderRequest 替换链；afterResponse 全观察；onYield first-result-wins；
+   afterTools / afterRun 拼接任务；beforeCompact first-decision-wins。
+4. **组合语义零改动**：参数替换链、第一个 block/sleep 短路、afterTool 吃每个结果、
+   fail-closed/分、abort 传播全在 `pi-durable` 的组合函数里；进程外实现只是把
+   `ToolHook` / `GenerationHook` 的实现换成「发帧 + 等回包」（`library-extend` 的
+   `RuntimeToolHooks` / `RuntimeGenerationHooks`，按装载序收声明且实现的扩展）。
+5. **失败分流照 C3**：超时（`Limits.hook_timeout_ms`，默认 2s）/ 崩溃 / 写失败按
+   `HookClass` 分流 —— gate 类（beforeTool）fail-closed（block「审批扩展不可用…」），
+   observer 类 fail-open（跳过、run 继续）；两种都记一次失败（段 `hook`），连续到阈值
+   进段熔断，之后 `tripped()` 短路不发帧。
+6. **C4 偏离 2 补齐**：`ProviderBackend` 覆写 `build_provider_request`（把 pi-ai 的
+   请求体投影成 `{model, messages}` —— 消息数组是可替换区，系统段与工具表在 body 外）
+   与 `stream_body`（替换后的 messages 原样进 provider）。`beforeProviderRequest`
+   于是真 provider 下生效（判据：假 provider 收到改后 body）。
+7. **生产接线**：`TurnRuntime.generation_hooks`（`None` = `NoGenerationHooks`，行为
+   同接线前）；组装根 `main` 把扩展运行时装配提前到 `assemble` 之前并注入。工具类
+   hook 经 `Runtime::tool_hooks()` 给 `pi.tool` 任务路径（生产轮次的工具仍走后端直执行，
+   嵌套 / park 路径走任务）。
+
+**边界 / 已知偏离**：
+
+- `HookApi` 的 `readSignal` / `memo` / `doc` / `entry` / `entries` 在进程外模型下未投影
+  （帧里 `memo` 恒空）—— gate 的 signal 读取在 durable 任务侧重跑链时用宿主 api，
+  扩展侧读 signal 值要另起往返帧（后续票）。
+- 段 / observer 类熔断的 fail-open 复用 C3 的既有语义；hook 段熔断的阈值与段熔断共用
+  `failure_threshold`。
+- 样例扩展 `exts/hooks`（probe 驱动 mode）随产物编进 workspace；`judge.sh` 的 exts
+  编译名单加了 `-p exts-hooks`。
+
+**反悔点**：帧往返若成为热路径（每消息一次扩展问）且延迟预算不够，回到「宿主侧缓存
+hook 决策」或把 gate 类 hook 收敛为装载期声明（deny 清单，#149 C6 的同一条思路）。

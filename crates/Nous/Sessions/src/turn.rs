@@ -14,6 +14,7 @@ use pi_ai::{AssistantMessage, Context, Model};
 use pi_durable::actor::Actor;
 use pi_durable::session::Session;
 use pi_durable::tasks::generation::{self, GenerationInput};
+use pi_durable::tasks::generation_hooks::{GenerationHookRegistry, NoGenerationHooks};
 use pi_durable::types::TerminalReason;
 use pi_durable::Id;
 
@@ -83,6 +84,9 @@ pub struct TurnRuntime {
     pub tools: Arc<ToolSet>,
     /// 这一轮用的时钟：partial 节拍闸与 `generation.startedAt` 都读它。
     pub clock: Arc<dyn pi_durable::harness::clock::Clock>,
+    /// generation hook 注册表（#159：进程外扩展的七种 hook 帧路由）。
+    /// `None` = 不问 hook（`NoGenerationHooks`，行为同接线前）。组装根从扩展运行时给。
+    pub generation_hooks: Option<Arc<dyn GenerationHookRegistry>>,
 }
 
 /// 一次工具调用的执行环境 + 绑定到它的工具表。
@@ -253,10 +257,15 @@ impl TurnDriver for HarnessTurnDriver {
             prefill,
             actor: Some(self.actor.clone()),
         };
-        let outcome = generation::run_generation(
+        let outcome = generation::run_generation_with(
             self.session.clone(),
             self.runtime.clock.clone(),
             Arc::new(backend),
+            // #159：进程外扩展的 generation hook 帧路由（未装配 = 不问 hook，行为同接线前）。
+            self.runtime
+                .generation_hooks
+                .clone()
+                .unwrap_or_else(|| Arc::new(NoGenerationHooks)),
             input,
         )
         .await?;

@@ -182,8 +182,10 @@ pub fn assemble(
     cwd: impl AsRef<Path>,
     values: &dyn ValueSource,
     session: Arc<pi_durable::session::Session>,
+    // #159：扩展运行时（组装根在 `main` 里先装配扩展再调这里；`None` = 不接 hook 帧）。
+    ext: Option<Arc<library_extend::Runtime>>,
 ) -> Result<AssembledRuntime> {
-    assemble_in(cwd, values, session, nous_env::ELEMENTS.resolve())
+    assemble_in(cwd, values, session, nous_env::ELEMENTS.resolve(), ext)
 }
 
 /// 同 [`assemble`]，但元素库的位置由调用方给定（测试用临时库，生产走 `NOUS_ELEMENTS`）。
@@ -192,8 +194,10 @@ pub fn assemble_with_elements(
     values: &dyn ValueSource,
     session: Arc<pi_durable::session::Session>,
     elements: impl AsRef<Path>,
+    // #159：扩展运行时（`None` = 不接 hook 帧）。
+    ext: Option<Arc<library_extend::Runtime>>,
 ) -> Result<AssembledRuntime> {
-    assemble_in(cwd, values, session, elements.as_ref().to_path_buf())
+    assemble_in(cwd, values, session, elements.as_ref().to_path_buf(), ext)
 }
 
 fn assemble_in(
@@ -201,6 +205,9 @@ fn assemble_in(
     values: &dyn ValueSource,
     session: Arc<pi_durable::session::Session>,
     elements: PathBuf,
+    // #159：扩展运行时 —— generation hook 帧路由从它建（`None` = `NoGenerationHooks`，
+    // 行为同接线前）。
+    ext: Option<Arc<library_extend::Runtime>>,
 ) -> Result<AssembledRuntime> {
     // 构造点：模型注册表从宿主配置解析，工具注册表从本地执行环境装箱。
     // 轮次运行时拿走这两张表，server 保留句柄供编目/诊断使用。
@@ -355,6 +362,8 @@ fn assemble_in(
                         providers: providers.clone(),
                         tools: driver_tools.clone(),
                         clock: clock.clone(),
+                        // #159：进程外扩展的 generation hook 帧路由（未装配 = 不问 hook）。
+                        generation_hooks: ext.as_ref().map(|rt| rt.generation_hooks()),
                     },
                 )
                 .with_actor(driver_actor.clone())
@@ -423,6 +432,9 @@ pub fn assemble_with_provider(
         tools: Arc::new(nous_sessions::turn::ToolSet::from((*tools).clone())),
         // 判据也用生产那份时钟：partial 的节拍要真的走（虚拟表会让「星在跳」永远不发生）。
         clock: crate::clock::system_clock(),
+        // 假 provider 判据不接扩展运行时（避免依赖 exts 产物）；hook 帧的进程级判据在
+        // `tests/extension_hook_frames.rs` 里从真运行时走。
+        generation_hooks: None,
     };
     let tool_names = runtime.tools.names();
     let watcher = Arc::new(AbortWatcher::new(nous_sessions::turn::abort_token(&session)));

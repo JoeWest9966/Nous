@@ -16,9 +16,16 @@ pub mod content;
 pub mod frame;
 pub mod manifest;
 
+pub mod hooks;
+
 pub use api::{
     run, run_with_behavior, Behavior, Extension, Parked, Section, SectionInput, Tool, ToolCtx,
 };
 pub use content::{Content, ContentFile, Handles};
 pub use frame::{read_frame, write_frame, FrameError, MAX_FRAME_BYTES, PROTOCOL};
-pub use manifest::{Manifest, ManifestProblem, SectionDecl};
+pub use hooks::{
+    parse_hook_call, BeforeToolDecision, BeforeToolHook, BeforeRequestHook, BeforeProviderRequestHook,
+    AfterResponseHook, OnYieldHook, AfterHooksTasks, BeforeCompactHook, AfterToolHook, HookCall,
+    HookContext, HookDecl, HookHandler, FnHandler, YieldAnswer, HookTask, CompactDecision,
+};
+pub use manifest::{HOOK_NAMES, Manifest, ManifestProblem, SectionDecl};

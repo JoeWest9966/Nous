@@ -126,6 +126,7 @@ async fn one_minimal_turn_commits_an_assistant_entry_and_streams_frames() {
         providers: provider.clone(),
         tools,
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime).with_event_sink(sink);
     let outcome = driver
@@ -223,6 +224,7 @@ async fn a_tool_call_reads_a_real_file_and_both_entries_share_one_submission() {
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let outcome = HarnessTurnDriver::new(session.clone(), runtime)
         .run(TurnRequest {
@@ -396,6 +398,7 @@ async fn a_non_default_actor_is_stamped_on_user_and_assistant_entries_but_not_on
         providers: provider.clone(),
         tools,
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
         .with_actor(actor.clone())
@@ -535,6 +538,7 @@ async fn a_slow_stream_lands_partials_in_the_live_document_before_the_terminal_c
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::new()),
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime)
         .with_partial_interval_ms(50)
@@ -659,6 +663,7 @@ async fn a_second_turn_reuses_the_sessions_live_document_instead_of_colliding() 
         providers: provider.clone(),
         tools,
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
 

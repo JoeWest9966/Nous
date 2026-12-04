@@ -338,6 +338,7 @@ async fn d4_a_60s_tool_shows_running_within_1s_and_grows_output_while_it_runs() 
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
 
@@ -463,6 +464,7 @@ async fn d4_between_two_tools_the_live_document_is_a_complete_base() {
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::from(tools)),
         clock: clock.clone(),
+      generation_hooks: None,
     };
     let driver = HarnessTurnDriver::new(session.clone(), runtime);
 

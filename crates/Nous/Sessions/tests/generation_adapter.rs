@@ -108,6 +108,7 @@ async fn a3_provider_backend_answers_and_counts_exactly_one_request() {
         providers: counting,
         tools,
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let backend = Arc::new(ProviderBackend::new(
         session.clone(),

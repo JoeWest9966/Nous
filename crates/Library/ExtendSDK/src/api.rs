@@ -13,6 +13,11 @@ use serde_json::{json, Value};
 
 use crate::content::Handles;
 use crate::frame::{read_frame, write_frame, FrameError, PROTOCOL};
+use crate::hooks::{
+    parse_hook_call, BeforeToolHook, BeforeRequestHook, BeforeProviderRequestHook,
+    AfterResponseHook, OnYieldHook, AfterHooksTasks, BeforeCompactHook, AfterToolHook, FnHandler,
+    HookContext, HookDecl, YieldAnswer, CompactDecision,
+};
 
 /// 一次 section 调用的入参。
 ///
@@ -162,6 +167,8 @@ pub struct Extension {
     /// 扩展自己声明的状态 schema 版本（C2 #145）。已提交 `pi.ext` 的 `version` 比它新时，
     /// 宿主拒绝调用（`task_too_old` 同构），不静默降级。默认 1。
     pub state_version: u32,
+    /// 本进程注册的 hook handler（#159：握手应答自报，宿主据此路由）。
+    hooks: Vec<Arc<HookDecl>>,
 }
 
 impl Extension {
@@ -172,6 +179,7 @@ impl Extension {
             tools: Vec::new(),
             nameplates: Vec::new(),
             state_version: 1,
+            hooks: Vec::new(),
         }
     }
 
@@ -198,6 +206,157 @@ impl Extension {
             prefix: prefix.to_string(),
         });
         self
+    }
+
+    // ── hook（#159：进程外 hook 帧）──────────────────────────────────────
+    //
+    // 每个方法注册一种 hook；**纯函数式**：只读 `HookContext`（宿主投影的 state /
+    // snapshot / memo），返回决策，不持跨调用可变状态。清单里的 `hooks` 声明是路由依据，
+    // 这里注册的是实现 —— 两边不一致时宿主记诊断、路由以清单为准。
+
+    /// `beforeTool`：改参数 / block / sleep gate / 通过（spec §7.2 Gates）。
+    pub fn hook_before_tool(mut self, hook: impl BeforeToolHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let call = parse_hook_call(input);
+            Ok(hook.before_tool(&call, ctx).to_json())
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "beforeTool",
+            handler,
+        }));
+        self
+    }
+
+    /// `afterTool`：替换工具结果（ToolExecutionResult 的 JSON 形态）。
+    pub fn hook_after_tool(mut self, hook: impl AfterToolHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let call = parse_hook_call(input);
+            let result = input.get("result").cloned().unwrap_or_else(|| json!({}));
+            Ok(Some(hook.after_tool(&call, &result, ctx)))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "afterTool",
+            handler,
+        }));
+        self
+    }
+
+    /// `beforeRequest`：替换这次请求的 messages（只对这一次生效）。
+    pub fn hook_before_request(mut self, hook: impl BeforeRequestHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let messages = input
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            Ok(hook
+                .before_request(&messages, ctx)
+                .map(|messages| json!({ "messages": messages })))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "beforeRequest",
+            handler,
+        }));
+        self
+    }
+
+    /// `beforeProviderRequest`：替换 provider 请求体（只对这一次生效）。
+    pub fn hook_before_provider_request(
+        mut self,
+        hook: impl BeforeProviderRequestHook + 'static,
+    ) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let payload = input.get("payload").cloned().unwrap_or_else(|| json!({}));
+            Ok(hook
+                .before_provider_request(&payload, ctx)
+                .map(|payload| json!({ "payload": payload })))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "beforeProviderRequest",
+            handler,
+        }));
+        self
+    }
+
+    /// `afterResponse`：每条终态 provider 消息、分类之前（全观察者）。
+    pub fn hook_after_response(mut self, hook: impl AfterResponseHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let message = input.get("message").cloned().unwrap_or_else(|| json!({}));
+            hook.after_response(&message, ctx);
+            Ok(None)
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "afterResponse",
+            handler,
+        }));
+        self
+    }
+
+    /// `onYield`：第一个结果获胜 —— 续跑或请求任务。
+    pub fn hook_on_yield(mut self, hook: impl OnYieldHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let answer = input.get("answer").cloned().unwrap_or_else(|| json!({}));
+            Ok(hook.on_yield(&answer, ctx).map(|answer| match answer {
+                YieldAnswer::Continue(continuation) => json!({
+                    "kind": "continue", "continue": continuation
+                }),
+                YieldAnswer::Tasks(tasks) => json!({
+                    "kind": "tasks", "tasks": tasks
+                }),
+            }))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "onYield",
+            handler,
+        }));
+        self
+    }
+
+    /// `afterTools`：一轮工具终态后请求的任务（按扩展序拼接）。
+    pub fn hook_after_tools(mut self, hook: impl AfterHooksTasks + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |_input: &Value, ctx: &HookContext| {
+            Ok(hook.after_tasks(ctx).map(|tasks| json!({ "tasks": tasks })))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "afterTools",
+            handler,
+        }));
+        self
+    }
+
+    /// `afterRun`：run 回答之后请求的任务（只起新工作）。
+    pub fn hook_after_run(mut self, hook: impl AfterHooksTasks + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |_input: &Value, ctx: &HookContext| {
+            Ok(hook.after_tasks(ctx).map(|tasks| json!({ "tasks": tasks })))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "afterRun",
+            handler,
+        }));
+        self
+    }
+
+    /// `beforeCompact`：范围选定之后、摘要之前（第一个决策获胜）。
+    pub fn hook_before_compact(mut self, hook: impl BeforeCompactHook + 'static) -> Self {
+        let handler = Arc::new(FnHandler(move |input: &Value, ctx: &HookContext| {
+            let compaction = input.get("compaction").cloned().unwrap_or_else(|| json!({}));
+            Ok(hook.before_compact(&compaction, ctx).map(|decision| match decision {
+                CompactDecision::Decline => json!({ "kind": "decline" }),
+                CompactDecision::Summary(summary) => json!({
+                    "kind": "summary", "summary": summary
+                }),
+            }))
+        }));
+        self.hooks.push(Arc::new(HookDecl {
+            kind: "beforeCompact",
+            handler,
+        }));
+        self
+    }
+
+    /// 本进程注册的 hook kind（握手应答自报；宿主拿它和清单 `hooks` 声明比对）。
+    pub fn declared_hooks(&self) -> Vec<&'static str> {
+        self.hooks.iter().map(|decl| decl.kind).collect()
     }
 }
 
@@ -292,6 +451,9 @@ where
             "protocol": behavior.protocol,
             // C2 #145：自报状态 schema 版本，宿主拿它和已提交 `pi.ext.version` 比。
             "stateVersion": extension.state_version,
+            // #159：握手自报本进程注册了哪些 hook（清单 `hooks` 是路由依据，这里是实现事实；
+            // 两边不一致宿主记诊断，路由以清单为准）。
+            "hooks": extension.declared_hooks(),
         }),
     );
     if behavior.oversize_frame {
@@ -427,6 +589,61 @@ where
                 let call = frame.get("call").and_then(Value::as_u64).unwrap_or(0);
                 if let Some(flag) = CANCELS.lock().expect("cancels").get(&call) {
                     flag.store(true, Ordering::SeqCst);
+                }
+            }
+            // #159：进程外 hook 帧 —— 宿主问一次，扩展回一帧决策。复用 state /
+            // snapshot / memo 通道（PROTOCOL 4）；纯函数式，只读不写。
+            Some("hook") => {
+                let call = frame.get("call").and_then(Value::as_u64).unwrap_or(0);
+                let kind = frame
+                    .get("hook")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let Some(decl) = extension
+                    .hooks
+                    .iter()
+                    .find(|decl| decl.kind == kind.as_str())
+                else {
+                    send(
+                        &writer,
+                        &json!({
+                            "call": call,
+                            "kind": "hookResult",
+                            "error": format!("unknown hook {kind}"),
+                        }),
+                    );
+                    continue;
+                };
+                let state = frame.get("state").cloned().filter(|value| !value.is_null());
+                let snapshot = frame.get("snapshot").cloned().unwrap_or(Value::Null);
+                let memo = frame.get("memo").cloned().unwrap_or_else(|| json!({}));
+                let ctx = HookContext {
+                    state: state.as_ref(),
+                    snapshot: &snapshot,
+                    memo: &memo,
+                    handles: &handles,
+                };
+                let input = frame.get("input").cloned().unwrap_or_else(|| json!({}));
+                match decl.handler.handle(&input, &ctx) {
+                    // `decision` 缺省 = 通过 / 观察者无动作（不带字段）。
+                    Ok(decision) => send(
+                        &writer,
+                        &json!({
+                            "call": call,
+                            "kind": "hookResult",
+                            "decision": decision.unwrap_or_else(|| json!({})),
+                        }),
+                    ),
+                    // 普通 throw：宿主记 onReport 后继续（abort 错误永远传播）。
+                    Err(message) => send(
+                        &writer,
+                        &json!({
+                            "call": call,
+                            "kind": "hookResult",
+                            "error": message,
+                        }),
+                    ),
                 }
             }
             _ => {}

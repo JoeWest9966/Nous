@@ -151,6 +151,7 @@ async fn env_error_becomes_an_error_result_and_the_run_finishes() {
         providers: provider.clone(),
         tools: Arc::new(nous_sessions::turn::ToolSet::new()),
         clock: Arc::new(TickingClock),
+      generation_hooks: None,
     };
     let materials: Arc<dyn CallMaterials> = Arc::new(PerConversationMaterials {
         base: std::env::temp_dir(),

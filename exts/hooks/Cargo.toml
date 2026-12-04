@@ -1,0 +1,15 @@
+[package]
+name = "exts-hooks"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "样例扩展：hook（进程外 hook 帧，#159；只依赖 nous-ext-sdk）"
+
+[[bin]]
+name = "exts-hooks"
+path = "src/main.rs"
+
+[dependencies]
+nous-ext-sdk = { workspace = true }
+serde_json = { workspace = true }
