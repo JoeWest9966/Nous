@@ -229,12 +229,15 @@ pub struct ToolFinishPlan {
     pub slot: Option<ToolSlotFinish>,
 }
 
-/// 一次模型调用的槽收尾素材：`pi.live` 的文档 id、槽的 callId、提交前读到的快照。
+/// 一次模型调用的槽收尾素材：`pi.live` 的文档 id、槽的 callId、提交前读到的快照、
+/// 它名下嵌套槽的父任务（一并删，同一份 draft）。
 #[derive(Clone, Debug)]
 pub struct ToolSlotFinish {
     pub live: Id,
     pub call_id: String,
     pub snapshot: crate::StoredDocument,
+    /// 结果提交同时删掉这个任务名下的嵌套槽呈现（None = 只收槽）。
+    pub nested_parent: Option<Id>,
 }
 
 impl ToolFinishPlan {
@@ -1667,11 +1670,12 @@ impl TaskHost {
         // 与结果 entry **同一批**。快照是提交前读的那份（工具已返回、进度发布器已停，
         // 这期间没有别的写手）；entry id 在这里刚铸出来，所以没法提前拼进 `extra`。
         if let (Some(entry_id), Some(slot)) = (entry_id, &plan.slot) {
-            if let Some(write) = crate::harness::live::finish_tool_slot(
+            if let Some(write) = crate::harness::live::finish_tool_slot_with_nested(
                 slot.live,
                 &slot.snapshot,
                 &slot.call_id,
                 Some(entry_id),
+                slot.nested_parent,
             )
             .map_err(|error| TaskError::Shape(format!("tool slot finish: {error}")))?
             {

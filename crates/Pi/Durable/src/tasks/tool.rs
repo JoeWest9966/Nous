@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
 use crate::harness::live::{
-    admit_nested_slot, end_nested_slots, finish_nested_slot, set_nested_slot_status,
+    admit_nested_slot, finish_nested_slot, set_nested_slot_status,
     set_tool_slot_status, start_nested_slot, NestedToolSlot, NestedToolSummary, SlotProgress,
     ToolStatus,
 };
@@ -1825,8 +1825,9 @@ async fn settle(
     let Some(nested) = parsed.nested.clone() else {
         // 模型发起的调用：追加结果 entry；同一批里把它名下的嵌套槽删掉（结果文档随任务域退役），
         // 槽的 `done` + `entry` 也进同一批（#160 A：spec §8.4 结果提交 marks the slot done）。
-        let mut extra = abort_marks;
-        // #160 A：快照在提交前读一份 —— 槽收尾的写（带刚铸的 entry id）由提交点拼进这一批。
+        let extra = abort_marks;
+        // #160 A：快照在提交前读一份 —— 槽收尾（done + entry + 名下嵌套槽删除，同一份
+        // draft）由提交点在铸出 entry id 之后拼进这一批。
         let live = rt
             .conversation_document(crate::harness::generation::LIVE_KIND)
             .await
@@ -1837,19 +1838,10 @@ async fn settle(
                     live: live_id,
                     call_id: call.call_id.clone(),
                     snapshot: live.clone(),
+                    nested_parent: Some(task.id),
                 }
             })
         });
-        if let (Some(live), Some(live_id)) = (
-            live.as_ref(),
-            live.as_ref().and_then(|live| document_id(live).ok()),
-        ) {
-            if let Some(write) =
-                end_nested_slots(live_id, live, task.id).map_err(|error| error.to_string())?
-            {
-                extra.push(write);
-            }
-        }
         let plan = ToolFinishPlan {
             result: entry,
             outcome,

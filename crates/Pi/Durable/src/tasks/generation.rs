@@ -2806,6 +2806,115 @@ fn tool_result_by_call(entries: &[Value], call_id: &str) -> Option<Id> {
     None
 }
 
+/// 读已终态工具子任务的回执（#160 A）：`entryId` / `control` 进 `result_ids` / `controls`；
+/// faulted / orphaned（没有结果 entry）按上下文错误**合成**一条 `pi.tool-result`（A5：
+/// 不伪造普通成功结果），回放锚按调用 id 认，崩溃后不重复合成。
+#[allow(clippy::too_many_arguments)]
+async fn read_tool_outcomes(
+    rt: &TaskRuntime,
+    tasks: &[Option<Id>],
+    calls: &[Value],
+    entries: &[Value],
+    result_ids: &mut Vec<Option<Id>>,
+    controls: &mut Vec<Option<ToolControl>>,
+    input: &GenerationInput,
+    now: i64,
+    cp: &Value,
+) -> Result<(), String> {
+    let ids: Vec<Id> = tasks.iter().flatten().copied().collect();
+    let outcomes = rt
+        .outcomes(&ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut by_id = std::collections::BTreeMap::new();
+    for (id, outcome) in ids.iter().zip(outcomes.iter()) {
+        by_id.insert(*id, outcome.clone());
+    }
+    let mut synth: Vec<(usize, EntryDraft)> = Vec::new();
+    for (index, task_id) in tasks.iter().enumerate() {
+        if result_ids.get(index).copied().flatten().is_some() {
+            continue;
+        }
+        let Some(task_id) = *task_id else { continue };
+        let call = calls.get(index).cloned().unwrap_or(Value::Null);
+        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(outcome) = by_id.get(&task_id) else { continue };
+        let entry_id = outcome.pointer("/result/entryId").and_then(Value::as_i64);
+        match entry_id {
+            Some(entry_id) if stored_tool_result(entries, entry_id, &call_id).is_some() => {
+                result_ids[index] = Some(entry_id);
+                controls[index] = outcome
+                    .pointer("/result/control")
+                    .cloned()
+                    .and_then(|control| serde_json::from_value(control).ok());
+            }
+            _ => {
+                let state = outcome
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("faulted");
+                let message = outcome
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(|text| text.to_string())
+                    .unwrap_or_else(|| format!("Tool {name} ended without a result ({state})"));
+                let message = json!({
+                    "role": "toolResult",
+                    "toolCallId": call_id,
+                    "toolName": name,
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                    "timestamp": now,
+                });
+                synth.push((
+                    index,
+                    EntryDraft::new("pi.tool-result", with_actor(json!({ "model": [message] }), input)),
+                ));
+            }
+        }
+    }
+    if !synth.is_empty() {
+        let indexes: Vec<usize> = synth.iter().map(|(index, _)| *index).collect();
+        let indexes_after = indexes.clone();
+        let drafts: Vec<EntryDraft> = synth.into_iter().map(|(_, draft)| draft).collect();
+        let base_results = result_ids.clone();
+        let next_controls = controls.clone();
+        let base_cp = cp.clone();
+        let committed = rt
+            .commit_then(
+                drafts,
+                Vec::new(),
+                move |ids| {
+                    let mut results = base_results.clone();
+                    for (offset, index) in indexes.iter().enumerate() {
+                        results[*index] = ids.entries.get(offset).copied();
+                    }
+                    let mut checkpoint = tools_checkpoint(
+                        &base_cp,
+                        PHASE_TOOLS,
+                        &results,
+                        &next_controls,
+                        false,
+                        false,
+                    );
+                    // toolTasks 原样带过去：合成结果也算这一格结算了。
+                    if let Some(tasks) = base_cp.get("toolTasks") {
+                        checkpoint["toolTasks"] = tasks.clone();
+                    }
+                    Some(NextState::Running { checkpoint })
+                },
+                |_| Ok(Vec::new()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for (offset, index) in indexes_after.iter().enumerate() {
+            result_ids[*index] = committed.entry_ids.get(offset).copied();
+        }
+    }
+    Ok(())
+}
+
 /// `tools` 相位（生产路径，#160 A / spec §8.5）：每个未结算的调用建一条 `pi.tool` 子任务
 /// （owner = generation，unoffered 标进 input），一次提交进 `waiting`（AllSettled）；等它们
 /// 全部终态后被唤醒，从子任务回执读 `entryId` / `control`，然后走与就地路径同一条轮尾
@@ -2880,15 +2989,40 @@ async fn phase_tools_task(
         }
     }
 
-    // 未结算的调用 → 建 `pi.tool` 子任务（一次提交）并 `waiting` 等它们终态。
+    // 已建过的工具任务：读它们的回执（`waiting` 的门保证全部终态才回到这一相位）。
     let spawned: Vec<Option<Id>> = cp
         .get("toolTasks")
         .and_then(Value::as_array)
         .map(|ids| ids.iter().map(|id| id.as_i64()).collect())
         .unwrap_or_default();
-    if spawned.is_empty() {
+    if let Some(tasks) = cp
+        .get("toolTasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .map(|ids| ids.iter().map(|id| id.as_i64()).collect::<Vec<Option<Id>>>())
+    {
+        if tasks.iter().any(Option::is_some) {
+            read_tool_outcomes(
+                rt,
+                &tasks,
+                &calls,
+                &entries,
+                &mut result_ids,
+                &mut controls,
+                &input,
+                now,
+                &cp,
+            )
+            .await?;
+        }
+    }
+    // 还有没结算的调用 → 建**下一个**的 `pi.tool` 子任务（一次提交）并 `waiting` 等它终态。
+    // 顺序轮（spec §8.5：一次提交建下一个调用的任务并等它；并行轮是 executionMode 声明面，
+    // 后续票接，这里不预支）。
+    {
         let unsettled: Vec<usize> = (0..calls.len())
             .filter(|index| result_ids[*index].is_none())
+            .take(1)
             .collect();
         if !unsettled.is_empty() {
             let unoffered = backend.unoffered_tool_calls(&calls).await?;
@@ -2935,12 +3069,18 @@ async fn phase_tools_task(
             let base_results = result_ids.clone();
             let next_controls = controls.clone();
             let base_cp = cp.clone();
+            let spawned_for_next = spawned.clone();
             rt.spawn_children(
                 children,
                 Vec::new(),
                 Vec::new(),
                 move |ids| {
-                    let mut tool_tasks = vec![Value::Null; total];
+                    // 累积：已结算/已建的 id 保留，新子任务写进它那一格。
+                    let mut tool_tasks: Vec<Value> = spawned_for_next.iter().map(|id| match id {
+                        Some(id) => json!(id),
+                        None => Value::Null,
+                    }).collect();
+                    tool_tasks.resize(total, Value::Null);
                     for (offset, child) in ids.children.iter().enumerate() {
                         if let Some(index) = unsettled.get(offset) {
                             tool_tasks[*index] = json!(child);
@@ -2965,131 +3105,26 @@ async fn phase_tools_task(
                     let Some(snapshot) = live_snapshot.as_ref() else {
                         return Ok(Vec::new());
                     };
-                    let mut writes = Vec::new();
-                    for (offset, child) in ids.children.iter().enumerate() {
-                        let Some(call_id) = slot_calls.get(offset) else { continue };
-                        if let Ok(Some(write)) = crate::harness::live::set_tool_slot_task(
+                    let entries: Vec<(String, Id)> = slot_calls
+                        .iter()
+                        .zip(ids.children.iter())
+                        .map(|(call_id, child)| (call_id.clone(), *child))
+                        .collect();
+                    Ok(
+                        crate::harness::live::set_tool_slot_tasks(
                             input.live,
                             snapshot,
-                            call_id,
-                            *child,
-                        ) {
-                            writes.push(write);
-                        }
-                    }
-                    Ok(writes)
+                            &entries,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .collect(),
+                    )
                 },
             )
             .await
             .map_err(|error| error.to_string())?;
             return Ok(());
-        }
-    } else if let Some(tasks) = cp
-        .get("toolTasks")
-        .and_then(Value::as_array)
-        .cloned()
-        .map(|ids| ids.iter().map(|id| id.as_i64()).collect::<Vec<Option<Id>>>())
-    {
-        // 唤醒：`waiting` 的门保证子任务全部终态。读它们的回执（`entryId` / `control`）。
-        let ids: Vec<Id> = tasks.iter().flatten().copied().collect();
-        let outcomes = rt
-            .outcomes(&ids)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut by_id = std::collections::BTreeMap::new();
-        for (id, outcome) in ids.iter().zip(outcomes.iter()) {
-            by_id.insert(*id, outcome.clone());
-        }
-        // faulted / orphaned / 没有 entryId 的子任务要合成的错误结果（A5：不伪造成功）。
-        let mut synth: Vec<(usize, EntryDraft)> = Vec::new();
-        for (index, task_id) in tasks.iter().enumerate() {
-            if result_ids.get(index).copied().flatten().is_some() {
-                continue;
-            }
-            let Some(task_id) = *task_id else { continue };
-            let call = calls.get(index).cloned().unwrap_or(Value::Null);
-            let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-            let Some(outcome) = by_id.get(&task_id) else { continue };
-            let entry_id = outcome
-                .pointer("/result/entryId")
-                .and_then(Value::as_i64);
-            match entry_id {
-                Some(entry_id) if stored_tool_result(&entries, entry_id, &call_id).is_some() => {
-                    result_ids[index] = Some(entry_id);
-                    controls[index] = outcome
-                        .pointer("/result/control")
-                        .cloned()
-                        .and_then(|control| serde_json::from_value(control).ok());
-                }
-                _ => {
-                    // 子任务终态但没有结果 entry（faulted / orphaned，spec §8.5「a started
-                    // call whose task faulted or was orphaned」）：按上下文错误合成一条
-                    // `pi.tool-result`，不伪造普通成功结果。
-                    let state = outcome
-                        .get("status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("faulted");
-                    let message = outcome
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .map(|text| text.to_string())
-                        .unwrap_or_else(|| {
-                            format!("Tool {name} ended without a result ({state})")
-                        });
-                    let message = json!({
-                        "role": "toolResult",
-                        "toolCallId": call_id,
-                        "toolName": name,
-                        "content": [{ "type": "text", "text": message }],
-                        "isError": true,
-                        "timestamp": now,
-                    });
-                    synth.push((
-                        index,
-                        EntryDraft::new(
-                            "pi.tool-result",
-                            with_actor(json!({ "model": [message] }), &input),
-                        ),
-                    ));
-                }
-            }
-        }
-        // 合成的错误结果落库（回放锚按调用 id 认，崩溃后不重复合成）。
-        if !synth.is_empty() {
-            let indexes: Vec<usize> = synth.iter().map(|(index, _)| *index).collect();
-            let indexes_after = indexes.clone();
-            let drafts: Vec<EntryDraft> = synth.into_iter().map(|(_, draft)| draft).collect();
-            let base_results = result_ids.clone();
-            let next_controls = controls.clone();
-            let next_cp = cp.clone();
-            let committed = rt
-                .commit_then(
-                    drafts,
-                    Vec::new(),
-                    move |ids| {
-                        let mut results = base_results.clone();
-                        for (offset, index) in indexes.iter().enumerate() {
-                            results[*index] = ids.entries.get(offset).copied();
-                        }
-                        Some(NextState::Running {
-                            checkpoint: tools_checkpoint(
-                                &next_cp,
-                                PHASE_TOOLS,
-                                &results,
-                                &next_controls,
-                                false,
-                                false,
-                            ),
-                        })
-                    },
-                    |_| Ok(Vec::new()),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            for (offset, index) in indexes_after.iter().enumerate() {
-                result_ids[*index] = committed.entry_ids.get(offset).copied();
-            }
         }
     }
 
