@@ -456,12 +456,13 @@ impl pi_durable::session::CommitObserver for NestedSlotAudit {
     ) {
         for change in &publication.changes {
             if let pi_durable::session::CommitChange::Document(
-                pi_durable::session::DocumentCommitChange::Change { ops, .. },
+                pi_durable::session::DocumentCommitChange::Change { value, .. },
             ) = change
             {
-                let text = serde_json::to_string(ops).unwrap_or_default();
-                if text.contains("nestedTools") {
-                    *self.writes.lock().unwrap() += 1;
+                if let Some(nested) = value.get("nestedTools").and_then(Value::as_array) {
+                    if !nested.is_empty() {
+                        *self.writes.lock().unwrap() += 1;
+                    }
                 }
             }
         }
@@ -730,7 +731,7 @@ async fn a160_crash_during_execute_recovers_without_duplicate_side_effects() {
 #[tokio::test]
 async fn a160_unoffered_call_settles_tool_unavailable_without_running_the_tool() {
     let (session, path, submission) = open_session("unoffered").await;
-    // modelTools 收窄到 read：模型却调 bash（目录里有）→ unoffered。
+    // modelTools 收窄成恰好 [read]（数组形态）：模型却调 bash（目录里有）→ unoffered。
     session
         .commit(
             vec![StorageWrite::DocumentCreate {
@@ -744,7 +745,7 @@ async fn a160_unoffered_call_settles_tool_unavailable_without_running_the_tool()
                 }),
                 content: pi_durable::DocumentContent::Base {
                     version: 1,
-                    value: json!({ "modelTools": { "remove": [], "add": ["read"] } }),
+                    value: json!({ "modelTools": ["read"] }),
                 },
             }],
             CommitOptions::default(),
