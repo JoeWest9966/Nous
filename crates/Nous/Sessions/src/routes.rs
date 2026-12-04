@@ -337,8 +337,7 @@ async fn context_exclusions<H: Host>(
     })?))
 }
 
-/// `GET /v1/device`：进程/宿主配置，About 面板读它。
-
+/// `GET /v1/selection`：当前选中的会话 id（`null` = 没选）。
 async fn selection<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
     let result = host.commands().selection().await?;
     Ok(Json(json!({ "id": result.id })))

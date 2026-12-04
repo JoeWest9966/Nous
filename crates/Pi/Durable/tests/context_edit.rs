@@ -9,11 +9,11 @@
 //!    latest-wins（后写的 edit 赢）。
 //! 2. 每次请求只追加**一条**无 `model` 的 entry；不删历史、不记 usage。
 //! 3. `requestId` 重放只落一条 entry、回执与第一次逐字段相等；跨 submission type 冲突沿用 400
-//!    （文案与 `admit_locked` 一致）。
+//!    （文案与 `admit_locked` 一致，**两个方向**都拒：submissions 先占 / context edit 先占）。
 //! 4. 空数组 / 空 requestId / 不在本会话的目标 → 明确校验错误，**且不留半成品**。
 //! 5. 无 `model` 的展示 / 控制 entry 不能作为 restore 的内容来源。
 //!
-//! ## 负向哨兵（2026-12-22 实测：下面三条变异都让套件变红）
+//! ## 负向哨兵（下面几条变异都让对应判据变红）
 //!
 //! - 去掉 `targets.dedup()` → `ctx164_batch_exclude_dedupes_and_uses_canonical_order` 红
 //!   （`entryIds` 变 `[10, 12, 12]`）。
@@ -23,6 +23,8 @@
 //!   红（空 `replace` 静默落地）。
 //! - 把幂等锚的"按会话分桶"改成全局一个桶 → `ctx164_a_request_id_is_scoped_to_its_own_session`
 //!   红（会话 2 的同名 requestId 被当成会话 1 的重放，`entryIds` 回 `[10]` 而不是 `[20]`）。
+//! - 拿掉 `admit_locked` 的反向查锚（只查 submissions）→
+//!   `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request` 红（`/messages` 照常受理）。
 //!
 //! 另外所有校验失败用例都断言 entry 数与"锚不存在"（下一次真请求仍能落）—— 把校验挪到写之后必红。
 //!
@@ -31,12 +33,14 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use pi_durable::harness::submissions::{admit, AdmissionError};
 use pi_durable::session::commands::{
     set_context_exclusions, submit_message, CommandError, ContextEditAction, ContextEditRequest,
     SubmitRequest,
 };
 use pi_durable::session::{entries, CommitOptions, Session};
 use pi_durable::tasks::generation::active_messages;
+use pi_durable::types::SubmissionDraft;
 use pi_durable::{DocumentContent, DocumentPoint, EntryQuery, ScanOrder, Storage, StorageWrite};
 use serde_json::{json, Value};
 
@@ -459,6 +463,61 @@ async fn ctx164_a_request_id_owned_by_another_submission_type_is_a_bad_request()
         message.contains("already identifies a submission of type input"),
         "沿用 admit 的跨 type 冲突文案，实际：{message}"
     );
+    assert_eq!(all_entries(&path).len(), before, "冲突不留半成品");
+}
+
+#[tokio::test]
+async fn ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request() {
+    let (session, path) = seeded("cross-type-reverse").await;
+    set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1"))
+        .await
+        .unwrap();
+    let before = all_entries(&path).len();
+
+    // 反方向：先占了 context-edit 的锚，`/messages` 的准入也必须拒（`wire.md` 的
+    // 「与 POST /messages 共用同一个名字空间」是双向的）。
+    let message = is_bad_request(
+        submit_message(
+            &session,
+            SubmitRequest {
+                conversation: CONVERSATION,
+                content: json!("hello"),
+                request_id: Some("r1".to_string()),
+            },
+            &pi_durable::actor::Actor::system("ctx164"),
+            1_700_000_000_000,
+        )
+        .await,
+    );
+    assert!(
+        message.contains("already identifies a submission of type context-edit"),
+        "反方向也沿用同一句跨 type 冲突文案，实际：{message}"
+    );
+    assert_eq!(all_entries(&path).len(), before, "冲突不留半成品");
+
+    // `/messages` 走的是 `admit` 那条准入，不是 `submit_message`；两边都查同一个锚。
+    let admitted = admit(
+        &session,
+        CONVERSATION,
+        &SubmissionDraft::Input {
+            content: json!("hello"),
+            when_busy: None,
+            when_idle: None,
+            on_abort: None,
+            entry: None,
+            request_id: Some("r1".to_string()),
+            notify: None,
+        },
+        1_700_000_000_000,
+    )
+    .await;
+    match admitted {
+        Err(AdmissionError::BadRequest(message)) => assert!(
+            message.contains("already identifies a submission of type context-edit"),
+            "admit 也沿用同一句跨 type 冲突文案，实际：{message}"
+        ),
+        other => panic!("admit 应该拒绝，实际：{other:?}"),
+    }
     assert_eq!(all_entries(&path).len(), before, "冲突不留半成品");
 }
 

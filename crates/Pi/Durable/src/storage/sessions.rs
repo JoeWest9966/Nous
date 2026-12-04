@@ -211,43 +211,31 @@ pub fn render_entries_page(
 /// `wire.md` 的 `/v1/entries` 单条上限。超了**截断不报错**。
 pub const ENTRIES_MAX_LIMIT: usize = 1000;
 
-/// 一条会话里的**有效 edit 表**：`target entry id → (action, 决定它的 entry id)`。
+/// 一条会话里的**有效 edit 表**：`target entry id → (决定它的 entry id, edit 原文)`。
 ///
-/// latest-wins 与 `active_messages` / `context_view` **同一份规则**（`tasks/generation.rs`、
-/// `harness/compaction.rs`）：按 entry id 升序走，后出现的覆盖先出现的；同一个 entry 的
-/// `edits` 数组内部也按数组顺序覆盖。投影只是把这张表读成两个字段，不另立一套规则。
-type EditTable = BTreeMap<i64, (String, i64)>;
+/// 折表本身是 `crate::harness::edits::effective_edits` 的**唯一实现**（与
+/// `active_messages` / `context_view` / 写面窗口同一份规则）：按 entry id 升序走，后出现的
+/// 覆盖先出现的；同一个 entry 的 `edits` 数组内部也按数组顺序覆盖。投影只是把这张表读成两个
+/// 字段，不另立一套规则。
+type EditTable<'a> = crate::harness::edits::EffectiveEdits<'a>;
 
 /// 把 `(entry id, record)` 折成有效 edit 表。
 ///
 /// 条件只看「这条 entry 有没有 `edits`」，**不看 `kind`**：引擎的 latest-wins 也不看
 /// kind，投影要是只认 `pi.context-edit`，就会和模型实际收到的上下文说两套话。
-fn fold_edits<'a>(rows: impl IntoIterator<Item = (i64, &'a Value)>) -> EditTable {
-    let mut table = EditTable::new();
-    for (id, record) in rows {
-        let Some(list) = record.get("edits").and_then(Value::as_array) else {
-            continue;
-        };
-        for edit in list {
-            let target = edit.get("target").and_then(Value::as_i64);
-            let action = edit.get("action").and_then(Value::as_str);
-            if let (Some(target), Some(action)) = (target, action) {
-                table.insert(target, (action.to_string(), id));
-            }
-        }
-    }
-    table
+fn fold_edits<'a>(rows: impl IntoIterator<Item = (i64, &'a Value)>) -> EditTable<'a> {
+    crate::harness::edits::effective_edits(rows)
 }
 
 /// 投影用的排除集：`target → 那条 `omit` 的 entry id`。
 ///
 /// `replace`（restore 的写法）意味「没有排除」，所以它不出现在这里 —— 投影给客户端的是
 /// `false` / `null`，而不是「谁取消过」。
-fn exclusions(table: &EditTable) -> BTreeMap<i64, i64> {
+fn exclusions(table: &EditTable<'_>) -> BTreeMap<i64, i64> {
     table
         .iter()
-        .filter(|(_, (action, _))| action == "omit")
-        .map(|(target, (_, by))| (*target, *by))
+        .filter(|(_, (_, edit))| edit.get("action").and_then(Value::as_str) == Some("omit"))
+        .map(|(target, (by, _))| (*target, *by))
         .collect()
 }
 

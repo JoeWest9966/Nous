@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 
 use crate::actor::Actor;
 use crate::harness::agent::AgentState;
+use crate::harness::edits::{effective_edits, head_start};
 use crate::harness::generation::LIVE_KIND;
 use crate::storage::writes::{CopySource, StorageWrite};
 use crate::tasks::generation::TRANSCRIPT_ENTRY_LIMIT;
@@ -58,7 +59,7 @@ impl std::fmt::Display for ToolGroupGap {
     }
 }
 
-/// 命令失败。`Session` 是「会话已经不能用了」，另外三条是调用方要看到的语义错误。
+/// 命令失败。`Session` 是「会话已经不能用了」，另外四条是调用方要看到的语义错误。
 #[derive(Debug)]
 pub enum CommandError {
     BadRequest(String),
@@ -213,6 +214,13 @@ pub async fn submit_message(
 
         // 幂等：同一条 requestId 已经受理过就原样返回它，**不再写第二条**。
         if let Some(request_id) = request.request_id.as_deref() {
+            // 反向唯一：context edit 的回执锚不在 submissions 表里（与 `admit_locked` 同一条
+            // `wire.md` 契约，见 #163 评审 P-2）。
+            if context_edit_receipt_for(storage, request.conversation, request_id)?.is_some() {
+                return Err(CommandError::BadRequest(format!(
+                    "request {request_id} already identifies a submission of type context-edit"
+                )));
+            }
             if let Some(existing) = storage
                 .submissions(request.conversation)?
                 .into_iter()
@@ -2373,6 +2381,32 @@ pub struct ContextEditOutcome {
     pub entry_ids: Vec<Id>,
 }
 
+/// `requestId` 是否已经被本会话的一次 context edit 占着（#164 反向跨 type 冲突）。
+///
+/// `POST /messages` 的准入只查 submissions 表，而本命令的回执不写进那里；`wire.md` 说两边
+/// 「共用同一个名字空间」，所以准入要补这一次会话作用域文档读。**两个方向都查**才是同
+/// 一个名字空间（#163 评审 P-2）。解析不出来的回执与正向重放同口径：当作不存在。
+pub(crate) fn context_edit_receipt_for(
+    storage: &Storage,
+    conversation: Id,
+    request_id: &str,
+) -> Result<Option<ContextEditOutcome>, SessionError> {
+    let (_, anchor) = session_scope_document(storage, CONTEXT_EDITS_KIND)?;
+    let Some(value) = anchor else {
+        return Ok(None);
+    };
+    let Some(record) = value
+        .get("requests")
+        .and_then(Value::as_object)
+        .and_then(|requests| requests.get(&conversation.to_string()))
+        .and_then(Value::as_object)
+        .and_then(|requests| requests.get(request_id))
+    else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_value(record.clone()).ok())
+}
+
 /// 追加一条 `pi.context-edit`：`exclude` → 多个 `omit`，`restore` → 多个 `replace`。
 ///
 /// 一次调用 = 一次提交：新 entry 与回执锚同批落库 / 同批广播。重放不写任何东西。
@@ -2417,6 +2451,19 @@ pub async fn set_context_exclusions(
             }
         }
 
+        // 纯 schema 校验先于判忙：`entryIds` 空是 body 不合法（400），不该因为会话正忙
+        // 变成 409（`wire.md` 的错误表按码列，优先级也要写清）。重放仍在它之前 ——
+        // 一次已经成功的写本来就带着合法的 body。
+        // 规范顺序 = 升序（去重后）。回执回的是请求全集；edits 只覆盖真正改变状态的子集。
+        let mut targets = request.entry_ids.clone();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return Err(CommandError::BadRequest(
+                "entryIds must be a non-empty array".to_string(),
+            ));
+        }
+
         // #167：**忙时 409，不排队**。口径是 `pi.live.run` 非 null（与 `admit_locked` 同一句
         // 判定；不是 fork 那种「有非 terminal task」）。判在读锁里、与校验同一个临界区：
         // 判完到提交之间没有缝隙，别的写者插不进来。
@@ -2440,16 +2487,6 @@ pub async fn set_context_exclusions(
             return Err(CommandError::BadRequest(format!(
                 "request {request_id} already identifies a submission of type {existing_type}"
             )));
-        }
-
-        // 规范顺序 = 升序（去重后）。回执回的是请求全集；edits 只覆盖真正改变状态的子集。
-        let mut targets = request.entry_ids.clone();
-        targets.sort_unstable();
-        targets.dedup();
-        if targets.is_empty() {
-            return Err(CommandError::BadRequest(
-                "entryIds must be a non-empty array".to_string(),
-            ));
         }
 
         // #165：活动窗口 + 边界 / 展示 entry + 工具组闭合。全部在**这把写锁里**做完、
@@ -2547,15 +2584,6 @@ struct ActiveWindow {
     groups: BTreeMap<String, (Option<Id>, Option<Id>)>,
 }
 
-/// `head` 推导出的区间下界：`"self"` 是标记自己，数字就是那个 id。
-fn head_start(entry: &Value) -> Option<Id> {
-    match entry.get("head") {
-        Some(Value::String(text)) if text == "self" => entry.get("id").and_then(Value::as_i64),
-        Some(value) => value.as_i64(),
-        None => None,
-    }
-}
-
 /// 有内容的 `model`；缺席与空数组都算「没有 model 消息」（纯展示 / 控制 entry）。
 fn model_messages(entry: &Value) -> Option<&Vec<Value>> {
     entry
@@ -2572,12 +2600,17 @@ fn active_window(storage: &Storage, conversation: Id) -> Result<ActiveWindow, Co
         max_entry_id: None,
         order: Some(crate::storage::cursor::ScanOrder::Descending),
     };
+    // 取 `LIMIT + 1` 才能分辨「恰好 LIMIT 条」与「被截过」：只按 `len == LIMIT` 判，会话
+    // 正好 1000 条时会把 pre-head 的目标误报成「超窗」（#163 评审 P-4）。
     let page = storage
-        .scan_entries(&query, TRANSCRIPT_ENTRY_LIMIT, None)?
+        .scan_entries(&query, TRANSCRIPT_ENTRY_LIMIT + 1, None)?
         .map_err(|refusal| CommandError::BadRequest(format!("scan entries: {refusal}")))?;
-    let capped = page.items.len() == TRANSCRIPT_ENTRY_LIMIT;
     // 降序拿到的是「最新的一批」；窗口判定与 `active_messages` 一样按升序走。
     let mut slice = page.items;
+    let capped = slice.len() > TRANSCRIPT_ENTRY_LIMIT;
+    if capped {
+        slice.truncate(TRANSCRIPT_ENTRY_LIMIT);
+    }
     let floor = slice
         .last()
         .and_then(|entry| entry.get("id"))
@@ -2606,22 +2639,17 @@ fn active_window(storage: &Storage, conversation: Id) -> Result<ActiveWindow, Co
         active.insert(id, entry.clone());
     }
 
-    // 第 2 步：edits 的 latest-wins（与 `active_messages` 同一份窗口）。
-    let mut latest: BTreeMap<Id, String> = BTreeMap::new();
-    for entry in &slice {
-        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
-            for edit in list {
-                let target = edit.get("target").and_then(Value::as_i64);
-                let action = edit.get("action").and_then(Value::as_str);
-                if let (Some(target), Some(action)) = (target, action) {
-                    latest.insert(target, action.to_string());
-                }
-            }
-        }
-    }
-    let omitted: BTreeSet<Id> = latest
+    // 第 2 步：edits 的 latest-wins（与 `active_messages` / `context_view` 同一份实现，
+    // `harness::edits::effective_edits`）。
+    let edits = effective_edits(slice.iter().map(|entry| {
+        (
+            entry.get("id").and_then(Value::as_i64).unwrap_or(0),
+            entry,
+        )
+    }));
+    let omitted: BTreeSet<Id> = edits
         .iter()
-        .filter(|(_, action)| action.as_str() == "omit")
+        .filter(|(_, (_, edit))| edit.get("action").and_then(Value::as_str) == Some("omit"))
         .map(|(target, _)| *target)
         .collect();
 

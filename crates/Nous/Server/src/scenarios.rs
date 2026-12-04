@@ -389,7 +389,7 @@ fn state_writes(name: &str) -> Vec<StorageWrite> {
             ),
         ],
 
-        // 12（#168）：上下文排除 / 恢复的可写现场 —— 会话**空闲**（没有 `pi.live.run`），
+        // 追加（#168，`covers: 0`）：上下文排除 / 恢复的可写现场 —— 会话**空闲**（没有 `pi.live.run`），
         // 三段带 `model` 的历史都可以当排除目标。客户端 POST 之后由引擎追加
         // `pi.context-edit`、发 `entry_appended`、并在重连快照里给出灰态。
         "context-edit" => vec![
