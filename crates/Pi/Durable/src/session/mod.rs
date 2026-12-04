@@ -203,6 +203,7 @@ pub(crate) enum Applied<T> {
 }
 
 impl<T> Applied<T> {
+    #[cfg(test)]
     pub(crate) fn committed(&self) -> bool {
         matches!(self, Applied::Committed { .. })
     }

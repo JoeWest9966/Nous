@@ -532,6 +532,10 @@ impl Scheduler {
                         if background {
                             targets.extend(index.scope_conversations(conversation, true));
                         }
+                        // 同一批里对一个文档只写一次：两次写都基于**库里**的旧值，第二次会把
+                        // 第一次的改动静默改回去（docs/pitfalls.md 2026-12-19）。
+                        targets.sort_unstable();
+                        targets.dedup();
                         (reached, targets)
                     };
                     Ok(Decision::new(
@@ -1065,7 +1069,15 @@ impl Scheduler {
             .await?;
 
         let ReconcileOutcome { finalize, mut wrote } = match applied {
-            Applied::Committed { value, .. } => value,
+            Applied::Committed { value, outcome } => {
+                if let Some(refusal) = outcome.refused {
+                    // 一批标记被存储拒了：一条都没落，不能当「这一轮标记过了」。
+                    return Err(SchedulerError::Message(format!(
+                        "reconcile commit was refused: {refusal:?}"
+                    )));
+                }
+                value
+            }
             Applied::Retry { .. } => {
                 // 世界在决策之后又落了库：这一轮什么都不写，把首轮 pass 的账留着，下一轮再来。
                 if first {
@@ -1273,6 +1285,14 @@ impl Scheduler {
                             Step::Skip
                         } else {
                             match self.registry.resolve(&record.kind) {
+                                // 定义没了：`blocked_derived` 对「请求 abort」的记录故意短路，所以
+                                // abort 模式下这里要自己给出 `MissingTask` —— abort handler 跑不了，
+                                // `blocked_outcome` 会写终态 `orphaned`（spec §5.4）。
+                                None if mode == InvocationMode::Abort => Step::Blocked {
+                                    record,
+                                    reason: BlockedReason::MissingTask,
+                                    message: String::new(),
+                                },
                                 None => Step::Skip,
                                 Some(spec) => Step::Reserve {
                                     record,
@@ -1328,7 +1348,15 @@ impl Scheduler {
             })
             .await?;
         match applied {
-            Applied::Committed { value, .. } => Ok(value),
+            Applied::Committed { value, outcome } => {
+                if let Some(refusal) = outcome.refused {
+                    // 预留被存储拒了（形状 / 地址冲突）：记录没落库，这次 invocation 不能跑。
+                    return Err(SchedulerError::Message(format!(
+                        "reserve of task {id} was refused: {refusal:?}"
+                    )));
+                }
+                Ok(value)
+            }
             // 世界在决策之后又落了库：这一轮**一个字都没写**，下一次调度 pass 重新决策。
             Applied::Retry { .. } => Ok(None),
         }
