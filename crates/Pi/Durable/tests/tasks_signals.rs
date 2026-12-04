@@ -986,6 +986,27 @@ async fn c160_registry_resolves_version_schema_owner_and_migrator_for_the_host()
         host.read_signal_named(task.id, "app.nope", "late").await.unwrap_err().to_string(),
         "no_definition: signal app.nope is not registered"
     );
+    // Harness 面同样按名字走注册表（生产投递就是这么进的）。
+    let harness = Harness::new(host.clone(), Default::default());
+    assert_eq!(
+        harness.signal_named(task.id, "app.answer", "via-harness", json!({ "text": "h", "tone": "calm" }))
+            .await
+            .unwrap(),
+        SignalResult::Delivered
+    );
+    assert_eq!(
+        harness.read_signal_named(task.id, "app.answer", "via-harness").await.unwrap(),
+        Some(SignalState::Value(json!({ "text": "h", "tone": "calm" })))
+    );
+    assert_eq!(
+        harness
+            .signal_named(task.id, "app.ghost", "k", json!({}))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "no_definition: signal app.ghost is not registered"
+    );
+
     // 没接注册表的宿主：按名字解析同样报 no_definition（诚实，不自己造一份 schema）。
     let bare = TaskHost::new(session.clone(), clock.clone());
     assert_eq!(

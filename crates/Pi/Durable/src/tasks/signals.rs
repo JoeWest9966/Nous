@@ -76,8 +76,9 @@ pub trait SignalMigrator: Send + Sync {
 pub fn signal_migrator(
     f: impl Fn(&Value, i64) -> Result<Value, String> + Send + Sync + 'static,
 ) -> Arc<dyn SignalMigrator> {
+    type MigrateFn = dyn Fn(&Value, i64) -> Result<Value, String> + Send + Sync;
     // 闭包装箱：包一层捕获环境的适配器（`Box<dyn Fn>` 没法直接当 trait 对象用）。
-    struct Boxed(std::sync::Mutex<Box<dyn Fn(&Value, i64) -> Result<Value, String> + Send + Sync>>);
+    struct Boxed(std::sync::Mutex<Box<MigrateFn>>);
     impl SignalMigrator for Boxed {
         fn migrate(&self, value: &Value, from_version: i64) -> Result<Value, String> {
             (self.0.lock().expect("migrator poisoned"))(value, from_version)

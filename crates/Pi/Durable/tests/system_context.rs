@@ -375,10 +375,12 @@ fn model_system_text(desired: &[(String, String)]) -> String {
         .iter()
         .map(|(key, text)| (key.as_str(), Some(text.as_str())))
         .collect();
-    let mut context = pi_ai::types::Context::default();
-    context.messages = vec![pi_ai::types::Message::System(Box::new(
-        pi_ai::transform::system::section_patch(&pairs, 0),
-    ))];
+    let context = pi_ai::types::Context {
+        messages: vec![pi_ai::types::Message::System(Box::new(
+            pi_ai::transform::system::section_patch(&pairs, 0),
+        ))],
+        ..Default::default()
+    };
     pi_ai::transform::system::prepare(&context).system_text()
 }
 

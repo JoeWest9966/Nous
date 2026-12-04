@@ -1255,22 +1255,22 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
 
 /// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息（spec §2.1 步骤 1–10）。
 ///
-/// 1. **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
-///    压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
-///    （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
-///    规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
-///    上下文的第一条。
-/// 2. **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
-///    messages 替换（`ContextEdit`）。
-/// 3. **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组（位置即语义：system 消息留在
-///    转录里的位置，第 10 步才允许把**第一条**提到最前）。
-/// 9. **排除不该进请求的 assistant 消息**：`aborted` / `error` / `deferred` 的 stop reason
-///    （spec §2.1 步骤 9）。
-/// 7/8. **工具结果归位**：每条 assistant 的结果按 call 顺序紧跟它，缺的补一条 error 结果
-///    （`missing_result`），没有前驱调用的结果丢掉（spec §2.1 步骤 7/8；provider 协议要求
-///    结果紧跟调用）。
-/// 10. **第一条 system 消息提到最前**：只在「它前面全是 user」或「它就是 baseline」时；其它
-///    位置上的 system 消息原地不动（挪了会改变它对模型的意义，spec §2.1 步骤 10）。
+/// - **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
+///   压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
+///   （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
+///   规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
+///   上下文的第一条。
+/// - **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
+///   messages 替换（`ContextEdit`）。
+/// - **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组（位置即语义：system 消息留在
+///   转录里的位置，第 10 步才允许把**第一条**提到最前）。
+/// - **排除不该进请求的 assistant 消息**：`aborted` / `error` / `deferred` 的 stop reason
+///   （spec §2.1 步骤 9）。
+/// - **工具结果归位**：每条 assistant 的结果按 call 顺序紧跟它，缺的补一条 error 结果
+///   （`missing_result`），没有前驱调用的结果丢掉（spec §2.1 步骤 7/8；provider 协议要求
+///   结果紧跟调用）。
+/// - **第一条 system 消息提到最前**：只在「它前面全是 user」或「它就是 baseline」时；其它
+///   位置上的 system 消息原地不动（挪了会改变它对模型的意义，spec §2.1 步骤 10）。
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
     let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
@@ -1471,8 +1471,7 @@ fn order_tool_results(messages: &[Value]) -> Vec<Value> {
         }
         // 结果只从「这条 assistant 之后、下一条 assistant 之前」里取，同名 call 的第一条赢。
         let mut results: BTreeMap<&str, &Value> = BTreeMap::new();
-        for next in index + 1..messages.len() {
-            let candidate = &messages[next];
+        for candidate in &messages[index + 1..] {
             if role_of(candidate) == "assistant" {
                 break;
             }
