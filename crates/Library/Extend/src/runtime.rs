@@ -207,6 +207,21 @@ pub struct ToolOutcome {
     pub duration_ms: Option<u64>,
 }
 
+/// 审计面怎么建（#159 ②）：probe / 独立进程走 `config.db` 自己开库；
+/// 生产走宿主注入的会话提交线（`Session::commit`，不给 `nous.db` 开第二写者）。
+fn make_audit(config: &RuntimeConfig) -> Option<Arc<Mutex<Audit>>> {
+    // 宿主注入的提交线优先：生产只走这一条（`Session::commit`，同一把写锁）。
+    // `config.db` 是 probe / 独立进程自己开库的路 —— 两个都设时也**不许**再开第二个
+    // 写者，所以它排在后面，且只在宿主没给时才用。
+    if let Some(factory) = &config.session_sinks {
+        return Some(Arc::new(Mutex::new(Audit::with_host(factory.clone()))));
+    }
+    if let Some(path) = &config.db {
+        return Some(Arc::new(Mutex::new(Audit::open(path).expect("open audit db"))));
+    }
+    None
+}
+
 /// 并发闸（16 在飞 / 超出排队并点名，EX-34）。
 struct Gate {
     inflight: usize,
@@ -281,9 +296,7 @@ pub struct Runtime {
 impl Runtime {
     /// 建一个运行时。**不启动扩展**；`start_all()` 才是装载。
     pub fn new(config: RuntimeConfig) -> Arc<Self> {
-        let audit = config.db.as_ref().map(|path| {
-            Arc::new(Mutex::new(Audit::open(path).expect("open audit db")))
-        });
+        let audit = make_audit(&config);
         let audit_conversation = audit
             .as_ref()
             .map(|audit| audit.lock().expect("audit").conversation)
@@ -319,9 +332,7 @@ impl Runtime {
 
     /// 带推送钩子的构造。
     pub fn new_with_push(config: RuntimeConfig, push: Option<PushHook>) -> Arc<Self> {
-        let audit = config.db.as_ref().map(|path| {
-            Arc::new(Mutex::new(Audit::open(path).expect("open audit db")))
-        });
+        let audit = make_audit(&config);
         let audit_conversation = audit
             .as_ref()
             .map(|audit| audit.lock().expect("audit").conversation)

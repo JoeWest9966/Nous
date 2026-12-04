@@ -12,14 +12,24 @@
 //! 扩展私有状态不再走 `pi.extension.<key>` latest/current 那份 side channel，而是落 `pi.ext`
 //! 文档（每会话每扩展一份，`history: rewindable` / `fork: asOf`，值 `{version, state}`），
 //! 与本次 `pi.tool-result` **同一个 commit**。扩展只读宿主投影的已提交状态、只返回新状态。
+//!
+//! ## #159 ②：写提交走宿主注入的 sink
+//!
+//! 「写提交」不在本文件里自己开库（那是给 probe / 独立进程的 `config.db` 那条路），而是走
+//! [`sink::CommitSink`]：生产装配注入 `Session::commit`（与 `pi.system` 段、`pi.tool-result`
+//! 同一把写锁、同一次提交），读写优先于自己的库 —— 不给 `nous.db` 开第二个写者。
+//! 装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计**留在会话回放域之外**（C5 #148 决定 4），
+//! 仍走 probe 那条路。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use pi_durable::{DocumentContent, DocumentPoint, EntryQuery, ScanOrder, Storage, StorageWrite};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::{ExtError, ExtResult};
+use crate::sink::{CommitKey, CommitReceipt, SessionSinkFactory, StoredDocumentView};
 
 /// 扩展状态文档的 kind（#145 C2）。每会话每扩展一份，`key` = 扩展名。
 ///
@@ -102,24 +112,55 @@ pub struct ToolReceipt {
     pub replayed: bool,
 }
 
-/// 审计库。**一个连接、单写者**。
+/// 审计库。**一个连接、单写者**（probe / 独立进程那条路）。
+///
+/// #159 ② 起持两个面：
+/// - `storage`：`config.db` 自己开的库（probe / 独立进程；生产不设）；
+/// - `host`：宿主注入的会话提交线（生产：`Session::commit`，与 `pi.system` 段 /
+///   `pi.tool-result` 同一把写锁、同一次提交）。
+///
+/// 读写优先走 `host`，没有才走 `storage` —— 生产上 `pi.ext` 文档与 tool-result 的
+/// 提交因此进会话的提交线，而不是给 `nous.db` 开第二个写者。
 pub struct Audit {
-    storage: Storage,
+    /// probe / 独立进程：自己开的写库。生产为 `None`。
+    storage: Option<Storage>,
+    /// 宿主注入的会话提交线（生产）。
+    host: Option<Arc<dyn SessionSinkFactory>>,
     /// 审计 entry 住在哪个会话里（应用层配置；v1 固定用 1）。
     pub conversation: i64,
 }
 
 impl Audit {
-    /// 打开（或新建）审计库。
+    /// 打开（或新建）审计库（probe / 独立进程那条路）。
     pub fn open(path: impl AsRef<Path>) -> ExtResult<Self> {
         let storage = Storage::open(path.as_ref())
             .map_err(|error| ExtError::Spawn(format!("open db: {error}")))?;
         let mut audit = Self {
-            storage,
+            storage: Some(storage),
+            host: None,
             conversation: 1,
         };
         audit.ensure_conversation()?;
         Ok(audit)
+    }
+
+    /// 宿主注入的会话提交线（#159 ②：生产装配走这条）。
+    ///
+    /// 不带自己的库：读写全走宿主（`Session::commit` + 只读投影），`nous.db` 不因此
+    /// 出现第二个写者。
+    pub fn with_host(factory: Arc<dyn SessionSinkFactory>) -> Self {
+        Self {
+            storage: None,
+            host: Some(factory),
+            conversation: 1,
+        }
+    }
+
+    /// 这次提交用哪个面：宿主优先（生产），否则自己的库（probe）。
+    fn sink(&self, conversation: i64) -> Option<Arc<dyn crate::sink::CommitSink>> {
+        self.host
+            .as_ref()
+            .and_then(|factory| factory.sink_for(conversation))
     }
 
     /// 分配一个 **durable** 的调用身份（C1 #144）：取自库的持久 id 序列，跨重启不归零。
@@ -127,44 +168,72 @@ impl Audit {
     /// 一次性调用用得到；调用方有更准的 durable 事实（任务 id + attempt + 调用序号，或
     /// assistant entry id）时优先用自己的，本方法只是“别拿进程内原子计数器当身份”的下限。
     pub fn next_call_id(&mut self) -> ExtResult<u64> {
-        Ok(self.storage.mint_id().map_err(storage)? as u64)
+        if let Some(sink) = self.sink(self.conversation) {
+            return Ok(sink.mint_id().map_err(host)? as u64);
+        }
+        Ok(self
+            .storage
+            .as_mut()
+            .expect("probe 路径必有库")
+            .mint_id()
+            .map_err(storage_error)? as u64)
     }
 
     fn ensure_conversation(&mut self) -> ExtResult<()> {
-        if self.storage.conversation(self.conversation).map_err(storage)? .is_some() {
+        // 宿主路径：会话存在性由宿主的提交线保证（生产上会话由端点层建）。
+        if self.host.is_some() {
+            return Ok(());
+        }
+        let storage = self.storage.as_mut().expect("probe 路径必有库");
+        if storage.conversation(self.conversation).map_err(storage_error)?.is_some() {
             return Ok(());
         }
         let record = json!({ "id": self.conversation });
-        self.storage
+        storage
             .commit(&[vec![StorageWrite::Conversation(record)]], |_, _| {})
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         Ok(())
     }
 
     /// 确保一个会话存在（判据的场景会话）。
     pub fn ensure_session(&mut self, id: i64) -> ExtResult<()> {
-        if self.storage.conversation(id).map_err(storage)?.is_some() {
+        // 宿主路径：同上。
+        if self.host.is_some() {
+            return Ok(());
+        }
+        let storage = self.storage.as_mut().expect("probe 路径必有库");
+        if storage.conversation(id).map_err(storage_error)?.is_some() {
             return Ok(());
         }
         let record = json!({ "id": id });
-        self.storage
+        storage
             .commit(&[vec![StorageWrite::Conversation(record)]], |_, _| {})
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         Ok(())
     }
 
-    /// 库本身（场景要读 commit_seq 这类东西时）。
-    pub fn storage(&self) -> &Storage {
-        &self.storage
+    /// 库本身（probe 场景要读 commit_seq 这类东西时）。生产没有库 —— 走宿主。
+    pub fn storage(&self) -> Option<&Storage> {
+        self.storage.as_ref()
     }
 
     /// 一条 entry 的 `commit_seq`。
     pub fn commit_seq(&self, entry_id: i64) -> ExtResult<i64> {
-        self.storage
-            .entry(entry_id)
-            .map_err(storage)?
-            .map(|(_, seq)| seq)
-            .ok_or_else(|| ExtError::Spawn(format!("entry {entry_id} vanished")))
+        match self.sink(self.conversation) {
+            Some(sink) => sink
+                .entry(entry_id)
+                .map_err(host)?
+                .map(|(_, seq)| seq)
+                .ok_or_else(|| ExtError::Spawn(format!("entry {entry_id} vanished"))),
+            None => self
+                .storage
+                .as_ref()
+                .expect("probe 路径必有库")
+                .entry(entry_id)
+                .map_err(storage_error)?
+                .map(|(_, seq)| seq)
+                .ok_or_else(|| ExtError::Spawn(format!("entry {entry_id} vanished"))),
+        }
     }
 
     /// 这个 kind 的 entry 数量。
@@ -176,8 +245,11 @@ impl Audit {
             .count())
     }
 
-    /// 列出某会话的全部 entry（场景用；小库）。
+    /// 列出某会话的全部 entry（场景用；小库）。宿主路径走注入的读口。
     pub fn entries_of(&self, conversation: i64) -> ExtResult<Vec<Value>> {
+        if let Some(sink) = self.sink(conversation) {
+            return sink.entries(conversation).map_err(host);
+        }
         let query = EntryQuery {
             conversation_id: conversation,
             min_entry_id: None,
@@ -186,8 +258,10 @@ impl Audit {
         };
         let page = self
             .storage
+            .as_ref()
+            .expect("probe 路径必有库")
             .scan_entries(&query, 100_000, None)
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         match page {
             Ok(page) => Ok(page.items),
             Err(refusal) => Err(ExtError::Spawn(format!("scan refused: {refusal:?}"))),
@@ -195,7 +269,16 @@ impl Audit {
     }
 
     /// 最近一次状态转换（用于重启后恢复：计数归零，状态仍在，EX-61）。
+    ///
+    /// 读的是 `pi.extension` 条目 —— 装 / 卸 / 禁用 / 熔断的审计留在会话回放域之外
+    /// （C5 #148 决定 4），生产装配不落这些条目，所以宿主路径上它恒空（状态从
+    /// `pi.ext` 文档投影，见 `Runtime::committed_state`）。
     pub fn latest_states(&self) -> ExtResult<Vec<(String, String)>> {
+        // 生产（宿主提交线）没有 `pi.extension` 审计：那些记录留在会话回放域之外，
+        // 进程内也不重建。别拿会话 entry 去猜全局生命周期状态。
+        if self.storage.is_none() {
+            return Ok(Vec::new());
+        }
         let mut latest: std::collections::BTreeMap<String, String> = Default::default();
         for entry in self.entries_of(self.conversation)? {
             if entry.get("kind").and_then(Value::as_str) != Some("pi.extension") {
@@ -213,9 +296,32 @@ impl Audit {
         Ok(latest.into_iter().collect())
     }
 
+    /// probe 路径的写库（#159 ②：生产装配没有它）。
+    ///
+    /// `pi.extension` 装 / 卸 / 禁用 / 熔断的审计留在会话回放域之外（C5 #148 决定 4），
+    /// 生产装配不落这些条目 —— 走这里会拿不到库，明确报错而不是静默吞。
+    fn probe_storage(&mut self) -> ExtResult<&mut Storage> {
+        self.storage.as_mut().ok_or_else(|| {
+            ExtError::Spawn(
+                "reason=pi.extension 审计只在 probe / 独立进程的私库里（会话回放域之外）".to_string(),
+            )
+        })
+    }
+
+    /// 只判「有没有私库」，不长期持 `&mut`（之后还要读 `entries_of`）。
+    fn require_probe(&self) -> ExtResult<()> {
+        if self.storage.is_some() {
+            return Ok(());
+        }
+        Err(ExtError::Spawn(
+            "reason=pi.extension 审计只在 probe / 独立进程的私库里（会话回放域之外）".to_string(),
+        ))
+    }
+
     /// 落一条 `pi.extension` 提交。幂等键 = `(event, name, manifestHash)`。
     ///
     /// 返回 `(entry_id, commit_seq)`。重复事件返回既有那一条的 id/seq（`replayed=true`）。
+    /// **probe / 独立进程路径**：生产装配不落 `pi.extension`（会话回放域之外）。
     pub fn commit_event(
         &mut self,
         event: AuditEvent,
@@ -225,6 +331,10 @@ impl Audit {
         handles: &[String],
         provenance: Option<&Provenance>,
     ) -> ExtResult<(i64, i64)> {
+        // C5 #148 决定 4：装 / 卸 / 禁用 / 熔断**不属于会话回放域**。生产装配
+        // （`with_host`）没有私库 → 明确报错，也不去扫会话的 entry（那条扫描会读
+        // 生产库，既慢又给「这条线写过会话」的错觉）。
+        self.require_probe()?;
         // 幂等：同 (event, name, hash) 已在库里 → 不写。
         for entry in self.entries_of(self.conversation)? {
             if entry.get("kind").and_then(Value::as_str) != Some("pi.extension") {
@@ -249,16 +359,18 @@ impl Audit {
         if let Some(provenance) = provenance {
             data["provenance"] = provenance.to_json();
         }
-        let id = self.storage.mint_id().map_err(storage)?;
+        let conversation = self.conversation;
+        let storage = self.probe_storage()?;
+        let id = storage.mint_id().map_err(storage_error)?;
         let record = json!({
             "id": id,
-            "conversationId": self.conversation,
+            "conversationId": conversation,
             "kind": "pi.extension",
             "data": data,
         });
-        self.storage
+        storage
             .commit(&[vec![StorageWrite::Entry(record)]], |_, _| {})
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         let seq = self.commit_seq(id)?;
         Ok((id, seq))
     }
@@ -290,29 +402,30 @@ impl Audit {
         if patches.is_empty() {
             return Ok((last_id, false));
         }
-        let first_id = self.storage.mint_id().map_err(storage)?;
-        let writes: Vec<StorageWrite> = patches
-            .iter()
-            .enumerate()
-            .map(|(index, patch)| {
-                StorageWrite::Entry(pi_durable::session::system::record(
-                    conversation,
-                    first_id + index as i64,
-                    patch,
-                    "extensions",
-                ))
-            })
-            .collect();
-        self.storage
-            .commit(&[writes], |_, _| {})
-            .map_err(storage)?;
-        Ok((first_id, true))
+        // id 由提交面铸（宿主：`Session::mint_id`；probe：自己的库）。逐条铸，
+        // **不做算术保留**（#159 评审：`base + i` 会在别的提交并发取号时相撞）。
+        let mut writes = Vec::with_capacity(patches.len());
+        let mut last_id = last_id;
+        for patch in &patches {
+            let id = self.next_id()?;
+            last_id = id;
+            writes.push(StorageWrite::Entry(pi_durable::session::system::record(
+                conversation,
+                id,
+                patch,
+                "extensions",
+            )));
+        }
+        self.commit_batch(conversation, &CommitKey::None, writes, last_id)?;
+        Ok((last_id, true))
     }
 
     /// 段熔断：写**一次**删除增量（仅该段），幂等。
     ///
     /// 返回是否真的写了（`delta=1` 只在第一次）。
     pub fn commit_section_removal(&mut self, extension: &str, segment: &str) -> ExtResult<bool> {
+        // 段熔断的审计同理：全局生命周期，不进会话回放域（C5 #148 决定 4）。
+        self.require_probe()?;
         let kind = "pi.extension.sections";
         let exists = self.entries_of(self.conversation)?.iter().any(|entry| {
             entry.get("kind").and_then(Value::as_str) == Some(kind)
@@ -330,33 +443,103 @@ impl Audit {
         if exists {
             return Ok(false);
         }
-        let id = self.storage.mint_id().map_err(storage)?;
+        let conversation = self.conversation;
+        let storage = self.probe_storage()?;
+        let id = storage.mint_id().map_err(storage_error)?;
         let record = json!({
             "id": id,
-            "conversationId": self.conversation,
+            "conversationId": conversation,
             "kind": kind,
             "data": { "extension": extension, "segment": segment, "removed": true },
         });
-        self.storage
+        storage
             .commit(&[vec![StorageWrite::Entry(record)]], |_, _| {})
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         Ok(true)
     }
 
     /// 一条普通 entry（用户 / 助手 / 工具结果），给场景铺底。
+    /// 一条普通 entry（场景铺底）。**probe / 独立进程专用**：生产会话的 entry
+    /// 只能由 `Session` 的提交线写（经 [`CommitSink`](crate::sink::CommitSink)）。
     pub fn commit_entry(&mut self, conversation: i64, kind: &str, data: Value) -> ExtResult<i64> {
         self.ensure_session(conversation)?;
-        let id = self.storage.mint_id().map_err(storage)?;
+        let storage = self.probe_storage()?;
+        let id = storage.mint_id().map_err(storage_error)?;
         let record = json!({
             "id": id,
             "conversationId": conversation,
             "kind": kind,
             "data": data,
         });
-        self.storage
+        storage
             .commit(&[vec![StorageWrite::Entry(record)]], |_, _| {})
-            .map_err(storage)?;
+            .map_err(storage_error)?;
         Ok(id)
+    }
+
+    /// 铸下一个 id（probe：自己的库；宿主：注入的 durable 序列，C1 #144）。
+    fn next_id(&mut self) -> ExtResult<i64> {
+        if let Some(sink) = self.sink(self.conversation) {
+            return sink.mint_id().map_err(host);
+        }
+        self.storage
+            .as_mut()
+            .expect("probe 路径必有库")
+            .mint_id()
+            .map_err(storage_error)
+    }
+
+    /// 提交一批写并回回执（#159 ②：宿主路径走 `Session::commit`，与 `pi.tool-result`
+    /// 同一次提交；probe 路径走自己的库）。
+    ///
+    /// `result_entry_id` 是这批写里「结果 entry」的 id —— probe 路径提交后从自己的库
+    /// 读 seq；宿主路径回执自带（来自提交的 publication）。
+    fn commit_batch(
+        &mut self,
+        conversation: i64,
+        key: &CommitKey,
+        writes: Vec<StorageWrite>,
+        result_entry_id: i64,
+    ) -> ExtResult<CommitReceipt> {
+        match self.sink(conversation) {
+            Some(sink) => sink
+                .commit(conversation, key, writes, result_entry_id)
+                .map_err(host),
+            None => {
+                let outcome = self
+                    .storage
+                    .as_mut()
+                    .expect("probe 路径必有库")
+                    .commit(&[writes], |_, _| {})
+                    .map_err(storage_error)?;
+                if let Some(refusal) = outcome.refused {
+                    return Err(ExtError::Spawn(format!("commit refused: {refusal:?}")));
+                }
+                let commit_seq = self.commit_seq(result_entry_id)?;
+                Ok(CommitReceipt {
+                    entry_id: result_entry_id,
+                    commit_seq,
+                    replayed: false,
+                })
+            }
+        }
+    }
+
+    /// 读一份文档的当前值（宿主投影或自己的库）。
+    fn document_view(&self, address: &Value) -> ExtResult<Option<StoredDocumentView>> {
+        if let Some(sink) = self.sink(self.conversation) {
+            return sink.document(address).map_err(host);
+        }
+        let storage = self.storage.as_ref().expect("probe 路径必有库");
+        let record = storage.find_document(address, DocumentPoint::Current).map_err(storage_error)?;
+        let Some(record) = record else { return Ok(None) };
+        let Some(id) = record.get("id").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let Some(stored) = storage.materialize(id, DocumentPoint::Current).map_err(storage_error)? else {
+            return Ok(None);
+        };
+        Ok(Some(StoredDocumentView { record, value: stored.value }))
     }
 
     /// 读一份扩展状态文档的 `(文档 id, 值)`；没有就是 `None`。
@@ -366,24 +549,15 @@ impl Audit {
             "scope": { "kind": "conversation", "conversationId": conversation },
             "key": extension,
         });
-        let Some(record) = self
-            .storage
-            .find_document(&address, DocumentPoint::Current)
-            .map_err(storage)?
-        else {
+        let Some(view) = self.document_view(&address)? else {
             return Ok(None);
         };
-        let Some(id) = record.get("id").and_then(Value::as_i64) else {
-            return Ok(None);
-        };
-        let Some(stored) = self
-            .storage
-            .materialize(id, DocumentPoint::Current)
-            .map_err(storage)?
-        else {
-            return Ok(None);
-        };
-        Ok(ExtensionState::parse(&stored.value).map(|state| (id, state)))
+        let id = view
+            .record
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| ExtError::Spawn("pi.ext 文档记录没有 id".to_string()))?;
+        Ok(ExtensionState::parse(&view.value).map(|state| (id, state)))
     }
 
     /// 已提交的扩展状态（宿主投影，`Snapshot.state`）。没有文档就是 `None`。
@@ -399,24 +573,10 @@ impl Audit {
             "kind": AGENT_DOC_KIND,
             "scope": { "kind": "conversation", "conversationId": conversation },
         });
-        let Some(record) = self
-            .storage
-            .find_document(&address, DocumentPoint::Current)
-            .map_err(storage)?
-        else {
+        let Some(view) = self.document_view(&address)? else {
             return Ok(Vec::new());
         };
-        let Some(id) = record.get("id").and_then(Value::as_i64) else {
-            return Ok(Vec::new());
-        };
-        let Some(stored) = self
-            .storage
-            .materialize(id, DocumentPoint::Current)
-            .map_err(storage)?
-        else {
-            return Ok(Vec::new());
-        };
-        Ok(stored
+        Ok(view
             .value
             .get("skills")
             .and_then(Value::as_array)
@@ -487,25 +647,10 @@ impl Audit {
             });
         }
 
-        let mut writes = Vec::new();
-        let result_id = self.storage.mint_id().map_err(storage)?;
-        writes.push(StorageWrite::Entry(json!({
-            "id": result_id,
-            "conversationId": conversation,
-            "kind": "pi.tool-result",
-            "data": { "text": text, "call": call_id, "mutations": mutations },
-        })));
-
+        // mutations 只认 entry（EX-22）：别的形状是明确错误，在造任何写之前拒。
         for mutation in mutations {
             match mutation.get("kind").and_then(Value::as_str) {
-                Some("entry") => {
-                    let template = mutation.get("entry").cloned().unwrap_or_else(|| json!({}));
-                    let id = self.storage.mint_id().map_err(storage)?;
-                    let mut record = template;
-                    record["id"] = json!(id);
-                    record["conversationId"] = json!(conversation);
-                    writes.push(StorageWrite::Entry(record));
-                }
+                Some("entry") => {}
                 other => {
                     return Err(ExtError::HardLimit {
                         class: crate::error::FailureClass::Error,
@@ -515,6 +660,26 @@ impl Audit {
                         ),
                     });
                 }
+            }
+        }
+
+        let mut writes = Vec::new();
+        let result_id = self.next_id()?;
+        writes.push(StorageWrite::Entry(json!({
+            "id": result_id,
+            "conversationId": conversation,
+            "kind": "pi.tool-result",
+            "data": { "text": text, "call": call_id, "mutations": mutations },
+        })));
+
+        for mutation in mutations {
+            if mutation.get("kind").and_then(Value::as_str) == Some("entry") {
+                let template = mutation.get("entry").cloned().unwrap_or_else(|| json!({}));
+                let id = self.next_id()?;
+                let mut record = template;
+                record["id"] = json!(id);
+                record["conversationId"] = json!(conversation);
+                writes.push(StorageWrite::Entry(record));
             }
         }
 
@@ -533,7 +698,7 @@ impl Audit {
                     });
                 }
                 None => {
-                    let id = self.storage.mint_id().map_err(storage)?;
+                    let id = self.next_id()?;
                     let record = json!({
                         "id": id,
                         "kind": EXT_DOC_KIND,
@@ -552,17 +717,29 @@ impl Audit {
             }
         }
 
-        self.storage.commit(&[writes], |_, _| {}).map_err(storage)?;
+        // #159 ②：提交走宿主注入的 sink（生产 = Session 的同一把写锁、同一次提交），
+        // probe 路径仍是自己的库。幂等键 `(会话, call)` 在 Session 提交后仍然成立：
+        // sink 重放时扫已提交 entry 判重，不落第二条。
+        let receipt = self.commit_batch(
+            conversation,
+            &CommitKey::ToolCall { call: call_id },
+            writes,
+            result_id,
+        )?;
         Ok(ToolReceipt {
-            entry_id: result_id,
-            commit_seq: self.commit_seq(result_id)?,
-            replayed: false,
+            entry_id: receipt.entry_id,
+            commit_seq: receipt.commit_seq,
+            replayed: receipt.replayed,
         })
     }
 }
 
-fn storage(error: pi_durable::StorageError) -> ExtError {
+fn storage_error(error: pi_durable::StorageError) -> ExtError {
     ExtError::Spawn(format!("storage: {error}"))
+}
+
+fn host(error: pi_durable::StorageError) -> ExtError {
+    ExtError::Spawn(format!("session store: {error}"))
 }
 
 #[cfg(test)]
@@ -674,6 +851,7 @@ mod c1_tests {
 
         let record = audit
             .storage()
+            .expect("probe 路径必有库")
             .find_document(
                 &json!({
                     "kind": EXT_DOC_KIND,
@@ -750,7 +928,7 @@ mod c1_tests {
 
     fn audit_doc_id(audit: &Audit, conversation: i64, extension: &str) -> Option<i64> {
         audit
-            .storage()
+            .storage()?
             .find_document(
                 &json!({
                     "kind": EXT_DOC_KIND,
@@ -768,7 +946,10 @@ mod c1_tests {
         let Some(id) = audit_doc_id(audit, conversation, extension) else {
             return 0;
         };
-        audit.storage().revisions(id).map(|rows| rows.len()).unwrap_or(0)
+        match audit.storage() {
+            Some(storage) => storage.revisions(id).map(|rows| rows.len()).unwrap_or(0),
+            None => 0,
+        }
     }
 
     /// #145 C2：Decision 的输入集 ⊆ 已提交 Entry ∪ 已提交 Document。
@@ -802,5 +983,62 @@ mod c1_tests {
         assert_eq!(snapshot["now"], json!(1234));
 
         let _ = std::fs::remove_dir_all(db.parent().unwrap());
+    }
+
+    /// #159 ② / C5 #148 决定 4：宿主提交线上的 `Audit` **没有** `pi.extension` 那条路。
+    ///
+    /// 装 / 卸 / 禁用 / 熔断的审计留在会话回放域之外：宿主路径必须明确报错（调用点
+    /// 忽略错误也不许悄悄写进会话），而不是把生命周期历史搬进 `pi.ext` 旁边的 entry。
+    #[test]
+    fn c5_lifecycle_audit_is_not_written_through_the_host_sink() {
+        struct RefuseSink;
+        impl crate::sink::CommitSink for RefuseSink {
+            fn commit(
+                &self,
+                _conversation: i64,
+                _key: &CommitKey,
+                _writes: Vec<StorageWrite>,
+                _result_entry_id: i64,
+            ) -> Result<CommitReceipt, pi_durable::StorageError> {
+                panic!("生命周期审计不许走宿主提交线");
+            }
+            fn entries(&self, _conversation: i64) -> Result<Vec<Value>, pi_durable::StorageError> {
+                Ok(Vec::new())
+            }
+            fn entry(&self, _id: i64) -> Result<Option<(Value, i64)>, pi_durable::StorageError> {
+                Ok(None)
+            }
+            fn document(
+                &self,
+                _address: &Value,
+            ) -> Result<Option<crate::sink::StoredDocumentView>, pi_durable::StorageError> {
+                Ok(None)
+            }
+            fn mint_id(&self) -> Result<i64, pi_durable::StorageError> {
+                Ok(1)
+            }
+        }
+        struct RefuseFactory;
+        impl crate::sink::SessionSinkFactory for RefuseFactory {
+            fn sink_for(
+                &self,
+                _conversation: i64,
+            ) -> Option<Arc<dyn crate::sink::CommitSink>> {
+                Some(Arc::new(RefuseSink))
+            }
+        }
+
+        let mut audit = Audit::with_host(Arc::new(RefuseFactory));
+        assert!(
+            audit
+                .commit_event(AuditEvent::Install, "tool", "normal", "hash", &[], None)
+                .is_err(),
+            "宿主路径不许落 pi.extension"
+        );
+        assert!(
+            audit.commit_section_removal("tool", "tools").is_err(),
+            "宿主路径不许落 pi.extension.sections"
+        );
+        assert!(audit.latest_states().expect("states").is_empty());
     }
 }

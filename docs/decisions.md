@@ -4267,3 +4267,43 @@ probe、registryRefresh）。未实现写 `false`。`wire.md` 里那段 JSON 与
 
 **反悔点**：帧往返若成为热路径（每消息一次扩展问）且延迟预算不够，回到「宿主侧缓存
 hook 决策」或把 gate 类 hook 收敛为装载期声明（deny 清单，#149 C6 的同一条思路）。
+
+## 2026-12-21 · #159 ②：`pi.ext` 的生产提交线 = 宿主 `Session`（C2 #145 偏离落地）
+
+**决定**：扩展的「写提交」从 `library_extend::audit` 里抽成宿主注入的
+`CommitSink`（`crates/Library/Extend/src/sink.rs`），`Audit` 只调它：
+
+1. **生产**（`nous_server::extensions::assemble_extensions`）注入
+   `nous_sessions::ext_store::SessionSinks` —— 写走 `pi_durable::Session::commit`，
+   与 `pi.system` 段、`pi.tool-result` **同一把写锁、同一次提交**；`pi.ext` 文档与
+   tool-result 仍在一个 commit（C2 纪律）。扩展运行时不再给 `nous.db` 开第二个写者。
+2. **probe / 独立进程**（`RuntimeConfig::db`）保留自己开库那条路，形状不变；
+   两个都设时**宿主优先**（宁可不开库，也不出现第二个写者）。
+3. 读投影每调用现开 `Storage::open_read_only`（与 `ImportedSource` 同口径）：幂等扫描与
+   `pi.ext` / `pi.agent` 读到的永远是**已提交**的那份，`kill -9` 后也一致。
+4. **装 / 卸 / 禁用 / 熔断的 `pi.extension` 审计不进会话回放域**（C5 #148 决定 4）：
+   宿主路径没有私库，`commit_event` / `commit_section_removal` 明确报错，调用点忽略错误；
+   `latest_states()` 在宿主路径恒空。生产上这些生命周期事实留在进程内（崩溃计数、注册表），
+   不搬进 `pi.ext` 边上的 entry。
+5. 幂等：Session 路径的键是 `(会话, call)`（C2/C1）—— 同一次调用重放复用既有 result，
+   不涨 `commit_seq`、不涨文档 revision、不落第二条。`(event, name, manifestHash)`
+   仍是 probe 路径 `pi.extension` 审计的键，未受这条接线影响。
+6. **id 逐条 `mint_id`**，不做 `base + i` 算术保留（`ensure_system` 的多段写也一样）：
+   并发提交会在两次取号之间拿走中间号，算术保留会和别的会话撞 id（#159 第 5 条的同一教训）。
+
+**为什么不是直接把 `nous.db` 路径塞进 `RuntimeConfig::db`**：那正是这条偏离的形状 ——
+扩展运行时自己 `Storage::open` 同一份库，等于两个写连接。`Session` 是全库唯一写者
+（`docs/storage.md`），要接的是「写」这件事，不是文件路径。
+
+**判据**：`crates/Nous/Server/tests/pi_ext_production.rs`（真 `AppState` + 真 `Session` +
+真扩展进程 + 真 SQLite：同 commit / 重放 / kill -9 重开 / `pi.extension` 0 条）与
+`crates/Nous/Server/tests/pi_ext_single_writer.rs`（源码扫描：`library-extend` 生产段
+只有 `Audit::open` 一处开库、宿主 sink 只 `open_read_only`、装配点只注入
+`session_sinks` 不设 `config.db`）。
+
+**反悔点**：① 生命周期审计需要跨重启（熔断状态要留）时，接一份**独立**的审计库
+（不是 `nous.db`，也不是会话文档），`Audit` 再长一个 `lifecycle: Option<Storage>` 面；
+② 若扩展到「一会话一个 `Session`」，只改 `SessionSinkFactory::sink_for` 一处；
+③ HTTP 上出现「调一次扩展工具」的入口（#159 第 3 条 / `nestedTools`）之后，
+`pi_ext_production` 应从进程内调用升级成真 `nous-app` + HTTP 的判据（装配函数已经是同一个，
+不需要再复制配置）。

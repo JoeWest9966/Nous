@@ -106,6 +106,7 @@ pub fn state_resume_same_decision() -> i32 {
         let audit = runtime.audit().expect("audit");
         let record = audit
             .storage()
+            .expect("probe 路径必有库")
             .find_document(
                 &json!({
                     "kind": "pi.ext",
@@ -194,8 +195,10 @@ pub fn state_idempotent_query() -> i32 {
 
 fn revision_count(runtime: &Arc<library_extend::Runtime>, conversation: i64, extension: &str) -> usize {
     let audit = runtime.audit().expect("audit");
-    let Some(id) = audit
-        .storage()
+    let Some(storage) = audit.storage() else {
+        return 0;
+    };
+    let Some(id) = storage
         .find_document(
             &json!({
                 "kind": "pi.ext",
@@ -210,5 +213,5 @@ fn revision_count(runtime: &Arc<library_extend::Runtime>, conversation: i64, ext
     else {
         return 0;
     };
-    audit.storage().revisions(id).map(|rows| rows.len()).unwrap_or(0)
+    storage.revisions(id).map(|rows| rows.len()).unwrap_or(0)
 }

@@ -8,6 +8,8 @@ description = "最小轮次（pi 本体）+ 会话的读投影 / 写命令 / /v1
 
 [dependencies]
 pi-durable = { workspace = true }
+# #159 ②：宿主侧的 `CommitSink` 生产实现（写走 `Session::commit`）。
+library-extend = { workspace = true }
 nous-wire = { workspace = true }
 pi-ai = { workspace = true }
 # `set_model_levels` 与 `CreateSessionRequest.model` 的形状（编目是 platform 层）。
