@@ -8,19 +8,18 @@
 //! 这是把「生成 = 任务定义」接到生产 provider 的唯一一处转译。`HarnessTurnDriver::run` 现在
 //! 只建 [`GenerationInput`](pi_durable::tasks::generation::GenerationInput) 并驱动任务。
 
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use pi_ai::provider::SimpleStreamOptions;
-use pi_ai::tool::{AgentTool, ToolResultPartial};
-use pi_ai::{Content, Context, Message, Model, TextContentOrImage};
+use pi_ai::tool::ToolResultPartial;
+use pi_ai::{Context, Message, Model, TextContentOrImage};
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::generation::{self, StreamRequest};
 use pi_durable::harness::live::{
     self, admit_tool_slots, append_tool_output, end_tool_slots, set_tool_output,
-    start_tool_slot, unoffer_tool_slot, SlotProgress, ToolSlot, ToolStatus,
+    SlotProgress, ToolSlot, ToolStatus,
 };
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::tasks::generation::{GenerationBackend, ToolExecution};
@@ -105,22 +104,6 @@ impl ProviderBackend {
                     .map(|tool| pi_durable::harness::agent::to_tool_declaration(decl, tool.schema()))
             })
             .collect())
-    }
-
-    fn tools(&self) -> BTreeMap<String, Arc<dyn AgentTool>> {
-        self.runtime.tools.to_map()
-    }
-
-    /// 这次调用要用的工具表：装了 `CallMaterials` 就**每次执行前**现造环境（fresh per call）；
-    /// 否则沿用装配时的固定表（向后兼容）。`Err` 是 env 构建失败（模型收到错误结果，run 不崩）。
-    fn call_tools(&self) -> Result<BTreeMap<String, Arc<dyn AgentTool>>, String> {
-        match &self.materials {
-            Some(materials) => match materials.build(self.conversation, None)? {
-                Some(setup) => Ok(setup.tools),
-                None => Err("没有执行环境（HarnessOptions.env 返回 None）".to_string()),
-            },
-            None => Ok(self.tools()),
-        }
     }
 
     /// 真正发一次请求：系统段（body 外）+ 消息数组（可能被 hook 替换）+ 工具表。
@@ -208,10 +191,12 @@ impl GenerationBackend for ProviderBackend {
         Err("deferred responses are not wired for the provider backend yet".to_string())
     }
 
-    async fn execute_tool(&self, name: &str, arguments: Value) -> ToolExecution {
-        // `pi.generation` 的 `tools` 相位走 [`execute_tool_with`](Self::execute_tool_with)（带调用 id）；
-        // 这里是 trait 的必填方法，给「只想要结果」的调用方一个没有槽的入口。
-        self.execute_tool_with("", name, arguments).await
+    async fn execute_tool(&self, name: &str, _arguments: Value) -> ToolExecution {
+        // #160 A：生产路径的直执行旁路已关 —— 工具调用一律走 `pi.tool` 任务机器
+        // （`ToolMachinery`，见 `turn.rs`）。这里只剩 trait 的必填形状。
+        ToolExecution::error(format!(
+            "tool {name} must run through a pi.tool task (#160 A); the direct path is closed"
+        ))
     }
 
     async fn begin_tool_round(&self, calls: &[Value]) -> Result<(), String> {
@@ -276,95 +261,31 @@ impl GenerationBackend for ProviderBackend {
 
     async fn execute_tool_with(
         &self,
-        call_id: &str,
-        name: &str,
-        arguments: Value,
+        _call_id: &str,
+        _name: &str,
+        _arguments: Value,
     ) -> ToolExecution {
-        // 请求里没提供这个工具（spec §7.3）：槽只标 `unoffered`，不跑工具；`done` 与结果
-        // entry 由 `pi.generation` 的提交点同批写（`#159` 第 3 条）。
-        // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]` —— 工具之间的调用不走这条门。
-        let offered = match self.agent().await {
-            Ok(agent) => agent.offers(name),
-            Err(error) => {
-                return ToolExecution::error(error);
-            }
-        };
-        if !offered {
-            let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                unoffer_tool_slot(self.live, snapshot, call_id)
+        // #160 A：直执行旁路已关。生产 `pi.generation` 的 `tools` 相位装了
+        // [`ToolMachinery`](pi_durable::tasks::generation::ToolMachinery)（`turn.rs`），
+        // 每个调用建 `pi.tool` 子任务；这个方法不再是执行入口。
+        // 负向哨兵：`nous-sessions/tests/a160_pi_tool_tasks.rs`（没有 TaskRecord = 红）。
+        ToolExecution::error(
+            "tool calls run through pi.tool tasks (#160 A); the direct path is closed".to_string(),
+        )
+    }
+
+    /// #160 A：请求里没提供的调用（spec §8.2 `unoffered`）—— 装了 `ToolMachinery` 的
+    /// 工具轮用它把 unoffered 标进 `pi.tool` 任务的 input（任务机器 settle
+    /// `tool_unavailable`、不解析名字）。
+    async fn unoffered_tool_calls(&self, calls: &[Value]) -> Result<Vec<bool>, String> {
+        let agent = self.agent().await?;
+        Ok(calls
+            .iter()
+            .map(|call| {
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                !agent.offers(name)
             })
-            .await;
-            return ToolExecution::error(format!("Tool {name} is not available"));
-        }
-        let tools = match self.call_tools() {
-            Ok(tools) => tools,
-            Err(error) => {
-                return ToolExecution::error(format!("environment error: {error}"));
-            }
-        };
-        let Some(tool) = tools.get(name) else {
-            return ToolExecution::error(format!("unknown tool: {name}"));
-        };
-        // pending → running：一次提交，不被节流闸住（D4 #153）。
-        commit_live_change(&self.session, self.live, |snapshot| {
-            start_tool_slot(self.live, snapshot, call_id)
-        })
-        .await
-        .ok();
-        // 跑工具：进度经 `on_update` 收，节流后提交进槽（见 `ToolSlotPublisher`）。
-        let publisher = ToolSlotPublisher::new(
-            self.live,
-            self.session.clone(),
-            self.runtime.clock.clone(),
-            call_id.to_string(),
-        );
-        let executed = tool
-            .execute(
-                call_id,
-                arguments,
-                abort_token(&self.session),
-                publisher.on_update(),
-            )
-            .await;
-        // 终局 flush（等在飞的那次落定，再补最后一截），然后 running → done。
-        publisher.stop_and_flush().await;
-        // 收尾（`done` + 结果 `entry`）由 `pi.generation` 的提交点与那条 `pi.tool-result`
-        // 同一次提交写（`#159` 第 3 条）；这里只停下进度发布器。
-        match executed {
-            Ok(result) => {
-                let terminate = result.terminate;
-                // #152 / D3：工具结果自报的 `usage`（spec §8.4）原样带去记账点；
-                // 记账由 `pi.generation` 的提交点并进本会话的 `pi.usage.tools`。
-                let usage = result.usage.clone();
-                let text = result
-                    .into_content()
-                    .into_iter()
-                    .filter_map(|block| match block {
-                        Content::Text(text) => Some(text.text),
-                        _ => None,
-                    })
-                    .collect::<String>();
-                let mut execution = ToolExecution::text(text);
-                // D3 #152：工具结果自报的 `usage`（spec §8.4）原样带去记账点；记账由
-                // `pi.generation` 的提交点并进本会话的 `pi.usage.tools`（与结果 entry 同批）。
-                if let Some(usage) = usage {
-                    if let Ok(usage) = serde_json::to_value(usage) {
-                        execution = execution.with_usage(usage);
-                    }
-                }
-                // `AgentToolResult.terminate` 映射到 `control.terminate`（spec §8.5）。
-                if terminate {
-                    execution = execution.with_control(
-                        pi_durable::tasks::generation::ToolControl {
-                            terminate: Some(true),
-                            ..Default::default()
-                        },
-                    );
-                }
-                execution
-            }
-            Err(error) => ToolExecution::error(error.to_string()),
-        }
+            .collect())
     }
 
     async fn end_tool_round(&self) -> Result<(), String> {
@@ -414,7 +335,7 @@ async fn commit_live_change(
 /// 纪律（D4 #153）：节流**只管进度、不管状态** —— [`commit_live_change`] 的每次状态转换提交
 /// 都不经过时间闸；只有输出增量按 [`live::output_pause_ms`]（100 ms 最小间隔 + 100 KiB/s
 /// 配速）节流，且任何时刻至多一次提交在飞（单飞：期间到达的 partial 合并进下一次）。
-struct ToolSlotPublisher {
+pub(crate) struct ToolSlotPublisher {
     live: Id,
     session: Arc<Session>,
     clock: Arc<dyn Clock>,
@@ -455,7 +376,7 @@ struct PublisherState {
 }
 
 impl ToolSlotPublisher {
-    fn new(live: Id, session: Arc<Session>, clock: Arc<dyn Clock>, call_id: String) -> Self {
+    pub(crate) fn new(live: Id, session: Arc<Session>, clock: Arc<dyn Clock>, call_id: String) -> Self {
         Self {
             live,
             session,
@@ -475,7 +396,7 @@ impl ToolSlotPublisher {
     }
 
     /// 交给 `AgentTool::execute` 的 `on_update`：**同步**回调，只攒 + 排提交。
-    fn on_update(&self) -> Arc<dyn Fn(ToolResultPartial) + Send + Sync> {
+    pub(crate) fn on_update(&self) -> Arc<dyn Fn(ToolResultPartial) + Send + Sync> {
         let publisher = self.clone();
         Arc::new(move |partial| publisher.observe(partial))
     }
@@ -584,7 +505,7 @@ impl ToolSlotPublisher {
     }
 
     /// 工具 `execute` 返回之后：等在飞的那次落定，再做**终局 flush**。
-    async fn stop_and_flush(&self) {
+    pub(crate) async fn stop_and_flush(&self) {
         let handle = self
             .inner
             .last_handle

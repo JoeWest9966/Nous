@@ -16,7 +16,7 @@ use pi_ai::Context;
 use pi_durable::actor::Actor;
 use pi_durable::session::commands::{SubmitRequest, submit_message};
 use pi_durable::session::{CommitOptions, Session};
-use pi_durable::{Cursor, ScanOrder, Storage, StorageWrite, TaskQuery};
+use pi_durable::{ScanOrder, Storage, StorageWrite, TaskQuery};
 use nous_sessions::turn::{HarnessTurnDriver, TurnDriver, TurnRequest, TurnRuntime};
 use serde_json::{json, Value};
 

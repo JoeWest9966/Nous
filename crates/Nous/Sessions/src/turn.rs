@@ -13,8 +13,9 @@ use pi_ai::tool::AgentTool;
 use pi_ai::{AssistantMessage, Context, Model};
 use pi_durable::actor::Actor;
 use pi_durable::session::Session;
-use pi_durable::tasks::generation::{self, GenerationInput};
+use pi_durable::tasks::generation::{self, GenerationInput, ToolMachinery};
 use pi_durable::tasks::generation_hooks::{GenerationHookRegistry, NoGenerationHooks};
+use pi_durable::tasks::hooks::{NoToolHooks, ToolHookRegistry};
 use pi_durable::types::TerminalReason;
 use pi_durable::Id;
 
@@ -161,6 +162,10 @@ pub struct HarnessTurnDriver {
     /// 工具任务的每调用环境工厂（`HarnessOptions.env`）。`None` = 沿用装配时那张固定工具表
     /// （向后兼容；老的调用点不设它）。
     materials: Option<Arc<dyn CallMaterials>>,
+    /// #160 A：`beforeTool` / `afterTool` 链（#159① 的进程外帧路由）。未装 = 不问 hook。
+    tool_hooks: Option<Arc<dyn ToolHookRegistry>>,
+    /// #160 A：进程外扩展运行时（扩展工具的 execute 接 `call_tool_resumed`）。未装 = 只有内置工具。
+    ext_tools: Option<Arc<library_extend::Runtime>>,
 }
 
 impl HarnessTurnDriver {
@@ -172,6 +177,8 @@ impl HarnessTurnDriver {
             runtime,
             actor: Actor::system("nous-app"),
             materials: None,
+            tool_hooks: None,
+            ext_tools: None,
         }
     }
 
@@ -198,6 +205,18 @@ impl HarnessTurnDriver {
     /// 装上「每调用环境 + 绑定工具」的工厂（`HarnessOptions.env`）。
     pub fn with_materials(mut self, materials: Arc<dyn CallMaterials>) -> Self {
         self.materials = Some(materials);
+        self
+    }
+
+    /// 装上 `beforeTool` / `afterTool` 链（#160 A / #159①）。
+    pub fn with_tool_hooks(mut self, hooks: Arc<dyn ToolHookRegistry>) -> Self {
+        self.tool_hooks = Some(hooks);
+        self
+    }
+
+    /// 装上进程外扩展运行时（#160 A2：扩展工具经 `call_tool_resumed` 执行）。
+    pub fn with_extension_tools(mut self, ext: Arc<library_extend::Runtime>) -> Self {
+        self.ext_tools = Some(ext);
         self
     }
 }
@@ -257,7 +276,30 @@ impl TurnDriver for HarnessTurnDriver {
             prefill,
             actor: Some(self.actor.clone()),
         };
-        let outcome = generation::run_generation_with(
+        // #160 A：生产工具机器 —— 每个模型工具调用建 `pi.tool` 子任务（gate / park / 嵌套 /
+        // 恢复全由任务机器承担），不再 `execute_tool_with` 直执行。嵌套解析面（`agent.callable`）
+        // 在这里解一次（与 `tools_schema` 同一个 `conversation.agent()`）。
+        let agent_state = pi_durable::session::commands::agent_state(&self.session, conversation)
+            .await
+            .map_err(|error| error.to_string())?;
+        let callable = self.runtime.tools.callable_for(&agent_state);
+        let tool_backend = Arc::new(crate::tool_backend::SessionToolBackend::new(
+            self.session.clone(),
+            self.runtime.clone(),
+            self.materials.clone(),
+            live,
+            conversation,
+            callable,
+            self.ext_tools.clone(),
+        ));
+        let machinery = ToolMachinery {
+            backend: tool_backend,
+            hooks: self
+                .tool_hooks
+                .clone()
+                .unwrap_or_else(|| Arc::new(NoToolHooks)),
+        };
+        let outcome = generation::run_generation_with_tools(
             self.session.clone(),
             self.runtime.clock.clone(),
             Arc::new(backend),
@@ -266,6 +308,7 @@ impl TurnDriver for HarnessTurnDriver {
                 .generation_hooks
                 .clone()
                 .unwrap_or_else(|| Arc::new(NoGenerationHooks)),
+            machinery,
             input,
         )
         .await?;

@@ -763,6 +763,28 @@ pub fn start_tool_slot(
     Ok(Some(delta_write(live, snapshot, draft)?))
 }
 
+/// 槽记下它的 `pi.tool` 任务（#160 A：generation 建工具任务的那次提交里写 `taskId` 指针，
+/// 客户端从槽跳到任务）。槽不在就什么都不写。
+pub fn set_tool_slot_task(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    task_id: Id,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("taskId")],
+            Value::from(task_id),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
 /// 往跑着的槽的 `output` **追加**一段（节流提交；`append` 让投影出 `output.append` 帧）。
 ///
 /// 槽还没有 `output` 键时（刚进 running 的第一次进度）先整段 `Set`：上游那句 REMINDER ——

@@ -221,6 +221,20 @@ pub struct ToolFinishPlan {
     /// 与终态**同一次提交**的额外写（嵌套调用的结果文档 + `pi.live.nestedTools` 槽）。
     /// 放进这一批而不是写两次：崩溃后不会出现「任务终态了、结果没落文档」。
     pub extra: Vec<StorageWrite>,
+    /// 控制面（#160 A，spec §7.3 `ToolTaskResult.control`）：只在 completed 时落进回执，
+    /// 供 generation 的工具轮谈 terminate / handoff。
+    pub control: Option<Value>,
+    /// 模型发起的调用的**槽收尾**（#160 A，spec §8.4「结果提交 marks the slot done」）：
+    /// entry id 由提交点铸出来之后才填得进槽，所以放在这里而不是 `extra`。
+    pub slot: Option<ToolSlotFinish>,
+}
+
+/// 一次模型调用的槽收尾素材：`pi.live` 的文档 id、槽的 callId、提交前读到的快照。
+#[derive(Clone, Debug)]
+pub struct ToolSlotFinish {
+    pub live: Id,
+    pub call_id: String,
+    pub snapshot: crate::StoredDocument,
 }
 
 impl ToolFinishPlan {
@@ -232,6 +246,8 @@ impl ToolFinishPlan {
             submission: None,
             receipt: ToolReceipt::Model,
             extra: Vec::new(),
+            control: None,
+            slot: None,
         }
     }
 
@@ -252,6 +268,8 @@ impl ToolFinishPlan {
                 key: key.into(),
             },
             extra,
+            control: None,
+            slot: None,
         }
     }
 
@@ -270,6 +288,20 @@ impl ToolFinishPlan {
     /// 把「由它 settle 的 submission」带进同一批写。
     pub fn settling(mut self, submission: Value) -> Self {
         self.submission = Some(submission);
+        self
+    }
+
+    /// 带控制面（只对 completed 的模型调用生效）。
+    #[must_use]
+    pub fn with_control(mut self, control: Option<Value>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// 带模型调用的槽收尾（`done` + `entry` 与结果 entry 同一提交，#160 A）。
+    #[must_use]
+    pub fn with_slot(mut self, slot: ToolSlotFinish) -> Self {
+        self.slot = Some(slot);
         self
     }
 }
@@ -1481,6 +1513,8 @@ impl TaskHost {
                         submission: None,
                         receipt: ToolReceipt::Model,
                         extra: Vec::new(),
+                        control: None,
+                        slot: None,
                     },
                 )
                 .await
@@ -1517,6 +1551,8 @@ impl TaskHost {
                 submission: None,
                 receipt: ToolReceipt::Model,
                 extra: Vec::new(),
+                control: None,
+                slot: None,
             },
             Err(message) => ToolFinishPlan {
                 result: ToolResultEntry::error(spec.tool_call_id, spec.tool_name, message),
@@ -1524,6 +1560,8 @@ impl TaskHost {
                 submission: None,
                 receipt: ToolReceipt::Model,
                 extra: Vec::new(),
+                control: None,
+                slot: None,
             },
         };
         self.finish_tool(id, plan).await
@@ -1564,9 +1602,10 @@ impl TaskHost {
                 )),
             ),
             (ToolReceipt::Nested { .. }, ToolOutcome::Aborted) => effect::nested_outcome("aborted", None),
-            (ToolReceipt::Model, ToolOutcome::Completed) => {
-                effect::completed_outcome(entry_id.expect("model calls mint an entry"))
-            }
+            (ToolReceipt::Model, ToolOutcome::Completed) => effect::completed_outcome_with_control(
+                entry_id.expect("model calls mint an entry"),
+                plan.control.as_ref(),
+            ),
             (ToolReceipt::Model, ToolOutcome::Failed) => effect::failed_outcome(
                 entry_id.expect("model calls mint an entry"),
                 format!("Tool {} failed", plan.result.tool_name),
@@ -1623,6 +1662,21 @@ impl TaskHost {
                 record.conversation_id,
                 &contributions,
             )?);
+        }
+        // #160 A（spec §8.4）：模型调用的结果提交 marks the slot done —— `done` + `entry`
+        // 与结果 entry **同一批**。快照是提交前读的那份（工具已返回、进度发布器已停，
+        // 这期间没有别的写手）；entry id 在这里刚铸出来，所以没法提前拼进 `extra`。
+        if let (Some(entry_id), Some(slot)) = (entry_id, &plan.slot) {
+            if let Some(write) = crate::harness::live::finish_tool_slot(
+                slot.live,
+                &slot.snapshot,
+                &slot.call_id,
+                Some(entry_id),
+            )
+            .map_err(|error| TaskError::Shape(format!("tool slot finish: {error}")))?
+            {
+                writes.push(write);
+            }
         }
         Ok((next_record, held, writes))
     }

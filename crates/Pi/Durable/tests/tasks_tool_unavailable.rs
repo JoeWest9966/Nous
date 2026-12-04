@@ -426,6 +426,7 @@ async fn drive_with(
             diagnostics,
             structured_output: None,
             usage: None,
+            control: None,
         }
     };
     (record, last)
