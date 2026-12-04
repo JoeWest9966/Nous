@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use pi_ai::provider::SimpleStreamOptions;
 use pi_ai::tool::ToolResultPartial;
+use pi_ai::types::DeferredHandle;
 use pi_ai::{Context, Message, Model, TextContentOrImage};
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::generation::{self, StreamRequest};
@@ -115,9 +116,12 @@ impl ProviderBackend {
     ) -> Result<Value, String> {
         let mut context = Context::new(self.extra_messages.clone());
         for message in messages {
-            if let Ok(message) = serde_json::from_value::<Message>(message) {
-                context.messages.push(message);
-            }
+            // 解析失败必须显式失败（当可重试错误处置），不能静默丢消息 —— 否则
+            // `beforeProviderRequest` 递一份坏 body 会被吞成空上下文发出去（#160 B）。
+            let message: Message = serde_json::from_value(message).map_err(|error| {
+                format!("provider request message is not a Message: {error}")
+            })?;
+            context.messages.push(message);
         }
         context.tools = self.tools_schema().await?;
         let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
@@ -142,8 +146,36 @@ impl ProviderBackend {
         )
         .await
         .map_err(|error| error.to_string())?;
-        serde_json::to_value(&assistant).map_err(|error| error.to_string())
+        assistant_value(assistant)
     }
+}
+
+/// 终态 assistant 消息转 JSON（`pi.generation` 的消息面）。
+///
+/// #160 B1 错误分类：provider 侧的错误消息在这里补上 `errorMessage`（faux 只把错误写进
+/// 正文）与 `retryable`（上游 `isRetryableAssistantError` 的分类，`pi_ai::utils::retry`）。
+/// `pi.generation` 的 classify 只认 `stopReason:"error" + retryable`，不补这层的话生产路径的
+/// 瞬态 provider 错误（overloaded / 限流 / 传输断）永远走不进重试。
+fn assistant_value(mut assistant: pi_ai::types::AssistantMessage) -> Result<Value, String> {
+    if assistant.stop_reason == pi_ai::types::StopReason::Error {
+        if assistant.error_message.is_none() {
+            let text = assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    pi_ai::types::Content::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assistant.error_message = Some(text);
+        }
+        let retryable = pi_ai::utils::retry::is_retryable_assistant_error(&assistant);
+        let mut value = serde_json::to_value(&assistant).map_err(|error| error.to_string())?;
+        value["retryable"] = json!(retryable);
+        return Ok(value);
+    }
+    serde_json::to_value(&assistant).map_err(|error| error.to_string())
 }
 
 #[async_trait]
@@ -186,9 +218,52 @@ impl GenerationBackend for ProviderBackend {
         self.stream_messages(messages, prefill).await
     }
 
-    async fn fetch_deferred(&self, _model: &Value, _handle: Value) -> Result<Value, String> {
-        // A3 未接真实 deferred（provider 侧 long-poll 由后续票接）；显式失败，不假装。
-        Err("deferred responses are not wired for the provider backend yet".to_string())
+    /// 轮询一个延后响应（#160 B1）：把 durable 面上的 handle 还原成 [`DeferredHandle`]，
+    /// 走 provider 的 `stream_deferred`（与请求同一条事件流 / 中断 token 面），再经
+    /// `stream_response` 收敛（partial 节拍与终态纪律不变）。`Err` = 传输层失败，
+    /// 由 `pi.generation` 按「可重试错误」处置。
+    async fn fetch_deferred(&self, _model: &Value, handle: Value) -> Result<Value, String> {
+        let handle: DeferredHandle = serde_json::from_value(handle)
+            .map_err(|error| format!("malformed deferred handle: {error}"))?;
+        let deferred = self.runtime.providers.deferred().ok_or_else(|| {
+            format!(
+                "provider {} does not support deferred responses",
+                self.model.provider
+            )
+        })?;
+        let opts = SimpleStreamOptions::new().with_signal(abort_token(&self.session));
+        let stream = deferred
+            .stream_deferred(&self.model, &handle, &opts)
+            .await;
+        let request = StreamRequest {
+            live: self.live,
+            conversation: self.conversation,
+            attempt: self.attempt,
+            interval_ms: self.interval_ms.max(1),
+            prefill: None,
+        };
+        let assistant = generation::stream_response(
+            &self.session,
+            &request,
+            stream,
+            None,
+            self.runtime.clock.clone(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        assistant_value(assistant)
+    }
+
+    /// 取消一个不会再被轮询的延后响应（#160 B1）：abort handler 收敛时调。handle 解不开
+    /// 或 provider 没有 deferred 面 → 无事可做（上游同语义：取消失败只记不改结局）。
+    async fn cancel_deferred(&self, _model: &Value, handle: Value) -> Result<(), String> {
+        let Ok(handle) = serde_json::from_value::<DeferredHandle>(handle) else {
+            return Ok(());
+        };
+        match self.runtime.providers.deferred() {
+            Some(deferred) => deferred.cancel_deferred(&self.model, &handle).await,
+            None => Ok(()),
+        }
     }
 
     async fn execute_tool(&self, name: &str, _arguments: Value) -> ToolExecution {

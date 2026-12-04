@@ -1148,3 +1148,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：一次 spawn 了全部调用的子任务，两个工具并行跑（旧就地路径是顺序的）。
 - 解：顺序轮（spec §8.5）——一次提交建**下一个**调用的任务并等它；并行要等 `executionMode`
   声明面（别用「先并行再说」糊过去，d4 的顺序判据是票面行为）。
+
+## 2026-12-22 · 合成 abort 消息缺字段，下一轮请求全军覆没
+
+- 症状：`turn_real_provider::abort_settles` 稳定红 —— abort 赢了起跑后，driver 的每次请求都
+  失败重试，provider 的 `stream_simple` 一次都没被调。
+- 根因：`commands::terminal_body` 的兜底消息 `{role, content, stopReason:"aborted"}` 不是
+  完整 `AssistantMessage`（缺 `api`/`usage`/`timestamp`）；它进了转录，而生产侧
+  `stream_messages` 的消息解析一旦从「静默丢」改成「显式失败」，这条消息让所有后续请求
+  都当传输错误重试。
+- 解：兜底消息补全零值字段（`api:"pi-messages"`）；合成消息会进转录就必须是可解析形状。

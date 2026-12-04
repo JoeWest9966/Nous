@@ -687,7 +687,20 @@ fn terminal_body(
         return Ok((body, Some(clear)));
     }
     Ok((
-        json!({ "role": "assistant", "content": [], "stopReason": "aborted" }),
+        // #160 B：这条合成消息会进转录、被下一轮请求当上下文解析 —— 必须是完整的
+        // `AssistantMessage` 形状（`api`/`provider`/`model`/`usage`/`timestamp` 缺一个，
+        // 生产侧的请求装配就解析失败）。没有 partial 可搬时用零值占位。
+        json!({
+            "role": "assistant",
+            "content": [],
+            "api": "pi-messages",
+            "provider": "",
+            "model": "",
+            "usage": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0,
+                       "cost": { "input": 0.0, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0, "total": 0.0 } },
+            "stopReason": "aborted",
+            "timestamp": 0,
+        }),
         None,
     ))
 }
