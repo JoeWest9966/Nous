@@ -1173,3 +1173,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：该端点按 id 降序返回；`items.iter().rev().find(kind=="pi.system")` 取的是**最旧**的
   那条，段补丁（`{instructions: null}`）也要按 id 最大那条重放才是生效值。
 - 解：判据里一律 `max_by_key(id)` 后走 `system::replay_sections()`，不看数组天然序。
+
+## 2026-12-24 · 续跑的答案 entry id 不能用调用方预铸的候选号
+
+- 症状：`onYield` 续跑之后下一段 `prepare` 以 `nothing_to_answer` 失败；转录里答案 entry 的 id
+  比续跑 `pi.user` entry 的**大**。
+- 根因：上下文按 entry id 排序。续跑那条 `pi.user` 的 id 在提交锁里才铸，调用方预铸的候选号
+  可能比它小也可能大（判据夹具里的 300 就比它大），顺序变成 user → 答案 → 最后一条是 assistant。
+- 解：续跑的答案 id 一律由提交点 `mint_id()` 先铸（再在提交里铸 `pi.user`）；successor 的
+  `input.entry_id` 用 `0` 哨兵，表示「自己答上时再铸」。

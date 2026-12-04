@@ -1099,8 +1099,10 @@ impl LiveDoc {
 
 /// 这次答案 entry 用哪个 id。
 ///
-/// 第一段（`stretch == 0`）沿用调用方铸的 `input.entry_id`（A3 判据钉住）；`onYield` 续跑之后
-/// 的第二段起由提交点 mint —— 一次提交里把新 id 写进 `outcome` / `pi.live.run.yield`。
+/// `input.entry_id != 0` 时沿用调用方（`start()` / final 边界）铸的那个（A3 判据钉住）；
+/// `0` 是哨兵 —— `onYield` 续跑起的 successor generation 在**建任务的那次提交里**还不知道
+/// 自己的答案 entry id（它必须排在那次提交追加的 `pi.user` 续跑 entry 之后），于是在自己
+/// 答上的那次提交里铸（见 [`hand_over_to_successor`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnswerEntry {
     Fixed(Id),
@@ -1109,23 +1111,19 @@ enum AnswerEntry {
 
 impl AnswerEntry {
     fn of(task: &TaskRecord, input: &GenerationInput) -> Self {
-        let stretch = checkpoint(task)
+        // 兼容 2026-12-15 那条旧决定（续跑用同一条任务 + `stretch`）：那时续跑段把段号写进
+        // checkpoint，且 `input.entry_id` 已被第一段用掉 —— 那种记录只可能由提交点铸。
+        // 2026-12-20 起新记录不再写 `stretch`（见 `docs/decisions.md`）。
+        let legacy_stretch = checkpoint(task)
             .and_then(|checkpoint| checkpoint.get("stretch"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if stretch == 0 && input.entry_id != 0 {
+        if legacy_stretch == 0 && input.entry_id != 0 {
             Self::Fixed(input.entry_id)
         } else {
             Self::Mint
         }
     }
-}
-
-fn answer_stretch(task: &TaskRecord) -> u64 {
-    checkpoint(task)
-        .and_then(|checkpoint| checkpoint.get("stretch"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
 }
 
 /// 把 hook 请求的任务逐个校验成 [`NewTask`]（spec §8.3）：
@@ -1812,7 +1810,6 @@ async fn phase_prepare(
         "phase": PHASE_REQUEST,
         "attempt": attempt,
         "model": input.model,
-        "stretch": answer_stretch(task),
     });
     if let Some(prefix) = &prefix {
         checkpoint["prefix"] = json!(prefix);
@@ -1970,7 +1967,6 @@ async fn interrupted(
             "phase": PHASE_RETRY,
             "attempt": attempt,
             "until": until,
-            "stretch": answer_stretch(task),
         }),
         until: Some(until),
         signals: Vec::new(),
@@ -2172,7 +2168,6 @@ async fn classify(
                     "model": model,
                     "handle": handle,
                     "pollAt": next_poll,
-                    "stretch": answer_stretch(task),
                 });
                 if let Some(compacted) = compacted {
                     checkpoint["compacted"] = json!(compacted);
@@ -2199,7 +2194,7 @@ async fn classify(
 
     // toolUse：追加 assistant（工具调用）entry，开工具轮。
     if stop == "toolUse" && !tool_calls(&message).is_empty() {
-        return start_tool_round(rt, input, attempt, model, answer_stretch(task), message).await;
+        return start_tool_round(rt, input, attempt, model, message).await;
     }
 
     // stop / length（以及没有调用的 toolUse）：一个最终回答。先问 `onYield`，再四选一。
@@ -2275,7 +2270,6 @@ async fn classify(
                     "phase": PHASE_RETRY,
                     "attempt": attempt,
                     "until": until,
-                    "stretch": answer_stretch(task),
                 });
                 if let Some(compacted) = compacted {
                     checkpoint["compacted"] = json!(compacted);
@@ -2318,8 +2312,9 @@ async fn classify(
 ///
 /// - `{ tasks }` 且至少一个任务通过校验：回答 entry 落下、`run` 保留（输入**保持打开**）、
 ///   `run.yield` 记下答案与任务、`generation` 删掉，建子任务并 `waiting` 在 `yield` 相位。
-/// - `{ continue }` 且 inbox 里没有排队的 steer / follow-up / reset：回答落下，再追加一条
-///   `pi.user` 续跑，run 继续（`turns` 从 0 重数，`stretch` 加一，换一个新的答案 entry id）。
+/// - `{ continue }` 且 inbox 里没有排队的 steer / follow-up / reset：回答落下，再追加
+///   一条 `pi.user` 续跑 entry，同一次提交交出 run、起一条 successor generation 任务
+///   （`run.turns` 归 0）。旧任务按 `completed` + 答案收尾（spec §8.3）。
 /// - 否则：回答成立 —— 选中了 `afterRun` hook 就进 `finish`，没有就当场结束。
 #[allow(clippy::too_many_arguments)]
 async fn finish_answer(
@@ -2351,7 +2346,7 @@ async fn finish_answer(
             );
             if children.is_empty() {
                 // 一个合法任务都没有：坏请求已经记过，回答照常成立。
-                return end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message)
+                return end_stop_answer(rt, input, attempt, model, &hooks, identity, &message)
                     .await;
             }
             // 答案先落（id 走调用方铸的那个 / 提交点铸），`run.yield` 记下它，子任务同批建。
@@ -2360,7 +2355,6 @@ async fn finish_answer(
             entry["id"] = json!(answer_id);
             let live = LiveDoc::read(rt, input.live).await?;
             let current = live.value();
-            let stretch = answer_stretch(task);
             // §8.6：这条答案 entry 的模型花费与它同一个提交。
             let mut answer_writes = record_message_usage(rt, &message).await?;
             answer_writes.push(StorageWrite::Entry(entry));
@@ -2378,7 +2372,6 @@ async fn finish_answer(
                             "tasks": ids.children,
                             "attempt": attempt,
                             "model": model,
-                            "stretch": stretch,
                         }),
                     })
                 },
@@ -2426,13 +2419,20 @@ async fn finish_answer(
         Some((_, YieldAnswer::Continue(continuation))) => {
             if plan_defers_continuation(rt, input).await {
                 // 排队的用户消息胜出：续跑丢掉，回答成立。
-                return end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message)
+                return end_stop_answer(rt, input, attempt, model, &hooks, identity, &message)
                     .await;
             }
-            continue_after_answer(rt, task, input, identity, &message, continuation).await
+            // 续跑 = 交出 run、起 successor（spec §8.3）。回答 entry 与 `pi.user` 续跑 entry
+            // 同一次提交。答案的 id 由提交点铸：上下文按 entry id 排序，它必须排在那条
+            // `pi.user` **之前**，而那条的 id 只能在提交锁里定（调用方预铸的候选号做不到）。
+            let answer_id = rt.mint_id().await.map_err(|error| error.to_string())?;
+            let mut entry = answer_entry(input, &message);
+            entry["id"] = json!(answer_id);
+            let usage = record_message_usage(rt, &message).await?;
+            hand_over_to_successor(rt, input, answer_id, Some(entry), usage, continuation).await
         }
         None => {
-            end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message).await
+            end_stop_answer(rt, input, attempt, model, &hooks, identity, &message).await
         }
     }
 }
@@ -2440,7 +2440,6 @@ async fn finish_answer(
 /// 回答成立之后的去向：选中了 `afterRun` → `finish`；否则走 **final 边界**（spec §6 / §8.3）。
 #[allow(clippy::too_many_arguments)]
 async fn end_stop_answer(
-    task: &TaskRecord,
     rt: &TaskRuntime,
     input: &GenerationInput,
     attempt: u64,
@@ -2459,7 +2458,6 @@ async fn end_stop_answer(
     // 会话保持忙，`generation` 删掉，进 `finish` 问 `afterRun`。
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
-    let stretch = answer_stretch(task);
     let mut writes =
         settle_run_inputs(rt, input.live, rt.task_id(), Some(answer_id), None).await?;
     writes.extend(record_message_usage(rt, message).await?);
@@ -2487,7 +2485,6 @@ async fn end_stop_answer(
             "answer": answer_id,
             "attempt": attempt,
             "model": model,
-            "stretch": stretch,
             "run": run_summary("answer", &current, answer_id, None),
         }),
     };
@@ -2497,26 +2494,72 @@ async fn end_stop_answer(
     Ok(())
 }
 
-/// `onYield` 的续跑：回答落下 + 一条 `pi.user` 续跑 entry，run 继续（`turns` 从 0 重数）。
-async fn continue_after_answer(
+/// `onYield` 的续跑（spec §8.3 末段）：**交出 run，起一条 successor generation 任务**。
+///
+/// 同一次提交里（顺序按 entry id 递增）：
+///
+/// 1. 这一段回答的 entry（`answer_entry` 有值时才在这里落；`yield` 相位里它已经落过）；
+/// 2. 一条 `pi.user` 续跑 entry（不是用户提交：没有 `submissionId`）；
+/// 3. successor `pi.generation` 任务（`pending` / `prepare` / `attempt: 1`，owner = 会话）；
+/// 4. `pi.live.run` 交给它（`taskId` 换、`inputs` 原样带走、`turns` 归 0），删 `generation` / `tools`。
+///
+/// 旧任务在这同一次提交里 `completed`（`{entryId: 答案}`）—— 它认为自己这一轮答完了；
+/// 续跑是**下一条** generation 的事。于是：
+///
+/// - **ownership**：`run.inputs` 跟着 `pi.live.run` 走，到最后一个 successor 的 final 边界才结算；
+/// - **abort 范围**：旧任务已终态，`live_task_ids` 只找得到链上活着的那个；
+/// - **turns**：每段一整份 `maxTurns` 预算（§8.3「bounding `onYield` loops is the extension's job」）；
+/// - **崩溃窗口**：交接是原子的 —— 崩在它前面就是「没交接」（续跑没生效），
+///   崩在它后面 `pi.live.run.taskId` 已指向 successor，重开只续没答完的那一段。
+async fn hand_over_to_successor(
     rt: &TaskRuntime,
-    task: &TaskRecord,
     input: &GenerationInput,
-    _identity: AnswerEntry,
-    message: &Value,
+    answer_id: Id,
+    answer_entry: Option<Value>,
+    usage_writes: Vec<StorageWrite>,
     continuation: Value,
 ) -> Result<(), String> {
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
     let now = rt.now_ms();
-    // 续跑段**总是**铸造新的答案 entry id：第一段的 `input.entry_id` 是提交时铸的（很大），
-    // 而续跑的 `pi.user` entry 要在它**之后**（上下文最后一条是 user）。先铸答案、后铸续跑
-    // entry，ids 天然递增（见 `docs/pitfalls.md` 2026-12-15）。
-    let answer_id = rt.mint_id().await.map_err(|error| error.to_string())?;
-    let mut entry = answer_entry(input, message);
-    entry["id"] = json!(answer_id);
-    let stretch = answer_stretch(task) + 1;
-    let mut writes = record_message_usage(rt, message).await?;
+    // successor 的 `input.entry_id` 是 0 哨兵：它的答案必须排在这一批下去的那条 `pi.user`
+    // 续跑 entry **之后**，而这条 entry 的 id 只能在提交锁里铸（`AnswerEntry::Mint`）。
+    let run_inputs: Vec<Id> = current
+        .get("run")
+        .and_then(|run| run.get("inputs"))
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_else(|| input.inputs.clone());
+    let successor_input = GenerationInput {
+        conversation: input.conversation,
+        live: input.live,
+        submission: input.submission,
+        inputs: run_inputs,
+        entry_id: 0,
+        model: input.model.clone(),
+        attempt: 1,
+        prefill: None,
+        actor: input.actor.clone(),
+    };
+    let successor = rt.mint_id().await.map_err(|error| error.to_string())?;
+    let record = TaskRecord {
+        id: successor,
+        conversation_id: input.conversation,
+        kind: "pi.generation".to_string(),
+        version: 3,
+        input: serde_json::to_value(&successor_input).map_err(|error| error.to_string())?,
+        owner: None,
+        background: false,
+        abort_requested: false,
+        abort_reason: None,
+        abandon_on_restart: None,
+        started_at: None,
+        ended_at: None,
+        restarts: None,
+        state: json!({ "status": "pending", "checkpoint": { "phase": PHASE_PREPARE, "attempt": 1 } }),
+        memos: None,
+    };
+    let mut writes = usage_writes;
     writes.extend(live.write(
         input.conversation,
         &[
@@ -2526,20 +2569,24 @@ async fn continue_after_answer(
                 "run",
                 Some(run_fields(
                     &current,
-                    &[("turns", Some(json!(0))), ("yield", None)],
+                    &[
+                        ("taskId", Some(json!(successor))),
+                        ("turns", Some(json!(0))),
+                        ("yield", None),
+                    ],
                 )),
             ),
         ],
     )?);
-    writes.push(StorageWrite::Entry(entry));
+    if let Some(entry) = answer_entry {
+        writes.push(StorageWrite::Entry(entry));
+    }
+    writes.push(StorageWrite::Task(
+        serde_json::to_value(&record).map_err(|error| error.to_string())?,
+    ));
+    let outcome = json!({ "status": "completed", "result": { "entryId": answer_id } });
     rt.commit_with(
-        Some(NextState::Running {
-            checkpoint: json!({
-                "phase": PHASE_PREPARE,
-                "attempt": 1,
-                "stretch": stretch,
-            }),
-        }),
+        Some(NextState::Terminal { outcome }),
         vec![user_entry(&continuation, now, input.actor.as_ref())],
         writes,
     )
@@ -2563,7 +2610,7 @@ fn answer_entry(input: &GenerationInput, message: &Value) -> Value {
     )
 }
 
-/// 这次答案 entry 用哪个 id：第一段沿用 `input.entry_id`，续跑段由提交点铸。
+/// 这次答案 entry 用哪个 id：调用方预铸的 `input.entry_id`，或由提交点铸（successor）。
 async fn mint_answer_id(rt: &TaskRuntime, identity: AnswerEntry) -> Result<Id, String> {
     match identity {
         AnswerEntry::Fixed(id) => Ok(id),
@@ -2607,7 +2654,6 @@ async fn start_tool_round(
     input: &GenerationInput,
     attempt: u64,
     model: &Value,
-    stretch: u64,
     message: Value,
 ) -> Result<(), String> {
     let calls = tool_calls(&message);
@@ -2640,7 +2686,6 @@ async fn start_tool_round(
                     "turns": turns,
                     "attempt": attempt,
                     "model": model,
-                    "stretch": stretch,
                 }),
             })
         },
@@ -2693,7 +2738,6 @@ fn tools_checkpoint(
         "attempt": cp.get("attempt").cloned().unwrap_or_else(|| json!(1)),
         "model": cp.get("model").cloned().unwrap_or(Value::Null),
         "turns": cp.get("turns").cloned().unwrap_or_else(|| json!(1)),
-        "stretch": cp.get("stretch").cloned().unwrap_or_else(|| json!(0)),
     });
     if phase == PHASE_TOOLS {
         if controls.iter().any(Option::is_some) {
@@ -3407,7 +3451,6 @@ async fn phase_after_tools(
             ));
         }
         if !children.is_empty() {
-            let stretch = cp.get("stretch").cloned().unwrap_or(json!(0));
             let live = LiveDoc::read(rt, input.live).await?;
             let current = live.value();
             rt.spawn_children(
@@ -3429,7 +3472,6 @@ async fn phase_after_tools(
                             "turns": turns,
                             "terminate": terminate,
                             "handoff": handoff,
-                            "stretch": stretch,
                         }),
                     })
                 },
@@ -3627,7 +3669,6 @@ async fn end_round(
                     "answer": answer,
                     "attempt": attempt,
                     "model": model,
-                    "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
                     "run": run_summary("terminate", &current, answer, last),
                 }),
             };
@@ -3647,7 +3688,6 @@ async fn end_round(
             "phase": PHASE_REQUEST,
             "attempt": attempt,
             "model": model,
-            "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
         }),
     };
     rt.commit_with(Some(next), Vec::new(), extra)
@@ -3717,7 +3757,6 @@ async fn end_at_queued_reset(
             "turns": turns,
             "terminate": cp.get("terminate").and_then(Value::as_bool).unwrap_or(false),
             "handoff": cp.get("handoff").and_then(Value::as_bool).unwrap_or(false),
-            "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
         }),
     };
     let committed = rt
@@ -3843,7 +3882,6 @@ async fn phase_retry(
             let mut next_checkpoint = json!({
                 "phase": PHASE_PREPARE,
                 "attempt": attempt + 1,
-                "stretch": answer_stretch(task),
             });
             // 溢出的那次压缩重试跨过 retry 睡眠：`compacted` 带着走，否则重试后又能再压一次。
             if let Some(compacted) = checkpoint(task)
@@ -4147,35 +4185,12 @@ async fn phase_yield(
 
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
-    let stretch = answer_stretch(task);
 
     if let Some(YieldAnswer::Continue(continuation)) = continuation {
         if !plan_defers_continuation(rt, &input).await {
-            let now = rt.now_ms();
-            let writes = live.write(
-                input.conversation,
-                &[
-                    ("generation", None),
-                    (
-                        "run",
-                        Some(run_fields(
-                            &current,
-                            &[("turns", Some(json!(0))), ("yield", None)],
-                        )),
-                    ),
-                ],
-            )?;
-            let next = NextState::Running {
-                checkpoint: json!({
-                    "phase": PHASE_PREPARE,
-                    "attempt": 1,
-                    "stretch": stretch + 1,
-                }),
-            };
-            rt.commit_with(Some(next), vec![user_entry(&continuation, now, input.actor.as_ref())], writes)
-                .await
-                .map_err(|error| error.to_string())?;
-            return Ok(());
+            // 答案已经在进 `yield` 的那次提交里落过了（`answer_entry: None`）：这一步只交接。
+            return hand_over_to_successor(rt, &input, answer, None, Vec::new(), continuation)
+                .await;
         }
     }
 
@@ -4198,7 +4213,6 @@ async fn phase_yield(
                 "answer": answer,
                 "attempt": cp.get("attempt").cloned().unwrap_or(json!(1)),
                 "model": model,
-                "stretch": stretch,
                 "run": run_summary("answer", &current, answer, None),
             }),
         };

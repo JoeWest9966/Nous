@@ -4483,3 +4483,48 @@ beforeProviderRequest 替换 body 真到 provider）+ retry 分类器单测（`n
 ② `instructions` 的 `Some("")` 按上游照常出现（`<instructions>\n\n</instructions>`），若产品
 觉得空段是噪音，改 `desired_sections` 一处即可；③ baseline 「值相等」在
 「replace 成逐字相同消息」的极端情形会与上游对象身份判断分叉，判据钉的是常见路径。
+
+## 2026-12-24 · #160 E：`onYield` 续跑 = successor generation（推翻 2026-12-15 第 5 条）
+
+**背景**：#147 的 2026-12-15 决定让续跑留在**同一条** generation 任务里（checkpoint 加
+`stretch`、回到 `prepare`）。上游 §8.3 写的是「creates a successor generation」，于是那条成了
+「唯一结构性偏离只有扩展进程外置」之外的第二项语义分歧，且没经用户批准。#160 E 要求默认按
+上游改回来（保留同任务实现必须由用户明确批准为第二项分歧 —— 没有批准，所以改）。
+
+**决定**：续跑（`onYield` 的 `{continue}`，以及 `yield` 相位里任务给出的续跑）**新建 successor
+generation 任务**，语义逐条对齐 spec §8.3：
+
+1. **一次提交四件事**：这一段的答案 entry → 一条 `pi.user` 续跑 entry（不是用户提交，没有
+   `submissionId`）→ successor `pi.generation` 任务（`pending` / `prepare` / `attempt: 1`，
+   owner = 会话，不是旧任务的子任务）→ `pi.live.run` 交给它（`taskId` 换、`inputs` 原样带走、
+   `turns` 归 0，删 `generation` / `tools`）。旧任务在**同一次提交**里 `completed`，`outcome`
+   是 `{entryId: 这一段的答案}`。
+2. **回答 / 续跑输入**：续跑内容只进那条 `pi.user` entry（`{role:"user", content}`），**不**进
+   `run.inputs`、不造 submission —— 上游 `handOver` 只搬 `run.taskId`，输入列表不动。
+3. **ownership**：`pi.live.run.inputs` 跟着 `pi.live.run` 走，只有最后一个 successor 的 final
+   边界才把它们结算 `done`；`settle_run_inputs` 本来就按 `run.taskId == 自己` 守卫，所以旧任务
+   交接之后再也结算不到别人的输入。
+4. **abort 范围**：旧任务已终态 → 会话 abort（`live_task_ids` / `Conversation.abort()`）只找得到
+   链上活着的那个。`finish` / `drain` / `yield` 的「已答」abort handler 不变（它们本来就在
+   答完之后）。
+5. **turns 重置**：每段一整份 `maxTurns` 预算（上游同一句：bounding `onYield` loops is the
+   extension's job，扩展读 `pi.live.run.turns` 与 `pi.agent.maxTurns` 自己收敛）。
+6. **submission 结算落在最终 successor**：`run_generation_with` 的驱动循环本来就跟着
+   `pi.live.run.taskId` 换任务（final 边界起后继那条路径早就用它），现在续跑也走同一条。
+7. **答案 entry id 由提交点铸**（`TaskRuntime::mint_id`）：上下文按 entry id 排序，答案必须排在
+   那条 `pi.user` **之前**，而那条的 id 只能在提交锁里定。successor 的 `input.entry_id` 用 `0`
+   哨兵表示「自己答上时再铸」。非续跑的普通轮次仍沿用调用方预铸的候选号（A3 判据不动）。
+8. **`stretch` 退役**：新记录不再写 `stretch`。旧记录（升级瞬间正卡在续跑段里的那一条）仍按
+   「有 `stretch` → 由提交点铸答案 id」兼容读，见 `AnswerEntry::of`。
+
+**判据**：`crates/Pi/Durable/tests/generation_hooks.rs`
+`e160_on_yield_continuation_starts_a_successor_generation_and_hands_over_the_run`（结构 / 交接 /
+turns / 输入仍打开）、`e160_a_crash_after_the_handover_resumes_the_successor_without_redoing_the_stretch`
+（kill -9 窗口，只重发 successor 那一次请求）、`e160_abort_after_the_handover_reaches_only_the_live_successor`
+（abort 范围与收敛）、`c4_on_yield_continuation_keeps_inputs_open_and_answers_the_last_stretch`
+（用户可见结果不变：两段答案、输入结算到最后一段）。
+
+**反悔点**：① 想再回到同任务续跑，必须由用户明确批准，并把上面第 3–6 条的可观察差异写清；
+② successor 任务在库里是**只增**的：长 `onYield` 循环会按段数留下 `pi.generation` 记录
+（旧实现只有一条）—— 客户端的任务列表要能接受这一点；
+③ `pi.live.run.first` 沿用第一段的值（上游同样只搬 `taskId`）。
