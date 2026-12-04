@@ -1133,3 +1133,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   结束），handler 下一次 runtime 操作就撞 `gate()` → `Ended`；`AbortMarked` 只在 mark 已落库、
   signal 还没到时出现。
 - 解：判据里「决策被丢弃」接受三种：`AbortMarked` / `Retry` / `Ended`（都不写）；不要只认一种。
+
+## 2026-12-22 · `is_display_only` 把带 `edits` 的 write 判成「非 display-only」→ 空闲也会排队
+
+- 症状：想把 `pi.context-edit` 那条写塞进 `SubmissionDraft::Write` + `admit`，结果空闲会话也会
+  被排进 `pi.inbox`（`#164` 要的是立刻落库 + `done`）。
+- 根因：`harness/inbox.rs::is_display_only` 要求 `model` / `head` / `edits` **全缺席**；带 `edits`
+  的 write 落到「忙或 inbox 非空 → 排队」分支。这个宽度还管着 inbox 的全部排队判定。
+- 解：context-edit 走 `set_pin` 形状的自有命令（一把锁里读全量 → 校验 → 一次提交），**不**改
+  `is_display_only`；#167 的忙时 409 也放进同一临界区判。
