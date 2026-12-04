@@ -4386,3 +4386,45 @@ join、世界变了重决策、悬挂 invocation 重启收敛、两条驱动线�
 内联 + 表是**语义等价**的，换的时候 `InFlight` 的 signal/finished 就是那个接口。
 ③ 若某天要做「决策期间读到未发布写就等它发布」，那是存储层 group commit 的事（`docs/bench-commit.md`），
 不要在 `commit_with` 上再叠一层。
+
+## 2026-12-22 · #164：`pi.context-edit` 的写命令与 requestId 幂等锚
+
+**背景**：#163 的 ①。`EntryRecord.edits`（`omit` / `replace`）早已被 `active_messages` 与
+compaction 的 `context_view` 消费，但生产写侧没有入口；#164 补写命令、`pi.context-edit` kind
+与 requestId 幂等。#165 / #166 / #167 / #168 分别做窗口校验、读面投影、HTTP、SSE 对接。
+
+**决定**：
+
+1. **第七个 kind，不新增表、不改 schema**：`pi.context-edit` 进 `session/entries.rs` 的 `ALL`
+   （长度 6 → 7）；记录只有 `{id, conversationId, kind, edits}`，**没有 `model`、没有 `head`**
+   —— 它不是一轮对话，也不是上下文边界（`context.startEntryId` 仍只表达 reset / compaction）。
+2. **restore 的内容只由引擎给**：命令读目标 entry 的原始 `model` 数组，逐字段塞进
+   `replace.messages`，客户端不回传内容（#163 三条已确认约束之一）。没有 `model` 的展示 /
+   控制 entry（纯 `pi.reset`、`pi.context-edit` 自己…）不是内容来源 → 400。
+3. **一次请求只追加一条 entry**：不删历史、不记 usage、不碰 `pi.usage` 文档。
+4. **幂等锚住会话作用域单例文档 `qrd3wh.context-edits` 的 `requests` 键**（与
+   `qrd3wh.unread` 同形状、同一条写者线；不重写 `qrd3wh.sessions` 的 `names` / `pins`）。
+   理由：回执是四字段 `{requestId, status, entryId, entryIds}`，而 submissions 行的
+   `SubmissionFields` 没有放 `entryIds` 的地方；本命令也不产生 submission（它不是一个
+   `input` / `write` / `continue` 的生命周期），硬塞一条会让 reset 之类的 `write` 重放错回执。
+   锚与新 entry **同一批提交**（同一事务 / 同一 publication），重放不写任何东西。
+5. **跨 submission type 冲突照抄 `admit_locked` 的判定与文案**：同一 `requestId` 已在
+   submissions 里属于别的 type → 400 `request {id} already identifies a submission of type {t}`。
+   方向是「别的提交先占了这个锚」→ 命令拒；命令自己的锚不写进 submissions（反向唯一性见反悔点）。
+6. **规范顺序 = 去重后升序**：回执的 `entryIds` 与 `edits[].target` 共用同一份，重放才可能
+   逐字段相等；批量请求因此与请求顺序无关。
+7. **本票只校验「目标在本会话存在」**（不存在 / 跨会话 → 400；会话不存在 → 404）。
+   活动窗口（最新 head ∩ 最新 1000 条 ∩ fork 可见链）、批量原子与工具组闭合是 #165 的判据，
+   读面投影是 #166，HTTP 是 #167 —— 本票完成后功能**不算对外开放**。
+
+**判据**：`crates/Pi/Durable/tests/context_edit.rs`（`ctx164_` 前缀：单条 / 批量 / 规范顺序 /
+restore 逐字段复原 / latest-wins / 重放与重启后重放 / 跨 type 400 / 空数组 / 空 requestId /
+跨会话与不存在目标 / 缺 model 的 restore 源 / usage 与 entry 数不变的负向哨兵）；
+`tests/publication.rs` 的 kind 名单同步到七个。
+
+**反悔点**：① 若 #167 要求「`input` / `write` 提交也拒用 context-edit 已占的 requestId」
+（双向唯一），先把锚并进 submissions（新增 type 或一张 `request_ids` 表），再让
+`admit_locked` 查同一处；**不要**在两处各写一份查重。② 若锚文档随请求数膨胀到不可接受，
+按 `entryId` 淘汰旧回执，并把「重放保证的保留窗口」写进 `wire.md`（现在不设上限，契约是
+「重放原样回第一次回执」）。③ 若首版「忙时也不拒」在实践中破坏 provider 配对的假设，
+把忙判定挪进本命令的读锁（`pi.live.run` 存在 → 409），与 #165 的窗口校验同一临界区。

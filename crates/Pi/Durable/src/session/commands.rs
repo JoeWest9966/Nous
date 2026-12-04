@@ -2271,3 +2271,184 @@ pub async fn restore_conversation(
     commit_and_publish(session, &mut guard, vec![write]).await?;
     Ok(RestoreResult { restored: vec![id], gen, rows })
 }
+
+// ---------------------------------------------------------------------------
+// #164：entry 级上下文遮罩的**写命令**（`pi.context-edit`）
+//
+// `EntryRecord.edits` 早已被 `active_messages` 与 compaction 的 `context_view` 消费（`omit` /
+// `replace`，latest-wins），但生产写侧没有入口。本命令补的就是那半条：
+//
+// - `exclude` 写 `omit` 数组；
+// - `restore` 由**引擎**读目标 entry 的原始 `model` 构造 `replace`，客户端不回传内容
+//   （避免内容与时间戳漂移，见 #163 的三条已确认约束之一）；
+// - 一次请求只追加**一条**无 `model` 的 `pi.context-edit` entry；不删历史、不记 usage。
+//
+// 幂等锚**不是** submissions 表：本命令不产生 submission（它不是一个 `input` / `write` /
+// `continue` 的生命周期），重放要回的是一份四字段回执（含 `entryIds`，submissions 的行里没有
+// 地方放）。回执落在会话作用域的单例文档 `qrd3wh.context-edits` 的 `requests` 键里 —— 与
+// `qrd3wh.unread` 同一形状、同一条写者线；`qrd3wh.sessions` 里的 `names` / `pins` 不跟着重写。
+//
+// **跨 submission type 冲突照抄 `admit_locked` 的规则与文案**：同一个 `requestId` 已经在
+// submissions 里属于别的 type → 400。方向是「别的提交占了这个锚」→ 命令拒；命令自己的回执
+// 不写进 submissions（那是 #167 的 HTTP 面要统一的事）。
+//
+// 边界：活动窗口 / 批量原子性 / 工具组闭合在 #165，读面投影在 #166，HTTP 在 #167。这里只做
+// 「目标在本会话存在」这一层（不存在 / 跨会话 → 400），不做活动窗口校验。
+// ---------------------------------------------------------------------------
+
+/// 会话作用域的单例文档：`pi.context-edit` 的回执锚。
+const CONTEXT_EDITS_KIND: &str = "qrd3wh.context-edits";
+
+/// `POST /v1/sessions/:id/context/exclusions` 的动作。封闭两值（`#163` 报告 §四）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextEditAction {
+    /// 让模型看不见这些 entry 的 `model`（追加 `omit`）。
+    Exclude,
+    /// 恢复原始 `model`（追加 `replace`，内容由引擎从库里读）。
+    Restore,
+}
+
+/// 写命令的入参。`entry_ids` 允许乱序与重复：命令去重后按**升序**（规范顺序）落库与回执。
+#[derive(Debug, Clone)]
+pub struct ContextEditRequest {
+    pub conversation: Id,
+    pub action: ContextEditAction,
+    pub entry_ids: Vec<Id>,
+    /// 会话级幂等锚（必填；跨 submission type 也共用这个名字空间）。
+    pub request_id: String,
+}
+
+/// 回执：重放时**原样**返回这一份（不重新推导）。
+///
+/// `entry_id` 是这次追加的 `pi.context-edit` entry；`entry_ids` 是去重后的规范顺序
+/// （升序），也是 `edits[].target` 的顺序。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextEditOutcome {
+    pub request_id: String,
+    pub status: String,
+    pub entry_id: Id,
+    pub entry_ids: Vec<Id>,
+}
+
+/// 追加一条 `pi.context-edit`：`exclude` → 多个 `omit`，`restore` → 多个 `replace`。
+///
+/// 一次调用 = 一次提交：新 entry 与回执锚同批落库 / 同批广播。重放不写任何东西。
+pub async fn set_context_exclusions(
+    session: &Session,
+    request: ContextEditRequest,
+) -> Result<ContextEditOutcome, CommandError> {
+    let request_id = request.request_id.trim().to_string();
+    if request_id.is_empty() {
+        return Err(CommandError::BadRequest("requestId is required".to_string()));
+    }
+    let mut guard = session.storage.lock().await;
+    let (writes, outcome) = {
+        let storage = storage_mut(&mut guard)?;
+        if storage.conversation(request.conversation)?.is_none() {
+            return Err(CommandError::NotFound(format!(
+                "session {} not found",
+                request.conversation
+            )));
+        }
+
+        // 幂等：任何写入前先查锚。命中就原样回第一次的回执，不新增 entry、不碰 submissions。
+        let (anchor_id, anchor) = session_scope_document(storage, CONTEXT_EDITS_KIND)?;
+        let mut anchor_value = anchor.unwrap_or_else(|| json!({}));
+        if !anchor_value.is_object() {
+            anchor_value = json!({});
+        }
+        let mut requests = anchor_value
+            .get("requests")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(previous) = requests.get(&request_id) {
+            if let Ok(previous) = serde_json::from_value::<ContextEditOutcome>(previous.clone()) {
+                return Ok(previous);
+            }
+        }
+
+        // 跨 submission type 冲突：沿用 `admit_locked` 的判定与文案（同一句话，不另立规则）。
+        if let Some(existing) = storage
+            .submissions(request.conversation)?
+            .into_iter()
+            .find(|record| record.get("requestId").and_then(Value::as_str) == Some(request_id.as_str()))
+        {
+            let existing_type = existing.get("type").and_then(Value::as_str).unwrap_or("");
+            return Err(CommandError::BadRequest(format!(
+                "request {request_id} already identifies a submission of type {existing_type}"
+            )));
+        }
+
+        // 规范顺序 = 升序（去重后）。回执与 edits 用同一份，重放才可能逐字段相等。
+        let mut targets = request.entry_ids.clone();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.is_empty() {
+            return Err(CommandError::BadRequest(
+                "entryIds must be a non-empty array".to_string(),
+            ));
+        }
+
+        // 目标必须在本会话。活动窗口 / fork 可见链 / 工具组闭合是 #165 的判据，这里不抢。
+        let mut edits = Vec::with_capacity(targets.len());
+        for target in &targets {
+            let Some((entry, _)) = storage.entry_in_conversation(request.conversation, *target)? else {
+                return Err(CommandError::BadRequest(format!(
+                    "entry {target} does not belong to session {}",
+                    request.conversation
+                )));
+            };
+            match request.action {
+                ContextEditAction::Exclude => {
+                    edits.push(json!({ "action": "omit", "target": target }));
+                }
+                ContextEditAction::Restore => {
+                    // 内容只由引擎从库里读：客户端不回传 messages。没有 `model` 的展示 /
+                    // 控制 entry（`pi.reset` 的纯重置、`pi.context-edit` 自己…）不是内容来源。
+                    let Some(model) = entry.get("model").and_then(Value::as_array) else {
+                        return Err(CommandError::BadRequest(format!(
+                            "entry {target} has no model messages to restore"
+                        )));
+                    };
+                    edits.push(json!({
+                        "action": "replace",
+                        "target": target,
+                        "messages": model,
+                    }));
+                }
+            }
+        }
+
+        let entry_id = storage.mint_id()?;
+        let receipt = ContextEditOutcome {
+            request_id: request_id.clone(),
+            status: "done".to_string(),
+            entry_id,
+            entry_ids: targets,
+        };
+        let stored = serde_json::to_value(&receipt)
+            .map_err(|error| CommandError::Session(SessionError::Shape(error.to_string())))?;
+        requests.insert(request_id.clone(), stored);
+        anchor_value["requests"] = Value::Object(requests);
+
+        let mut writes = vec![StorageWrite::Entry(json!({
+            "id": entry_id,
+            "conversationId": request.conversation,
+            "kind": super::entries::CONTEXT_EDIT.kind(),
+            "edits": edits,
+        }))];
+        writes.extend(upsert_session_document(
+            storage,
+            CONTEXT_EDITS_KIND,
+            anchor_id,
+            anchor_value,
+        )?);
+        (writes, receipt)
+    };
+    drop(guard);
+    commit_and_publish_with_new_guard(session, writes).await?;
+    Ok(outcome)
+}
