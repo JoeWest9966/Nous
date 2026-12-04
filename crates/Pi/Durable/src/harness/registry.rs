@@ -228,16 +228,27 @@ pub struct ToolDecl {
     pub name: String,
     pub callers: Callers,
     pub deferred: bool,
+    /// 重放策略（#160 A，spec §7.3 `ToolRegistration.replay`）：`safe` = 崩溃后可重跑
+    /// （副作用靠幂等键去重）；`unsafe` = 绝不重跑，恢复时记 `interrupted`。缺省 unsafe。
+    pub replay: crate::tasks::effect::Replay,
 }
 
 impl ToolDecl {
-    /// 缺省声明：两者都能调、不延后。
+    /// 缺省声明：两者都能调、不延后、replay=unsafe。
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             callers: Callers::both(),
             deferred: false,
+            replay: crate::tasks::effect::Replay::Unsafe,
         }
+    }
+
+    /// 声明重放策略（`safe` 工具崩溃后由任务机器重跑，副作用自己用幂等键去重）。
+    #[must_use]
+    pub fn with_replay(mut self, replay: crate::tasks::effect::Replay) -> Self {
+        self.replay = replay;
+        self
     }
 
     #[must_use]

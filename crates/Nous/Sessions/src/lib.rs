@@ -20,6 +20,7 @@ pub mod resources;
 pub mod routes;
 pub mod snapshot;
 pub mod source;
+pub mod tool_backend;
 pub mod tool_set;
 pub mod turn;
 

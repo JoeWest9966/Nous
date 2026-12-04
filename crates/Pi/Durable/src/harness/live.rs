@@ -763,6 +763,146 @@ pub fn start_tool_slot(
     Ok(Some(delta_write(live, snapshot, draft)?))
 }
 
+/// 槽记下它的 `pi.tool` 任务（#160 A：generation 建工具任务的那次提交里写 `taskId` 指针，
+/// 客户端从槽跳到任务）。槽不在就什么都不写。
+pub fn set_tool_slot_task(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    task_id: Id,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let Some(index) = tool_index(&snapshot.value, call_id) else {
+        return Ok(None);
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("taskId")],
+            Value::from(task_id),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// [`set_tool_slot_task`] 的合批版本：一次提交里写多个槽的 `taskId` 指针（同一份 draft ——
+/// 一个文档一次 content 命令，两个单写会被 commit 拒绝）。
+pub fn set_tool_slot_tasks(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    entries: &[(String, Id)],
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft: Option<Draft> = None;
+    for (call_id, task_id) in entries {
+        let Some(index) = tool_index(&snapshot.value, call_id) else {
+            continue;
+        };
+        let draft = draft
+            .get_or_insert_with(|| Draft::new(&snapshot.value, current));
+        draft
+            .set(
+                &[Seg::key("tools"), Seg::index(index), Seg::key("taskId")],
+                Value::from(*task_id),
+            )
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    match draft {
+        Some(draft) => Ok(Some(delta_write(live, snapshot, draft)?)),
+        None => Ok(None),
+    }
+}
+
+/// 模型调用的**终态提交收尾合批**（#160 A，spec §8.4）：槽 `done` + `entry`、它名下
+/// 嵌套槽的删除，同一份 draft —— 结果 entry、槽收尾、嵌套呈现清理一次提交落定。
+pub fn finish_tool_slot_with_nested(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    call_id: &str,
+    entry: Option<Id>,
+    nested_parent: Option<Id>,
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let index = tool_index(&snapshot.value, call_id);
+    // 嵌套槽的删除集（连带传递）。
+    let mut keep: Option<Vec<Value>> = None;
+    if let Some(parent_task) = nested_parent {
+        if let Some(slots) = snapshot.value.get("nestedTools").and_then(Value::as_array) {
+            let mut removed = vec![parent_task];
+            let mut list = Vec::with_capacity(slots.len());
+            let mut changed = false;
+            for slot in slots {
+                let parent = slot.get("parentTaskId").and_then(Value::as_i64);
+                if parent.is_some_and(|parent| removed.contains(&parent)) {
+                    if let Some(own) = slot.get("taskId").and_then(Value::as_i64) {
+                        removed.push(own);
+                    }
+                    changed = true;
+                    continue;
+                }
+                list.push(slot.clone());
+            }
+            if changed {
+                keep = Some(list);
+            }
+        }
+    }
+    let Some(index) = index else {
+        // 槽不在（最小轮次 / 假 backend）：只剩嵌套槽删除那一半。
+        return match keep {
+            Some(keep) => {
+                let current = Revision::new(snapshot.version as u64);
+                let mut draft = Draft::new(&snapshot.value, current);
+                if keep.is_empty() {
+                    draft
+                        .remove(&[Seg::key("nestedTools")])
+                        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+                } else {
+                    draft
+                        .set(&[Seg::key("nestedTools")], Value::Array(keep))
+                        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+                }
+                Ok(Some(delta_write(live, snapshot, draft)?))
+            }
+            None => Ok(None),
+        };
+    };
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    draft
+        .set(
+            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
+            Value::String("done".into()),
+        )
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    for key in ["output", "droppedBytes", "droppedLines", "details", "diagnostics"] {
+        let path = [Seg::key("tools"), Seg::index(index), Seg::key(key)];
+        draft
+            .remove(&path)
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    if let Some(entry) = entry {
+        let path = [Seg::key("tools"), Seg::index(index), Seg::key("entry")];
+        draft
+            .set(&path, Value::from(entry))
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
+    if let Some(keep) = keep {
+        if keep.is_empty() {
+            draft
+                .remove(&[Seg::key("nestedTools")])
+                .map_err(|error| HarnessError::Ops(error.to_string()))?;
+        } else {
+            draft
+                .set(&[Seg::key("nestedTools")], Value::Array(keep))
+                .map_err(|error| HarnessError::Ops(error.to_string()))?;
+        }
+    }
+    Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
 /// 往跑着的槽的 `output` **追加**一段（节流提交；`append` 让投影出 `output.append` 帧）。
 ///
 /// 槽还没有 `output` 键时（刚进 running 的第一次进度）先整段 `Set`：上游那句 REMINDER ——

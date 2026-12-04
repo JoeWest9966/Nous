@@ -543,6 +543,9 @@ cacheWrite / reasoning 分项和 cost。
   `pi.tool-result` entry id。它与那条 entry **同一次提交**写入；崩溃重开后引擎凭它复用已提交
   的结果，不重跑 replay-safe 工具。槽变成 `done` 而没有 `entry`（旧半截态）会被重跑并补上，
   不会留下「说完成、库里没结果」的槽。
+- `live.tools[].taskId`（数字，缺席 = 这条调用还没建 `pi.tool` 任务 / 旧库）：这次调用背后的
+  `pi.tool` 任务 id（#160 A：生产工具调用一律是任务，槽与任务在**建任务的那次提交**里同时
+  写）。加法键：老客户端忽略即可；新客户端可以从槽跳到 `tasks[]` 里的记录。
 - `live.nestedTools[]` 是 B4 的嵌套调用槽（`parentCallId` / `parentTaskId` / `taskId` /
   `arguments` / `summary`），父子关系与状态（含 `sleeping` / `waiting`）都在这张表里；它只有
   `snapshot`，没有 SSE 增量帧。

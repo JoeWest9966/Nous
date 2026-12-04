@@ -48,7 +48,8 @@ use crate::tasks::defs::{FnPhase, PhaseHandler, StaticRegistry, TaskRegistry, Ta
 use crate::tasks::generation_hooks::{
     after_tools_terminate, HookAsk, HookTask, GenerationHook, GenerationHookRegistry, YieldAnswer,
 };
-use crate::tasks::hooks::{hook_snapshot, HookApi, HookError};
+use crate::tasks::hooks::{hook_snapshot, HookApi, HookError, ToolHookRegistry};
+use crate::tasks::tool::{ToolBackend, ToolCallSpec, TOOL_TASK, TOOL_TASK_VERSION, tool_spec};
 use crate::tasks::signals;
 use crate::tasks::limit;
 use crate::tasks::runtime::{EntryDraft, TaskRuntime};
@@ -215,6 +216,15 @@ pub trait GenerationBackend: Send + Sync {
 
     /// 跑一次工具调用。
     async fn execute_tool(&self, name: &str, arguments: Value) -> ToolExecution;
+
+    /// 工具轮里每个调用是否「这次请求没提供它」（spec §8.2 `unoffered`）。
+    ///
+    /// #160 A：装了 [`ToolMachinery`] 的生产路径用它把 unoffered 标进 `pi.tool` 任务的
+    /// input（任务机器据此 settle `tool_unavailable`、不解析名字）。缺省全 false：
+    /// 库层假 backend 不设这层门。
+    async fn unoffered_tool_calls(&self, calls: &[Value]) -> Result<Vec<bool>, String> {
+        Ok(vec![false; calls.len()])
+    }
 
     /// 一轮工具开始时（#158：生产路径把 `pi.live.tools` 的入场写在这里）。
     ///
@@ -2518,9 +2528,24 @@ fn tools_checkpoint(
     checkpoint
 }
 
+/// 生产工具机器（#160 A，spec §8.5）：装了它，`pi.generation` 的 `tools` 相位不再直执行
+/// 工具，而是**每个调用建一条 `pi.tool` 子任务**（owner = generation）并等它们终态；
+/// gate 链 / park / 嵌套 / 恢复全部由任务机器（`tasks::tool`）承担。
+///
+/// 没装它（库层判据 / 假 backend）保持旧的就地执行路径（`execute_tool_with`）。
+/// 生产路径（Sessions 的 `HarnessTurnDriver`）永远装它 —— 负向哨兵在
+/// `nous-sessions/tests/a160_pi_tool_tasks.rs`：生产调工具而没有 `pi.tool` TaskRecord = 红。
+#[derive(Clone)]
+pub struct ToolMachinery {
+    /// 工具执行面：解析 / 校验 / execute / cancel / callable（生产在 Sessions 层实现）。
+    pub backend: Arc<dyn ToolBackend>,
+    /// `beforeTool` / `afterTool` 链（#159① 的进程外 hook 帧路由；fail-closed 在链里）。
+    pub hooks: Arc<dyn ToolHookRegistry>,
+}
+
 /// 一次 `pi.tool-result` 与它槽上的 `entry` **同一批**写：`commit_then` 的 `next_of` 把铸出来
 /// 的 id 填进 checkpoint，`extra_of` 用同一个 id 收尾槽。
-async fn phase_tools(
+async fn phase_tools_direct(
     backend: Arc<dyn GenerationBackend>,
     registry: Arc<dyn GenerationHookRegistry>,
     task: &TaskRecord,
@@ -2717,6 +2742,402 @@ async fn phase_tools(
         .find_map(|control| control.as_ref().and_then(|c| c.handoff.clone()));
     let mut drafts = Vec::new();
     // handoff：在工具结果之后追加一条 head=`self` 的 `pi.reset`，下一次请求就在新上下文。
+    if let Some(text) = &handoff {
+        let mut fields = serde_json::Map::new();
+        fields.insert("head".to_string(), json!("self"));
+        fields.insert(
+            "model".to_string(),
+            json!([{ "role": "user", "content": text, "timestamp": now }]),
+        );
+        if let Some(actor) = &input.actor {
+            if let Ok(actor) = serde_json::to_value(actor) {
+                fields.insert("actor".to_string(), actor);
+            }
+        }
+        drafts.push(EntryDraft::new("pi.reset", Value::Object(fields)));
+    }
+    let final_cp = tools_checkpoint(
+        &cp,
+        PHASE_AFTER_TOOLS,
+        &result_ids,
+        &controls,
+        terminate,
+        handoff.is_some(),
+    );
+    rt.commit_then(
+        drafts,
+        Vec::new(),
+        move |_| {
+            Some(NextState::Running {
+                checkpoint: final_cp.clone(),
+            })
+        },
+        |_| Ok(Vec::new()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    // 轮结束：整键删 `tools`（生成回 request 的那次提交，上游同一条）。
+    backend
+        .end_tool_round()
+        .await
+        .map_err(|error| format!("tool round end: {error}"))?;
+    Ok(())
+}
+
+// ── tools（任务机器路径，#160 A） ─────────────────────────────────────
+
+/// `pi.tool-result` 按调用 id 找（合成结果的回放锚：崩溃后不重复合成）。
+fn tool_result_by_call(entries: &[Value], call_id: &str) -> Option<Id> {
+    for entry in entries {
+        if entry.get("kind").and_then(Value::as_str) != Some("pi.tool-result") {
+            continue;
+        }
+        let matches = entry
+            .get("model")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("toolCallId"))
+            .and_then(Value::as_str)
+            == Some(call_id);
+        if matches {
+            return entry.get("id").and_then(Value::as_i64);
+        }
+    }
+    None
+}
+
+/// 读已终态工具子任务的回执（#160 A）：`entryId` / `control` 进 `result_ids` / `controls`；
+/// faulted / orphaned（没有结果 entry）按上下文错误**合成**一条 `pi.tool-result`（A5：
+/// 不伪造普通成功结果），回放锚按调用 id 认，崩溃后不重复合成。
+#[allow(clippy::too_many_arguments)]
+async fn read_tool_outcomes(
+    rt: &TaskRuntime,
+    tasks: &[Option<Id>],
+    calls: &[Value],
+    entries: &[Value],
+    result_ids: &mut Vec<Option<Id>>,
+    controls: &mut Vec<Option<ToolControl>>,
+    input: &GenerationInput,
+    now: i64,
+    cp: &Value,
+) -> Result<(), String> {
+    let ids: Vec<Id> = tasks.iter().flatten().copied().collect();
+    let outcomes = rt
+        .outcomes(&ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut by_id = std::collections::BTreeMap::new();
+    for (id, outcome) in ids.iter().zip(outcomes.iter()) {
+        by_id.insert(*id, outcome.clone());
+    }
+    let mut synth: Vec<(usize, EntryDraft)> = Vec::new();
+    for (index, task_id) in tasks.iter().enumerate() {
+        if result_ids.get(index).copied().flatten().is_some() {
+            continue;
+        }
+        let Some(task_id) = *task_id else { continue };
+        let call = calls.get(index).cloned().unwrap_or(Value::Null);
+        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(outcome) = by_id.get(&task_id) else { continue };
+        let entry_id = outcome.pointer("/result/entryId").and_then(Value::as_i64);
+        match entry_id {
+            Some(entry_id) if stored_tool_result(entries, entry_id, &call_id).is_some() => {
+                result_ids[index] = Some(entry_id);
+                controls[index] = outcome
+                    .pointer("/result/control")
+                    .cloned()
+                    .and_then(|control| serde_json::from_value(control).ok());
+            }
+            _ => {
+                let state = outcome
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("faulted");
+                let message = outcome
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(|text| text.to_string())
+                    .unwrap_or_else(|| format!("Tool {name} ended without a result ({state})"));
+                let message = json!({
+                    "role": "toolResult",
+                    "toolCallId": call_id,
+                    "toolName": name,
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                    "timestamp": now,
+                });
+                synth.push((
+                    index,
+                    EntryDraft::new("pi.tool-result", with_actor(json!({ "model": [message] }), input)),
+                ));
+            }
+        }
+    }
+    if !synth.is_empty() {
+        let indexes: Vec<usize> = synth.iter().map(|(index, _)| *index).collect();
+        let indexes_after = indexes.clone();
+        let drafts: Vec<EntryDraft> = synth.into_iter().map(|(_, draft)| draft).collect();
+        let base_results = result_ids.clone();
+        let next_controls = controls.clone();
+        let base_cp = cp.clone();
+        let committed = rt
+            .commit_then(
+                drafts,
+                Vec::new(),
+                move |ids| {
+                    let mut results = base_results.clone();
+                    for (offset, index) in indexes.iter().enumerate() {
+                        results[*index] = ids.entries.get(offset).copied();
+                    }
+                    let mut checkpoint = tools_checkpoint(
+                        &base_cp,
+                        PHASE_TOOLS,
+                        &results,
+                        &next_controls,
+                        false,
+                        false,
+                    );
+                    // toolTasks 原样带过去：合成结果也算这一格结算了。
+                    if let Some(tasks) = base_cp.get("toolTasks") {
+                        checkpoint["toolTasks"] = tasks.clone();
+                    }
+                    Some(NextState::Running { checkpoint })
+                },
+                |_| Ok(Vec::new()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for (offset, index) in indexes_after.iter().enumerate() {
+            result_ids[*index] = committed.entry_ids.get(offset).copied();
+        }
+    }
+    Ok(())
+}
+
+/// `tools` 相位（生产路径，#160 A / spec §8.5）：每个未结算的调用建一条 `pi.tool` 子任务
+/// （owner = generation，unoffered 标进 input），一次提交进 `waiting`（AllSettled）；等它们
+/// 全部终态后被唤醒，从子任务回执读 `entryId` / `control`，然后走与就地路径同一条轮尾
+/// （terminate / handoff / `afterTools` checkpoint / 删槽）。
+///
+/// 回放锚（#159 第 3 条 + 本票）：checkpoint 的 `results`、槽上的 `entry`、以及**按调用 id
+/// 已在转录里的结果**（合成的错误结果）三层都能把「已结算」认回来，不重跑、不重复合成。
+async fn phase_tools_task(
+    backend: Arc<dyn GenerationBackend>,
+    tools: &ToolMachinery,
+    task: &TaskRecord,
+    rt: &TaskRuntime,
+) -> Result<(), String> {
+    let _ = tools;
+    let input = input_of(task)?;
+    let cp = checkpoint(task).cloned().unwrap_or(Value::Null);
+    let calls: Vec<Value> = cp
+        .get("calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let now = rt.now_ms();
+    // D4 #153：入场一次提交（整轮槽 `pending`，含 unoffered 标记）。
+    backend
+        .begin_tool_round(&calls)
+        .await
+        .map_err(|error| format!("tool round begin: {error}"))?;
+
+    // 恢复 checkpoint 的 results / controls（旧 checkpoint 没有就全 None）。
+    let mut result_ids: Vec<Option<Id>> = vec![None; calls.len()];
+    if let Some(committed) = cp.get("results").and_then(Value::as_array) {
+        for (index, id) in committed.iter().filter_map(Value::as_i64).enumerate() {
+            if let Some(slot) = result_ids.get_mut(index) {
+                *slot = Some(id);
+            }
+        }
+    }
+    let mut controls: Vec<Option<ToolControl>> = vec![None; calls.len()];
+    if let Some(committed) = cp.get("controls").and_then(Value::as_array) {
+        for (index, control) in committed.iter().enumerate() {
+            if let Some(slot) = controls.get_mut(index) {
+                *slot = serde_json::from_value(control.clone()).ok();
+            }
+        }
+    }
+
+    let replay_live = LiveDoc::read(rt, input.live).await?;
+    let replay_live_value = replay_live.value();
+    let entries = rt
+        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (index, call) in calls.iter().enumerate() {
+        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+        // checkpoint 说结算过、entry 不在库（或身份对不上）→ 当没结算，重跑一次。
+        if let Some(entry_id) = result_ids[index] {
+            if stored_tool_result(&entries, entry_id, call_id).is_none() {
+                result_ids[index] = None;
+            }
+        }
+        // 槽上的 `entry` 指向一条已提交的 `pi.tool-result` 就复用它（#159 第 3 条）。
+        if result_ids[index].is_none() {
+            if let Some(entry_id) = slot_entry(&replay_live_value, call_id) {
+                if stored_tool_result(&entries, entry_id, call_id).is_some() {
+                    result_ids[index] = Some(entry_id);
+                }
+            }
+        }
+        // 合成结果的回放锚：转录里已经有这条调用的结果（上一趟合成的）就复用。
+        if result_ids[index].is_none() {
+            result_ids[index] = tool_result_by_call(&entries, call_id);
+        }
+    }
+
+    // 已建过的工具任务：读它们的回执（`waiting` 的门保证全部终态才回到这一相位）。
+    let spawned: Vec<Option<Id>> = cp
+        .get("toolTasks")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().map(|id| id.as_i64()).collect())
+        .unwrap_or_default();
+    if let Some(tasks) = cp
+        .get("toolTasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .map(|ids| ids.iter().map(|id| id.as_i64()).collect::<Vec<Option<Id>>>())
+    {
+        if tasks.iter().any(Option::is_some) {
+            read_tool_outcomes(
+                rt,
+                &tasks,
+                &calls,
+                &entries,
+                &mut result_ids,
+                &mut controls,
+                &input,
+                now,
+                &cp,
+            )
+            .await?;
+        }
+    }
+    // 还有没结算的调用 → 建**下一个**的 `pi.tool` 子任务（一次提交）并 `waiting` 等它终态。
+    // 顺序轮（spec §8.5：一次提交建下一个调用的任务并等它；并行轮是 executionMode 声明面，
+    // 后续票接，这里不预支）。
+    {
+        let unsettled: Vec<usize> = (0..calls.len())
+            .filter(|index| result_ids[*index].is_none())
+            .take(1)
+            .collect();
+        if !unsettled.is_empty() {
+            let unoffered = backend.unoffered_tool_calls(&calls).await?;
+            let children: Vec<NewTask> = unsettled
+                .iter()
+                .map(|&index| {
+                    let call = &calls[index];
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+                    let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                    let spec = ToolCallSpec {
+                        tool: name.to_string(),
+                        arguments,
+                        call_id: call_id.to_string(),
+                        nested: None,
+                        unoffered: unoffered.get(index).copied().unwrap_or(false),
+                    };
+                    NewTask {
+                        conversation_id: input.conversation,
+                        kind: TOOL_TASK.to_string(),
+                        version: TOOL_TASK_VERSION,
+                        input: spec.to_input(),
+                        owner: Some(task.id),
+                        background: false,
+                        abandon_on_restart: false,
+                        checkpoint: json!({ "phase": crate::tasks::tool::PHASE_CALL }),
+                    }
+                })
+                .collect();
+            // 槽 → 任务的指针（同一次提交）：`pi.live.tools[i].taskId`。
+            let live = LiveDoc::read(rt, input.live).await?;
+            let live_snapshot = live.snapshot.clone();
+            let slot_calls: Vec<String> = unsettled
+                .iter()
+                .map(|&index| {
+                    calls[index]
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect();
+            let total = calls.len();
+            let base_results = result_ids.clone();
+            let next_controls = controls.clone();
+            let base_cp = cp.clone();
+            let spawned_for_next = spawned.clone();
+            rt.spawn_children(
+                children,
+                Vec::new(),
+                Vec::new(),
+                move |ids| {
+                    // 累积：已结算/已建的 id 保留，新子任务写进它那一格。
+                    let mut tool_tasks: Vec<Value> = spawned_for_next.iter().map(|id| match id {
+                        Some(id) => json!(id),
+                        None => Value::Null,
+                    }).collect();
+                    tool_tasks.resize(total, Value::Null);
+                    for (offset, child) in ids.children.iter().enumerate() {
+                        if let Some(index) = unsettled.get(offset) {
+                            tool_tasks[*index] = json!(child);
+                        }
+                    }
+                    let mut checkpoint = tools_checkpoint(
+                        &base_cp,
+                        PHASE_TOOLS,
+                        &base_results,
+                        &next_controls,
+                        false,
+                        false,
+                    );
+                    checkpoint["toolTasks"] = Value::Array(tool_tasks);
+                    Some(NextState::Waiting {
+                        on: ids.children.clone(),
+                        policy: JoinPolicy::AllSettled,
+                        checkpoint,
+                    })
+                },
+                move |ids| {
+                    let Some(snapshot) = live_snapshot.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    let entries: Vec<(String, Id)> = slot_calls
+                        .iter()
+                        .zip(ids.children.iter())
+                        .map(|(call_id, child)| (call_id.clone(), *child))
+                        .collect();
+                    Ok(
+                        crate::harness::live::set_tool_slot_tasks(
+                            input.live,
+                            snapshot,
+                            &entries,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .collect(),
+                    )
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
+
+    // 轮尾：与就地路径同一条（terminate / handoff / `afterTools` checkpoint / 删槽）。
+    let terminate = !calls.is_empty()
+        && controls
+            .iter()
+            .all(|control| control.as_ref().and_then(|c| c.terminate) == Some(true));
+    let handoff = controls
+        .iter()
+        .rev()
+        .find_map(|control| control.as_ref().and_then(|c| c.handoff.clone()));
+    let mut drafts = Vec::new();
     if let Some(text) = &handoff {
         let mut fields = serde_json::Map::new();
         fields.insert("head".to_string(), json!("self"));
@@ -3681,6 +4102,15 @@ pub fn generation_spec_with_hooks(
     backend: Arc<dyn GenerationBackend>,
     hooks: Arc<dyn GenerationHookRegistry>,
 ) -> Arc<TaskSpec> {
+    generation_spec_full(backend, hooks, None)
+}
+
+/// 同上，但装上生产工具机器（#160 A）：`tools` 相位走 `pi.tool` 任务而不是就地执行。
+pub fn generation_spec_full(
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: Option<ToolMachinery>,
+) -> Arc<TaskSpec> {
     /// 一个相位的纯入口（backend + hook 注册表 + 任务 + 运行时）。
     type PhaseEntry = fn(
         Arc<dyn GenerationBackend>,
@@ -3727,9 +4157,27 @@ pub fn generation_spec_with_hooks(
         ),
         (
             PHASE_TOOLS.to_string(),
-            of(backend.clone(), hooks.clone(), |b, h, task, rt| {
-                Box::pin(async move { phase_tools(b, h, &task, &rt).await })
-            }),
+            {
+                // #160 A：装了工具机器走任务路径（每个调用一条 `pi.tool` 子任务），
+                // 没装保持就地执行（库层判据 / 假 backend）。
+                let backend = backend.clone();
+                let machinery = tools.clone();
+                Arc::new(FnPhase(move |task: TaskRecord, rt: TaskRuntime| {
+                    let backend = backend.clone();
+                    let machinery = machinery.clone();
+                    Box::pin(async move {
+                        match machinery {
+                            Some(tools) => phase_tools_task(backend, &tools, &task, &rt).await,
+                            None => {
+                                let hooks = Arc::new(
+                                    crate::tasks::generation_hooks::NoGenerationHooks,
+                                );
+                                phase_tools_direct(backend, hooks, &task, &rt).await
+                            }
+                        }
+                    }) as crate::tasks::defs::HandlerFut
+                }))
+            },
         ),
         (
             PHASE_AFTER_TOOLS.to_string(),
@@ -3974,7 +4422,40 @@ pub async fn run_generation_with(
     hooks: Arc<dyn GenerationHookRegistry>,
     input: GenerationInput,
 ) -> Result<GenerationOutcome, String> {
-    let registry = generation_registry_with_hooks(backend, hooks);
+    run_with_registry(
+        session,
+        clock,
+        generation_registry_with_hooks(backend, hooks),
+        input,
+    )
+    .await
+}
+
+/// #160 A：生产路径入口 —— 装上工具机器，`pi.tool` 进调度器注册表，工具轮走任务语义。
+pub async fn run_generation_with_tools(
+    session: Arc<Session>,
+    clock: Arc<dyn Clock>,
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: ToolMachinery,
+    input: GenerationInput,
+) -> Result<GenerationOutcome, String> {
+    run_with_registry(
+        session,
+        clock,
+        generation_registry_full(backend, hooks, Some(tools)),
+        input,
+    )
+    .await
+}
+
+/// 公共驱动体：开 scoped 调度器 → 接管或新建 generation → 驱动到终态 / 稳定睡眠。
+async fn run_with_registry(
+    session: Arc<Session>,
+    clock: Arc<dyn Clock>,
+    registry: Arc<dyn TaskRegistry>,
+    input: GenerationInput,
+) -> Result<GenerationOutcome, String> {
     let scheduler = Scheduler::open_scoped(
         session.clone(),
         clock.clone(),
@@ -4034,10 +4515,23 @@ pub fn generation_registry_with_hooks(
     backend: Arc<dyn GenerationBackend>,
     hooks: Arc<dyn GenerationHookRegistry>,
 ) -> Arc<dyn TaskRegistry> {
+    generation_registry_full(backend, hooks, None)
+}
+
+/// #160 A：带工具机器的注册表 —— `pi.tool` 的定义也进调度器，否则工具轮建的子任务
+/// 没有定义可解析。
+pub fn generation_registry_full(
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: Option<ToolMachinery>,
+) -> Arc<dyn TaskRegistry> {
     let mut specs = vec![
-        generation_spec_with_hooks(backend.clone(), hooks.clone()),
+        generation_spec_full(backend.clone(), hooks.clone(), tools.clone()),
         crate::tasks::compaction::compaction_spec(backend, Some(hooks.clone())),
     ];
+    if let Some(tools) = tools {
+        specs.push(tool_spec(tools.backend, tools.hooks));
+    }
     specs.extend(hooks.task_specs());
     Arc::new(StaticRegistry::new(specs))
 }

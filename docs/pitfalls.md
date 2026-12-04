@@ -1133,3 +1133,18 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   结束），handler 下一次 runtime 操作就撞 `gate()` → `Ended`；`AbortMarked` 只在 mark 已落库、
   signal 还没到时出现。
 - 解：判据里「决策被丢弃」接受三种：`AbortMarked` / `Retry` / `Ended`（都不写）；不要只认一种。
+
+## 2026-12-22 · 同一次提交给一个 `pi.live` 两条 content 命令 → commit 拒绝
+
+- 症状：`d4_between_two_tools` 报 "Document 100 has more than one content command"。
+- 根因：spawn 提交里给两个槽各写一条 `taskId`（两次 `DocumentChange` 同文档）；工具终态提交里
+  槽收尾与嵌套槽删除也是两条。
+- 解：合批进一份 draft（`set_tool_slot_tasks` / `finish_tool_slot_with_nested`）。规矩：**一个
+  文档一次提交至多一条 content 命令**，多个字段改同一文档就先合成一份 draft。
+
+## 2026-12-22 · 工具轮任务化后「B running 时 A 还 pending」
+
+- 症状：一轮两个工具调用，第二个进 running 时第一个槽仍 pending。
+- 根因：一次 spawn 了全部调用的子任务，两个工具并行跑（旧就地路径是顺序的）。
+- 解：顺序轮（spec §8.5）——一次提交建**下一个**调用的任务并等它；并行要等 `executionMode`
+  声明面（别用「先并行再说」糊过去，d4 的顺序判据是票面行为）。

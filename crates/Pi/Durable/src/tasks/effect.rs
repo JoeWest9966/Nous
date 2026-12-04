@@ -309,6 +309,17 @@ pub fn completed_outcome(entry_id: Id) -> Value {
     json!({ "status": "completed", "result": { "entryId": entry_id } })
 }
 
+/// 带控制面的完成终态（#160 A：spec §7.3 `ToolTaskResult = { kind: "model", entryId, control? }`）。
+/// `control` 只在任务 **completed** 时适用（spec §8.4「`control` applies only when the task
+/// completes」）。
+pub fn completed_outcome_with_control(entry_id: Id, control: Option<&Value>) -> Value {
+    let mut value = completed_outcome(entry_id);
+    if let Some(control) = control {
+        value["result"]["control"] = control.clone();
+    }
+    value
+}
+
 /// 失败的终态 outcome：`{ status: "failed", error, result: { entryId } }`。
 pub fn failed_outcome(entry_id: Id, message: impl Into<String>) -> Value {
     json!({

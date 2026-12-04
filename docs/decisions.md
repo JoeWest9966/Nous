@@ -4386,3 +4386,34 @@ join、世界变了重决策、悬挂 invocation 重启收敛、两条驱动线�
 内联 + 表是**语义等价**的，换的时候 `InFlight` 的 signal/finished 就是那个接口。
 ③ 若某天要做「决策期间读到未发布写就等它发布」，那是存储层 group commit 的事（`docs/bench-commit.md`），
 不要在 `commit_with` 上再叠一层。
+
+## 2026-12-22 · #160 A：生产工具调用统一切到 `pi.tool` 任务机器
+
+1. **装了 `ToolMachinery` 的 `pi.generation` 工具轮不再直执行**：每个未结算的调用建一条
+   `pi.tool` 子任务（owner = generation），`waiting(AllSettled)` 等它终态，唤醒后从子任务回执
+   读 `entryId` / `control`。`ProviderBackend::execute_tool_with` 的直执行旁路**关闭**（返回
+   显式错误）；负向哨兵 = `nous-sessions/tests/a160_pi_tool_tasks.rs` 第一条（生产调工具而库里
+   没有 `pi.tool` TaskRecord = 红，用真 `read` 工具的真读盘副作用证明，不是 grep 方法名）。
+2. **顺序轮**（spec §8.5）：一次提交建**下一个**调用的任务并等它 —— 与旧就地路径的顺序行为
+   逐字一致（d4 判据「A done 才 B running」保持绿）。并行轮（`executionMode` 声明面）是后续票，
+   这里不预支。回放锚三层：checkpoint `results`、槽上的 `entry`、转录里按调用 id 已在的结果
+   （合成错误结果不重复合成）。
+3. **结果提交的形状**（spec §8.4）：`pi.tool-result` entry、槽 `done` + `entry`、名下嵌套槽
+   删除、`pi.usage.tools` 记账 —— 全在工具任务的**终态提交**里一批落（`ToolFinishPlan.slot`，
+   entry id 铸出来之后由提交点拼写；`finish_tool_slot_with_nested` 合成一份 draft，因为一个
+   live 文档一次只收一条 content 命令）。`control`（terminate / handoff）进回执
+   `outcome.result.control`，只 completed 落。
+4. **工具后端叶子**：生产是 `SessionToolBackend`（内置工具走 `AgentTool` + `ToolSlotPublisher`
+   节流；扩展工具走 `call_tool_resumed`，`park` 映射 `ToolRun::Park`）。`HarnessTurnDriver::
+   with_tool_backend` 是判据注入缝 —— 换叶子不换机器（嵌套 / 崩溃恢复判据用它走**同一条**
+   生产驱动线）。
+
+**判据**：`crates/Nou/Sessions/tests/a160_pi_tool_tasks.rs`（TaskRecord + entry + 回执对得上 /
+gate block fail-closed / 嵌套两槽父子 identity 不追加顶层 entry / execute 中途 kill-9 重开
+副作用=1 / unoffered → tool_unavailable）+ 既有 d4 / s159 / turn_end_to_end 全绿。
+
+**反悔点**：① 若要并行工具轮，先在 `ToolDecl` 加 `executionMode` 声明面（上游 spec §7.3），
+   spawn 处把 `take(1)` 换成按声明分组；② 若扩展工具要进模型工具表，得先定「扩展工具名 →
+   模型可见声明」的装载投影（现在生产 ToolSet 只有内置工具，扩展经 `with_extension_tools`
+   只在解析 / 执行面接进任务语义）；③ `with_tool_backend` 若被生产误用会绕开
+   `SessionToolBackend` —— 它只该出现在判据里（文档钉死）。

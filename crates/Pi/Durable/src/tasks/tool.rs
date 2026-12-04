@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
 use crate::harness::live::{
-    admit_nested_slot, end_nested_slots, finish_nested_slot, set_nested_slot_status,
+    admit_nested_slot, finish_nested_slot, set_nested_slot_status,
     set_tool_slot_status, start_nested_slot, NestedToolSlot, NestedToolSummary, SlotProgress,
     ToolStatus,
 };
@@ -333,6 +333,9 @@ pub struct ToolExecutionResult {
     /// 工具自报的 `usage`（spec §8.4 / §8.6，嵌套调用的子会话花费也走这里）：随结果留在
     /// entry 上，并由提交点记进 `pi.usage.tools[<工具名>]`。
     pub usage: Option<Value>,
+    /// 控制面（#160 A，spec §7.3 `ToolControl`）：只对模型发起的调用、且任务 completed 时
+    /// 落进回执（`ToolTaskResult.control`）；嵌套调用不适用。
+    pub control: Option<Value>,
 }
 
 impl ToolExecutionResult {
@@ -344,6 +347,7 @@ impl ToolExecutionResult {
             diagnostics: None,
             structured_output: None,
             usage: None,
+            control: None,
         }
     }
 
@@ -355,6 +359,7 @@ impl ToolExecutionResult {
             diagnostics: None,
             structured_output: None,
             usage: None,
+            control: None,
         }
     }
 
@@ -368,6 +373,7 @@ impl ToolExecutionResult {
             diagnostics: Some(json!([{ "severity": "error", "message": text, "code": code }])),
             structured_output: None,
             usage: None,
+            control: None,
         }
     }
 
@@ -382,6 +388,13 @@ impl ToolExecutionResult {
     #[must_use]
     pub fn with_usage(mut self, usage: Value) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// 带控制面（spec §7.3 `ToolControl`；只对模型发起的调用生效，嵌套调用忽略）。
+    #[must_use]
+    pub fn with_control(mut self, control: Value) -> Self {
+        self.control = Some(control);
         self
     }
 }
@@ -1810,26 +1823,33 @@ async fn settle(
         }
     }
     let Some(nested) = parsed.nested.clone() else {
-        // 模型发起的调用：追加结果 entry；同一批里把它名下的嵌套槽删掉（结果文档随任务域退役）。
-        let mut extra = abort_marks;
-        if let Some(live) = rt
+        // 模型发起的调用：追加结果 entry；同一批里把它名下的嵌套槽删掉（结果文档随任务域退役），
+        // 槽的 `done` + `entry` 也进同一批（#160 A：spec §8.4 结果提交 marks the slot done）。
+        let extra = abort_marks;
+        // #160 A：快照在提交前读一份 —— 槽收尾（done + entry + 名下嵌套槽删除，同一份
+        // draft）由提交点在铸出 entry id 之后拼进这一批。
+        let live = rt
             .conversation_document(crate::harness::generation::LIVE_KIND)
             .await
-            .map_err(|error| error.to_string())?
-        {
-            let live_id = document_id(&live)?;
-            if let Some(write) =
-                end_nested_slots(live_id, &live, task.id).map_err(|error| error.to_string())?
-            {
-                extra.push(write);
-            }
-        }
+            .map_err(|error| error.to_string())?;
+        let slot = live.as_ref().and_then(|live| {
+            document_id(live).ok().map(|live_id| {
+                crate::session::tasks::ToolSlotFinish {
+                    live: live_id,
+                    call_id: call.call_id.clone(),
+                    snapshot: live.clone(),
+                    nested_parent: Some(task.id),
+                }
+            })
+        });
         let plan = ToolFinishPlan {
             result: entry,
             outcome,
             submission: None,
             receipt: ToolReceipt::Model,
             extra,
+            control: result.control.clone(),
+            slot,
         };
         rt.finish_tool(plan).await.map_err(|error| error.to_string())?;
         return Ok(());
