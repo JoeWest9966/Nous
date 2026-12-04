@@ -572,6 +572,31 @@ mod tests {
         assert!(bad.is_err(), "认不出的形状 = 错（本地文档 fail-fast）");
     }
 
+    /// `#160 D1`：`pi.agent.instructions` 的解析 —— 缺席 / `null` = 没设，串 = 设了
+    /// （空串也算设了），别的形状是错。
+    #[test]
+    fn d160_agent_state_parses_instructions() {
+        assert_eq!(AgentState::from_json(&json!({})).unwrap().instructions, None);
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": null })).unwrap().instructions,
+            None
+        );
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": "Be terse." })).unwrap().instructions,
+            Some("Be terse.".to_string())
+        );
+        assert_eq!(
+            AgentState::from_json(&json!({ "instructions": "" })).unwrap().instructions,
+            Some(String::new()),
+            "空串是「设成空」，不是「没设」"
+        );
+        for bad in [json!(3), json!(["x"]), json!({ "text": "x" }), json!(true)] {
+            let error = AgentState::from_json(&json!({ "instructions": bad.clone() }))
+                .unwrap_err();
+            assert!(error.contains("instructions"), "{error}");
+        }
+    }
+
     /// `callers` 的声明面解析：未知名字报错、重复去重、不写 = both。
     #[test]
     fn b4_callers_parse() {

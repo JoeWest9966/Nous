@@ -244,7 +244,7 @@ async fn d160_agent_instructions_is_the_last_tagged_section() {
         json!("<instructions>\nBe brief.\n</instructions>")
     );
     assert_eq!(
-        sections.as_object().unwrap().keys().last().map(String::as_str),
+        sections.as_object().unwrap().keys().next_back().map(String::as_str),
         Some("instructions")
     );
     // 删掉 instructions（null）：段消失，扩展段照旧。

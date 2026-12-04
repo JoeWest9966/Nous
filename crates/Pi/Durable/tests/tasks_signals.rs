@@ -1123,7 +1123,7 @@ async fn c160_deadline_paths_are_closed_and_marked_expired() {
     // 组合 2：任务正睡在这个 key 上但 `until` 已过 → closed，同一次提交把 key 标 expired
     // （不写值）。睡着的任务还没被预留时走这一格。
     let task = started_task(&clock, &host, 2).await;
-    let until = clock.now_ms() as u64 + 100;
+    let until = clock.now_ms() + 100;
     host.sleep_signals(task.id, vec![token.key("answer").unwrap()], Some(until), json!({}))
         .await
         .unwrap();
@@ -1144,7 +1144,7 @@ async fn c160_deadline_paths_are_closed_and_marked_expired() {
     host.sleep_signals(
         task.id,
         vec![token.key("answer").unwrap()],
-        Some(clock.now_ms() as u64 + 100),
+        Some(clock.now_ms() + 100),
         json!({}),
     )
     .await
