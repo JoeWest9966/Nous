@@ -2417,6 +2417,19 @@ pub async fn set_context_exclusions(
             }
         }
 
+        // #167：**忙时 409，不排队**。口径是 `pi.live.run` 非 null（与 `admit_locked` 同一句
+        // 判定；不是 fork 那种「有非 terminal task」）。判在读锁里、与校验同一个临界区：
+        // 判完到提交之间没有缝隙，别的写者插不进来。
+        //
+        // 顺序上**重放在判忙之前**：一次已经成功的写不该因为客户端重试时会话正忙被换成 409
+        // —— 那会让客户端一直重试一件早就做完的事。
+        if conversation_is_busy(storage, request.conversation)? {
+            return Err(CommandError::Conflict(format!(
+                "conversation {} is busy: context edits are only accepted while it is idle",
+                request.conversation
+            )));
+        }
+
         // 跨 submission type 冲突：沿用 `admit_locked` 的判定与文案（同一句话，不另立规则）。
         if let Some(existing) = storage
             .submissions(request.conversation)?
@@ -2488,6 +2501,29 @@ pub async fn set_context_exclusions(
     // 在中间改掉窗口 / 工具组（#165 判据「并发状态变化不能绕过校验」）。
     commit_and_publish(session, &mut guard, writes).await?;
     Ok(outcome)
+}
+
+/// 会话正忙 = `pi.live.run` 存在且非 null（`#167`；与 `submissions::admit_locked` 同一口径）。
+///
+/// 读的是**库里的文档**，不是内存变量：另一个进程 / 另一次装配写的 run 也看得见。
+fn conversation_is_busy(storage: &Storage, conversation: Id) -> Result<bool, CommandError> {
+    let address = json!({
+        "kind": LIVE_KIND,
+        "scope": { "kind": "conversation", "conversationId": conversation },
+    });
+    let Some(record) = storage.find_document(&address, DocumentPoint::Current)? else {
+        return Ok(false);
+    };
+    let Some(id) = record.get("id").and_then(Value::as_i64) else {
+        return Ok(false);
+    };
+    let Some(document) = storage.materialize(id, DocumentPoint::Current)? else {
+        return Ok(false);
+    };
+    Ok(document
+        .value
+        .get("run")
+        .is_some_and(|run| !run.is_null()))
 }
 
 // ---------------------------------------------------------------------------

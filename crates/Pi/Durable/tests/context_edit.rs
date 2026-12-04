@@ -575,3 +575,100 @@ async fn ctx164_the_edit_entry_round_trips_through_storage() {
     assert!(entries::CONTEXT_EDIT.is(&typed));
     assert_eq!(typed.edits.unwrap().len(), 2);
 }
+
+// ── #167：忙时 409，不排队 ──────────────────────────────────────────
+//
+// 口径是 `pi.live.run` 非 null（与 `submissions::admit` 同一句判定），不是「有非 terminal
+// task」——那是 fork 的口径。命令在**写锁里**判，所以判完到提交之间没有缝隙。
+
+/// 让会话「忙」：按地址建一份 `pi.live`，`run` 指向一条活任务。
+async fn make_busy(session: &Session) {
+    let live_id = session.mint_id().await.unwrap();
+    session
+        .commit(
+            vec![StorageWrite::DocumentCreate {
+                id: live_id,
+                record: pi_durable::harness::generation::live_record(live_id, CONVERSATION),
+                content: DocumentContent::Base {
+                    version: 0,
+                    value: json!({ "run": { "taskId": 70, "inputs": [], "turns": 1 } }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// 一轮收尾：`run` 置空（其余键不动），会话回到空闲。
+async fn make_idle(session: &Session, path: &PathBuf) {
+    let storage = Storage::open_read_only(path).unwrap();
+    let address = json!({
+        "kind": pi_durable::harness::generation::LIVE_KIND,
+        "scope": { "kind": "conversation", "conversationId": CONVERSATION },
+    });
+    let record = storage
+        .find_document(&address, DocumentPoint::Current)
+        .unwrap()
+        .expect("忙场景已经建过 pi.live");
+    let live_id = record["id"].as_i64().unwrap();
+    drop(storage);
+    session
+        .commit(
+            vec![StorageWrite::DocumentChange {
+                id: live_id,
+                content: DocumentContent::Base {
+                    version: 1,
+                    value: json!({ "run": Value::Null }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ctx167_a_busy_session_refuses_the_edit_and_leaves_no_anchor() {
+    let (session, path) = seeded("busy").await;
+    make_busy(&session).await;
+    let before = all_entries(&path).len();
+
+    match set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1")).await {
+        Err(CommandError::Conflict(message)) => assert!(
+            message.contains("busy"),
+            "409 的原因要说清是忙，实际：{message}"
+        ),
+        Err(other) => panic!("忙时必须是 Conflict（409），实际是 {other:?}"),
+        Ok(_) => panic!("忙时不许排队落地：context edit 首版就是 409"),
+    }
+    assert_eq!(all_entries(&path).len(), before, "被拒的请求不留半成品");
+
+    // 负向哨兵：忙时的拒绝如果先写了锚，会话空下来之后这条同 requestId 的真请求会被
+    // 「重放」成空回执（entryIds 也会是旧的），这条断言必红。
+    make_idle(&session, &path).await;
+    let after_idle = set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1"))
+        .await
+        .unwrap();
+    assert_eq!(after_idle.entry_ids, vec![10]);
+    assert_ne!(after_idle.entry_id, 0, "空下来之后这条真请求必须落 entry");
+    assert_eq!(active_texts(&path), vec!["two", "three"], "10 被排除");
+}
+
+#[tokio::test]
+async fn ctx167_a_replay_is_answered_even_while_the_session_is_busy() {
+    let (session, path) = seeded("busy-replay").await;
+    let first = set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1"))
+        .await
+        .unwrap();
+    make_busy(&session).await;
+    let entries_after_first = all_entries(&path).len();
+
+    // 重放 = 原样回第一次的回执。**重放先于判忙**：否则一次已成功的写会被网络重试
+    // 换成 409，客户端只能无限重试。
+    let replay = set_context_exclusions(&session, request(ContextEditAction::Exclude, &[10], "r1"))
+        .await
+        .unwrap();
+    assert_eq!(replay, first, "重放逐字段等于第一次回执");
+    assert_eq!(all_entries(&path).len(), entries_after_first, "重放不新增 entry");
+}

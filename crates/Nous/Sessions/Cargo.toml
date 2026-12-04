@@ -18,7 +18,7 @@ nous-routes = { workspace = true }
 # B5 #142：工具任务的每调用环境（`HarnessOptions.env`）用 `nous_env::ExecutionEnv`。
 nous-env = { workspace = true }
 
-# 端点住在本 crate（Magento 2「模块自带 controller」）：`/v1/sessions*` 的 17 条。
+# 端点住在本 crate（Magento 2「模块自带 controller」）：`/v1/sessions*` 的 18 条。
 axum = { workspace = true }
 futures = { workspace = true }
 async-trait = { workspace = true }
