@@ -409,12 +409,26 @@ cacheWrite / reasoning 分项和 cost。
 
 ### GET /v1/sessions/:id/entries
 
-历史。返回 `{ items: [{id, kind, text, parent}], next }`，**新的在前**，客户端要翻正。
+历史。返回 `{ items: [{id, kind, text, parent, contextExcluded, contextExcludedBy}], next }`，
+**新的在前**，客户端要翻正。
 
 - `kind` 有 `pi.user` / `pi.assistant` / `pi.system` / `pi.tool-result` / `pi.reset` /
-  `pi.compaction` 等。桌面端至少处理 `pi.user`（右气泡）和 `pi.assistant`（左气泡），其余降级
-  显示，别崩。`pi.compaction` 是压缩摘要（见「压缩」一节），`pi.reset` 是上下文切点。
+  `pi.compaction` / `pi.context-edit` 等。桌面端至少处理 `pi.user`（右气泡）和 `pi.assistant`
+  （左气泡），其余降级显示，别崩。`pi.compaction` 是压缩摘要（见「压缩」一节），`pi.reset`
+  是上下文切点。
 - `parent` 是 entry 的父指针，和会话树的 `parent` 不是一回事。
+- `contextExcluded`（布尔）/ `contextExcludedBy`（entry id 或 `null`）：这条 entry 是否被
+  **当前有效**的 context edit 从模型上下文里排除。`true` 时 `contextExcludedBy` 是决定它的那条
+  entry 的 id；`false` 时是 `null`。两个键**总是出现**（不存在「键缺席 = 没排除」的写法）。
+  同一 target 有多条 edit 时只有**最新**一条算数（latest-wins，与引擎 `active_messages` 同一份
+  规则），restore 之后回到 `false` / `null`。**客户端不许自己推一份排除真相**：重连、fork、
+  多客户端都只看这两个字段。判据：`crates/Pi/Durable/tests/context_projection.rs`（`ctx166_`）、
+  `crates/Nous/Sessions/tests/context_projection.rs`。
+- `pi.context-edit` 是排除的审计记录：一条**没有 `model`** 的 entry（`text` 是空串），`edits` 是
+  `[{action: "omit" | "replace", target, messages?}]`。它自己永远作为历史出现在 `items` 里
+  （`?system=1` 也不过掉它），客户端可以折叠显示。
+- **这两条读法共用一份投影**：本端点与 SSE 首帧的 `snapshot.entries` 走同一个函数
+  （`storage/sessions.rs::entry_item`）。别在一个端点里补字段 —— 那会让两条路漂成两种 JSON。
 - `next` 是分页游标，`?limit=` 上限 1000。
 - `?system=1` 是回放开关：额外回 `system`（回放全部 `pi.system` 后**当前生效**的提示词，
   可能为空串），并给每条 `pi.system` 的 `items[]` 补 `delta`（它自己带来的文本）。
@@ -522,7 +536,7 @@ cacheWrite / reasoning 分项和 cost。
 |---|---|---|
 | `session` | `GET /v1/sessions` 里那一条 | 同前 |
 | `generation.message` | 正在生成的半截消息（= `live.generation.message`） | 同前 |
-| `entries` | entry 历史，**新的在前**；唯一的时间源 | 同前 |
+| `entries` | entry 历史，**新的在前**；唯一的时间源。每条带 `contextExcluded` / `contextExcludedBy`（与 `/v1/entries` 同一份投影，`#166`） | 同前（加法键） |
 | `live` | **完整 `pi.live`**：`run`（`taskId` / `inputs` / `turns` / `first` / `afterRun` / `yield`）、`generation`（`attempt` / `startedAt` / `message` / `retry` / `deferred`）、`tools`、`nestedTools`、`compactions`、`compactionFailure`、`runFailure` | 加法键 |
 | `tasks` | 活的 `tasks` 记录（`status != "terminal"`），id 升序 | 加法键 |
 | `submissions` | 还没收场的提交（`queued` / `placed` / `unanswered`），**id 升序 = 队列顺序** | 加法键 |
