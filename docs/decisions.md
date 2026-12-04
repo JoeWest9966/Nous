@@ -4307,3 +4307,32 @@ hook 决策」或把 gate 类 hook 收敛为装载期声明（deny 清单，#149
 ③ HTTP 上出现「调一次扩展工具」的入口（#159 第 3 条 / `nestedTools`）之后，
 `pi_ext_production` 应从进程内调用升级成真 `nous-app` + HTTP 的判据（装配函数已经是同一个，
 不需要再复制配置）。
+
+## 2026-12-21 · #159 第 3 条：`pi.live` 的 sleeping / waiting 槽与 `ToolSlot.entry`
+
+**拍板**：`pi.live` 这一层只加**加法字段**，不改老键语义：
+
+1. `generation.sleeping = {until?, reason}`：生成任务自己的睡眠（`retry` / `deferred`）。写入点
+   在 `pi.generation` 提交 `NextState::Sleeping` 的**同一次提交**；醒来那次提交删掉。旧文档
+   没有这个键，`Option + default` 读成「没在睡」，不是坏数据。
+2. `generation.waiting = {on: [taskId], policy?}`：生成任务在等 hook 子任务（`yield` /
+   `afterTools` / `afterRun`）。`on` 与 `NextState::Waiting` 同一次提交写入；全部终态或 run
+   收尾时删掉。它不替代工具槽的 `status`：工具 park 仍写 `tools[].status` /
+   `nestedTools[].status` 的 `sleeping` / `waiting`。
+3. `tools[].entry`：每调用结果 entry 的 id。**与 `pi.tool-result` 同一次提交**写入（`phase_tools`
+   的 `commit_then` 里把结果 entry 的 id 回填到槽），不再由 backend 的 `execute_tool_with` 先
+   把槽收尾。这样「槽说 done」与「库里有结果」不可分割。
+4. 回放：`phase_tools` 先读 `tools[].entry`，找到那条已提交的 `pi.tool-result`（id / kind /
+   `toolCallId` 三者都对）就复用它，不调 backend；找不到就重跑一次（replay-safe 的幂等键兜住
+   副作用）。`begin_tool_round` 对已有槽按 `callId` 去重，崩溃重开不会长出第二排槽。
+5. 读口：SSE 首帧的 `snapshot.live`（与 `conversation_live_query` 的同一套 `pi_chord` 重放）
+   自动带出新键 —— 不为新槽另开查询，也不新增 SSE 事件。桌面端据 `sleeping.until` /
+   `waiting.on` 显示「睡到什么时候 / 在等谁」。
+
+**为什么**：B3/B4 已把工具槽的生命周期落在 live 上，但生成层的 park 只写任务记录；「正在等
+评审任务」「等退避」在 live 上不可见。`ToolSlot.entry` 则把 A4 的「最小轮次没有每调用 entry」
+这件事补成真的每调用结果 entry，让崩溃重开有可复用的锚。
+
+**反悔点**：若将来的并行调度让「生成等工具任务」成为常态，`waiting.on` 会同时列工具任务；
+那时把 `tools[]` 与 `waiting.on` 的对应关系写进 `wire.md`，不要在客户端算。若 `reason` 需要
+更多值（例如 `compaction`），只加值、不改形状。

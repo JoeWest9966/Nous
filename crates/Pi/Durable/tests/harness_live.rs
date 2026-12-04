@@ -53,6 +53,8 @@ fn everything() -> LiveState {
         generation: Some(LiveGeneration {
             attempt: 2,
             started_at: Some(1_700_000_000_000),
+            sleeping: None,
+            waiting: None,
             message: Some(json!({"role": "assistant", "content": []})),
             retry: Some(Retry {
                 at: 1_700_000_000_000,

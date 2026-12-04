@@ -43,7 +43,7 @@
 | §7.4 系统提示词 / 段 | 段进系统提示词 | 已落（11-23；C5 #148：段按 section key 进 `sections`、`shown` 由已提交 `pi.system` 重放、`tag` 包裹与 key 校验在渲染侧、`pi.system` 收敛到一个写入口；`instructions` 最后 / 段顺序重排 / `SystemMessage` 之外的 context 裁剪未做） |
 | §7.5 reload | 扩展级重载 | 已落（#81）；发布语义归 C0 |
 | §7.6 codemode / tool-search | 模型写脚本调工具 | **不采纳**，见 §3 |
-| §8.2 `pi.live` | 类型面 + 提交纪律（每状态转换一次提交；工具槽全生命周期 + 节流发布） | 已落（D4 #153；C4 #147 加了 `run.yield` 这个加法字段；B4 #141 补齐 `nestedTools` 的全生命周期：建任务那次追加、intent 换 `running`（+实参）、park 换 `sleeping` / `waiting`、终态 `done` + `summary`、调用方结算传递删除） |
+| §8.2 `pi.live` | 类型面 + 提交纪律（每状态转换一次提交；工具槽全生命周期 + 节流发布） | 已落（D4 #153；C4 #147 加了 `run.yield` 这个加法字段；B4 #141 补齐 `nestedTools` 的全生命周期：建任务那次追加、intent 换 `running`（+实参）、park 换 `sleeping` / `waiting`、终态 `done` + `summary`、调用方结算传递删除；#159 第 3 条补 `generation.sleeping` / `generation.waiting` 与 `tools[].entry`（与 `pi.tool-result` 同一次提交，崩溃重开凭它不重跑）） |
 | §8.3 Generation | 九相位任务 | 已落（A3 #136 七相位 + C4 #147 的 `afterTools` / `yield`；`runtime_commit_then` / `runtime_spawn_then` 让「子任务 id」能在一次提交里写进 `pi.live.run` / `waiting.on`；答案 entry id 用 D1 的 `TaskRuntime::mint_id` 先铸；判据 `generation_task.rs` / `generation_hooks.rs` / `generation_adapter.rs`）。`turn.rs` 已是薄壳（#158：1086 → 384 行，旧循环零残留，resume.rs 退役） |
 | §8.4 Tool 任务 | call / execute / parked 相位 | 已落（B3 #140：`pi.tool` version 4 三相位 `call` / `execute` / `parked` + abort handler；`call` / `execute` 在 C3 #146 上带 `beforeTool` / `afterTool` 链与 gate park；调用身份 **C1 #144**） |
 | §8.5 工具轮 / maxTurns | 回合上限与结算 | 已落（A3：`tools` 相位就地跑工具、`run.turns` 落 `pi.live`、到 `maxTurns` 结算 `unanswered`/`turn_limit`） |

@@ -183,3 +183,52 @@ fn the_full_live_value_and_the_message_view_are_the_same_replay() {
     );
     let _: Value = live.clone();
 }
+
+/// `#159` 第 3 条：`generation.sleeping` / `generation.waiting` 走同一套 `pi_chord` 重放，
+/// 首帧 `snapshot.live` 不许丢槽、也不许因为新键 500。
+#[test]
+fn the_snapshot_carries_the_generation_park_slots() {
+    let path = temp_db("park-slots");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let session = Session::open(&path).unwrap();
+        session
+            .commit(
+                vec![
+                    StorageWrite::Conversation(json!({ "id": 1 })),
+                    StorageWrite::DocumentCreate {
+                        id: 100,
+                        record: pi_durable::harness::generation::live_record(100, 1),
+                        content: DocumentContent::Base {
+                            version: 0,
+                            value: json!({
+                                "generation": {
+                                    "attempt": 2,
+                                    "startedAt": 1_700_000_000_000_i64,
+                                    "sleeping": { "until": 1_700_000_010_000_i64, "reason": "retry" },
+                                    "waiting": { "on": [41], "policy": "allSettled" },
+                                }
+                            }),
+                        },
+                    },
+                ],
+                CommitOptions::default(),
+            )
+            .await
+            .expect("seed park slots");
+    });
+
+    let view = ImportedSource::open(&path)
+        .unwrap()
+        .snapshot_view(1)
+        .unwrap();
+    let live = view.live.as_ref().expect("完整 pi.live");
+    assert_eq!(
+        live["generation"]["sleeping"]["until"],
+        json!(1_700_000_010_000_i64)
+    );
+    assert_eq!(live["generation"]["sleeping"]["reason"], json!("retry"));
+    assert_eq!(live["generation"]["waiting"]["on"], json!([41]));
+    assert_eq!(live["generation"]["waiting"]["policy"], json!("allSettled"));
+    assert_eq!(live["generation"]["attempt"], json!(2));
+}

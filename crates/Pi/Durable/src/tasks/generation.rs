@@ -349,6 +349,111 @@ fn run_turns(live: &Value) -> u64 {
         .unwrap_or(0)
 }
 
+/// 在现有 `generation` 上打一个 park 标记（`#159` 第 3 条）。
+///
+/// `sleeping` / `waiting` 是**加法字段**：睡 / 等的那一刻写，醒来 / 等齐时删。这里只改这两个
+/// 键，不动 `attempt` / `startedAt` / `message`（partial 提交可能刚写过它们）。睡 / 等时清掉
+/// `message` / `retry` / `deferred`：park 的生成不流式，残留的半截与退避点会误导客户端；
+/// 需要 `retry` / `deferred` 的调用点在 `extra` 里显式写回。
+fn generation_park(
+    current: &Value,
+    attempt: u64,
+    sleeping: Option<Value>,
+    waiting: Option<Value>,
+    extra: &[(&str, Option<Value>)],
+) -> Value {
+    let mut generation = current
+        .get("generation")
+        .filter(|generation| generation.is_object())
+        .cloned()
+        .unwrap_or_else(|| json!({ "attempt": attempt }));
+    if !generation.get("attempt").is_some_and(Value::is_u64) {
+        generation["attempt"] = json!(attempt);
+    }
+    if sleeping.is_some() || waiting.is_some() {
+        if let Some(object) = generation.as_object_mut() {
+            object.remove("message");
+            object.remove("retry");
+            object.remove("deferred");
+        }
+    }
+    for (key, value) in [("sleeping", sleeping), ("waiting", waiting)] {
+        if let Some(object) = generation.as_object_mut() {
+            match value {
+                Some(value) => {
+                    object.insert(key.to_string(), value);
+                }
+                None => {
+                    object.remove(key);
+                }
+            }
+        }
+    }
+    if let Some(object) = generation.as_object_mut() {
+        for (key, value) in extra {
+            match value {
+                Some(value) => {
+                    object.insert((*key).to_string(), value.clone());
+                }
+                None => {
+                    object.remove(*key);
+                }
+            }
+        }
+    }
+    generation
+}
+
+/// 写 `generation.sleeping` / `generation.waiting` 的一次提交（与任务状态同一次）。
+async fn write_generation_park(
+    rt: &TaskRuntime,
+    input: &GenerationInput,
+    attempt: u64,
+    sleeping: Option<Value>,
+    waiting: Option<Value>,
+    extra: &[(&str, Option<Value>)],
+) -> Result<Vec<StorageWrite>, String> {
+    let live = LiveDoc::read(rt, input.live).await?;
+    let current = live.value();
+    let generation = generation_park(&current, attempt, sleeping, waiting, extra);
+    live.write(input.conversation, &[("generation", Some(generation))])
+}
+
+/// 槽上记着的这次调用的结果 entry（`pi.live.tools[].entry`）。
+fn slot_entry(live: &Value, call_id: &str) -> Option<Id> {
+    live.get("tools")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|slot| slot.get("callId").and_then(Value::as_str) == Some(call_id))?
+        .get("entry")
+        .and_then(Value::as_i64)
+}
+
+/// 凭槽上的 `entry` 找到那条已经提交的 `pi.tool-result`（#159 第 3 条：崩溃重开不重跑）。
+///
+/// 只有 id 对得上、kind 对得上、`toolCallId` 也同一次调用时才复用；任一对不上就当没有 ——
+/// 宁可重跑一次（replay-safe 的幂等键会兜住副作用），也不拿错的结果冒充。
+fn stored_tool_result(
+    entries: &[Value],
+    entry_id: Id,
+    call_id: &str,
+) -> Option<(Value, Option<Value>)> {
+    let entry = entries.iter().find(|entry| {
+        entry.get("id").and_then(Value::as_i64) == Some(entry_id)
+            && entry.get("kind").and_then(Value::as_str) == Some("pi.tool-result")
+    })?;
+    let message = entry
+        .get("model")
+        .and_then(Value::as_array)
+        .and_then(|messages| messages.first())?
+        .clone();
+    if message.get("toolCallId").and_then(Value::as_str) != Some(call_id) {
+        return None;
+    }
+    let usage = message.get("usage").cloned().filter(|usage| !usage.is_null());
+    Some((message, usage))
+}
+
 /// 终态时删 `run` / `generation`（可选写 `runFailure`）。
 fn end_fields(failure: Option<Value>) -> Vec<(&'static str, Option<Value>)> {
     vec![
@@ -1558,6 +1663,8 @@ async fn phase_prepare(
     let generation = crate::harness::live::LiveGeneration {
         attempt,
         started_at: Some(rt.now_ms().max(0) as u64),
+        sleeping: None,
+        waiting: None,
         message: baseline,
         retry: None,
         deferred: None,
@@ -1677,8 +1784,16 @@ async fn interrupted(
         until: Some(until),
         signals: Vec::new(),
     };
-    let gen = json!({ "attempt": attempt, "retry": { "at": until, "error": text } });
-    let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
+    // `#159` 第 3 条：睡在哪、为什么睡要能从 live 读出来（`retry` 仍保留给老客户端）。
+    let extra = write_generation_park(
+        rt,
+        input,
+        attempt,
+        Some(json!({ "until": until, "reason": "retry" })),
+        None,
+        &[("retry", Some(json!({ "at": until, "error": text })))],
+    )
+    .await?;
     rt.commit_with(Some(next), Vec::new(), extra)
         .await
         .map_err(|error| error.to_string())?;
@@ -1876,8 +1991,15 @@ async fn classify(
             until: Some(next_poll),
             signals: Vec::new(),
         };
-        let gen = json!({ "attempt": attempt, "deferred": { "pollAt": next_poll } });
-        let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
+        let extra = write_generation_park(
+            rt,
+            input,
+            attempt,
+            Some(json!({ "until": next_poll, "reason": "deferred" })),
+            None,
+            &[("deferred", Some(json!({ "pollAt": next_poll })))],
+        )
+        .await?;
         rt.commit_with(Some(next), Vec::new(), extra)
             .await
             .map_err(|error| error.to_string())?;
@@ -1972,8 +2094,15 @@ async fn classify(
             until: Some(until),
             signals: Vec::new(),
         };
-        let gen = json!({ "attempt": attempt, "retry": { "at": until, "error": text } });
-        let extra = live_write(rt, input.live, &[("generation", Some(gen))]).await?;
+        let extra = write_generation_park(
+            rt,
+            input,
+            attempt,
+            Some(json!({ "until": until, "reason": "retry" })),
+            None,
+            &[("retry", Some(json!({ "at": until, "error": text })))],
+        )
+        .await?;
         rt.commit_with(Some(next), Vec::new(), extra)
             .await
             .map_err(|error| error.to_string())?;
@@ -2067,7 +2196,19 @@ async fn finish_answer(
                         .write(
                             input.conversation,
                             &[
-                                ("generation", None),
+                                (
+                                    "generation",
+                                    Some(generation_park(
+                                        &current,
+                                        attempt,
+                                        None,
+                                        Some(json!({
+                                            "on": ids.children,
+                                            "policy": "allSettled"
+                                        })),
+                                        &[],
+                                    )),
+                                ),
                                 ("tools", None),
                                 (
                                     "run",
@@ -2340,6 +2481,43 @@ async fn start_tool_round(
     Ok(())
 }
 
+/// `tools` 相位的 checkpoint：每次调用结算都推进一次 `results`（`#159` 第 3 条）。
+///
+/// `results[i]` 是第 i 个调用的 `pi.tool-result` entry（没结算的是 `null`）；`controls` 给
+/// 中途崩溃后重算 `terminate` / `handoff` 用（entry 里没有控制面）。`afterTools` 的终态
+/// checkpoint 不再带 `controls`，只带 `results` 与两个布尔。
+fn tools_checkpoint(
+    cp: &Value,
+    phase: &str,
+    results: &[Option<Id>],
+    controls: &[Option<ToolControl>],
+    terminate: bool,
+    handoff: bool,
+) -> Value {
+    let mut checkpoint = json!({
+        "phase": phase,
+        "calls": cp.get("calls").cloned().unwrap_or_else(|| json!([])),
+        "assistant": cp.get("assistant").cloned().unwrap_or(Value::Null),
+        "results": results.iter().flatten().copied().collect::<Vec<Id>>(),
+        "attempt": cp.get("attempt").cloned().unwrap_or_else(|| json!(1)),
+        "model": cp.get("model").cloned().unwrap_or(Value::Null),
+        "turns": cp.get("turns").cloned().unwrap_or_else(|| json!(1)),
+        "stretch": cp.get("stretch").cloned().unwrap_or_else(|| json!(0)),
+    });
+    if phase == PHASE_TOOLS {
+        if controls.iter().any(Option::is_some) {
+            checkpoint["controls"] =
+                serde_json::to_value(controls).unwrap_or(Value::Null);
+        }
+    } else {
+        checkpoint["terminate"] = json!(terminate);
+        checkpoint["handoff"] = json!(handoff);
+    }
+    checkpoint
+}
+
+/// 一次 `pi.tool-result` 与它槽上的 `entry` **同一批**写：`commit_then` 的 `next_of` 把铸出来
+/// 的 id 填进 checkpoint，`extra_of` 用同一个 id 收尾槽。
 async fn phase_tools(
     backend: Arc<dyn GenerationBackend>,
     registry: Arc<dyn GenerationHookRegistry>,
@@ -2349,37 +2527,107 @@ async fn phase_tools(
     let _ = &registry;
     let input = input_of(task)?;
     let cp = checkpoint(task).cloned().unwrap_or(Value::Null);
-    let attempt = cp.get("attempt").and_then(Value::as_u64).unwrap_or(1);
-    let model = cp.get("model").cloned().unwrap_or(Value::Null);
-    let turns = cp.get("turns").and_then(Value::as_u64).unwrap_or(1);
-    let assistant = cp.get("assistant").and_then(Value::as_i64);
-    let stretch = cp.get("stretch").and_then(Value::as_u64).unwrap_or(0);
-
-    // 按调用顺序跑工具（spec §8.5）。
     let calls = cp
         .get("calls")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
     let now = rt.now_ms();
-    // D4 #153：入场一次提交（整轮槽 `pending`）→ 每调用 running / 进度 / done → 轮结束删槽。
-    // 这些提交在真适配器里做（`ProviderBackend`），假 backend 默认是空操作。
+    // D4 #153：入场一次提交（整轮槽 `pending`）→ 每调用 running / 进度 → 该调用的结果 entry
+    // 与槽 `done` + `entry` **同一批** → 轮结束删槽。入场 / 进度在真适配器里做。
     backend
         .begin_tool_round(&calls)
         .await
         .map_err(|error| format!("tool round begin: {error}"))?;
-    let mut drafts = Vec::new();
-    let mut controls: Vec<Option<ToolControl>> = Vec::new();
-    let mut results: Vec<(String, Option<Value>)> = Vec::new();
-    for call in &calls {
+
+    let mut call_ids: Vec<String> = Vec::with_capacity(calls.len());
+    let mut result_ids: Vec<Option<Id>> = vec![None; calls.len()];
+    // 旧 checkpoint（`#159` 之前）没有 `results` / `controls`：缺省就是「一个都还没结算」。
+    if let Some(committed) = cp.get("results").and_then(Value::as_array) {
+        for (index, id) in committed.iter().filter_map(Value::as_i64).enumerate() {
+            if let Some(slot) = result_ids.get_mut(index) {
+                *slot = Some(id);
+            }
+        }
+    }
+    let mut controls: Vec<Option<ToolControl>> = vec![None; calls.len()];
+    if let Some(committed) = cp.get("controls").and_then(Value::as_array) {
+        for (index, control) in committed.iter().enumerate() {
+            if let Some(slot) = controls.get_mut(index) {
+                *slot = serde_json::from_value(control.clone()).ok();
+            }
+        }
+    }
+
+    // 回放锚：槽上的 `entry` 指向一条已提交的 `pi.tool-result` 就复用它，不重跑工具。
+    let replay_live = LiveDoc::read(rt, input.live).await?;
+    let replay_live = replay_live.value();
+    let entries = rt
+        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    for (index, call) in calls.iter().enumerate() {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
         let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
         let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+        call_ids.push(call_id.to_string());
+
+        if result_ids[index].is_none() {
+            if let Some(entry_id) = slot_entry(&replay_live, call_id) {
+                if stored_tool_result(&entries, entry_id, call_id).is_some() {
+                    result_ids[index] = Some(entry_id);
+                }
+            }
+        }
+
+        // 槽上有可复用的结果（崩溃前已提交）：只推进 checkpoint 并收尾槽，不调 backend。
+        if let Some(entry_id) = result_ids[index] {
+            let finish_live = LiveDoc::read(rt, input.live).await?;
+            let finish_snapshot = finish_live.snapshot.clone();
+            let next_results = result_ids.clone();
+            let next_controls = controls.clone();
+            let next_cp = tools_checkpoint(
+                &cp,
+                PHASE_TOOLS,
+                &next_results,
+                &next_controls,
+                false,
+                false,
+            );
+            let call_id = call_id.to_string();
+            rt.commit_then(
+                Vec::new(),
+                Vec::new(),
+                move |_| {
+                    Some(NextState::Running {
+                        checkpoint: next_cp.clone(),
+                    })
+                },
+                move |_| {
+                    let Some(snapshot) = finish_snapshot.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    Ok(crate::harness::live::finish_tool_slots(
+                        input.live,
+                        snapshot,
+                        &[(call_id.clone(), Some(entry_id))],
+                    )
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .collect())
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            continue;
+        }
+
         let result = backend
             .execute_tool_with(call_id, name, arguments)
             .await;
-        controls.push(result.control.clone());
-        results.push((name.to_string(), result.usage.clone()));
+        controls[index] = result.control.clone();
+        let usage_writes = record_tool_usage(rt, &[(name.to_string(), result.usage.clone())]).await?;
         // 结果消息本身也带上工具自报的 usage（spec §8.4），记账由提交点并进 `pi.usage.tools`。
         let mut message = json!({
             "role": "toolResult",
@@ -2392,12 +2640,58 @@ async fn phase_tools(
         if let Some(usage) = &result.usage {
             message["usage"] = usage.clone();
         }
-        drafts.push(EntryDraft::new(
+        let draft = EntryDraft::new(
             "pi.tool-result",
             with_actor(json!({ "model": [message] }), &input),
-        ));
+        );
+        let finish_live = LiveDoc::read(rt, input.live).await?;
+        let finish_snapshot = finish_live.snapshot.clone();
+        let base_results = result_ids.clone();
+        let next_controls = controls.clone();
+        let extra_results = result_ids.clone();
+        let next_cp = cp.clone();
+        let call_id = call_id.to_string();
+        let committed = rt
+            .commit_then(
+                vec![draft],
+                usage_writes,
+                move |ids| {
+                    let mut results = base_results.clone();
+                    results[index] = ids.entries.first().copied();
+                    Some(NextState::Running {
+                        checkpoint: tools_checkpoint(
+                            &next_cp,
+                            PHASE_TOOLS,
+                            &results,
+                            &next_controls,
+                            false,
+                            false,
+                        ),
+                    })
+                },
+                move |ids| {
+                    let Some(snapshot) = finish_snapshot.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    let mut results = extra_results.clone();
+                    results[index] = ids.entries.first().copied();
+                    let entry = results[index];
+                    Ok(crate::harness::live::finish_tool_slots(
+                        input.live,
+                        snapshot,
+                        &[(call_id.clone(), entry)],
+                    )
+                    .map_err(|error| error.to_string())?
+                    .into_iter()
+                    .collect())
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        result_ids[index] = committed.entry_ids.first().copied();
     }
-    // 本轮的控制（spec §8.5）：每个结果都 terminate=true 才终止；handoff 取调用顺序里最后一个。
+
+    // 全部调用都结算了：算这一轮的控制面，然后进 `afterTools`。
     let terminate = !calls.is_empty()
         && controls
             .iter()
@@ -2406,6 +2700,7 @@ async fn phase_tools(
         .iter()
         .rev()
         .find_map(|control| control.as_ref().and_then(|c| c.handoff.clone()));
+    let mut drafts = Vec::new();
     // handoff：在工具结果之后追加一条 head=`self` 的 `pi.reset`，下一次请求就在新上下文。
     if let Some(text) = &handoff {
         let mut fields = serde_json::Map::new();
@@ -2421,36 +2716,31 @@ async fn phase_tools(
         }
         drafts.push(EntryDraft::new("pi.reset", Value::Object(fields)));
     }
-    let result_count = calls.len();
-    backend
-        .end_tool_round()
-        .await
-        .map_err(|error| format!("tool round end: {error}"))?;
-    // 一次提交：结果 entry（按调用序）+ reset（如果有）+ 工具自报的 usage（同批记账）
-    // + checkpoint 转 `afterTools`。
-    let usage_writes = record_tool_usage(rt, &results).await?;
+    let final_cp = tools_checkpoint(
+        &cp,
+        PHASE_AFTER_TOOLS,
+        &result_ids,
+        &controls,
+        terminate,
+        handoff.is_some(),
+    );
     rt.commit_then(
         drafts,
-        usage_writes,
-        |ids| {
+        Vec::new(),
+        move |_| {
             Some(NextState::Running {
-                checkpoint: json!({
-                    "phase": PHASE_AFTER_TOOLS,
-                    "assistant": assistant,
-                    "results": ids.entries[..result_count.min(ids.entries.len())].to_vec(),
-                    "attempt": attempt,
-                    "model": model,
-                    "turns": turns,
-                    "terminate": terminate,
-                    "handoff": handoff.is_some(),
-                    "stretch": stretch,
-                }),
+                checkpoint: final_cp.clone(),
             })
         },
         |_| Ok(Vec::new()),
     )
     .await
     .map_err(|error| error.to_string())?;
+    // 轮结束：整键删 `tools`（生成回 request 的那次提交，上游同一条）。
+    backend
+        .end_tool_round()
+        .await
+        .map_err(|error| format!("tool round end: {error}"))?;
     Ok(())
 }
 
@@ -2504,6 +2794,8 @@ async fn phase_after_tools(
         }
         if !children.is_empty() {
             let stretch = cp.get("stretch").cloned().unwrap_or(json!(0));
+            let live = LiveDoc::read(rt, input.live).await?;
+            let current = live.value();
             rt.spawn_children(
                 children,
                 Vec::new(),
@@ -2527,7 +2819,26 @@ async fn phase_after_tools(
                         }),
                     })
                 },
-                |_| Ok(Vec::new()),
+                |ids| {
+                    Ok(live
+                        .write(
+                            input.conversation,
+                            &[(
+                                "generation",
+                                Some(generation_park(
+                                    &current,
+                                    attempt,
+                                    None,
+                                    Some(json!({
+                                        "on": ids.children,
+                                        "policy": "allSettled"
+                                    })),
+                                    &[],
+                                )),
+                            )],
+                        )
+                        .unwrap_or_default())
+                },
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -2882,16 +3193,35 @@ async fn phase_retry(
     task: &TaskRecord,
     rt: &TaskRuntime,
 ) -> Result<(), String> {
+    let input = input_of(task)?;
     let attempt = attempt_of(task);
     let until = checkpoint(task)
         .and_then(|checkpoint| checkpoint.get("until"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
     if until > rt.now_ms().max(0) as u64 {
-        // 提前醒：同一 checkpoint 再睡。
-        rt.sleep_until(until, checkpoint(task).cloned().unwrap_or(Value::Null))
-            .await
-            .map_err(|error| error.to_string())?;
+        // 提前醒：同一 checkpoint 再睡。`#159` 第 3 条：旧文档没有 `sleeping` 也在这里补上，
+        // 让「睡到什么时候、为什么」在 park 之后读得到。
+        let extra = write_generation_park(
+            rt,
+            &input,
+            attempt,
+            Some(json!({ "until": until, "reason": "retry" })),
+            None,
+            &[],
+        )
+        .await?;
+        rt.commit_with(
+            Some(NextState::Sleeping {
+                checkpoint: checkpoint(task).cloned().unwrap_or(Value::Null),
+                until: Some(until),
+                signals: Vec::new(),
+            }),
+            Vec::new(),
+            extra,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         return Ok(());
     }
     let next = NextState::Running {
@@ -2911,7 +3241,11 @@ async fn phase_retry(
             next_checkpoint
         },
     };
-    rt.commit_state(next).await.map_err(|error| error.to_string())?;
+    // 到点了：`sleeping` / `retry` 一起删，别让客户端还显示在睡。
+    let extra = write_generation_park(rt, &input, attempt, None, None, &[("retry", None)]).await?;
+    rt.commit_with(Some(next), Vec::new(), extra)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok(())
 }
 
@@ -2933,9 +3267,32 @@ async fn phase_poll(
         return interrupted(backend, task, rt, &input, attempt).await;
     }
     if poll_at > rt.now_ms().max(0) as u64 {
-        rt.sleep_until(poll_at, cp).await.map_err(|e| e.to_string())?;
+        // `#159` 第 3 条：睡在 provider 的延后响应上也要能从 live 读出来。
+        let extra = write_generation_park(
+            rt,
+            &input,
+            attempt,
+            Some(json!({ "until": poll_at, "reason": "deferred" })),
+            None,
+            &[("deferred", Some(json!({ "pollAt": poll_at })))],
+        )
+        .await?;
+        rt.commit_with(
+            Some(NextState::Sleeping {
+                checkpoint: cp,
+                until: Some(poll_at),
+                signals: Vec::new(),
+            }),
+            Vec::new(),
+            extra,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
         return Ok(());
     }
+    // 到点了：先去 `sleeping` / `deferred`，再去拿响应（拿不到时 retry 会重新写）。
+    let extra = write_generation_park(rt, &input, attempt, None, None, &[("deferred", None)]).await?;
+    rt.commit_writes(extra).await.map_err(|e| e.to_string())?;
     if backend.resolve_model(&model).is_none() {
         let message = "Model is not available".to_string();
         end_unanswered(
@@ -3067,16 +3424,32 @@ async fn phase_finish(
             })
         },
         |ids| {
+            let attempt = cp.get("attempt").and_then(Value::as_u64).unwrap_or(1);
             Ok(live
                 .write(
                     input.conversation,
-                    &[(
-                        "run",
-                        Some(run_fields(
-                            &current,
-                            &[("afterRun", Some(json!({ "tasks": ids.children })))],
-                        )),
-                    )],
+                    &[
+                        (
+                            "generation",
+                            Some(generation_park(
+                                &current,
+                                attempt,
+                                None,
+                                Some(json!({
+                                    "on": ids.children,
+                                    "policy": "allSettled"
+                                })),
+                                &[],
+                            )),
+                        ),
+                        (
+                            "run",
+                            Some(run_fields(
+                                &current,
+                                &[("afterRun", Some(json!({ "tasks": ids.children })))],
+                            )),
+                        ),
+                    ],
                 )
                 .unwrap_or_default())
         },
