@@ -1168,3 +1168,18 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：`entry_item(id, record, &excluded)` 三个参数一个都不能省 —— 直查版 `exclusions_query`
   （`json_extract(record,'$.edits')`）、导入版 `fold_edits`，同一条 latest-wins；#166 的判据钉着
   三条读面（整段 / 分页 / 导出）逐字段相等。
+
+## 2026-12-24 · context-edit 走 `admit` 会「忙时排队」，与 409 契约相反
+
+- 症状：端点声明「忙时 409、不排队」，忙时却安静地排进 `pi.inbox`，这一轮结束后才生效。
+- 根因：`harness::inbox::is_display_only` 判的是「没有 `model` / `head` / `edits`」，
+  而 context-edit 的 write 只要有 `edits` 就不算 display-only，`admit_locked` 于是走排队分支。
+- 解：命令里在**同一把写锁内**显式判 `pi.live.run`（`conversation_is_busy`）→ `Conflict`；
+  别把 `is_display_only` 改宽（inbox 的所有排队判定都挂在它上面）。
+
+## 2026-12-24 · 幂等重放被「忙时 409」挡在门外
+
+- 症状：客户端重发同一个 `requestId`，明明第一次成功了，却收到 409；重试永远 409。
+- 根因：判忙写在幂等锚之前 —— 重放路径被当成新请求。
+- 解：顺序钉死「会话存在 → 锚命中回执 → 判忙 → 校验」；`ctx167_a_replay_is_answered_even_while_the_session_is_busy`
+  用负向哨兵守着（把判忙挪到锚之前，这条必红）。

@@ -4499,3 +4499,35 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 `has_edits` 拆列并与 `conversation_id` 同索引；**别**在读面里缓存一份排除表。② 若 Desk 需要「谁取消
 的」审计灰态，再讨论让 restore 也带 `contextExcludedBy`（当前契约写死 `null`）。③ 若 fork 子会话
 开始展示父会话的行，排除表必须跟着扩到 fork 链 —— 那是契约改动，先改 `wire.md`。
+
+## 2026-12-24 · #167：context-edit 首版「忙时 409、不排队」
+
+承接 #166。本票把 #164–#166 的库面接上 HTTP：`POST /v1/sessions/:id/context/exclusions`、
+`agent.features.contextExclusions`、wire 与判据。
+
+**决定**：
+
+1. **忙就拒，不排队**。判定口径是 `pi.live.run` 非 null（与 `submissions::admit_locked` 同一句），
+   **不是** fork 那种「有非 terminal task」。理由：排除动作改变的是**下一轮**的取材；轮到一半
+   排进队里，等这一轮结束再无声生效，用户看到的是「我刚点了排除，这一轮的答案却还是旧上下文」——
+   比明确拒绝更糟。反悔信号：若 Desk 的真实需求是「这一轮结束后自动应用」，再讨论排进
+   `pi.inbox`（那要连带 `whenBusy` 三态与 `display-only` 判定一起改，见下一条）。
+2. **判忙在命令的写锁里**（`set_context_exclusions` → `conversation_is_busy`），**不在 handler**
+   （先查后写会留缝隙）。这同时是不走 `admit` 的原因：`admit` 对带 `edits` 的 write 判成
+   「非 display-only」，忙时必然排队 —— 那正是第 1 条要避免的。
+3. **重放先于判忙**。同 `requestId` 的重放是「这件事已经做完了」的证明；先判忙会把一次成功的写
+   换成 409，客户端只能无限重试。顺序：会话存在 → 幂等锚命中（直接回执）→ 判忙 → 跨 type 冲突 →
+   窗口 / 工具组校验 → 铸 id → 一次提交。
+4. **`gaps` 进 400 回包体**（`SessionError::IncompleteToolGroup`）。`ServerError` 没有对应的结构化
+   格子，所以这个变体只在本 crate 的 `IntoResponse` 里成形；`Server` 那层过渡 `From` 把它降成文案
+   （那条路上没有 handler 会产出它）。**不许**把 id 拼进中文 `error` 串里 —— Desk 与判据都解析
+   `gaps`。
+5. **端点、能力、文档同源**：`routes()` 一行 → `_routes` / capabilities / openapi 三处自动跟上；
+   `agent.features.contextExclusions` 与 `wire.md` 的 `<!-- agent-capabilities -->` 段逐字段相等
+   （`client_contract.rs` 守着）。
+
+**反悔点**：① 若「不排队」被用户否掉，改法只有一条：让 context-edit 也走 `admit`，并给它一个
+显式的「忙时 409」开关 —— **不要**顺手把 `is_display_only` 改宽（它现在说「有空 `edits` 就带上下文
+语义」，改它会波及 inbox 的所有排队判定）。② 若 400 的 `gaps` 上要加「建议一起选」的 id 全集，
+先改 `wire.md` 与 `ToolGroupGap`，再让 Desk 跟。③ 若读面要「谁排除的」（审计人），那是
+`pi.context-edit` entry 的 `actor`，不是新字段。

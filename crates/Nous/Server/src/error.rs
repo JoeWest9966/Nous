@@ -91,9 +91,9 @@ impl std::error::Error for ServerError {}
 
 pub type Result<T> = std::result::Result<T, ServerError>;
 
-/// 会话层错误（`nous_sessions::SessionError`）→ 本层。十个变体一对一。
+/// 会话层错误（`nous_sessions::SessionError`）→ 本层。
 ///
-/// 这层 `From` 是过渡期的接住网：17 条端点还写在 `routes.rs` 里的时候，它们用
+/// 这层 `From` 是过渡期的接住网：18 条端点还写在 `routes.rs` 里的时候，它们用
 /// `Result<T, ServerError>`；搬进插件之后只剩 `SessionError::into_refusal()` 一个出口。
 impl From<nous_sessions::SessionError> for ServerError {
     fn from(error: nous_sessions::SessionError) -> Self {
@@ -105,6 +105,11 @@ impl From<nous_sessions::SessionError> for ServerError {
             E::NotFound(m) => ServerError::NotFound(m),
             E::Conflict(m) => ServerError::Conflict(m),
             E::Validation { field, problem } => ServerError::Validation { field, problem },
+            // #167 的结构化 400 只在本 crate 的 `IntoResponse` 里成形（`gaps` 表）；
+            // `ServerError` 没有对应的格子，这条过渡路径上降成文案（没有 handler 会走到这里）。
+            E::IncompleteToolGroup { gaps } => {
+                ServerError::BadRequest(nous_sessions::SessionError::IncompleteToolGroup { gaps }.to_string())
+            }
             E::PreconditionFailed(m) => ServerError::PreconditionFailed(m),
             E::Locked(m) => ServerError::Locked(m),
             E::ServiceUnavailable(m) => ServerError::ServiceUnavailable(m),

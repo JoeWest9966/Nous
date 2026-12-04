@@ -475,6 +475,82 @@ cacheWrite / reasoning 分项和 cost。
   `crates/Nous/Server/tests/extension_injection.rs`、`crates/Nous/Server/tests/c5_sections_restart.rs`、
   `nous-ext-probe frame-selection`。
 
+### POST /v1/sessions/:id/context/exclusions（#167）
+
+让模型**看不见**若干条 entry，或把看见的权利还回去。只写一条审计 entry
+（`pi.context-edit`），不改老 entry 一个字节。
+
+请求：
+
+```json
+{ "action": "exclude", "entryIds": [42, 43], "requestId": "ctx-8f21" }
+```
+
+- `action` 封闭两值：`exclude`（追加 `omit`）/ `restore`（追加 `replace`）。别的值 **400**。
+- `entryIds` 必填、非空；乱序 / 重复都收，服务端去重后按**升序**（规范顺序）落库与回执。
+- `requestId` **必填**（会话级幂等锚，与 `POST /messages` 共用同一个名字空间）。
+- 加法字段可带：未知键一律忽略（协议哑，服务端不加 `deny_unknown_fields`）。
+
+成功 **200**：
+
+```json
+{ "requestId": "ctx-8f21", "status": "done", "entryId": 57, "entryIds": [42, 43] }
+```
+
+- `entryId` 是这次追加的 `pi.context-edit` entry；`0` = 这一批没有任何状态变化
+  （例如重复 exclude 已排除的目标），因此没有铸 entry，只有幂等锚更新。
+- `entryIds` 是**请求**去重后的规范顺序；真正改变的子集藏在 entry 的 `edits` 里
+  （`/v1/entries` 的 `items[]` 不带 `edits`，要读审计原文就走 SSE 的 `entry_appended`，
+  或看目标的 `contextExcluded` / `contextExcludedBy`）。
+
+幂等：同 `requestId` 重放**原样**返回第一次的这份回执，不新增 entry（`## 幂等回执的提交边界`
+那条总口径，本端点不另立规则）。重放**先于判忙**：一次已经成功的写不会因为重试时会话正忙
+被换成 409。
+
+错误：
+
+| 码 | 什么时候 | 回包体 |
+|---|---|---|
+| 400 | body 不合法（缺 `action` / `entryIds` / `requestId`、`entryIds` 空、action 不封闭） | `{error}` |
+| 400 | 目标不合法：不在本会话 fork 可见链 / 超出最新 1000 条窗口 / 在最新 head 标记之前 / 是 `pi.reset` / `pi.compaction` 边界 / 没有 `model` / restore 一个当前没被排除的目标 | `{error}` |
+| 400 | 工具调用组只选了一半（assistant 的 `toolCall.id` 与 `pi.tool-result` 的 `toolCallId` 必须同批同态） | `{error, gaps}` |
+| 404 | 会话不存在 | `{error}` |
+| 409 | **会话正忙**（`pi.live.run` 非 null）：**不排队**，等这一轮跑完再发 | `{error}` |
+
+- `gaps` 是机器可读的缺口表，一条一格：
+  `[{callId, selectedEntryId, missingEntryId}]` —— 这一批选了谁、同组还缺谁。**不要**去解析
+  `error` 字符串里的 id。
+- 409 的判定与 `POST /messages` 的 `whenBusy` **不是**同一套：那一套是「忙就排队」，
+  这里是「忙就拒绝」。理由：排除动作改变的是**下一轮**的取材，轮到一半改它只会让人看不懂
+  这一轮的答案。要反悔很简单 —— 这一轮结束后重发（`requestId` 仍可复用来判重）。
+- 一次请求 = 一次提交：entry 与幂等锚同批落库、同批广播；校验全在**同一把写锁**里做完，
+  所以批量**要么全成、要么一条都不落**，不会有半成品。
+
+语义边界（与另外三件事的关系）：
+
+- **entry 字段**：被排除的目标在 `/v1/entries` 上仍是 `contextExcluded: true` +
+  `contextExcludedBy: <审计 entry 的 id>`；restore 之后回到 `false` / `null`。
+  `pi.context-edit` 自己**永远**出现在 `items` 里（审计可见性）。
+- **SSE**：不新增事件族。这条写就是一次普通提交 → `entry_appended`，`entry` 是库里的原始
+  record（`kind: "pi.context-edit"`，`edits` 是**完整数组**，`replace` 带 `messages`）。
+  别指望这帧里有 `/v1/entries` 那些投影字段（`text` / `parent` / `contextExcluded`）——
+  重连拿 `snapshot` 才是权威面。
+- **fork**：不复制 entry，只写 `parent.at`。所以排在 fork 点**之后**的 context edit 在子会话
+  读不到，排在 fork 点**之前**（含 fork 点本身）的照旧生效 —— 没有额外规则，也没有新端点。
+- **compaction**：摘要取材与 `active_messages` 用**同一份** omit / replace（latest-wins），
+  所以被排除的内容不会进下一次摘要；`restore` 之后原文重新进上下文。`pi.context-edit`
+  **不是**上下文边界（边界只有 `pi.reset` / `pi.compaction`）。
+- **usage**：不记账。排除 / 恢复不产生 token，也不动 `usage` 文档。
+- **`nothing_to_answer`**：如果把当前活动窗口里的 entry **全部**排除，下一轮模型手里就没有
+  可回答的内容，那一轮可能收敛成 `unanswered`（`reason: "nothing_to_answer"`）。
+  这是调用方自己的选择，不是引擎的 bug；客户端应当把这条终态当成「没内容可答」而不是
+  「引擎坏了」（`unanswered` 的定义见 `POST /v1/sessions/:id/messages` 一节与 SSE 的
+  `submission` 帧）。
+
+判据：`crates/Nous/Server/tests/context_exclusions_endpoints.rs`（`ctx167_`：200 / 幂等 /
+400+`gaps` / 404 / 409 / 三处声明同源）、`crates/Pi/Durable/tests/context_edit.rs`（`ctx167_`：
+忙时拒且不留锚）。能力门：`/v1/capabilities` 的 `agent.features.contextExclusions`。
+
 ### GET /v1/sessions/:id/events —— SSE
 
 连上先推一帧 `snapshot`，然后是增量事件。**这是桌面的心跳，也是最容易写坏的一层。**
@@ -487,7 +563,7 @@ cacheWrite / reasoning 分项和 cost。
 | `message_start` | `message.role === "assistant"` | user/system 也发，只有 assistant 该开口一个气泡 |
 | `message_update` | `changes[]` | 见下 |
 | `message_end` | `entry.kind === "pi.assistant"` 时收尾 | 助手气泡结束，把攒的字定稿 |
-| `entry_appended` | `entry.kind` | 别的标签页 / 客户端加的东西；`pi.user` `pi.tool-result` 才补 |
+| `entry_appended` | `entry.kind` | 别的标签页 / 客户端加的东西；`pi.user` `pi.tool-result` 才补。`pi.context-edit` 也走这一帧（全量 `edits`，没有投影字段） |
 | `submission` | `record.status === "unanswered"` 时弹错误 | `record.reason` / `record.detail` 是「没答上来」的原因 |
 | `task_failed` | `message` `taskId` | 只在任务进入终态且 `outcome.status == "failed"` 时发；中途状态与成功的终态都不发 |
 | `tool_execution_start` | `toolCallId` `toolName` | 开一个工具卡片 |
@@ -846,6 +922,7 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
     "followUp": true,
     "reset": false,
     "handoff": false,
+    "contextExclusions": true,
     "compaction": { "configure": true, "manual": false, "auto": false, "triggers": [] },
     "nestedTools": { "snapshot": true, "events": false },
     "backgroundTasks": { "observe": true, "signal": true, "abort": false }
