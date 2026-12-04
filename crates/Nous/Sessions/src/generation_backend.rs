@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pi_ai::provider::{DeferredProvider, SimpleStreamOptions};
+use pi_ai::provider::SimpleStreamOptions;
 use pi_ai::tool::ToolResultPartial;
 use pi_ai::types::DeferredHandle;
 use pi_ai::{Context, Message, Model, TextContentOrImage};
