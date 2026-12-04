@@ -2568,6 +2568,20 @@ async fn phase_tools(
         .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
         .await
         .map_err(|error| error.to_string())?;
+    // checkpoint 说结算过、但那条 entry 不在库里（或身份对不上）→ 当没结算，重跑一次。
+    // 「slot 说完成但库里没 entry」与「checkpoint 说有结果但 entry 没了」都这样收敛。
+    for (index, id) in result_ids.iter_mut().enumerate() {
+        let call_id = calls
+            .get(index)
+            .and_then(|call| call.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if let Some(entry_id) = *id {
+            if stored_tool_result(&entries, entry_id, call_id).is_none() {
+                *id = None;
+            }
+        }
+    }
 
     for (index, call) in calls.iter().enumerate() {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");

@@ -953,6 +953,39 @@ async fn s159_a_replayed_tool_result_is_reused_from_the_slot_entry_without_execu
 }
 
 #[tokio::test]
+async fn s159_a_checkpoint_result_without_its_entry_reruns_and_finishes_with_one() {
+    let path = temp_db("live-result-no-entry");
+    seed_base_file(&path).await;
+    let input = input_at(300, None);
+    // checkpoint 说 call-0 的结算是 entry 999，但库里根本没有 999：当没结算重跑。
+    seed_running(
+        &path,
+        &input,
+        json!({
+            "phase": "tools",
+            "attempt": 1,
+            "model": { "provider": "fake", "modelId": "m" },
+            "turns": 1,
+            "calls": [{ "type": "toolCall", "id": "call-0", "name": "read", "arguments": {} }],
+            "results": [999],
+        }),
+    )
+    .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>).await;
+    scheduler.reconcile_task(task_id).await.unwrap();
+    let record = pump(&scheduler, &clock, task_id).await;
+    assert_eq!(outcome_of(&record)["status"], json!("completed"));
+    assert_eq!(backend.tool_count(), 1, "checkpoint 的结果 entry 不在库里：重跑一次");
+    assert_eq!(tool_result_entries(&path).len(), 1, "重跑后落且只落一条结果 entry");
+    drop(session);
+}
+
+#[tokio::test]
 async fn s159_a_done_slot_without_an_entry_reruns_and_finishes_with_one() {
     let path = temp_db("live-done-no-entry");
     seed_base_file(&path).await;
