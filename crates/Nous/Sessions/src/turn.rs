@@ -166,6 +166,9 @@ pub struct HarnessTurnDriver {
     tool_hooks: Option<Arc<dyn ToolHookRegistry>>,
     /// #160 A：进程外扩展运行时（扩展工具的 execute 接 `call_tool_resumed`）。未装 = 只有内置工具。
     ext_tools: Option<Arc<library_extend::Runtime>>,
+    /// #160 A：判据注入的 ToolBackend（生产是 SessionToolBackend；这里给「走同一条
+    /// pi.generation + pi.tool + 调度器 + SQLite 生产驱动、只换工具后端叶子」的判据用。
+    tool_backend_override: Option<Arc<dyn pi_durable::tasks::tool::ToolBackend>>,
 }
 
 impl HarnessTurnDriver {
@@ -179,6 +182,7 @@ impl HarnessTurnDriver {
             materials: None,
             tool_hooks: None,
             ext_tools: None,
+            tool_backend_override: None,
         }
     }
 
@@ -217,6 +221,15 @@ impl HarnessTurnDriver {
     /// 装上进程外扩展运行时（#160 A2：扩展工具经 `call_tool_resumed` 执行）。
     pub fn with_extension_tools(mut self, ext: Arc<library_extend::Runtime>) -> Self {
         self.ext_tools = Some(ext);
+        self
+    }
+
+    /// 判据注入：换掉工具后端叶子，其余（任务机器 / 调度器 / 提交纪律）不变。
+    pub fn with_tool_backend(
+        mut self,
+        backend: Arc<dyn pi_durable::tasks::tool::ToolBackend>,
+    ) -> Self {
+        self.tool_backend_override = Some(backend);
         self
     }
 }
@@ -283,15 +296,19 @@ impl TurnDriver for HarnessTurnDriver {
             .await
             .map_err(|error| error.to_string())?;
         let callable = self.runtime.tools.callable_for(&agent_state);
-        let tool_backend = Arc::new(crate::tool_backend::SessionToolBackend::new(
-            self.session.clone(),
-            self.runtime.clone(),
-            self.materials.clone(),
-            live,
-            conversation,
-            callable,
-            self.ext_tools.clone(),
-        ));
+        let tool_backend: Arc<dyn pi_durable::tasks::tool::ToolBackend> =
+            match self.tool_backend_override.clone() {
+                Some(backend) => backend,
+                None => Arc::new(crate::tool_backend::SessionToolBackend::new(
+                    self.session.clone(),
+                    self.runtime.clone(),
+                    self.materials.clone(),
+                    live,
+                    conversation,
+                    callable,
+                    self.ext_tools.clone(),
+                )),
+            };
         let machinery = ToolMachinery {
             backend: tool_backend,
             hooks: self
