@@ -4417,3 +4417,37 @@ gate block fail-closed / 嵌套两槽父子 identity 不追加顶层 entry / exe
    模型可见声明」的装载投影（现在生产 ToolSet 只有内置工具，扩展经 `with_extension_tools`
    只在解析 / 执行面接进任务语义）；③ `with_tool_backend` 若被生产误用会绕开
    `SessionToolBackend` —— 它只该出现在判据里（文档钉死）。
+
+## 2026-12-22 · #160 B：真 provider deferred polling 与请求链接进生产
+
+1. **`ProviderBackend::fetch_deferred` / `cancel_deferred` 接线**：durable 面的 handle JSON
+   还原成 `pi_ai::DeferredHandle`，走 `Provider::deferred()` 的 `stream_deferred`（与请求同一
+   条事件流 / 同一个 abort token），再经 `generation::stream_response` 收敛 —— partial 节拍、
+   终态纪律与请求相位完全同一条。`cancel_deferred` 在 abort handler 收敛时调（失败只记不改
+   结局，上游同语义）。pi-ai 的 `DeferredProvider` 面已存在（faux 也有 long-poll 脚本面），
+   本票没加 provider trait 扩展，只加了 faux 的 `pending_deferred_polls()` 观测口。
+2. **错误分类落生产**：`isRetryableAssistantError`（上游 `packages/ai/src/utils/retry.ts` 的
+   移植，`nous-ai-types/src/utils/retry.rs`，lookbehind 用边界字符类改写）在
+   `assistant_value` 里把 `stopReason:"error"` 的消息补上 `errorMessage` + `retryable`。
+   不补这层，生产路径的瞬态 provider 错误（overloaded / 限流 / 传输断）永远进不了
+   `pi.generation` 的重试。同时请求消息解析从「静默丢」改为「显式失败（按可重试处置）」。
+3. **睡着的 abort 也要收敛**：`drive_task` 的唤醒条件加 `abort_requested` —— spec §5.4
+   「abort mark 让 pending 工作到达它的 abort handler」，睡在 deferred pollAt 上的任务被取消
+   时不能等睡醒。判据：`b160_abort_during_deferred_poll_stops_polling`（轮询停、任务
+   `aborted`、submission `unanswered`/`reason:"aborted"`）。
+4. **合成 abort 消息补全形状**：`commands::terminal_body` 没有 partial 可搬时的兜底消息
+   从 `{role, content, stopReason}` 补成完整 `AssistantMessage`（api/provider/model/usage/
+   timestamp 零值）—— 它会进转录、被下一轮请求解析，缺字段在 2 的严格解析下会让取消后的
+   每次重试都失败。
+5. **`HarnessTurnDriver::with_max_turns`**：判据注入缝（生产 maxTurns 由 `pi.agent` 设置决定，
+   当前生产装配不设上限）。
+
+**判据**：`crates/Nou/Sessions/tests/b160_deferred.rs` 八条（poll 成功 / still-deferred 再睡 /
+retry 后成功 / 耗尽 4 次封顶 / turn_limit / kill-9 重开续跑不重发 / abort 停轮询 /
+beforeProviderRequest 替换 body 真到 provider）+ retry 分类器单测（`nous-ai-types` lib）。
+
+**反悔点**：① `is_retryable_assistant_error` 的模式串是**判据级**移植（覆盖上游两大类主
+   干，非逐条 100% 对齐；新增措辞随上游 retry.ts 演进再补）；② classify 的 retry 分支目前
+   **不落** error entry（库层 #136 既有行为，spec §8.3 说「append the error entry and sleep」）
+   —— 归 durable 层后续票，不在 B 的生产接缝里顺手改；③ `with_max_turns` 同
+   `with_tool_backend`，只该出现在判据里。

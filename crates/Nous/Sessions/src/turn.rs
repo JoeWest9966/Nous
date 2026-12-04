@@ -169,6 +169,8 @@ pub struct HarnessTurnDriver {
     /// #160 A：判据注入的 ToolBackend（生产是 SessionToolBackend；这里给「走同一条
     /// pi.generation + pi.tool + 调度器 + SQLite 生产驱动、只换工具后端叶子」的判据用。
     tool_backend_override: Option<Arc<dyn pi_durable::tasks::tool::ToolBackend>>,
+    /// #160 B：判据注入的 `maxTurns`（`with_max_turns`）。
+    max_turns: Option<u64>,
 }
 
 impl HarnessTurnDriver {
@@ -183,6 +185,7 @@ impl HarnessTurnDriver {
             tool_hooks: None,
             ext_tools: None,
             tool_backend_override: None,
+            max_turns: None,
         }
     }
 
@@ -232,6 +235,13 @@ impl HarnessTurnDriver {
         self.tool_backend_override = Some(backend);
         self
     }
+
+    /// 判据注入（#160 B）：这一轮的 `maxTurns`（生产由 `pi.agent` 的设置决定，当前生产
+    /// 装配不设上限；判据用这里钉住 turn_limit 结算）。`None` = 不设上限。
+    pub fn with_max_turns(mut self, max_turns: Option<u64>) -> Self {
+        self.max_turns = max_turns;
+        self
+    }
 }
 
 #[async_trait]
@@ -269,7 +279,7 @@ impl TurnDriver for HarnessTurnDriver {
             self.interval_ms,
             prefill.as_ref().map(prefill_text).filter(|text| !text.is_empty()),
             context.messages.clone(),
-            None,
+            self.max_turns,
         );
         let backend = match &self.materials {
             Some(materials) => backend.with_materials(materials.clone()),

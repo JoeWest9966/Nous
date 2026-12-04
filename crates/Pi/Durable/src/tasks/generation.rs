@@ -4288,13 +4288,15 @@ async fn drive_task(
             }
             TaskStatus::Sleeping => {
                 // 睡着的任务**不进「现在可跑」集合**（评审 fixspec ②）：只由 signal 投递
-                // （B2 `ready_signal`）或 deadline 到期唤醒。没到点也没值 → 这一轮**不推进**
-                // 它：不空转（旧代码立刻 `run_task_now` → 相位再睡，热自旋），也不拿
-                // `clock.wait_until` 阻塞整轮（那绕过 §5.6 的 onWake / 轮询契约）。
+                // （B2 `ready_signal`）、deadline 到期，或 abort mark 唤醒。没到点、没值、
+                // 没人取消 → 这一轮**不推进**它：不空转（旧代码立刻 `run_task_now` → 相位再睡，
+                // 热自旋），也不拿 `clock.wait_until` 阻塞整轮（那绕过 §5.6 的 onWake / 轮询契约）。
+                // abort mark（#160 B3：poll 期间取消）：spec §5.4「abort mark 让 pending 工作
+                // 到达它的 abort handler」—— 睡着也一样要收敛，不能等到 pollAt。
                 let due = sleep_deadline(&record)
                     .map(|until| until <= clock.now_ms())
                     .unwrap_or(false);
-                if due || signals::ready_signal(&record).is_some() {
+                if due || signals::ready_signal(&record).is_some() || record.abort_requested {
                     scheduler
                         .run_task_now(task_id, mode)
                         .await

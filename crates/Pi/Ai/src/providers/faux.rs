@@ -6,7 +6,7 @@
 //!
 //! v1 scope (per plan): text/thinking/tool-call blocks, `streamWithDeltas`
 //! throttling, abort via `CancellationToken`, usage estimate, and error-on-empty.
-//! Deferred responses (long-poll) are out of scope for v1 — left as a TODO.
+//! Deferred responses are scripted via `push_deferred_poll` (the #160 B long-poll surface).
 
 use crate::event_stream::{
     create_assistant_message_event_stream_with_cancellation, AssistantMessageEventStream,
@@ -363,6 +363,11 @@ impl FauxProvider {
     /// Queue one scripted deferred-poll result.
     pub fn push_deferred_poll(&self, poll: DeferredPoll) {
         self.deferred_polls.lock().unwrap().push(poll);
+    }
+
+    /// Still-queued deferred polls（#160 B 判据：abort 后轮询必须停 —— 队列不再被消费）。
+    pub fn pending_deferred_polls(&self) -> usize {
+        self.deferred_polls.lock().unwrap().len()
     }
 
     /// Build a faux provider carrying a single default model, sharing `script`.
