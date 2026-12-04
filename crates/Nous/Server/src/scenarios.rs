@@ -31,7 +31,7 @@ pub enum Source {
     Both,
 }
 
-/// 一条场景的目录项。`covers` 直接对票面第 6 节的 11 条编号。
+/// 一条场景的目录项。`covers` 直接对票面第 6 节的 11 条编号（`0` = 后续票追加的场景，不属那张编号表）。
 #[derive(Clone, Copy, Debug)]
 pub struct Scenario {
     pub name: &'static str,
@@ -41,7 +41,8 @@ pub struct Scenario {
     pub source: Source,
 }
 
-/// 11 条场景。顺序就是票面第 6 节的顺序。
+/// 11 条场景（`#156` §6）+ `#168` 追加的一条（`context-edit`，`covers: 0` = 不在那份编号里）。
+/// 顺序就是票面第 6 节的顺序，追加项排最后。
 pub const CATALOG: &[Scenario] = &[
     Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider },
     Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State },
@@ -54,6 +55,10 @@ pub const CATALOG: &[Scenario] = &[
     Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State },
     Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State },
     Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider },
+    // #168：上下文排除 / 恢复的**可写**现场（会话空闲、三段带 `model` 的历史）。
+    // 判据在 `tests/faux_scenarios.rs` + `tests/context_edit_sse.rs`：客户端自己 POST
+    // `/context/exclusions`，看 `entry_appended` 与重连 `snapshot` 的灰态。
+    Scenario { name: "context-edit", title: "上下文排除 / 恢复（exclude / restore）", covers: 0, source: Source::State },
 ];
 
 /// `NOUS_FAUX_SCENARIO` 的读取口（空串 = 没设）。只给组装根用。
@@ -384,6 +389,21 @@ fn state_writes(name: &str) -> Vec<StorageWrite> {
             ),
         ],
 
+        // 12（#168）：上下文排除 / 恢复的可写现场 —— 会话**空闲**（没有 `pi.live.run`），
+        // 三段带 `model` 的历史都可以当排除目标。客户端 POST 之后由引擎追加
+        // `pi.context-edit`、发 `entry_appended`、并在重连快照里给出灰态。
+        "context-edit" => vec![
+            user_entry(10, "one", now),
+            entry(
+                11,
+                "pi.assistant",
+                json!([{ "role": "assistant", "timestamp": now + 1,
+                         "content": [{ "type": "text", "text": "two" }] }]),
+                json!({ "reason": "done" }),
+            ),
+            user_entry(12, "three", now + 2),
+        ],
+
         other => {
             // 目录与分支必须一一对应：漏一条就是判据空转。
             debug_assert!(false, "scenario {other} has no state fixture");
@@ -398,14 +418,25 @@ mod tests {
 
     #[test]
     fn the_catalog_covers_the_tickets_eleven_scenarios_with_unique_names() {
-        assert_eq!(CATALOG.len(), 11);
         let mut names: Vec<_> = CATALOG.iter().map(|scenario| scenario.name).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 11, "场景名不许重复");
-        let mut covers: Vec<_> = CATALOG.iter().map(|scenario| scenario.covers).collect();
+        assert_eq!(names.len(), CATALOG.len(), "场景名不许重复");
+        // #156 §6 的 11 条一条不少（`covers` 1..=11）；`covers: 0` 是追加场景
+        // （`#168` 的 `context-edit`），不算进那张编号表。
+        let mut covers: Vec<_> = CATALOG
+            .iter()
+            .map(|scenario| scenario.covers)
+            .filter(|covers| *covers != 0)
+            .collect();
         covers.sort_unstable();
         assert_eq!(covers, (1..=11).collect::<Vec<u8>>(), "票面 11 条一条不少");
+        let appended: Vec<_> = CATALOG
+            .iter()
+            .filter(|scenario| scenario.covers == 0)
+            .map(|scenario| scenario.name)
+            .collect();
+        assert_eq!(appended, ["context-edit"], "追加场景要显式列在这里");
     }
 
     #[test]
