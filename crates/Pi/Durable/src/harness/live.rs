@@ -367,6 +367,16 @@ pub struct LiveGeneration {
     /// `serde(default)`，读到 `None` 就走回退路径，不是坏数据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
+    /// 这一轮正睡在哪里（`#159` 第 3 条）：`until` 是唤醒时刻，`reason` 是为什么睡
+    /// （`retry` / `deferred`）。加法字段：老文档没有这个键，读到 `None` 不是坏数据。
+    /// 与任务记录的 `sleeping` 状态同一次提交；醒来那一刻删掉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeping: Option<GenerationSleeping>,
+    /// 这一轮正等着谁（`#159` 第 3 条）：`on` 是还没终态的子任务 id，`policy` 是 join 规则。
+    /// 加法字段；等齐（或 run 结束）时删掉。工具槽自己的 `sleeping` / `waiting` 仍在
+    /// [`ToolSlot::progress`] 上，这里说的是**这一轮生成**在等谁。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<GenerationWaiting>,
     /// 已提交的节流 partial：**整条 assistant 消息的 JSON 形态**，不是 `AssistantMessage` 结构体
     /// （文档里存的是 JSON）。上游类型是 `JsonRepresentation<AssistantMessage>`，同一个意思。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,6 +387,31 @@ pub struct LiveGeneration {
     /// provider 侧延后响应，等它到点再轮询。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deferred: Option<Deferred>,
+}
+
+/// 这一轮生成睡在哪里（`#159` 第 3 条）。形状照任务状态的 `sleeping`：`until` 是唤醒时刻；
+/// `reason` 是 sleep 的来由（本库只写 `retry` / `deferred`，客户端只显示不解释）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationSleeping {
+    /// 唤醒时刻（epoch ms）。上游任务状态的 `sleeping` 可以没有 `until`（只等 signal）；
+    /// 生成这一层今天不写这种，但键保留可选，客户端不必假设它总在。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// 为什么睡：`retry`（等退避）/ `deferred`（等 provider 的延后响应）。
+    pub reason: String,
+}
+
+/// 这一轮生成在等谁（`#159` 第 3 条）。形状照任务状态的 `waiting`：`on` 是子任务 id，
+/// `policy` 是 join 规则（`allSettled` / `any`）。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationWaiting {
+    /// 还没终态的子任务 id，按创建序。
+    pub on: Vec<Id>,
+    /// join 规则；缺省 = 上游 `allSettled`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
 }
 
 /// 重试退避。
@@ -793,8 +828,9 @@ pub fn set_tool_output(
 
 /// 把槽标成 `unoffered`（spec §7.3：请求里没提供这个工具）。任务不跑，结果由调用方写错误结果。
 ///
-/// 这是**加法字段**（上游 `unoffered?: true`）且与收尾同一次提交：客户端在这一次提交里就看到
-/// 「这次调用没被提供」，不会先看到 `running` 再消失。
+/// 这是**加法字段**（上游 `unoffered?: true`）。这里**只标 `unoffered`，不进 `done`**：
+/// `done` 与结果 entry 必须同一次提交（`#159` 第 3 条），所以收尾留给 `finish_tool_slots`；
+/// 否则会出现「槽说完成、库里还没有 `pi.tool-result`」的半截态。
 pub fn unoffer_tool_slot(
     live: Id,
     snapshot: &crate::StoredDocument,
@@ -809,12 +845,6 @@ pub fn unoffer_tool_slot(
         .set(
             &[Seg::key("tools"), Seg::index(index), Seg::key("unoffered")],
             Value::Bool(true),
-        )
-        .map_err(|error| HarnessError::Ops(error.to_string()))?;
-    draft
-        .set(
-            &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
-            Value::String("done".into()),
         )
         .map_err(|error| HarnessError::Ops(error.to_string()))?;
     Ok(Some(delta_write(live, snapshot, draft)?))
@@ -856,6 +886,69 @@ pub fn finish_tool_slot(
             .map_err(|error| HarnessError::Ops(error.to_string()))?;
     }
     Ok(Some(delta_write(live, snapshot, draft)?))
+}
+
+/// 一轮工具收尾的**合批**版本（`#159` 第 3 条）：每个调用的结果 entry 与 `done` 状态
+/// **同一次提交**。上游在终态提交里连结果 entry 一起写；本库的 `pi.tool-result` entry 由
+/// `pi.generation` 的提交点铸，所以调用方把「调用 id → entry id」一次交进来。
+///
+/// 槽不在就不碰它（上游同一条「槽只在存在时更新」）。缺 `entry` 的槽（faulted / 孤儿）
+/// 由 [`finish_tool_slot`] 处理；这里只处理有结果 entry 的那批。
+pub fn finish_tool_slots(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    entries: &[(String, Option<Id>)],
+) -> Result<Option<StorageWrite>, HarnessError> {
+    let current = Revision::new(snapshot.version as u64);
+    let mut draft = Draft::new(&snapshot.value, current);
+    let mut changed = false;
+    for (call_id, entry) in entries {
+        let Some(index) = tool_index(&snapshot.value, call_id) else {
+            continue;
+        };
+        draft
+            .set(
+                &[Seg::key("tools"), Seg::index(index), Seg::key("status")],
+                Value::String("done".into()),
+            )
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+        for key in ["output", "droppedBytes", "droppedLines", "details", "diagnostics"] {
+            draft
+                .remove(&[
+                    Seg::key("tools"),
+                    Seg::index(index),
+                    Seg::key(key),
+                ])
+                .map_err(|error| HarnessError::Ops(error.to_string()))?;
+        }
+        let path = [Seg::key("tools"), Seg::index(index), Seg::key("entry")];
+        match entry {
+            Some(entry) => draft
+                .set(&path, Value::from(*entry))
+                .map_err(|error| HarnessError::Ops(error.to_string()))?,
+            None => draft
+                .remove(&path)
+                .map_err(|error| HarnessError::Ops(error.to_string()))?,
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let trusted = draft
+        .prepare(current)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    if trusted.is_empty() {
+        return Ok(None);
+    }
+    let ops = trusted.into_ops();
+    Ok(Some(StorageWrite::DocumentChange {
+        id: live,
+        content: DocumentContent::Delta {
+            version: snapshot.version,
+            ops: Value::Array(Encoder::new().encode(&ops)),
+        },
+    }))
 }
 
 /// `pi.live.nestedTools` 里 `task_id` 那个槽的下标。

@@ -530,6 +530,26 @@ cacheWrite / reasoning 分项和 cost。
 | `signals` | 还没消费 / 没过期的等待键：`{taskId, signal, version?, key, deadline?, arrived}`。`arrived:true` = 值已到、任务还没消费（early signal） | 加法键 |
 | `context` | 当前上下文起点：`{startEntryId, boundary:{entryId, kind, head}}`。`pi.reset` 的 `head` 是自己；`pi.compaction` 的 `head` 是第一条保留的 entry（库里渲染成 `parent`）；两者都没有 = `startEntryId:null`（从第一条起） | 加法键 |
 
+**`pi.live` 的 park / 结果槽（`#159` 第 3 条，全部是加法键）**：
+
+- `generation.sleeping`（对象，缺席 = 没在睡）：`{ until?, reason }`。`until` 是唤醒时刻
+  （epoch ms）；`reason` 是为什么睡，今天两个值 `retry`（等退避）/ `deferred`（等 provider
+  的延后响应）。睡的那一刻与任务记录的 `sleeping` 同一次提交，醒来 / 收尾的那次提交删掉。
+- `generation.waiting`（对象，缺席 = 没在等）：`{ on: [taskId], policy? }`。`on` 是还没终态的
+  子任务 id（按创建序），`policy` 今天只有 `allSettled`，缺省也按它解释。全部终态或 run
+  结束时删掉。**工具调用自己的 `sleeping` / `waiting` 仍在 `live.tools[].status` 上**；这一对
+  回答的是「这一轮生成在睡 / 在等谁」。
+- `live.tools[].entry`（数字，缺席 = 工具任务 faulted / 孤儿 / 还没结果）：这次调用的
+  `pi.tool-result` entry id。它与那条 entry **同一次提交**写入；崩溃重开后引擎凭它复用已提交
+  的结果，不重跑 replay-safe 工具。槽变成 `done` 而没有 `entry`（旧半截态）会被重跑并补上，
+  不会留下「说完成、库里没结果」的槽。
+- `live.nestedTools[]` 是 B4 的嵌套调用槽（`parentCallId` / `parentTaskId` / `taskId` /
+  `arguments` / `summary`），父子关系与状态（含 `sleeping` / `waiting`）都在这张表里；它只有
+  `snapshot`，没有 SSE 增量帧。
+
+客户端只显示不解释：老客户端读到未知键不会坏，新客户端也别把 `sleeping` / `waiting` 当成
+「这一轮已经结束」的信号 —— 它们只是说这一轮暂时不产字。
+
 **慢消费者：`broadcast::Lagged` 后关流，不 `continue`。** 服务端不替客户端重放补丁流
 （`docs/streaming.md` §2.2：补丁流不是可独立应用的快照）。落后超过通道容量、或未发送
 字节撞 1MB 硬顶，这条 SSE 连接就被关闭；客户端重连拿一份新 `snapshot`。没有

@@ -1111,3 +1111,7 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：`mint_id` / `commit` 是 `&mut Storage`，`self.storage.as_ref()` 只给 `&Storage`。
 - 解：写路径用 `as_mut()`（`probe_storage(&mut self)`）；只读的 `entries_of` / `document_view`
   继续 `as_ref()`，别把整个 `Audit` 的读面也改成 `&mut`。
+
+- 症状：`ToolSlot.entry` 想「结果 entry 与槽收尾同一次提交」，但 `d4_between_two_tools_…` 变红。
+- 根因：一轮所有结果攒到最后一次提交，第二个工具 running 时第一个还挂着 `running`，工具之间不是 base。
+- 解：结果 entry 改成**每调用一次提交**（`phase_tools` 的 `commit_then`），槽 `done + entry` 与它同批；`controls` 进 checkpoint 供中途崩溃重算。

@@ -1163,6 +1163,17 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
     );
     // 任务能读到 `pi.live.run.yield.answer`（hook 在答案存在之前就跑了）。
     assert_eq!(live(&path)["run"]["yield"]["answer"], json!(answer_id));
+    // #159 第 3 条：等待期 live 要列出被等的子任务。
+    let waiting_on = pi_durable::tasks::waiting_on(&record).unwrap_or_default();
+    assert_eq!(
+        live(&path)["generation"]["waiting"]["on"],
+        json!(waiting_on),
+        "generation.waiting 列出被等的子任务"
+    );
+    assert_eq!(
+        live(&path)["generation"]["waiting"]["policy"],
+        json!("allSettled")
+    );
 
     // 跑评审任务 → 「太短，继续」；generation 续跑并给出第二个答案，再评一次（这次放行）。
     let tasks_now = tasks(&path);
@@ -1191,6 +1202,14 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
     let record = pump_generation(&scheduler, &clock, task_id).await;
     assert_eq!(status_of(&record), TaskStatus::Terminal);
     assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    assert!(
+        live(&path)
+            .get("generation")
+            .and_then(|generation| generation.get("waiting"))
+            .is_none(),
+        "全部终态后 waiting 槽要清掉：{}",
+        live(&path)
+    );
     let outcome = generation::GenerationOutcome {
         outcome: record.state["outcome"].clone(),
         entry_id: record.state["outcome"]["result"]["entryId"].as_i64(),

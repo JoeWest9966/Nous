@@ -19,7 +19,7 @@ use pi_ai::{Content, Context, Message, Model, TextContentOrImage};
 use pi_durable::harness::clock::Clock;
 use pi_durable::harness::generation::{self, StreamRequest};
 use pi_durable::harness::live::{
-    self, admit_tool_slots, append_tool_output, end_tool_slots, finish_tool_slot, set_tool_output,
+    self, admit_tool_slots, append_tool_output, end_tool_slots, set_tool_output,
     start_tool_slot, unoffer_tool_slot, SlotProgress, ToolSlot, ToolStatus,
 };
 use pi_durable::session::{CommitOptions, Session};
@@ -251,7 +251,25 @@ impl GenerationBackend for ProviderBackend {
             return Ok(());
         }
         commit_live_change(&self.session, self.live, |snapshot| {
-            admit_tool_slots(self.live, snapshot, &slots)
+            // 崩溃重开会再次走到 `tools` 相位：已有的槽按 `callId` 认，不重复入场
+            // （`#159` 第 3 条：槽上的 `entry` 是复用已提交结果的锚）。
+            let existing: Vec<&str> = snapshot
+                .value
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|slot| slot.get("callId").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let missing: Vec<ToolSlot> = slots
+                .iter()
+                .filter(|slot| !existing.contains(&slot.progress.call_id.as_str()))
+                .cloned()
+                .collect();
+            admit_tool_slots(self.live, snapshot, &missing)
         })
         .await
     }
@@ -262,15 +280,12 @@ impl GenerationBackend for ProviderBackend {
         name: &str,
         arguments: Value,
     ) -> ToolExecution {
-        // 请求里没提供这个工具（spec §7.3）：槽标 `unoffered`（与收尾同一次提交），不跑工具。
+        // 请求里没提供这个工具（spec §7.3）：槽只标 `unoffered`，不跑工具；`done` 与结果
+        // entry 由 `pi.generation` 的提交点同批写（`#159` 第 3 条）。
         // 这一条同时兜住 `modelTools` 收窄与 `callers:["tools"]` —— 工具之间的调用不走这条门。
         let offered = match self.agent().await {
             Ok(agent) => agent.offers(name),
             Err(error) => {
-                let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                    finish_tool_slot(self.live, snapshot, call_id, None)
-                })
-                .await;
                 return ToolExecution::error(error);
             }
         };
@@ -284,19 +299,10 @@ impl GenerationBackend for ProviderBackend {
         let tools = match self.call_tools() {
             Ok(tools) => tools,
             Err(error) => {
-                // 槽没跑过（pending → done，不进 running）：状态转换照样自带一次提交。
-                let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                    finish_tool_slot(self.live, snapshot, call_id, None)
-                })
-                .await;
                 return ToolExecution::error(format!("environment error: {error}"));
             }
         };
         let Some(tool) = tools.get(name) else {
-            let _ = commit_live_change(&self.session, self.live, |snapshot| {
-                finish_tool_slot(self.live, snapshot, call_id, None)
-            })
-            .await;
             return ToolExecution::error(format!("unknown tool: {name}"));
         };
         // pending → running：一次提交，不被节流闸住（D4 #153）。
@@ -322,10 +328,8 @@ impl GenerationBackend for ProviderBackend {
             .await;
         // 终局 flush（等在飞的那次落定，再补最后一截），然后 running → done。
         publisher.stop_and_flush().await;
-        let _ = commit_live_change(&self.session, self.live, |snapshot| {
-            finish_tool_slot(self.live, snapshot, call_id, None)
-        })
-        .await;
+        // 收尾（`done` + 结果 `entry`）由 `pi.generation` 的提交点与那条 `pi.tool-result`
+        // 同一次提交写（`#159` 第 3 条）；这里只停下进度发布器。
         match executed {
             Ok(result) => {
                 let terminate = result.terminate;

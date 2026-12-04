@@ -423,6 +423,11 @@ pub async fn classify(
         let generation = super::live::LiveGeneration {
             attempt: request.attempt,
             started_at: None,
+            sleeping: Some(super::live::GenerationSleeping {
+                until: Some(poll_at_ms),
+                reason: "deferred".to_string(),
+            }),
+            waiting: None,
             message: None,
             retry: None,
             deferred: Some(Deferred { poll_at: poll_at_ms }),
@@ -448,6 +453,11 @@ pub async fn classify(
         let generation = super::live::LiveGeneration {
             attempt: request.attempt,
             started_at: None,
+            sleeping: Some(super::live::GenerationSleeping {
+                until: Some(at_ms),
+                reason: "retry".to_string(),
+            }),
+            waiting: None,
             message: None,
             retry: Some(Retry { at: at_ms, error: error.clone() }),
             deferred: None,

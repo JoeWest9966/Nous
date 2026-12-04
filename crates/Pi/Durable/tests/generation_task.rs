@@ -22,7 +22,7 @@ use pi_durable::tasks::{
     status, sleep_deadline, InvocationMode, Scheduler, TaskDefinition, TaskStatus,
 };
 use pi_durable::types::TaskRecord;
-use pi_durable::StorageWrite;
+use pi_durable::{Storage, StorageWrite};
 use serde_json::{json, Value};
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -377,6 +377,37 @@ fn submission_status(path: &PathBuf) -> Value {
         .find(|record| record["id"] == json!(200))
         .cloned()
         .unwrap_or(Value::Null)
+}
+
+/// 会话 2 的 `pi.live` 当前值（没有文档就是 `Null`）。
+fn live_value(path: &PathBuf) -> Value {
+    Storage::open_read_only(path)
+        .unwrap()
+        .materialize(100, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .map(|document| document.value)
+        .unwrap_or(Value::Null)
+}
+
+fn tool_result_entries(path: &PathBuf) -> Vec<Value> {
+    let storage = Storage::open_read_only(path).unwrap();
+    storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 2,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items
+        .into_iter()
+        .filter(|entry| entry["kind"] == json!("pi.tool-result"))
+        .collect()
 }
 
 // ── 判据 1：7 个 phase 任意一个崩溃 → 从该 checkpoint 续跑，不重复发请求 ─────────
@@ -802,6 +833,207 @@ async fn a3_empty_context_fails_nothing_to_answer_without_a_request() {
     assert_eq!(backend.stream_count(), 0, "无对象可答时不发请求");
     assert_eq!(submission_status(&path)["status"], json!("unanswered"));
     assert_eq!(submission_status(&path)["reason"], json!("nothing_to_answer"));
+}
+
+// ── #159 第 3 条：`pi.live.generation` 的 sleeping / ToolSlot.entry ─────────────
+
+#[tokio::test]
+async fn s159_retry_sleep_is_readable_with_until_and_reason_then_clears() {
+    let path = temp_db("live-sleeping");
+    seed_base_file(&path).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![
+        Step::Error {
+            message: "rate limited".to_string(),
+            retryable: true,
+        },
+        Step::Text("answer after retry".into()),
+    ]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>).await;
+    let task_id = generation::start(&session, &scheduler, &input_at(300, None))
+        .await
+        .unwrap();
+
+    // 第一次驱动停在 retry 睡眠：live 上要能读到「睡到什么时候、为什么」。
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(outcome.parked, "retry 退避未到点：parked");
+    let live = live_value(&path);
+    assert_eq!(live["generation"]["sleeping"]["until"], json!(2_000));
+    assert_eq!(live["generation"]["sleeping"]["reason"], json!("retry"));
+    assert_eq!(live["generation"]["retry"]["at"], json!(2_000));
+
+    // 到点续跑：`sleeping` / `retry` 不许留在 live 上。
+    clock.advance(1_000);
+    let outcome = generation::drive_to_end(&scheduler, task_id, clock.clone())
+        .await
+        .unwrap();
+    assert!(!outcome.parked);
+    let live = live_value(&path);
+    assert!(
+        live.get("generation").and_then(|g| g.get("sleeping")).is_none(),
+        "醒来后 sleeping 槽要清掉：{live}"
+    );
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    drop(session);
+}
+
+#[tokio::test]
+async fn s159_a_replayed_tool_result_is_reused_from_the_slot_entry_without_executing() {
+    let path = temp_db("live-replay-entry");
+    seed_base_file(&path).await;
+    // 「结果已提交、槽位还没更新」的半截态：entry 900 已经在库里，槽上记着它。
+    let session = Arc::new(Session::open(&path).unwrap());
+    session
+        .commit(
+            vec![
+                StorageWrite::Entry(json!({
+                    "id": 900,
+                    "conversationId": 2,
+                    "kind": "pi.tool-result",
+                    "model": [{
+                        "role": "toolResult",
+                        "toolCallId": "call-0",
+                        "toolName": "read",
+                        "content": [{ "type": "text", "text": "already done" }],
+                        "isError": false,
+                        "timestamp": 0,
+                    }],
+                })),
+                StorageWrite::DocumentCreate {
+                    id: 100,
+                    record: pi_durable::harness::generation::live_record(100, 2),
+                    content: pi_durable::DocumentContent::Base {
+                        version: 0,
+                        value: json!({
+                            "run": { "taskId": 0, "inputs": [200], "turns": 1 },
+                            "tools": [{
+                                "callId": "call-0",
+                                "name": "read",
+                                "status": "running",
+                                "entry": 900,
+                            }],
+                        }),
+                    },
+                },
+            ],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    drop(session);
+
+    let input = input_at(300, None);
+    seed_running(
+        &path,
+        &input,
+        json!({
+            "phase": "tools",
+            "attempt": 1,
+            "model": { "provider": "fake", "modelId": "m" },
+            "turns": 1,
+            "calls": [{ "type": "toolCall", "id": "call-0", "name": "read", "arguments": {} }],
+        }),
+    )
+    .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>).await;
+    scheduler.reconcile_task(task_id).await.unwrap();
+    let record = pump(&scheduler, &clock, task_id).await;
+    assert_eq!(outcome_of(&record)["status"], json!("completed"));
+    assert_eq!(backend.tool_count(), 0, "凭槽上的 entry 复用结果，工具不重跑");
+    assert_eq!(tool_result_entries(&path).len(), 1, "不追加第二条结果 entry");
+    drop(session);
+}
+
+#[tokio::test]
+async fn s159_a_checkpoint_result_without_its_entry_reruns_and_finishes_with_one() {
+    let path = temp_db("live-result-no-entry");
+    seed_base_file(&path).await;
+    let input = input_at(300, None);
+    // checkpoint 说 call-0 的结算是 entry 999，但库里根本没有 999：当没结算重跑。
+    seed_running(
+        &path,
+        &input,
+        json!({
+            "phase": "tools",
+            "attempt": 1,
+            "model": { "provider": "fake", "modelId": "m" },
+            "turns": 1,
+            "calls": [{ "type": "toolCall", "id": "call-0", "name": "read", "arguments": {} }],
+            "results": [999],
+        }),
+    )
+    .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>).await;
+    scheduler.reconcile_task(task_id).await.unwrap();
+    let record = pump(&scheduler, &clock, task_id).await;
+    assert_eq!(outcome_of(&record)["status"], json!("completed"));
+    assert_eq!(backend.tool_count(), 1, "checkpoint 的结果 entry 不在库里：重跑一次");
+    assert_eq!(tool_result_entries(&path).len(), 1, "重跑后落且只落一条结果 entry");
+    drop(session);
+}
+
+#[tokio::test]
+async fn s159_a_done_slot_without_an_entry_reruns_and_finishes_with_one() {
+    let path = temp_db("live-done-no-entry");
+    seed_base_file(&path).await;
+    let session = Arc::new(Session::open(&path).unwrap());
+    session
+        .commit(
+            vec![StorageWrite::DocumentCreate {
+                id: 100,
+                record: pi_durable::harness::generation::live_record(100, 2),
+                content: pi_durable::DocumentContent::Base {
+                    version: 0,
+                    value: json!({
+                        "run": { "taskId": 0, "inputs": [200], "turns": 1 },
+                        "tools": [{ "callId": "call-0", "name": "read", "status": "done" }],
+                    }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    drop(session);
+
+    let input = input_at(300, None);
+    seed_running(
+        &path,
+        &input,
+        json!({
+            "phase": "tools",
+            "attempt": 1,
+            "model": { "provider": "fake", "modelId": "m" },
+            "turns": 1,
+            "calls": [{ "type": "toolCall", "id": "call-0", "name": "read", "arguments": {} }],
+        }),
+    )
+    .await;
+    let task_id = task_of(&path).await.first().unwrap().id;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("answer".into())]);
+    let (session, scheduler) =
+        reopen_scheduler(&path, clock.clone(), backend.clone() as Arc<dyn GenerationBackend>).await;
+    scheduler.reconcile_task(task_id).await.unwrap();
+    let record = pump(&scheduler, &clock, task_id).await;
+    assert_eq!(outcome_of(&record)["status"], json!("completed"));
+    assert_eq!(backend.tool_count(), 1, "slot 说 done 但没有 entry：重跑一次收敛");
+    assert_eq!(tool_result_entries(&path).len(), 1, "重跑后落且只落一条结果 entry");
+    drop(session);
 }
 
 // ── fixspec ②：睡着的任务不进「现在可跑」集合（signal / deadline 才醒） ────────────
