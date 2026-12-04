@@ -20,6 +20,8 @@
 //! 中止与 fork 的前置条件（会话存在、没有活跃任务）在这里判，因为它们是会话语义，
 //! 不是 HTTP 语义。
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use pi_chord::context::Context;
 use pi_chord::watch::WatchEnd;
 use serde_json::{json, Value};
@@ -28,11 +30,33 @@ use crate::actor::Actor;
 use crate::harness::agent::AgentState;
 use crate::harness::generation::LIVE_KIND;
 use crate::storage::writes::{CopySource, StorageWrite};
+use crate::tasks::generation::TRANSCRIPT_ENTRY_LIMIT;
 use crate::types::{EntryRecord, TerminalReason};
 use crate::{DocumentContent, DocumentPoint, DocumentQuery, Id, Storage, StorageError};
 
 use super::session_document::{merge_session_document, session_scope_document, upsert_session_document};
 use super::{publication_of, CommitPublication, Session, SessionEnd, SessionError};
+
+/// 工具组不闭合时的一条缺口（#165 第 5 条）。**结构化**，不把 id 拼进中文串：
+/// `callId` 是 provider 的调用 id，`selectedEntryId` 是这一批里选了的那一半，
+/// `missingEntryId` 是同组必须一起选、但这一批缺的那一半。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolGroupGap {
+    pub call_id: String,
+    pub selected_entry_id: Id,
+    pub missing_entry_id: Id,
+}
+
+impl std::fmt::Display for ToolGroupGap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "entry {} (tool call {}) needs entry {} in the same batch",
+            self.selected_entry_id, self.call_id, self.missing_entry_id
+        )
+    }
+}
 
 /// 命令失败。`Session` 是「会话已经不能用了」，另外三条是调用方要看到的语义错误。
 #[derive(Debug)]
@@ -40,6 +64,9 @@ pub enum CommandError {
     BadRequest(String),
     NotFound(String),
     Conflict(String),
+    /// 400：工具调用组只选了一半（#165 第 5 条）。`gaps` 给机器读（Desk / #167 的 400 体），
+    /// 不塞进 message 字符串里。
+    IncompleteToolGroup { gaps: Vec<ToolGroupGap> },
     Session(SessionError),
 }
 
@@ -49,6 +76,16 @@ impl std::fmt::Display for CommandError {
             CommandError::BadRequest(message)
             | CommandError::NotFound(message)
             | CommandError::Conflict(message) => f.write_str(message),
+            CommandError::IncompleteToolGroup { gaps } => {
+                write!(f, "tool call groups must be excluded or restored together: ")?;
+                for (index, gap) in gaps.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{gap}")?;
+                }
+                Ok(())
+            }
             CommandError::Session(error) => write!(f, "{error}"),
         }
     }
@@ -2294,8 +2331,8 @@ pub async fn restore_conversation(
 // submissions 里属于别的 type → 400。方向是「别的提交占了这个锚」→ 命令拒；命令自己的回执
 // 不写进 submissions（那是 #167 的 HTTP 面要统一的事）。
 //
-// 边界：活动窗口 / 批量原子性 / 工具组闭合在 #165，读面投影在 #166，HTTP 在 #167。这里只做
-// 「目标在本会话存在」这一层（不存在 / 跨会话 → 400），不做活动窗口校验。
+// 边界：读面投影在 #166，HTTP 在 #167。活动窗口 / 批量原子 / 工具组闭合由 #165 落在本命令里
+// （同一把写锁内校验，校验失败不落任何写）。
 // ---------------------------------------------------------------------------
 
 /// 会话作用域的单例文档：`pi.context-edit` 的回执锚。
@@ -2323,8 +2360,10 @@ pub struct ContextEditRequest {
 
 /// 回执：重放时**原样**返回这一份（不重新推导）。
 ///
-/// `entry_id` 是这次追加的 `pi.context-edit` entry；`entry_ids` 是去重后的规范顺序
-/// （升序），也是 `edits[].target` 的顺序。
+/// `entry_id` 是这次追加的 `pi.context-edit` entry；`0` 表示这一批没有改变任何状态
+/// （例如重复 exclude 已排除的目标），因此没有铸新 entry。
+/// `entry_ids` 是请求去重后的规范顺序（升序），重放与回执都按它；`edits` 只覆盖其中
+/// **真正改变状态**的子集（见 #165 第 6 条）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextEditOutcome {
@@ -2390,7 +2429,7 @@ pub async fn set_context_exclusions(
             )));
         }
 
-        // 规范顺序 = 升序（去重后）。回执与 edits 用同一份，重放才可能逐字段相等。
+        // 规范顺序 = 升序（去重后）。回执回的是请求全集；edits 只覆盖真正改变状态的子集。
         let mut targets = request.entry_ids.clone();
         targets.sort_unstable();
         targets.dedup();
@@ -2400,37 +2439,21 @@ pub async fn set_context_exclusions(
             ));
         }
 
-        // 目标必须在本会话。活动窗口 / fork 可见链 / 工具组闭合是 #165 的判据，这里不抢。
-        let mut edits = Vec::with_capacity(targets.len());
-        for target in &targets {
-            let Some((entry, _)) = storage.entry_in_conversation(request.conversation, *target)? else {
-                return Err(CommandError::BadRequest(format!(
-                    "entry {target} does not belong to session {}",
-                    request.conversation
-                )));
-            };
-            match request.action {
-                ContextEditAction::Exclude => {
-                    edits.push(json!({ "action": "omit", "target": target }));
-                }
-                ContextEditAction::Restore => {
-                    // 内容只由引擎从库里读：客户端不回传 messages。没有 `model` 的展示 /
-                    // 控制 entry（`pi.reset` 的纯重置、`pi.context-edit` 自己…）不是内容来源。
-                    let Some(model) = entry.get("model").and_then(Value::as_array) else {
-                        return Err(CommandError::BadRequest(format!(
-                            "entry {target} has no model messages to restore"
-                        )));
-                    };
-                    edits.push(json!({
-                        "action": "replace",
-                        "target": target,
-                        "messages": model,
-                    }));
-                }
-            }
-        }
-
-        let entry_id = storage.mint_id()?;
+        // #165：活动窗口 + 边界 / 展示 entry + 工具组闭合。全部在**这把写锁里**做完、
+        // 全部通过之后才铸 id / 造写，所以批量不会部分成功，并发写也插不进来。
+        let window = active_window(storage, request.conversation)?;
+        let edits = plan_context_edits(
+            storage,
+            request.conversation,
+            &window,
+            request.action,
+            &targets,
+        )?;
+        let entry_id = if edits.is_empty() {
+            0
+        } else {
+            storage.mint_id()?
+        };
         let receipt = ContextEditOutcome {
             request_id: request_id.clone(),
             status: "done".to_string(),
@@ -2443,12 +2466,16 @@ pub async fn set_context_exclusions(
         anchors.insert(conversation_key, Value::Object(requests));
         anchor_value["requests"] = Value::Object(anchors);
 
-        let mut writes = vec![StorageWrite::Entry(json!({
-            "id": entry_id,
-            "conversationId": request.conversation,
-            "kind": super::entries::CONTEXT_EDIT.kind(),
-            "edits": edits,
-        }))];
+        // 没有状态变化时只写幂等锚（不追加冗余 edit）；有变化时 entry 与锚同批提交。
+        let mut writes = Vec::new();
+        if entry_id != 0 {
+            writes.push(StorageWrite::Entry(json!({
+                "id": entry_id,
+                "conversationId": request.conversation,
+                "kind": super::entries::CONTEXT_EDIT.kind(),
+                "edits": edits,
+            })));
+        }
         writes.extend(upsert_session_document(
             storage,
             CONTEXT_EDITS_KIND,
@@ -2457,7 +2484,264 @@ pub async fn set_context_exclusions(
         )?);
         (writes, receipt)
     };
-    drop(guard);
-    commit_and_publish_with_new_guard(session, writes).await?;
+    // **不 drop 写锁**：校验读到的就是这次提交的状态。先放锁再抢锁会让别的写者
+    // 在中间改掉窗口 / 工具组（#165 判据「并发状态变化不能绕过校验」）。
+    commit_and_publish(session, &mut guard, writes).await?;
     Ok(outcome)
+}
+
+// ---------------------------------------------------------------------------
+// #165：活动窗口与工具组校验
+//
+// 窗口定义与模型取材同源：`scan_entries` 的 **fork 链**（不是 `/v1/entries` 的
+// `WHERE conversation_id = ?`），降序截 `TRANSCRIPT_ENTRY_LIMIT` 条，再按最新 `head`
+// 收窄；`edits` 的 latest-wins 与 `active_messages` 一致。
+// ---------------------------------------------------------------------------
+
+/// 一次校验看到的活动窗口。
+struct ActiveWindow {
+    /// 模型看得见的 entry（含 head 标记本身），按 id 升序。
+    active: BTreeMap<Id, Value>,
+    /// 是否被 `TRANSCRIPT_ENTRY_LIMIT` 截过；截过时 `floor` 是最老那条的 id。
+    capped: bool,
+    floor: Option<Id>,
+    /// 有效 edit 的 latest-wins 结果：目标当前是否处于 `omit`。
+    omitted: BTreeSet<Id>,
+    /// 工具组：`callId` → (`assistant` entry, `pi.tool-result` entry)。
+    groups: BTreeMap<String, (Option<Id>, Option<Id>)>,
+}
+
+/// `head` 推导出的区间下界：`"self"` 是标记自己，数字就是那个 id。
+fn head_start(entry: &Value) -> Option<Id> {
+    match entry.get("head") {
+        Some(Value::String(text)) if text == "self" => entry.get("id").and_then(Value::as_i64),
+        Some(value) => value.as_i64(),
+        None => None,
+    }
+}
+
+/// 有内容的 `model`；缺席与空数组都算「没有 model 消息」（纯展示 / 控制 entry）。
+fn model_messages(entry: &Value) -> Option<&Vec<Value>> {
+    entry
+        .get("model")
+        .and_then(Value::as_array)
+        .filter(|messages| !messages.is_empty())
+}
+
+/// **最新 head ∩ 最新 1000 条 ∩ fork 可见链**。
+fn active_window(storage: &Storage, conversation: Id) -> Result<ActiveWindow, CommandError> {
+    let query = crate::storage::storage::EntryQuery {
+        conversation_id: conversation,
+        min_entry_id: None,
+        max_entry_id: None,
+        order: Some(crate::storage::cursor::ScanOrder::Descending),
+    };
+    let page = storage
+        .scan_entries(&query, TRANSCRIPT_ENTRY_LIMIT, None)?
+        .map_err(|refusal| CommandError::BadRequest(format!("scan entries: {refusal}")))?;
+    let capped = page.items.len() == TRANSCRIPT_ENTRY_LIMIT;
+    // 降序拿到的是「最新的一批」；窗口判定与 `active_messages` 一样按升序走。
+    let mut slice = page.items;
+    let floor = slice
+        .last()
+        .and_then(|entry| entry.get("id"))
+        .and_then(Value::as_i64);
+    slice.reverse();
+
+    // 第 1 步：最新 head 标记（升序遍历，最后一个带 `head` 的赢）。
+    let marker = slice.iter().rev().find(|entry| entry.get("head").is_some());
+    let start = marker.and_then(head_start);
+    let marker_id = marker.and_then(|entry| entry.get("id")).and_then(Value::as_i64);
+
+    let mut active: BTreeMap<Id, Value> = BTreeMap::new();
+    if let Some(marker) = marker {
+        if let Some(id) = marker_id {
+            active.insert(id, marker.clone());
+        }
+    }
+    for entry in &slice {
+        let Ok(id) = id_of(entry) else { continue };
+        if Some(id) == marker_id {
+            continue;
+        }
+        if start.is_some_and(|start| id < start) {
+            continue;
+        }
+        active.insert(id, entry.clone());
+    }
+
+    // 第 2 步：edits 的 latest-wins（与 `active_messages` 同一份窗口）。
+    let mut latest: BTreeMap<Id, String> = BTreeMap::new();
+    for entry in &slice {
+        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
+            for edit in list {
+                let target = edit.get("target").and_then(Value::as_i64);
+                let action = edit.get("action").and_then(Value::as_str);
+                if let (Some(target), Some(action)) = (target, action) {
+                    latest.insert(target, action.to_string());
+                }
+            }
+        }
+    }
+    let omitted: BTreeSet<Id> = latest
+        .iter()
+        .filter(|(_, action)| action.as_str() == "omit")
+        .map(|(target, _)| *target)
+        .collect();
+
+    // 第 3 步：工具组配对（assistant 的 `content[].toolCall.id` ↔ `pi.tool-result` 的
+    // `model[].toolCallId`）。写侧不猜配对，两侧都从同一次扫描里取。
+    let mut groups: BTreeMap<String, (Option<Id>, Option<Id>)> = BTreeMap::new();
+    for entry in &slice {
+        let Ok(id) = id_of(entry) else { continue };
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        let Some(model) = entry.get("model").and_then(Value::as_array) else {
+            continue;
+        };
+        if kind == super::entries::ASSISTANT.kind() {
+            for message in model {
+                let Some(content) = message.get("content").and_then(Value::as_array) else {
+                    continue;
+                };
+                for block in content {
+                    if block.get("type").and_then(Value::as_str) != Some("toolCall") {
+                        continue;
+                    }
+                    if let Some(call) = block.get("id").and_then(Value::as_str) {
+                        groups.entry(call.to_string()).or_default().0 = Some(id);
+                    }
+                }
+            }
+        }
+        if kind == super::entries::TOOL_RESULT.kind() {
+            for message in model {
+                if let Some(call) = message.get("toolCallId").and_then(Value::as_str) {
+                    groups.entry(call.to_string()).or_default().1 = Some(id);
+                }
+            }
+        }
+    }
+
+    Ok(ActiveWindow {
+        active,
+        capped,
+        floor,
+        omitted,
+        groups,
+    })
+}
+
+/// 全部目标先校验，再给出要写的 `edits`（只覆盖真正改变状态的目标）。
+///
+/// 返回空 = 这一批没有状态变化（重复 exclude 已排除目标）：调用方不铸 entry、只写幂等锚。
+fn plan_context_edits(
+    storage: &Storage,
+    conversation: Id,
+    window: &ActiveWindow,
+    action: ContextEditAction,
+    targets: &[Id],
+) -> Result<Vec<Value>, CommandError> {
+    for &target in targets {
+        let Some(entry) = window.active.get(&target) else {
+            // 不在活动窗口里再分三种：fork 不可见 / 超出最新 1000 条 / pre-head。
+            let visible = storage.entry_in_conversation(conversation, target)?;
+            let message = if visible.is_none() {
+                format!("entry {target} is not visible in session {conversation}'s fork chain")
+            } else if window.capped && window.floor.is_some_and(|floor| target < floor) {
+                format!("entry {target} is outside the latest {TRANSCRIPT_ENTRY_LIMIT} entries window")
+            } else {
+                format!(
+                    "entry {target} is before the latest head marker and no longer in the active context"
+                )
+            };
+            return Err(CommandError::BadRequest(message));
+        };
+        let kind = entry.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == super::entries::RESET.kind() || kind == super::entries::COMPACTION.kind() {
+            return Err(CommandError::BadRequest(format!(
+                "entry {target} is a {kind} context boundary and cannot be a context edit target"
+            )));
+        }
+        if model_messages(entry).is_none() {
+            return Err(CommandError::BadRequest(format!(
+                "entry {target} has no model messages and cannot be a context edit target"
+            )));
+        }
+        if action == ContextEditAction::Restore && !window.omitted.contains(&target) {
+            return Err(CommandError::BadRequest(format!(
+                "entry {target} is not currently excluded and cannot be restored"
+            )));
+        }
+    }
+
+    // 操作后的排除集：同一个 toolCall 的两半必须同态。只检查这一批碰到的组 ——
+    // 历史遗留的不一致不该阻塞无关的编辑。
+    let mut after = window.omitted.clone();
+    match action {
+        ContextEditAction::Exclude => after.extend(targets.iter().copied()),
+        ContextEditAction::Restore => {
+            for target in targets {
+                after.remove(target);
+            }
+        }
+    }
+    let requested: BTreeSet<Id> = targets.iter().copied().collect();
+    let mut gaps = Vec::new();
+    for (call_id, (assistant, tool_result)) in &window.groups {
+        let (Some(assistant), Some(tool_result)) = (assistant, tool_result) else {
+            continue;
+        };
+        // 两半都要在活动窗口里，才谈得上「模型请求里的配对」。
+        if !window.active.contains_key(assistant) || !window.active.contains_key(tool_result) {
+            continue;
+        }
+        if !requested.contains(assistant) && !requested.contains(tool_result) {
+            continue;
+        }
+        if after.contains(assistant) != after.contains(tool_result) {
+            let (selected, missing) = if requested.contains(assistant) {
+                (*assistant, *tool_result)
+            } else {
+                (*tool_result, *assistant)
+            };
+            gaps.push(ToolGroupGap {
+                call_id: call_id.clone(),
+                selected_entry_id: selected,
+                missing_entry_id: missing,
+            });
+        }
+    }
+    if !gaps.is_empty() {
+        return Err(CommandError::IncompleteToolGroup { gaps });
+    }
+
+    let effective: Vec<Id> = match action {
+        ContextEditAction::Exclude => targets
+            .iter()
+            .copied()
+            .filter(|target| !window.omitted.contains(target))
+            .collect(),
+        ContextEditAction::Restore => targets.to_vec(),
+    };
+    let mut edits = Vec::with_capacity(effective.len());
+    for target in effective {
+        match action {
+            ContextEditAction::Exclude => {
+                edits.push(json!({ "action": "omit", "target": target }));
+            }
+            ContextEditAction::Restore => {
+                let entry = window
+                    .active
+                    .get(&target)
+                    .expect("validated in the loop above");
+                let model = model_messages(entry).expect("validated in the loop above");
+                edits.push(json!({
+                    "action": "replace",
+                    "target": target,
+                    "messages": model,
+                }));
+            }
+        }
+    }
+    Ok(edits)
 }

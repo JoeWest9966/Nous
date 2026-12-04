@@ -1142,3 +1142,19 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   的 write 落到「忙或 inbox 非空 → 排队」分支。这个宽度还管着 inbox 的全部排队判定。
 - 解：context-edit 走 `set_pin` 形状的自有命令（一把锁里读全量 → 校验 → 一次提交），**不**改
   `is_display_only`；#167 的忙时 409 也放进同一临界区判。
+
+## 2026-12-23 · 测试里给存储 entry 写 `head: "self"` 会被 `EntryRecord` 拒
+
+- 症状：`StorageWrite::Entry(json!({"kind":"pi.reset","head":"self"}))` 报
+  `stored entry record does not fit its type: invalid type: string "self", expected i64`。
+- 根因：`head` 在 `EntryRecord` 里是 `Option<Id>`；`"self"` 只在 **draft**（`build_entry` /
+  `admit`）里合法，落库前被换成 entry 自己的 id。
+- 解：测试直接种存储 entry 时写数字（`head: <该 entry 自己的 id>`），判语义仍走 `active_messages`。
+
+## 2026-12-23 · context-edit 的校验与提交必须同一把写锁
+
+- 症状：照 `set_pin` 的「读完 `drop(guard)`、再 `commit_and_publish_with_new_guard`」写，
+  窗口 / 工具组校验读到的状态与真正提交的状态之间能插进别的写者。
+- 根因：`drop` 写锁 = 放弃临界区；`mint_id` 与提交也会被拆成两段。
+- 解：读 → 校验 → `mint_id` → `commit_and_publish(session, &mut guard, writes)` 全程不放手
+  （#165 判据「并发状态变化不能绕过校验」）。

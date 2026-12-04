@@ -117,6 +117,8 @@ pub fn from_command(error: pi_durable::session::commands::CommandError) -> Sessi
         CommandError::BadRequest(message) => SessionError::BadRequest(message),
         CommandError::NotFound(message) => SessionError::NotFound(message),
         CommandError::Conflict(message) => SessionError::Conflict(message),
+        // #165 的结构化缺口先降成 400 文案；#167 把它原样搬进 400 回包体（`missing`）。
+        CommandError::IncompleteToolGroup { .. } => SessionError::BadRequest(error.to_string()),
         CommandError::Session(pi_durable::session::SessionError::Closed) => {
             SessionError::Conflict("session is closed".to_string())
         }

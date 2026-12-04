@@ -4430,3 +4430,39 @@ restore 逐字段复原 / latest-wins / 重放与重启后重放 / 跨 type 400 
 按 `entryId` 淘汰旧回执，并把「重放保证的保留窗口」写进 `wire.md`（现在不设上限，契约是
 「重放原样回第一次回执」）。③ 若首版「忙时也不拒」在实践中破坏 provider 配对的假设，
 把忙判定挪进本命令的读锁（`pi.live.run` 存在 → 409），与 #165 的窗口校验同一临界区。
+
+## 2026-12-23 · #165：context-edit 的活动窗口、批量原子与工具组闭合
+
+承接 #164 的写命令。本票只改 durable 命令面：活动窗口 = **最新 head ∩ 最新 1000 条 ∩ fork
+可见链**（与 `generation::active_messages` 同源的 `scan_entries` + 降序截断，不用 `/v1/entries`
+的 `WHERE conversation_id` 读面）；全部目标先校验、再在同一把写锁里一次提交。读面投影仍是
+#166，HTTP / 忙时 409 仍是 #167。
+
+**决定**：
+
+1. **窗口在写锁里现算**：`active_window` 用 `scan_entries(Descending, TRANSCRIPT_ENTRY_LIMIT)` +
+   `head` 过滤 + `edits` latest-wins；工具组从同一批 entry 的 `content[].toolCall.id` 与
+   `pi.tool-result` 的 `model[].toolCallId` 建。校验读完不 `drop` 写锁，直接
+   `commit_and_publish(session, &mut guard, …)`。
+2. **活动窗口外一律 400（会话不存在仍 404）**，文案分三种：fork 不可见 / 超出最新 1000 条 /
+   早于最新 head。边界 entry（`pi.reset` / `pi.compaction`）与无 `model`（含空数组）的展示 /
+   控制 entry 不作为目标。
+3. **工具组整组同态**：只检查这一批碰到的组（两半都在活动窗口里）。结果集里 assistant 与
+   `pi.tool-result` 一边 omit 一边可见 → `CommandError::IncompleteToolGroup { gaps }`；
+   `gaps` 是结构化的 `{callId, selectedEntryId, missingEntryId}`，**不静默扩大选择**。
+   #167 把 `gaps` 搬进 400 回包体（当前先降成 `SessionError::BadRequest` 文案）。
+4. **restore 只针对当前被 omit 的活动 entry**（否则 400）；**重复 exclude 已排除目标不写冗余
+   edit**：这一批没有状态变化时不铸 `pi.context-edit` entry，只写幂等锚，回执
+   `{entryId: 0, entryIds: <请求规范顺序>}`。回执的 `entryIds` 回请求全集，`edits` 只覆盖真正
+   改变状态的子集 —— 这是对 #164「回执与 edits 共用同一份」的收窄：**有变化时**仍同一份。
+5. **批量原子**：全部校验通过后才 `mint_id` / 造写；一个请求 = 一个提交（一条 entry + 幂等锚），
+   失败时 entry 数、submission 数、锚状态都不变。
+
+**判据**：`crates/Pi/Durable/tests/context_edit_window.rs`（`ctx165_` 前缀：pre-head / 超 1000 /
+fork 不可见 / reset 与 compaction 边界 / 无 model / 工具组半选与整组 / restore 前置 / 重复
+exclude 不追加 / 失败三不变 / 一次提交 / 并发），#164 的 `tests/context_edit.rs` 继续绿。
+
+**反悔点**：① 若 #166 的读面口径与本命令的 `active_window` 出现分歧，把窗口抽成公共函数，
+**不要**让读面另算一份。② 若 #167 要求 restore 非 omit 目标返回 200 + 稳定回执（而不是 400），
+把第 4 条改成 no-op 回执；工具组仍必须整组校验。③ 忙时 409 仍归 #167，但判定必须放进本命令
+这把写锁（不要放在 handler 里先查后写）。
