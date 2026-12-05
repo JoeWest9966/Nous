@@ -10,6 +10,27 @@
 
 ---
 
+## 2026-12-05 · 开源合规整改：根 LICENSE + README + 第三方声明
+
+**决定**：本仓补根 `LICENSE`（MIT，© 2025–2026 JoeWest9966）、`README.md`、`THIRD-PARTY.md`、
+`SECURITY.md`、`CONTRIBUTING.md`；上游 pi / pi-rust 的两份许可原文从根目录挪到
+`third-party/pi/LICENSE`、`third-party/pi-rust/LICENSE`；`node_modules` 悬空符号链接移出版本库；
+`package.yml` 的每个产物附一份 `<name>.licenses.tar.gz`（LICENSE + THIRD-PARTY + SOURCES + third-party）。
+
+**为什么**：此前 GitHub 侧栏显示的 MIT 是**从 `LICENSE.pi` 猜的**（那份 `Copyright` 写的是
+Mario Zechner），本仓自己没有声明；根目录也没有 README，对外第一屏等于空白。`vendor/pi-env-daemon/**`
+与 `crates/Pi/*` 里是逐字节提货的上游代码，MIT 要求「版权声明与许可声明随所有副本」，
+而 `SOURCES.md` 是提货台账、不是许可证声明，两者不能互相顶替。
+
+**不换 Apache-2.0**：本仓与依赖树（gpui-kit / gpui-pre = Apache-2.0）已双向兼容，换协议只换来
+历史 release 与新代码的协议分裂；专利条款的收益在这个项目上很低（真正的护城河在扩展市场与数据，
+不在许可）。
+
+**反悔点**：真要专利防护时，不改主协议 —— 另加 `PATENTS` 或 CLA；要改成 Apache-2.0 时，
+**只换内核仓**、桌面端继续 MIT，且必须同时改 `Cargo.toml` 的 `license`、本文件与 README。
+
+---
+
 ## 2026-12-10 · Agent 部分全面对齐上游 pi-durable（总票 #132，20 张票）
 
 **决定**：Nous 的 **agent 部分**（`pi-durable` / `nous-sessions` / `nous-extend` / `nous-ext-sdk`）
