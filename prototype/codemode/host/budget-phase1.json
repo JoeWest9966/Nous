@@ -1,0 +1,47 @@
+[
+  {
+    "name": "sequential",
+    "ok": true,
+    "budget": {
+      "fuelUsed": 183,
+      "heapBytes": 189776,
+      "outputBytes": 0
+    }
+  },
+  {
+    "name": "promise-all",
+    "ok": true,
+    "budget": {
+      "fuelUsed": 825,
+      "heapBytes": 191672
+    }
+  },
+  {
+    "name": "restore-cross-process",
+    "ok": true,
+    "budget": {
+      "snapshotBytes": 2245,
+      "deliveries": 1,
+      "fuelUsed": 203
+    }
+  },
+  {
+    "name": "reject-replay",
+    "ok": true,
+    "budget": {}
+  },
+  {
+    "name": "security-negatives",
+    "ok": true,
+    "checks": [
+      "no-io-surface",
+      "infinite-loop-fuel",
+      "huge-alloc-memory",
+      "result-frame-cap",
+      "deep-recursion-budget_fuel",
+      "output-bytes-cap",
+      "deadline-interrupt",
+      "snapshot-integrity-gate"
+    ]
+  }
+]

@@ -1,0 +1,56 @@
+[
+  {
+    "name": "sequential",
+    "heapBytes": 189648,
+    "fuelUsed": 183,
+    "snapshotBytes": null,
+    "beginMs": 9.181,
+    "advanceMs": [
+      3.733,
+      0.879
+    ]
+  },
+  {
+    "name": "promise-all",
+    "heapBytes": 191248,
+    "fuelUsed": 848,
+    "snapshotBytes": null,
+    "beginMs": 1.417,
+    "advanceMs": [
+      0.809
+    ]
+  },
+  {
+    "name": "reject-replay",
+    "heapBytes": 189640,
+    "fuelUsed": 183,
+    "snapshotBytes": 2205,
+    "baselineFuel": 183,
+    "replayMs": 0.637,
+    "advanceMs": [],
+    "beginMs": 0.637,
+    "note": "snapshot corruption probe: 20/315 flipped-byte loads NOT rejected → host must store SHA-256"
+  },
+  {
+    "name": "restore-cross-process",
+    "heapBytes": null,
+    "fuelUsed": 278,
+    "snapshotBytes": 2281,
+    "loadMs": 14.591,
+    "advanceMs": [],
+    "phases": [
+      {
+        "phase": 1,
+        "snapshotBytes": 2281,
+        "effects": 1,
+        "fuelUsed": 107
+      },
+      {
+        "phase": 2,
+        "loadMs": 14.591,
+        "fuelUsed": 278,
+        "effects": 3
+      }
+    ]
+  }
+]
