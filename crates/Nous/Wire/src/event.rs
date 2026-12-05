@@ -52,7 +52,10 @@ pub enum RemoteEvent {
         /// 活的 `tasks`（`status != "terminal"`），id 升序。`taskId` 是稳定身份。
         #[serde(default)]
         tasks: Vec<Value>,
-        /// 还没收场的提交（`queued` / `placed` / `unanswered`），id 升序 = 队列顺序。
+        /// 还没收场的提交（`queued` / `placed` / `unanswered`），按 id 升序。
+    ///
+    /// **队列顺序不看这个数组**（`#160` F1）：唯一真相是 `documents` 里 `pi.inbox` 的
+    /// `value.items[]` 数组顺序；这里只按 `id` 与它关联。
         #[serde(default)]
         submissions: Vec<Value>,
         /// 会话作用域文档的当前值：`[{documentId, kind, key, value}]`（`pi.inbox` 等）。

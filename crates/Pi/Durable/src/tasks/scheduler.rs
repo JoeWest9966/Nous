@@ -1643,7 +1643,7 @@ impl Scheduler {
         &self,
         id: Id,
         mode: InvocationMode,
-        based_on: Option<crate::session::WorldStamp>,
+        based_on: Option<crate::session::StampCheck>,
         next: Option<NextState>,
         extra: Vec<StorageWrite>,
     ) -> Result<TaskRecord, CommitError> {
@@ -1658,6 +1658,21 @@ impl Scheduler {
             crate::session::SessionError::Closed => CommitError::Closed,
             other => CommitError::Task(TaskError::Shape(other.to_string())),
         })
+    }
+
+    /// 会话级世界印章（`#160` E 收尾）：只读一条会话的决策区（final 边界 / 工具 gate）用，
+    /// 跨会话的提交不作废它。
+    pub(crate) async fn runtime_conversation_world(
+        &self,
+        conversation: Id,
+    ) -> Result<crate::session::ConversationStamp, CommitError> {
+        self.session
+            .conversation_world(conversation)
+            .await
+            .map_err(|error| match error {
+                crate::session::SessionError::Closed => CommitError::Closed,
+                other => CommitError::Task(TaskError::Shape(other.to_string())),
+            })
     }
 
     pub(crate) async fn runtime_get_task(&self, id: Id) -> Result<Option<TaskRecord>, CommitError> {

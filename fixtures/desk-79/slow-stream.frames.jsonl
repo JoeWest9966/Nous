@@ -1,0 +1,45 @@
+{"documents": [], "entries": [], "seq": 1, "session": {"archived": null, "busy": null, "id": 1, "last": null, "model": null, "name": "", "owner": null, "parent": null, "pinned": false, "readOnly": false, "skills": [], "template": null, "thinkingLevel": null, "thinkingLevels": [], "updatedAt": null}, "sessionId": 1, "signals": [], "submissions": [], "tasks": [], "type": "snapshot"}
+{"message": {"content": "capture", "role": "user", "timestamp": 1796412997814}, "messageId": "3", "seq": 2, "sessionId": 1, "type": "message_start"}
+{"entry": {"conversationId": 1, "id": 3, "kind": "pi.user", "model": [{"content": "capture", "role": "user", "timestamp": 1796412997814}]}, "seq": 2, "sessionId": 1, "type": "entry_appended"}
+{"changes": [{"message": {"api": "faux", "content": [{"text": "", "type": "text"}], "model": "echo", "provider": "faux", "role": "assistant", "stopReason": "pending", "timestamp": 0, "usage": {"cacheRead": 0, "cacheWrite": 0, "cost": {"cacheRead": 0.0, "cacheWrite": 0.0, "input": 0.0, "output": 0.0, "total": 0.0}, "input": 3, "output": 315, "totalTokens": 318}}, "type": "message"}], "seq": 8, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "slow stream 场景：一长串字，", "type": "text_delta"}], "seq": 9, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "按 40 token/s 吐出来", "type": "text_delta"}], "seq": 10, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "。slow stream 场景：一长串字", "type": "text_delta"}], "seq": 11, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "，按 40 token/s 吐出", "type": "text_delta"}], "seq": 12, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "来。slow stream 场景：一长串", "type": "text_delta"}], "seq": 13, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "字，按 40 token/s 吐", "type": "text_delta"}], "seq": 14, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "出来。slow stream 场景：一长", "type": "text_delta"}], "seq": 15, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "串字，按 40 token/s ", "type": "text_delta"}], "seq": 16, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "吐出来。slow stream ", "type": "text_delta"}], "seq": 17, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "场景：一长串字，按 40 tok", "type": "text_delta"}], "seq": 18, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "en/s 吐出来。slow st", "type": "text_delta"}], "seq": 19, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "ream 场景：一长串字，按 4", "type": "text_delta"}], "seq": 20, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "0 token/s 吐出来。sl", "type": "text_delta"}], "seq": 21, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "ow stream 场景：一长串", "type": "text_delta"}], "seq": 22, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "字，按 40 token/s 吐", "type": "text_delta"}], "seq": 23, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "出来。slow stream 场景：一长", "type": "text_delta"}], "seq": 24, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "串字，按 40 token/s 吐出来。", "type": "text_delta"}], "seq": 25, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "slow stream 场景：一长串字，", "type": "text_delta"}], "seq": 26, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "按 40 token/s 吐出来。slo", "type": "text_delta"}], "seq": 27, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "w stream 场景：一长串字，按 4", "type": "text_delta"}], "seq": 28, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "0 token/s 吐出来。slow s", "type": "text_delta"}], "seq": 29, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "tream 场景：一长串字，按 40 t", "type": "text_delta"}], "seq": 30, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "oken/s 吐出来。slow stre", "type": "text_delta"}], "seq": 31, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "am 场景：一长串字，按 40 ", "type": "text_delta"}], "seq": 32, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "token/s 吐出来。slow", "type": "text_delta"}], "seq": 34, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": " stream 场景：一长串字，", "type": "text_delta"}], "seq": 35, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "按 40 token/s 吐出来", "type": "text_delta"}], "seq": 36, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "。slow stream 场景：", "type": "text_delta"}], "seq": 37, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "一长串字，按 40 token/", "type": "text_delta"}], "seq": 38, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "s 吐出来。slow strea", "type": "text_delta"}], "seq": 39, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "m 场景：一长串字，按 40 t", "type": "text_delta"}], "seq": 40, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "oken/s 吐出来。slow stre", "type": "text_delta"}], "seq": 41, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "am 场景：一长串字，按 40 toke", "type": "text_delta"}], "seq": 42, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "n/s 吐出来。slow stream ", "type": "text_delta"}], "seq": 43, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "场景：一长串字，按 40 token/s", "type": "text_delta"}], "seq": 44, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": " 吐出来。slow stream 场景：", "type": "text_delta"}], "seq": 45, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "一长串字，按 40 token/s 吐出", "type": "text_delta"}], "seq": 46, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "来。slow stream 场景：一长串", "type": "text_delta"}], "seq": 47, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "字，按 40 token/s 吐出来。s", "type": "text_delta"}], "seq": 48, "sessionId": 1, "type": "message_update"}
+{"changes": [{"contentIndex": 0, "delta": "low stream 场景：一长串字，按", "type": "text_delta"}], "seq": 49, "sessionId": 1, "type": "message_update"}
+{"entry": {"conversationId": 1, "id": 8, "kind": "pi.assistant", "model": [{"api": "faux", "content": [{"text": "slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。slow stream 场景：一长串字，按 40 token/s 吐出来。", "type": "text"}], "model": "echo", "provider": "faux", "role": "assistant", "stopReason": "stop", "timestamp": 0, "usage": {"cacheRead": 0, "cacheWrite": 0, "cost": {"cacheRead": 0.0, "cacheWrite": 0.0, "input": 0.0, "output": 0.0, "total": 0.0}, "input": 3, "output": 315, "totalTokens": 318}}], "reason": "done"}, "seq": 50, "sessionId": 1, "type": "message_end"}

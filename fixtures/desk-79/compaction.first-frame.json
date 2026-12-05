@@ -1,0 +1,149 @@
+{
+  "context": {
+    "boundary": {
+      "entryId": 20,
+      "head": 10,
+      "kind": "pi.compaction"
+    },
+    "startEntryId": 10
+  },
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "compactionFailure": {
+          "error": "context too long",
+          "taskId": 81,
+          "trigger": "overflow"
+        },
+        "compactions": [
+          {
+            "attempt": 1,
+            "taskId": 80,
+            "trigger": "threshold"
+          }
+        ],
+        "run": {
+          "inputs": [
+            11
+          ],
+          "taskId": 70,
+          "turns": 1
+        }
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": 21,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "new context",
+          "role": "user",
+          "timestamp": 1700000000002
+        }
+      ],
+      "parent": null,
+      "text": "new context"
+    },
+    {
+      "id": 20,
+      "kind": "pi.compaction",
+      "model": [
+        {
+          "content": [
+            {
+              "text": "<summary>old context</summary>",
+              "type": "text"
+            }
+          ],
+          "role": "user",
+          "timestamp": 1700000000001
+        }
+      ],
+      "parent": 10,
+      "text": "<summary>old context</summary>"
+    },
+    {
+      "id": 10,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "old context",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "old context"
+    }
+  ],
+  "live": {
+    "compactionFailure": {
+      "error": "context too long",
+      "taskId": 81,
+      "trigger": "overflow"
+    },
+    "compactions": [
+      {
+        "attempt": 1,
+        "taskId": 80,
+        "trigger": "threshold"
+      }
+    ],
+    "run": {
+      "inputs": [
+        11
+      ],
+      "taskId": 70,
+      "turns": 1
+    }
+  },
+  "seq": 2,
+  "session": {
+    "archived": null,
+    "busy": "pending",
+    "id": 1,
+    "last": {
+      "id": 21,
+      "kind": "pi.user",
+      "text": "new context"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000002
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": true,
+      "conversationId": 1,
+      "id": 80,
+      "input": {},
+      "kind": "pi.compaction",
+      "restarts": 1,
+      "state": {
+        "checkpoint": {
+          "phase": "summarize"
+        },
+        "status": "pending"
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}

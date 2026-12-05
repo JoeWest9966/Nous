@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use crate::harness::clock::Clock;
 use crate::harness::submissions::{self, AdmissionOutcome, RuntimeAdmissionError};
 use crate::session::commands::{commit_and_publish, CommandError};
-use crate::session::{Session, SessionError, WorldStamp};
+use crate::session::{ConversationStamp, Session, SessionError, StampCheck, WorldStamp};
 use crate::storage::commit::ConversationQuery;
 use crate::storage::documents::DocumentPoint;
 use crate::storage::scans::{DocumentQuery, TaskQuery};
@@ -804,7 +804,7 @@ impl TaskHost {
     }
 
     /// 同 [`runtime_commit`](Self::runtime_commit)，但带**决策区印章**：`based_on` 之后世界又落了库
-    /// 就整条作废（[`CommitError::Retry`]，一个写都不落）。
+    /// （印章覆盖的范围内）就整条作废（[`CommitError::Retry`]，一个写都不落）。
     ///
     /// 记录面的硬 gate（终态 / abort 标记）先判：abort 赢了就拿到 [`CommitError::AbortMarked`]
     /// 而不是 `Retry` —— 否则调用方会一直重决策一条已经被掐断的任务。
@@ -814,7 +814,7 @@ impl TaskHost {
         next: Option<NextState>,
         extra: Vec<StorageWrite>,
         abort_mark_rejects: bool,
-        based_on: Option<WorldStamp>,
+        based_on: Option<StampCheck>,
     ) -> Result<TaskRecord, CommitError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
@@ -827,12 +827,18 @@ impl TaskHost {
         }
         if let Some(based_on) = based_on {
             let storage = storage_mut(&mut guard).map_err(host_commit)?;
-            let current_world = WorldStamp::of(storage);
-            if current_world != based_on {
-                return Err(CommitError::Retry {
-                    based_on: based_on.0,
-                    current: current_world.0,
-                });
+            let (based_on, current) = match based_on {
+                StampCheck::World(stamp) => (stamp.0, WorldStamp::of(storage).0),
+                StampCheck::Conversation(stamp) => {
+                    let current = ConversationStamp::of(storage, stamp.conversation);
+                    (
+                        stamp.seq.max(stamp.epoch),
+                        current.seq.max(current.epoch),
+                    )
+                }
+            };
+            if current != based_on {
+                return Err(CommitError::Retry { based_on, current });
             }
         }
         let mut writes = Vec::new();

@@ -1,0 +1,164 @@
+{
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "nestedTools": [
+          {
+            "arguments": {
+              "q": "x"
+            },
+            "callId": "call-1/a",
+            "name": "search",
+            "output": "partial",
+            "parentCallId": "call-1",
+            "parentTaskId": 71,
+            "status": "running",
+            "taskId": 72
+          },
+          {
+            "arguments": {
+              "path": "a"
+            },
+            "callId": "call-1/b",
+            "name": "read",
+            "output": "whole",
+            "parentCallId": "call-1",
+            "parentTaskId": 71,
+            "status": "done",
+            "summary": {
+              "durationMs": 3,
+              "isError": false
+            },
+            "taskId": 73
+          }
+        ],
+        "run": {
+          "inputs": [
+            11
+          ],
+          "taskId": 70,
+          "turns": 1
+        },
+        "tools": [
+          {
+            "callId": "call-1",
+            "name": "script",
+            "output": "step 1\n",
+            "status": "running",
+            "taskId": 71
+          }
+        ]
+      }
+    }
+  ],
+  "entries": [
+    {
+      "id": 11,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "run the script",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "run the script"
+    }
+  ],
+  "live": {
+    "nestedTools": [
+      {
+        "arguments": {
+          "q": "x"
+        },
+        "callId": "call-1/a",
+        "name": "search",
+        "output": "partial",
+        "parentCallId": "call-1",
+        "parentTaskId": 71,
+        "status": "running",
+        "taskId": 72
+      },
+      {
+        "arguments": {
+          "path": "a"
+        },
+        "callId": "call-1/b",
+        "name": "read",
+        "output": "whole",
+        "parentCallId": "call-1",
+        "parentTaskId": 71,
+        "status": "done",
+        "summary": {
+          "durationMs": 3,
+          "isError": false
+        },
+        "taskId": 73
+      }
+    ],
+    "run": {
+      "inputs": [
+        11
+      ],
+      "taskId": 70,
+      "turns": 1
+    },
+    "tools": [
+      {
+        "callId": "call-1",
+        "name": "script",
+        "output": "step 1\n",
+        "status": "running",
+        "taskId": 71
+      }
+    ]
+  },
+  "seq": 2,
+  "session": {
+    "archived": null,
+    "busy": "pending",
+    "id": 1,
+    "last": {
+      "id": 11,
+      "kind": "pi.user",
+      "text": "run the script"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000000
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": true,
+      "conversationId": 1,
+      "id": 71,
+      "input": {},
+      "kind": "pi.tool",
+      "restarts": 1,
+      "state": {
+        "checkpoint": {
+          "phase": "call"
+        },
+        "status": "pending"
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}

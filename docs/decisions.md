@@ -3948,7 +3948,7 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
 同一个任务），不再造第二个身份。
 
 **决定 2：首帧快照在同一个读事务里取全量，`seq` 是切点。**
-`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 = 队列顺序）、
+`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 —— **不是**队列顺序，见 #160 F1 的追改）、
 `documents`（会话作用域当前值）、`signals`（等待键 + early signal）、`context`（reset/handoff/
 compaction 边界）全部内嵌。不内嵌任何要靠第二个 GET 去对账的东西。终态任务不进快照：线上调度器
 心跳有十几万行，按库龄增长的首帧不是一个客户端基线。
@@ -4483,3 +4483,99 @@ beforeProviderRequest 替换 body 真到 provider）+ retry 分类器单测（`n
 ② `instructions` 的 `Some("")` 按上游照常出现（`<instructions>\n\n</instructions>`），若产品
 觉得空段是噪音，改 `desired_sections` 一处即可；③ baseline 「值相等」在
 「replace 成逐字相同消息」的极端情形会与上游对象身份判断分叉，判据钉的是常见路径。
+
+## 2026-12-24 · #160 E：`onYield` 续跑 = successor generation（推翻 2026-12-15 第 5 条）
+
+**背景**：#147 的 2026-12-15 决定让续跑留在**同一条** generation 任务里（checkpoint 加
+`stretch`、回到 `prepare`）。上游 §8.3 写的是「creates a successor generation」，于是那条成了
+「唯一结构性偏离只有扩展进程外置」之外的第二项语义分歧，且没经用户批准。#160 E 要求默认按
+上游改回来（保留同任务实现必须由用户明确批准为第二项分歧 —— 没有批准，所以改）。
+
+**决定**：续跑（`onYield` 的 `{continue}`，以及 `yield` 相位里任务给出的续跑）**新建 successor
+generation 任务**，语义逐条对齐 spec §8.3：
+
+1. **一次提交四件事**：这一段的答案 entry → 一条 `pi.user` 续跑 entry（不是用户提交，没有
+   `submissionId`）→ successor `pi.generation` 任务（`pending` / `prepare` / `attempt: 1`，
+   owner = 会话，不是旧任务的子任务）→ `pi.live.run` 交给它（`taskId` 换、`inputs` 原样带走、
+   `turns` 归 0，删 `generation` / `tools`）。旧任务在**同一次提交**里 `completed`，`outcome`
+   是 `{entryId: 这一段的答案}`。
+2. **回答 / 续跑输入**：续跑内容只进那条 `pi.user` entry（`{role:"user", content}`），**不**进
+   `run.inputs`、不造 submission —— 上游 `handOver` 只搬 `run.taskId`，输入列表不动。
+3. **ownership**：`pi.live.run.inputs` 跟着 `pi.live.run` 走，只有最后一个 successor 的 final
+   边界才把它们结算 `done`；`settle_run_inputs` 本来就按 `run.taskId == 自己` 守卫，所以旧任务
+   交接之后再也结算不到别人的输入。
+4. **abort 范围**：旧任务已终态 → 会话 abort（`live_task_ids` / `Conversation.abort()`）只找得到
+   链上活着的那个。`finish` / `drain` / `yield` 的「已答」abort handler 不变（它们本来就在
+   答完之后）。
+5. **turns 重置**：每段一整份 `maxTurns` 预算（上游同一句：bounding `onYield` loops is the
+   extension's job，扩展读 `pi.live.run.turns` 与 `pi.agent.maxTurns` 自己收敛）。
+6. **submission 结算落在最终 successor**：`run_generation_with` 的驱动循环本来就跟着
+   `pi.live.run.taskId` 换任务（final 边界起后继那条路径早就用它），现在续跑也走同一条。
+7. **答案 entry id 由提交点铸**（`TaskRuntime::mint_id`）：上下文按 entry id 排序，答案必须排在
+   那条 `pi.user` **之前**，而那条的 id 只能在提交锁里定。successor 的 `input.entry_id` 用 `0`
+   哨兵表示「自己答上时再铸」。非续跑的普通轮次仍沿用调用方预铸的候选号（A3 判据不动）。
+8. **`stretch` 退役**：新记录不再写 `stretch`。旧记录（升级瞬间正卡在续跑段里的那一条）仍按
+   「有 `stretch` → 由提交点铸答案 id」兼容读，见 `AnswerEntry::of`。
+
+**判据**：`crates/Pi/Durable/tests/generation_hooks.rs`
+`e160_on_yield_continuation_starts_a_successor_generation_and_hands_over_the_run`（结构 / 交接 /
+turns / 输入仍打开）、`e160_a_crash_after_the_handover_resumes_the_successor_without_redoing_the_stretch`
+（kill -9 窗口，只重发 successor 那一次请求）、`e160_abort_after_the_handover_reaches_only_the_live_successor`
+（abort 范围与收敛）、`c4_on_yield_continuation_keeps_inputs_open_and_answers_the_last_stretch`
+（用户可见结果不变：两段答案、输入结算到最后一段）。
+
+**反悔点**：① 想再回到同任务续跑，必须由用户明确批准，并把上面第 3–6 条的可观察差异写清；
+② successor 任务在库里是**只增**的：长 `onYield` 循环会按段数留下 `pi.generation` 记录
+（旧实现只有一条）—— 客户端的任务列表要能接受这一点；
+③ `pi.live.run.first` 沿用第一段的值（上游同样只搬 `taskId`）。
+
+## 2026-12-24 · #160 F：队列顺序的唯一真相是 `pi.inbox.items[]`，final 边界进决策区
+
+1. **队列顺序不来自 `submissions` 的数组**（推翻 #156 的写法）。`snapshot.submissions[]` 按
+   `id` 升序，只是稳定顺序；客户端按 `id` 与 `pi.inbox.items[]`（= submission id）**关联**，
+   顺序一律读那份文档的**数组顺序**。`wire.md` 首帧一节补了 `InboxItem` 的字段表
+   （`{mode, id, content, entry?, onAbort?}`）与「没有增量帧、重连拿替换基线」。
+2. **faux 场景 7 的 inbox 由真准入写**：种子只放「会话正在跑」的布景（`pi.live.run` + 一条活
+   `pi.generation`），排队项走 `harness::submissions::admit`（与 `POST /messages` 同一条路）；
+   验收侧再真发一条（忙 → 排队）与一次 `POST /abort`（`onAbort: "keep"` 留着、其余撤成
+   `unanswered`/`aborted`）。旧的 `{kind, submissionId, requestId}` 手写形状删除 —— 那不是
+   `InboxItem`，客户端照它写会与真引擎分叉。
+3. **每条场景标注「真行为驱动 / 静态状态布景」**（`scenarios::Evidence` + `docs/faux-scenarios.md`
+   的表，两边逐字对照有判据守着）。布景不是功能本体 / 恢复语义的证据。
+4. **final 边界进决策区**（顺带修掉一个输入可能丢失的竞态）：边界原先「先读 `pi.inbox` 与活动
+   范围、再提交」，而准入是**另一条提交** —— 它能在两者之间插进来一条排队输入，于是边界照旧
+   按「inbox 空」提交，那条输入永远留在 `pi.inbox` 里没人放。现在先取 `WorldStamp`、写时
+   `commit_if_unchanged`，世界变了就重读重算（最多 5 次，重试只烧 id 不落写）。
+   **可观察差异**：`faux_scenarios` 的 `multi-message` 连发两条不再是「第二条丢在 inbox 里」
+   （修前必现，修后两条各一条 `message_end`）。
+
+**反悔点**：① `submissions[]` 的 id 升序仍是契约（稳定顺序不能改成任意序）；② 边界重试用尽
+会让 run faulted（带 `final boundary kept racing …` 文本）—— 真出现说明有第三个写者在同一会话
+上高频率提交，先查那条线；③ **`postTools` 边界（steer 的落点）同一个形状的竞态还在**：
+HTTP 今天没有 steer 入口（`#159` 拥有 wire steer），接上之前它不可达，接的人必须把它也搬进
+决策区。
+
+## 2026-12-24 · #160 E 收尾：决策区印章细化到**会话级**（`ConversationStamp`）
+
+**背景**：F 那条把 final 边界搬进决策区时用的是**全库** `WorldStamp`（「任何提交都作废所有
+在飞决策」）。32 条并发首轮（`s159a_32`）复现了它的代价：每条轮次的边界都在烧别人的重试
+预算，5 次用尽后**本来能完成的轮次被判死**（`final boundary kept racing … 5 times`）。这不是
+判据过敏——生产里多会话并发收尾就是同一个形状。
+
+**决定**：`Storage` 增**会话级世界印章**（每会话一个 seq + 一个「全作废」epoch），提交时从
+写里解「这批碰了哪条会话」：`entry` / `task` / `submission` / `conversation` 记录自带
+`conversationId`；文档从 `record.scope`（Create/Copy）或库里的文档行（Change/Retire）解；
+摸不准（会话域 / 任务域文档、解析不出）→ epoch 前进，**全部**会话级印章作废——保守退化回
+全库语义，不丢一致性。final 边界与工具 gate 两处决策区切到 `ConversationStamp`；
+跨会话扫的决策（`Session::commit_with`）仍用全库印章。
+
+**可观察差异**：跨会话的提交不再触发彼此的边界/gate 重试；同一会话的准入/abort/信号照旧
+作废（`multi-message` 判据不变绿不红）。判据：`s160e_conversation_stamp_ignores_other_
+conversations` / `…retries_when_own_conversation_moves` / `…retries_on_session_scoped_write`；
+`s159a_32_concurrent_first_turns_all_complete` 五连跑绿。
+
+**反悔点**：① 会话级印章是**进程内**的（与全库印章同一性质）：跨 `Storage` 句柄的并发写两边
+都看不见，那条本来就是既有边界；② 「摸不准就全作废」意味着会话域文档（signal 定义）写一次
+就作废所有会话的决策——高频写会话域文档的线出现时，考虑给 signal 定义单独建窄化规则；
+③ 决策区仍是「印章 + 重试」不是事务：重试预算（边界 5 / gate 8）用尽仍 faulted，真出现仍是
+「有第三个写者在高频率提交」的信号。

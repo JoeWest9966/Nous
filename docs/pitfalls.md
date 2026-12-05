@@ -1173,3 +1173,30 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：该端点按 id 降序返回；`items.iter().rev().find(kind=="pi.system")` 取的是**最旧**的
   那条，段补丁（`{instructions: null}`）也要按 id 最大那条重放才是生效值。
 - 解：判据里一律 `max_by_key(id)` 后走 `system::replay_sections()`，不看数组天然序。
+
+## 2026-12-24 · 续跑的答案 entry id 不能用调用方预铸的候选号
+
+- 症状：`onYield` 续跑之后下一段 `prepare` 以 `nothing_to_answer` 失败；转录里答案 entry 的 id
+  比续跑 `pi.user` entry 的**大**。
+- 根因：上下文按 entry id 排序。续跑那条 `pi.user` 的 id 在提交锁里才铸，调用方预铸的候选号
+  可能比它小也可能大（判据夹具里的 300 就比它大），顺序变成 user → 答案 → 最后一条是 assistant。
+- 解：续跑的答案 id 一律由提交点 `mint_id()` 先铸（再在提交里铸 `pi.user`）；successor 的
+  `input.entry_id` 用 `0` 哨兵，表示「自己答上时再铸」。
+
+## 2026-12-24 · 连发两条消息时第二条永远留在 `pi.inbox` 里没人放
+
+- 症状：`faux_scenarios` 的 `multi-message` 只出现一条 `message_end`，第二条 submission 停在
+  `queued`；两条 POST 之间隔 0.5 秒就绿。
+- 根因：final 边界「先读 `pi.inbox` + 活动范围，再提交」，准入是另一条提交，能在这两步之间插
+  进来；边界照旧按「inbox 空」提交，排队项再也没人放。
+- 解：边界改成决策区（读之前取 `WorldStamp`，`commit_if_unchanged` 不成立就重读重算）；
+  `postTools` 边界同样是这个形状，接 wire steer（#159）时必须一起改。
+
+## 2026-12-24 · 32 条并发首轮把彼此的边界重试预算烧光（全库印章的并发代价）
+
+- 症状：`s159a_32_concurrent_first_turns_all_complete` 失败，`final boundary kept racing … 5
+  times`；单会话场景全绿。
+- 根因：final 边界的决策区用**全库** `WorldStamp`——任何会话的任何提交都作废所有在飞决策的
+  印章。32 条轮次同时收尾时互相作废，5 次预算被无关提交耗光，轮次硬失败。
+- 解：印章细化到会话级（`ConversationStamp`：每会话 seq + 全作废 epoch，摸不准的写退化为
+  全作废）。判据见 `commit_with.rs` 的 `s160e_*` 三条。

@@ -1,0 +1,27 @@
+{
+  "documents": [],
+  "entries": [],
+  "seq": 1,
+  "session": {
+    "archived": null,
+    "busy": null,
+    "id": 1,
+    "last": null,
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": null
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [],
+  "tasks": [],
+  "type": "snapshot"
+}

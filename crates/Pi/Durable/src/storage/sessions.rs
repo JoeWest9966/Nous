@@ -763,8 +763,10 @@ pub fn conversation_tasks_query(
     rows.iter().map(record_of).collect()
 }
 
-/// 会话里**还没收场**的提交（`queued` / `placed` / `unanswered`），按 id 升序 ——
-/// 这个顺序就是队列顺序（`#156`：`submissionId` 是稳定身份，下标不是）。
+/// 会话里**还没收场**的提交（`queued` / `placed` / `unanswered`），按 id 升序。
+///
+/// 这个顺序**不是**队列顺序（`#160` F1：唯一真相是 `pi.inbox.items[]` 的数组顺序）；
+/// 这里只保证稳定可断言，客户端按 `id` 与队列项 / run 的 `inputs` 关联。
 pub fn conversation_submissions_query(
     db: &dyn pi_chord::sqlite::SqliteExecutor,
     schema: &super::sqlite::schema::SqliteSchema,
