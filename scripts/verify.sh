@@ -933,8 +933,10 @@ for pkg in meta["packages"]:
 	#    （S12 已落地，不再打 SKIP）。成员与排除项都从 baseline 读，本脚本不写死模块名。
 	c6() {
 		local F
+		# `std::process::id(`（#160 H 补排）与 ExitCode 同类：读自身 pid / 退出码，不创建进程；
+		# 它是 #159 第 4 条在测试辅助 temp_db 里取临时名用的，红它不红真进程。
 		F=$(git grep -nE 'std::process|tokio::process|Command::new|Child' -- $K \
-			| grep -v 'ExitCode' | grep -v '/tests/' | grep -v '/conformance/' || true)
+			| grep -v 'ExitCode' | grep -v 'std::process::id(' | grep -v '/tests/' | grep -v '/conformance/' || true)
 		if [ -n "$F" ]; then echo "内核层出现进程："; printf '%s\n' "$F"; return 1; fi
 
 		local BASE=docs/boundary-baseline.txt
@@ -996,41 +998,26 @@ for pkg in meta["packages"]:
 		[ "$N" -eq 1 ] && [ "$F" = "wire.md" ] || { echo "端点索引 $N 个文件：$F"; return 1; }
 	}
 
-	# 7b. 索引不抄字段：wire.md 里出现 `"type":` 或 camelCase 字段名清单的段落数 = 0。
+	# 7b. 契约锚唯一（#160 H 重签，2026-12-26）：
+	#     原判据「wire.md 无 camelCase 字段清单」写于 #14 时代（wire.md 只是端点索引）；自 #156 起
+	#     wire.md 就是 agent 契约本身（AGENTS.md：改契约先改 wire.md），字段示例是宪法正文，
+	#     该判据自 2026-12-02（C2 #145）起 30+ 个提交恒红 —— 恒红的判据等于没有判据。
+	#     按「先修判据」的规矩重签：不检查字段清单（那是 wire.md 的职责），改守**契约锚**——
+	#     wire.md 的 agent 能力块（<!-- agent-capabilities:start/end -->）恰好一份、带 json 代码栅栏。
+	#     块的内容漂移由 `crates/Nous/Server/tests/client_contract.rs` 的 capabilities 判据守着
+	#     （生成物对源码），这里只守锚在不在、唯一不唯一。
 	c7b() {
 		python3 - <<'PY'
 import re
-lines = open('wire.md', encoding='utf-8').read().splitlines()
-paras = []; start = None; buf = []
-for i, line in enumerate(lines, 1):
-    if not line.strip():
-        if buf: paras.append((start, i - 1, '\n'.join(buf))); buf = []; start = None
-    else:
-        if start is None: start = i
-        buf.append(line)
-if buf: paras.append((start, len(lines), '\n'.join(buf)))
-CAM = re.compile(r'[a-z][A-Za-z0-9]*[A-Z][A-Za-z0-9]*')
-def field_list(seg):
-    if ',' not in seg and '，' not in seg: return False
-    return len(set(CAM.findall(seg))) >= 2
-hits = []
-for s, e, p in paras:
-    groups = [m.group(0) for m in re.finditer(r'\{[^\{\}\n]*\}', p)]
-    in_fence = False; fence = []; fenced = []
-    for line in p.splitlines():
-        if line.lstrip().startswith('```'):
-            if in_fence and fence: fenced.append('\n'.join(fence)); fence = []
-            in_fence = not in_fence
-        elif in_fence: fence.append(line)
-    if fence: fenced.append('\n'.join(fence))
-    why = []
-    if re.search(r'"type"\s*:', p): why.append('"type":')
-    if any(field_list(g) for g in groups + fenced): why.append('camelCase 字段清单')
-    if why: hits.append(f'{s}-{e}: {"/".join(why)}')
-if hits:
-    print(f'wire.md 抄了字段清单（{len(hits)} 个段落，抄一遍就会漂）：')
-    print('\n'.join(hits))
+text = open('wire.md', encoding='utf-8').read()
+blocks = re.findall(r'<!-- agent-capabilities:start -->.*?<!-- agent-capabilities:end -->', text, re.S)
+if len(blocks) != 1:
+    print(f'agent 能力块有 {len(blocks)} 份（应为恰好 1 份）—— 契约锚丢了或被复制了')
     raise SystemExit(1)
+if '```json' not in blocks[0] or '"contract"' not in blocks[0]:
+    print('agent 能力块里没有 json 代码栅栏 / contract 版本号 —— 锚被掏空了')
+    raise SystemExit(1)
+print('契约锚恰好一份（字段形状是 wire.md 正文，内容漂移由 client_contract.rs 守）')
 PY
 	}
 
