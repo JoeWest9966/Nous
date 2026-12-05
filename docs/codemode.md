@@ -230,7 +230,6 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
 
 ### 8.2 跑法
 
-
 ```bash
 cd prototype/codemode && npm install && npm test          # 阶段 0
 cd prototype/codemode/host && npm install && npm test     # 阶段 1
