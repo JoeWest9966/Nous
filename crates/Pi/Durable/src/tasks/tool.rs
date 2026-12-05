@@ -41,9 +41,8 @@ use serde_json::{json, Value};
 
 use crate::harness::clock::Clock;
 use crate::harness::live::{
-    admit_nested_slot, finish_nested_slot, set_nested_slot_status,
-    set_tool_slot_status, start_nested_slot, NestedToolSlot, NestedToolSummary, SlotProgress,
-    ToolStatus,
+    finish_nested_slot, set_nested_slot_status, set_tool_slot_status, start_nested_slot,
+    NestedToolSlot, NestedToolSummary, SlotProgress, ToolStatus,
 };
 use crate::session::tasks::{NewTask, TaskHostError, ToolFinishPlan, ToolOutcome, ToolReceipt};
 use crate::StorageWrite;
@@ -880,53 +879,68 @@ pub fn nested_child_task(
     }
 }
 
-/// 一次嵌套调用的「成员文档（`NestedCallDoc`）+ `pi.live.nestedTools` 槽」写。
-/// `member_document_id` 由调用方先 mint；`child` 是**同批**铸出的子任务 id —— 所以这两条写
-/// 只能出现在 [`ToolTx::commit_batch`] 的 `writes_of` 里（依赖子任务 id，且必须与子任务
-/// 同一个 storage transaction，#161 2a）。
+/// 一次嵌套调用的批量准入成员（[`nested_member_writes`] 的入参）。
+pub struct NestedMember<'a> {
+    /// 成员文档 id（调用方先 mint）。
+    pub member_document_id: Id,
+    /// **同批**铸出的子任务 id。
+    pub child: Id,
+    /// 嵌套调用 key（`c<vm>`）。
+    pub key: &'a str,
+    /// 工具名。
+    pub name: &'a str,
+    /// 工具实参（槽上的 `arguments`）。
+    pub arguments: &'a Value,
+}
+
+/// 一批嵌套调用的「成员文档（`NestedCallDoc`）× N + `pi.live.nestedTools` 槽 × **一条**」写。
+/// 成员文档 id 由调用方先 mint；`child` 是**同批**铸出的子任务 id —— 所以这些写只能出现在
+/// [`ToolTx::commit_batch`] 的 `writes_of` 里（依赖子任务 id，且必须与子任务同一个
+/// storage transaction，#161 2a）。槽合进同一条写（[`admit_nested_slots`]）：对同一份
+/// live 快照各出一条 delta 会撞版本接续。
 pub fn nested_member_writes(
-    member_document_id: Id,
+    members: &[NestedMember<'_>],
     live: &crate::StoredDocument,
     parent: Id,
     parent_call_id: &str,
-    child: Id,
-    key: &str,
-    name: &str,
-    arguments: &Value,
 ) -> Result<Vec<crate::StorageWrite>, String> {
     let live_id = document_id(live)?;
-    let call_id = format!("{parent_call_id}/{key}");
-    let mut writes = vec![StorageWrite::DocumentCreate {
-        id: member_document_id,
-        record: json!({
-            "id": member_document_id,
-            "kind": NESTED_CALL_DOC_KIND,
-            "key": key,
-            "scope": { "kind": "task", "taskId": parent },
-        }),
-        content: crate::DocumentContent::Base {
-            version: 1,
-            value: json!({ "kind": "nested", "taskId": child }),
-        },
-    }];
-    let slot = NestedToolSlot {
-        progress: SlotProgress {
-            call_id,
-            name: name.to_string(),
-            status: ToolStatus::Pending,
-            output: None,
-            dropped_bytes: None,
-            dropped_lines: None,
-            details: None,
-            diagnostics: None,
-        },
-        parent_call_id: parent_call_id.to_string(),
-        parent_task_id: parent,
-        task_id: child,
-        arguments: arguments.as_object().cloned().unwrap_or_default(),
-        summary: None,
-    };
-    match admit_nested_slot(live_id, live, &slot) {
+    let mut writes = Vec::new();
+    let mut slots = Vec::with_capacity(members.len());
+    for member in members {
+        let call_id = format!("{parent_call_id}/{}", member.key);
+        writes.push(StorageWrite::DocumentCreate {
+            id: member.member_document_id,
+            record: json!({
+                "id": member.member_document_id,
+                "kind": NESTED_CALL_DOC_KIND,
+                "key": member.key,
+                "scope": { "kind": "task", "taskId": parent },
+            }),
+            content: crate::DocumentContent::Base {
+                version: 1,
+                value: json!({ "kind": "nested", "taskId": member.child }),
+            },
+        });
+        slots.push(NestedToolSlot {
+            progress: SlotProgress {
+                call_id,
+                name: member.name.to_string(),
+                status: ToolStatus::Pending,
+                output: None,
+                dropped_bytes: None,
+                dropped_lines: None,
+                details: None,
+                diagnostics: None,
+            },
+            parent_call_id: parent_call_id.to_string(),
+            parent_task_id: parent,
+            task_id: member.child,
+            arguments: member.arguments.as_object().cloned().unwrap_or_default(),
+            summary: None,
+        });
+    }
+    match crate::harness::live::admit_nested_slots(live_id, live, &slots) {
         Ok(Some(write)) => writes.push(write),
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
@@ -1197,14 +1211,16 @@ impl NestedCalls for NestedCallHost {
                         .first()
                         .ok_or_else(|| "nested call commit minted no task".to_string())?;
                     nested_member_writes(
-                        member_document_id,
+                        &[crate::tasks::tool::NestedMember {
+                            member_document_id,
+                            child,
+                            key: &member_key,
+                            name: &member_name,
+                            arguments: &member_arguments,
+                        }],
                         &live,
                         parent,
                         &parent_call_id,
-                        child,
-                        &member_key,
-                        &member_name,
-                        &member_arguments,
                     )
                 },
             )

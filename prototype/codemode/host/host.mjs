@@ -183,7 +183,7 @@ async function handle(request) {
       const rh = new RunHost(request.run, resolveBudgets(request.budgets), audit);
       runs.set(request.run, rh);
       try {
-        const state = await rh.load(request.payloadB64, request.sha256, request.bytes, request.output, request.startedAt, request.seed);
+        const state = await rh.load(request.payloadB64, request.sha256, request.bytes, request.output, request.startedAt, request.seed, request.tools);
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
         runs.delete(request.run);

@@ -21,6 +21,7 @@ export class RunHost {
     this.deadlineAt = 0;
     this.stopped = false; // abort
     this.replaying = false; // begin(deliveries) 期间 text/console 是无副作用重放桩
+    this.toolFace = null; // begin 帧下发的工具面（null = 阶段 1 默认面）
     this.output = []; // [{ kind: "text"|"console", text }]
     this.outputBytes = 0;
     this.violation = null; // { code, message } 预算违规先记，state 帧里结算
@@ -30,7 +31,7 @@ export class RunHost {
     const b = this.budgets;
     const self = this;
     const asyncFunctions = {};
-    for (const name of TOOL_IDENTITIES) {
+    for (const name of this.toolFace ?? TOOL_IDENTITIES) {
       asyncFunctions[name] = async () => {
         // 负向哨兵：host-driven run 永远不该走到这里（§3.2 / §10.3）
         self.violation = {
@@ -203,10 +204,13 @@ export class RunHost {
   // —— loadSnapshot：先验完整性（sha256 + 字节数），再交给 djs；output 恢复驱动方持久化的缓冲 ——
   // #161 2a：startedAt/seed 也由驱动方从 run 文档回传 —— 恢复的沙箱必须用**原**确定性参数，
   // 否则重放/恢复后的 Date.now()/随机序列与原 run 分岔。
-  async load(payloadB64, sha256, bytes, output, startedAt, seed) {
+  async load(payloadB64, sha256, bytes, output, startedAt, seed, tools) {
     if (startedAt !== undefined || seed !== undefined) {
       this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
     }
+    // #161 2a：恢复的沙箱必须注册**原**工具面（快照引用 host function 名字，
+    // 面不一致 djs 直接拒载）。
+    if (Array.isArray(tools)) this.toolFace = tools.filter((t) => typeof t === "string");
     if (Array.isArray(output)) {
       const bytesSum = output.reduce((n, o) => n + Buffer.byteLength(String(o.text ?? ""), "utf8"), 0);
       if (bytesSum > this.budgets.maxOutputBytes) {
