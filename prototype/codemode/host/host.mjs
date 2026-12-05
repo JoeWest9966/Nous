@@ -1,4 +1,4 @@
-// #161 阶段 1：Code Mode JS 宿主进程。
+// #161 阶段 1 定型 / 阶段 3 扩功能面：Code Mode JS 宿主进程。
 //
 // 进/出 Nous（阶段 1 是测试驱动方，阶段 2 是 Rust durable adapter）走 stdio 上的
 // length-prefixed JSON 帧（见 frame.mjs / PROTOCOL.md）。每个帧带：
@@ -7,11 +7,12 @@
 //   run  —— run 标识（驱动方给的 durable 身份），原样回显
 //   其余未知字段 —— 原样透传回响应帧（照 #159① 的扩展帧规矩：协议是哑的）
 //
-// 职责边界（做死）：宿主只驱动 djs run 与预算/审计；**不执行任何工具**（engine.mjs
-// 的 async 工具函数是哨兵）、不碰 SQLite、不落业务副作用。工具结果只能从
-// settle 帧进来。
+// 职责边界（做死）：宿主只驱动 djs run、脚本面（options/store/text/image/console/
+// exit/工具发现/models.* 的宿主一半）与预算/审计；**不执行任何工具**（engine.mjs 的
+// async 工具函数是哨兵）、不碰 SQLite、不落业务副作用（审计与结果临时文件除外）。
+// 工具结果只能从 settle 帧进来；store 写入只缓冲，落库归 durable。
 //
-// 运行：node host.mjs [--audit <file>]   （审计默认走 stderr 的 JSONL）
+// 运行：node host.mjs [--audit <file>] [--output-dir <dir>]（审计默认走 stderr 的 JSONL）
 import { CODEMODE_PROTOCOL, MAX_FRAME_BYTES, makeFrameReader, writeFrame } from "./frame.mjs";
 import { DEFAULT_BUDGETS, resolveBudgets } from "./budgets.mjs";
 import { Audit } from "./audit.mjs";
