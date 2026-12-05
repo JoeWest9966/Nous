@@ -4554,3 +4554,28 @@ turns / 输入仍打开）、`e160_a_crash_after_the_handover_resumes_the_succes
 上高频率提交，先查那条线；③ **`postTools` 边界（steer 的落点）同一个形状的竞态还在**：
 HTTP 今天没有 steer 入口（`#159` 拥有 wire steer），接上之前它不可达，接的人必须把它也搬进
 决策区。
+
+## 2026-12-24 · #160 E 收尾：决策区印章细化到**会话级**（`ConversationStamp`）
+
+**背景**：F 那条把 final 边界搬进决策区时用的是**全库** `WorldStamp`（「任何提交都作废所有
+在飞决策」）。32 条并发首轮（`s159a_32`）复现了它的代价：每条轮次的边界都在烧别人的重试
+预算，5 次用尽后**本来能完成的轮次被判死**（`final boundary kept racing … 5 times`）。这不是
+判据过敏——生产里多会话并发收尾就是同一个形状。
+
+**决定**：`Storage` 增**会话级世界印章**（每会话一个 seq + 一个「全作废」epoch），提交时从
+写里解「这批碰了哪条会话」：`entry` / `task` / `submission` / `conversation` 记录自带
+`conversationId`；文档从 `record.scope`（Create/Copy）或库里的文档行（Change/Retire）解；
+摸不准（会话域 / 任务域文档、解析不出）→ epoch 前进，**全部**会话级印章作废——保守退化回
+全库语义，不丢一致性。final 边界与工具 gate 两处决策区切到 `ConversationStamp`；
+跨会话扫的决策（`Session::commit_with`）仍用全库印章。
+
+**可观察差异**：跨会话的提交不再触发彼此的边界/gate 重试；同一会话的准入/abort/信号照旧
+作废（`multi-message` 判据不变绿不红）。判据：`s160e_conversation_stamp_ignores_other_
+conversations` / `…retries_when_own_conversation_moves` / `…retries_on_session_scoped_write`；
+`s159a_32_concurrent_first_turns_all_complete` 五连跑绿。
+
+**反悔点**：① 会话级印章是**进程内**的（与全库印章同一性质）：跨 `Storage` 句柄的并发写两边
+都看不见，那条本来就是既有边界；② 「摸不准就全作废」意味着会话域文档（signal 定义）写一次
+就作废所有会话的决策——高频写会话域文档的线出现时，考虑给 signal 定义单独建窄化规则；
+③ 决策区仍是「印章 + 重试」不是事务：重试预算（边界 5 / gate 8）用尽仍 faulted，真出现仍是
+「有第三个写者在高频率提交」的信号。

@@ -1191,3 +1191,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   进来；边界照旧按「inbox 空」提交，排队项再也没人放。
 - 解：边界改成决策区（读之前取 `WorldStamp`，`commit_if_unchanged` 不成立就重读重算）；
   `postTools` 边界同样是这个形状，接 wire steer（#159）时必须一起改。
+
+## 2026-12-24 · 32 条并发首轮把彼此的边界重试预算烧光（全库印章的并发代价）
+
+- 症状：`s159a_32_concurrent_first_turns_all_complete` 失败，`final boundary kept racing … 5
+  times`；单会话场景全绿。
+- 根因：final 边界的决策区用**全库** `WorldStamp`——任何会话的任何提交都作废所有在飞决策的
+  印章。32 条轮次同时收尾时互相作废，5 次预算被无关提交耗光，轮次硬失败。
+- 解：印章细化到会话级（`ConversationStamp`：每会话 seq + 全作废 epoch，摸不准的写退化为
+  全作废）。判据见 `commit_with.rs` 的 `s160e_*` 三条。
