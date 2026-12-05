@@ -4804,3 +4804,27 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **反悔点**：① 若 `admit_locked` 的这次反向文档读成为提交热点，把锚并进 submissions（新增 type
 或 `request_ids` 表）——**不要**在两个方向各缓存一份。② 若将来给锚加保留窗口，先改 `wire.md`
 （那里现在明确写「不淘汰」），再加淘汰实现。
+
+---
+
+## 2026-12-05 · #161 阶段 1：Code Mode 宿主定型为「独立 Node 进程 + 自有帧协议 v1」
+
+1. **宿主放 `prototype/codemode/host/`，不进 crate**：阶段 1 明确不接生产路径
+   （票面 §9），目录形态沿用阶段 0 的 prototype；阶段 2 接线时再决定它归 `exts/`
+   还是独立分发（Node 运行时依赖是既定拍板）。
+2. **帧协议独立于扩展协议 v4**：形状同（4 字节大端长度 + JSON、1MB 双向、
+   拒于读入之前、未知字段透传、版本不符拒载），但版本号独立（`CODEMODE_PROTOCOL=1`）。
+   两个进程族语义不同步演进，硬绑版本号只会制造假耦合。
+3. **「宿主不执行工具」做成结构性哨兵**：async 工具函数注册进沙箱但实现只会抛
+   `host_boundary_violation` 并作废宿主——host-driven run 下 djs 本就不调用它们，
+   万一语义变化（或误接 `runAsync`）这条哨兵立刻红，比文档管用。
+4. **快照完整性由宿主负责**（阶段 0 发现 djs snapshot 无校验和）：`snapshotData`
+   帧带 SHA-256 + 字节数，`loadSnapshot` 先过完整性闸再交给 djs；改字节留原 sha
+   必须 `snapshot_integrity`，先于 djs 拒载。
+5. **缓冲 output 随 snapshotData 帧走**（§6.2 的提交窗口语义）：text/console 只进
+   宿主缓冲，快照时随帧交驱动方持久化，恢复时 `loadSnapshot` 带 `output` 回灌；
+   重放（`begin+deliveries`）期间 text/console 是无副作用桩。
+
+**反悔点**：① 若阶段 2 发现一问一答的串行帧不够（并发 nested 完成乱序交付），
+   先在协议加 req 配对语义而不是开第二条通道；② 预算默认值以
+   `tests/security.mjs` 的恶意脚本矩阵为准校准，别照抄宣传数字。

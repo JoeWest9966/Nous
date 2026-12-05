@@ -1,0 +1,10 @@
+{
+  "name": "nous-codemode-host",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Issue #161 阶段 1：Code Mode JS 宿主（独立 Node 进程 + length-prefixed 帧，非生产）",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node run-tests.mjs" },
+  "dependencies": { "@earendil-works/djs": "0.3.1" }
+}

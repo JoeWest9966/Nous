@@ -1263,3 +1263,21 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 症状：想断言「exclude 在前、restore 在后」，按下标取到反的，判据红在 `action` 上。
 - 根因：`Storage::scan_entries` 的默认顺序是新的在前（`/v1/entries` 同一口径）。
 - 解：涉及「先后」时先按 `id` 升序排一次，再断言（而且顺序本来就该由 id 表达，不由数组位置）。
+
+## 2026-12-05 · djs 0.3.1 的字符串 repeat 是惰性 rope，别拿它当内存负载
+
+- 症状：`return "x".repeat(64*1024*1024)` 在 `memoryLimit 8MiB` 下**不撞闸**，反而把
+  巨型值塞回 state 帧触发 `result_oversized`；真正占堆的是对象数组循环。
+- 根因：djs 的字符串拼接/展开是 rope，长度不代表已分配字节；heap 上限管的是分配，
+  不是长度。
+- 解：内存负向用 `while(true) a.push({x:1})` 这类真分配；巨型返回值另设
+  帧上限闸（`result_oversized`），别指望 memoryLimit 顺带拦它。
+  （#161 阶段 1，`prototype/codemode/host/`）
+
+## 2026-12-05 · djs 的 VM call id 连 sync host 调用一起计数
+
+- 症状：两个 async 工具调用之间夹了一次 `text()`，第二个 call 的 id 是 3 不是 2；
+  断言「连续 id」的判据红。
+- 根因：djs 的 call id 是宿主调用序号（sync/async 都占号），不是「工具调用序号」。
+- 解：判据只断言「跨 snapshot/load/replay 后 id 稳定」；嵌套身份映射用 open-call
+  表，别假设 `n+1`。（#161 阶段 1）
