@@ -19,8 +19,31 @@ export const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 const CHARS_PER_TOKEN = 4;
 /** Harness 的输出上限；脚本自己的 token 预算先起作用，这里只兜「跑飞」。 */
 export const OUTPUT_LIMITS = { maxBytes: 4 * 1024 * 1024, maxLines: 100_000 };
-/** 除脚本正文外结果里的行数：header、标记、提示。 */
-const LINE_MARGIN = 100;
+
+/**
+ * 解析驱动方下发的 `outputLimits`（生产工具声明的 `outputLimits`，票 §8）：只许正整数；
+ * 缺省用 [`OUTPUT_LIMITS`]；不合法就明确拒（`bad_limits`），不静默取默认值。
+ */
+export function resolveOutputLimits(input) {
+  if (input === undefined || input === null) return { ...OUTPUT_LIMITS };
+  if (typeof input !== "object" || Array.isArray(input)) {
+    const error = new Error("outputLimits must be an object with maxBytes/maxLines");
+    error.code = "bad_limits";
+    throw error;
+  }
+  const limits = { ...OUTPUT_LIMITS };
+  for (const key of ["maxBytes", "maxLines"]) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+      const error = new Error(`outputLimits.${key} must be a positive safe integer`);
+      error.code = "bad_limits";
+      throw error;
+    }
+    limits[key] = value;
+  }
+  return limits;
+}
 
 const IMAGE_EXTENSIONS = {
   "image/png": ".png",
@@ -272,22 +295,40 @@ function joinAdjacentText(items) {
   return joined;
 }
 
+/** 截断后首/尾各留几行：总行数不超 Harness 的行上限（不拿固定 margin 拍脑袋）。 */
+function headTailLines(limits) {
+  const max = Math.max(1, Math.floor(limits.maxLines));
+  // 上限只有 1 行时保尾（尾是「刚发生了什么」，比首更有用）
+  if (max === 1) return { head: 0, tail: 1 };
+  const head = Math.max(1, Math.floor((max - 1) / 2));
+  return { head, tail: Math.max(1, max - 1 - head) };
+}
+
 /** token 预算：超了就把 text 条目合并成「首 + 尾」，完整文本落 `output.txt`。 */
 async function truncate(items, maxTokens, limits, write) {
   const texts = items.filter((item) => item.type === "text").map((item) => item.text);
   const combined = texts.join("\n");
-  const budget = Math.min(maxTokens * CHARS_PER_TOKEN, Math.floor(limits.maxBytes / 4));
-  const lineBudget = Math.floor((limits.maxLines - LINE_MARGIN) / 2);
+  const budget = Math.max(0, Math.min(maxTokens * CHARS_PER_TOKEN, Math.floor(limits.maxBytes / 4)));
+  const { head: headLines, tail: tailLines } = headTailLines(limits);
   const lines = combined.split("\n").length;
-  if (texts.length === 0 || (combined.length <= budget && lines <= 2 * lineBudget)) {
+  const overChars = combined.length > budget;
+  const overLines = lines > Math.max(1, Math.floor(limits.maxLines));
+  if (texts.length === 0 || (!overChars && !overLines)) {
     return { items: [...items] };
   }
-  const headChars = Math.floor(budget / 2);
-  const tailChars = budget - headChars;
-  const head = combined.slice(0, headChars).split("\n").slice(0, lineBudget).join("\n");
-  const tail = tailChars > 0 ? combined.slice(-tailChars).split("\n").slice(-lineBudget).join("\n") : "";
+  let head = "";
+  let tail = "";
+  if (overChars) {
+    const headChars = Math.max(0, Math.floor(budget / 2));
+    const tailChars = Math.max(0, budget - headChars);
+    if (headChars > 0) head = combined.slice(0, headChars).split("\n").slice(0, headLines).join("\n");
+    if (tailChars > 0) tail = combined.slice(-tailChars).split("\n").slice(-tailLines).join("\n");
+  } else {
+    head = combined.split("\n").slice(0, headLines).join("\n");
+    tail = combined.split("\n").slice(-tailLines).join("\n");
+  }
   const removed = combined.length - head.length - tail.length;
-  let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${combined.split("\n").length}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
+  let text = `Warning: truncated output (original token count: ${Math.ceil(combined.length / CHARS_PER_TOKEN)})\nTotal output lines: ${lines}\n\n${head}…${Math.ceil(removed / CHARS_PER_TOKEN)} tokens truncated…${tail}`;
   const spilled = await write("output.txt", combined);
   text +=
     spilled.kind === "saved"

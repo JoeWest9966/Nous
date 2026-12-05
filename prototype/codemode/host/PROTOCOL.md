@@ -38,16 +38,16 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 
 | 方向 | type | 载荷 | 回应 |
 |---|---|---|---|
-| →宿主 | `hello` | （握手，可带任意透传字段） | `ready`：`hostV`、`djs`（包版本）、`node`、`maxFrameBytes`、`defaultBudgets`、`defaultMaxOutputTokens`、`maxStoreValueChars`、`maxStoreTotalChars`、`outputDir`、`tools`（阶段 1 默认面）、`features`（阶段 3 功能面名字数组） |
-| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?、`tools`?、`namespaces`?、`store`?、`storeWrites`?、`capabilities`?、`models`?、`output`?、`outputDir`? | `state` 或 `error` |
+| →宿主 | `hello` | （握手，可带任意透传字段） | `ready`：`hostV`、`djs`（包版本）、`node`、`maxFrameBytes`、`defaultBudgets`、`defaultMaxOutputTokens`、`defaultInlineBudget`、`outputLimits`、`constrainedSampling`（脚本源码 grammar 声明）、`maxStoreValueChars`、`maxStoreTotalChars`、`outputDir`、`tools`（阶段 1 默认面）、`features`（阶段 3/4 功能面名字数组） |
+| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?、`tools`?、`namespaces`?、`store`?、`storeWrites`?、`capabilities`?、`models`?、`output`?、`outputDir`?、`inlineBudget`?、`outputLimits`? | `state` 或 `error` |
 | →宿主 | `settle` | `callId`（数字）、`ok`、`value`、`properties`?、`now`?、`toolError`? | `ack`（`settled:true/false`；对未知/重复 id 是 no-op 但审计留痕） |
 | →宿主 | `advance` | — | `state` 或 `error` |
 | →宿主 | `snapshot` | — | `snapshotData` |
-| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`code`?（原脚本，重读 options）、`output`?（恢复输出缓冲）、`store`?、`storeWrites`?、`startedAt`?、`seed`?（**原**确定性参数）、`tools`?/`namespaces`?/`capabilities`?/`models`?（**原**面）、`outputDir`?、`budgets`? | `state` 或 `error` |
+| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`code`?（原脚本，重读 options）、`output`?（恢复输出缓冲）、`store`?、`storeWrites`?、`startedAt`?、`seed`?（**原**确定性参数）、`tools`?/`namespaces`?/`capabilities`?/`models`?（**原**面）、`outputDir`?、`budgets`?、`inlineBudget`?、`outputLimits`? | `state` 或 `error` |
 | →宿主 | `abort` | — | `ack`（`aborted:true`） |
 | →宿主 | `end` | — | `bye`，宿主退出 0 |
-| ←宿主 | `state` | `state`、`calls`（durable 视图，见 §6）、`fuelUsed`、`heapBytes`、`output`（条目数组）、`outputBytes`、`options`（`{maxOutputTokens,timeoutMs}`）、`deadline`（给驱动方持久化）、`storeWrites`（`{set,delete}`；threw 时为空）；done：`value`/`exited`/`dropped`；threw：`error`/`dropped`；`budget`?（预算违规码）；终止时 `result`（排版后的 content 数组）与 `details`（`{calls, fullOutputPath?}`） | |
-| ←宿主 | `snapshotData` | `payloadB64`、`bytes`、`sha256`（宿主算）、`deliveries`（`takeDeliveries()`）、`openCalls`（durable 视图）、`fuelUsed`、`output`/`outputBytes`、`storeWrites`、`options`、`deadline` | |
+| ←宿主 | `state` | `state`、`calls`（durable 视图，见 §6）、`queuedCalls`（付费模型调用排队，见 §7）、`declaration`?（TS 声明段，见 §6.1）、`constrainedSampling`（见 §15）、`fuelUsed`、`heapBytes`、`output`（条目数组）、`outputBytes`、`options`（`{maxOutputTokens,timeoutMs}`）、`deadline`（给驱动方持久化）、`storeWrites`（`{set,delete}`；threw 时为空）；done：`value`/`exited`/`dropped`；threw：`error`/`dropped`；`budget`?（预算违规码）；终止时 `result`（排版后的 content 数组）与 `details`（`{calls, fullOutputPath?}`） | |
+| ←宿主 | `snapshotData` | `payloadB64`、`bytes`、`sha256`（宿主算）、`deliveries`（`takeDeliveries()`）、`openCalls`（durable 视图）、`queuedCalls`、`fuelUsed`、`output`/`outputBytes`、`storeWrites`、`options`、`deadline` | |
 | ←宿主 | `error` | `code`、`message`、`fatal`、`djsKind`?（djs 错误 kind） | |
 
 错误码（`error.code`）：
@@ -58,6 +58,7 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 - `snapshot_integrity`（sha256/字节数不符——**先于 djs 拒**，阶段 0 发现 djs 自身无校验和）
 - `snapshot_rejected`（djs 拒载，`djsKind` 阶段 0 实测为 `misuse`；非宿主死亡，驱动方走 begin+deliveries 重放）
 - `budget_fuel` / `budget_heap` / `budget_deadline` / `budget_output` / `budget_snapshot` / `budget_deliveries`
+- `bad_limits`（帧里的 `outputLimits` 不是正整数；起沙箱之前就拒，不静默取默认值）
 - `result_oversized`（结果值超 1MB 帧上限；token/输出预算会先拦）
 - `engine_threw` / `engine_syntax` / `engine_trap` / …（`engine_<djs kind>`）
 - `host_boundary_violation`（负向哨兵：async 工具函数被调用）
@@ -150,8 +151,50 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 `searchTools(query, {limit, namespace?})`（BM25，`search.mjs`）、`describeTool(name)`、
 `describeNamespace(name)` 都是同步宿主函数，答案**只来自本次 run 的工具面**（重放/恢复
 看到同一份，不需要网络）。hidden 对脚本完全不可见；deferred 可搜索、可调用，只是不在
-「声明段该列出的集合」里（`declaredTools()`；TypeScript declarations 的 token 预算渲染
-是阶段 4 的差分项）。
+声明段里（`declaredTools()`）。
+
+工具面条目可以带声明用的 schema（全部可选，协议是哑的）：
+
+```jsonc
+{ "name": "read", "description": "…",
+  "inputSchema":  { "type": "object", … },            // 也接受上游名 `parameters`
+  "outputSchema": { "type": "object", … },            // 也接受上游名 `structuredOutputSchema`
+  "structured": true, "deferred": false, "hidden": false, "namespace": "fs" }
+```
+
+### 6.1 声明段（`state.declaration`，阶段 4）
+
+宿主把「非 hidden、非 deferred」的工具渲染成 **TypeScript 声明段**（`declarations.mjs`，
+上游 `describe.ts` + `declarations.ts` 的同一语义，**不装 quickjs/pi-codemode**）：
+
+````text
+Tools scripts can call (`await tools.<name>(args)`):
+
+## docs
+Documentation
+
+### `mcp__docs__search`
+…
+
+codemode tool declaration:
+```ts
+declare const tools: { mcp__docs__search(args: unknown): Promise<string>; };
+```
+````
+
+- 标题 ``### `<jsName>` ``，原名不是标识符时括注原名；描述 + `declare const tools: { … }`。
+- JSON Schema → TS：对象属性按名排序、可选 `?`、`Array<T>`、enum/union、本地 `$ref`
+  （递归/远程 → `unknown`）、类型表达不了的约束写成 `// @integer @minimum 1` 标签；
+  单个 input schema 超 16k 字符、或再加标签仍超，渲染成 `unknown`。
+- 没有 schema 的工具：输入 `unknown`；`structured:true` 但宿主没读到 schema → 返回
+  `Promise<unknown>`（不编造）；没声明 structured → `Promise<string>`。
+- **inline token 预算**（`inlineBudget`，默认 3000，估算 = 字符数 / 4）：每轮每个分组
+  （ungrouped 先，然后 namespace 按名）各放最便宜的一个，放不下的明说
+  ``Some tools are not listed: find them with `searchTools()`.``；每个 namespace 都列
+  （哪怕还没有工具，MCP 登录中不抖动）。
+- `state.declaration` 的形状：`{ text, budget, tokens, declared, unlisted, deferred }`
+  （`declared`/`unlisted`/`deferred` 用**原名**，nested 任务名）。没有可声明工具也没有
+  namespace 时字段缺席（不给空壳）。`hello.defaultInlineBudget` 自报默认值。
 
 `calls[]`（`state` / `snapshotData.openCalls`）是**durable 视图**，驱动方照它建 nested
 任务：
@@ -180,7 +223,15 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
   （脚本的 promise reject + 结果行 error），不落空任务、不伪造成功；审计
   `model_refused`。provider 自己的失败是内部工具结果的一部分
   （`stopReason` + `errorMessage` 的值，`toolError:true` 的行状态），如实回传。
-- 同时最多 4 个在飞模型调用的第 5 个起标 `waiting:true`（启动方据此串行；宿主不启动调用）。
+- **付费调用真串行（阶段 4）**：同一脚本同时最多 **4 个**（上游同数）内部模型调用进
+  `state.calls`，按 **call id 升序**（= 脚本调用顺序）；其余的进 `state.queuedCalls`
+  （形状同 `calls`，多一个 `queued:true`）——**没有 nested 任务身份**，驱动方不得为它们
+  建任务、不得执行；`settle` 一个排队中的 id 是 no-op（`ack.settled:false` +
+  `ack.queued:true`，审计 `settle_unknown` + `reason:"queued"`）。
+  一个槽空出来后，**下一次 `advance`** 按 FIFO 放出最前面的一个：所以 nested 准入也是
+  一次一个窗口，不是「先建任务再打 `waiting` 标记、串行甩给启动方」。
+  脚本结束时还没排到/没结算的调用留在 `dropped`，结果 `details.calls` 里是 `cancelled`
+  （未启动也要交代，上游同形）。
 
 ## 8. 结果排版：token 截断 + 完整输出临时文件（阶段 3）
 
@@ -188,8 +239,14 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 
 - header：`Script completed|failed`、`Wall time X.X seconds`、`Output:`；
 - 多段 text 各带 `==> text N/M <==`；console 行集中在最后一个 `<console_output>` 块；
-- 超 `max_output_tokens`（字符数 / 4，且不超 `OUTPUT_LIMITS.maxBytes/4`）→ 保留首尾、
-  写明截掉的 token 数，完整文本由注入的 writer 写 `output.txt`，结果里给路径；
+- 三类上限：脚本的 `max_output_tokens`（字符数 / 4）、Harness 的 `outputLimits.maxBytes`
+  （折成 `maxBytes/4` 字符预算，与前者取小）与 `outputLimits.maxLines`（行数）。**正好在
+  上限内不截断**（不写文件、没有 warning）；超一个字符/一行才截断。
+  `outputLimits` 由帧给（默认 `{maxBytes: 4 MiB, maxLines: 100_000}`，非法 → `bad_limits`）；
+  `hello.outputLimits` 自报默认值。
+- 截断 = 保留首 + 尾（行数各不超一半上限），写明原始 token 数与总行数、截掉的 token 数；
+  完整文本由注入的 writer 写 `output.txt`（同一 `outputDir` 覆写，内容 = 截断**之前**的
+  完整排版文本：`==> text N/M <==`、`<console_output>` 与 return 值都在），结果里给路径；
   `state.details.fullOutputPath` / `state.fullOutputPath` 同步给驱动方；
 - 图片逐张写 `image-N.ext`（同图只写一次），结果里给 `[Image saved to … (mime, bytes)]`；
 - 失败时附 `Script error:` 与「失败前做过的调用（未撤销）」摘要（行状态来自
@@ -277,11 +334,13 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 
 ## 14. 阶段 3 做完了什么、还差什么（诚实清单）
 
-做完（本阶段，判据都在 `tests/`）：options 行、`store`/`load` 宿主侧语义、`exit()`
-保留输出与写入、`text`/`image`/`console` 内容类型与图片文件、工具发现
+做完（阶段 1–4 的宿主侧，判据都在 `tests/`）：options 行、`store`/`load` 宿主侧语义、
+`exit()` 保留输出与写入、`text`/`image`/`console` 内容类型与图片文件、工具发现
 （`searchTools`/`describeTool`/`describeNamespace` + namespace + deferred/hidden 规则）、
 token 截断 + 完整输出临时文件、`structuredOutput` 特例（驱动方语义 + 宿主标志）、
-`models.*`（catalog / 内部工具视图 / 能力闸门 / 真实错误）、结果排版与失败调用摘要。
+`models.*`（catalog / 内部工具视图 / 能力闸门 / 真实错误 / **真排队串行**）、结果排版与
+失败调用摘要、**TS 声明段 + inline 预算**（§6.1）、**constrained sampling 能力位**（§15）、
+**语言差异台账的证据夹具**（§16）。
 
 还没做（有意留给后续票/阶段，别把它们当成本阶段完成）：
 
@@ -289,12 +348,39 @@ token 截断 + 完整输出临时文件、`structuredOutput` 特例（驱动方�
    （文档声明早就落库；需要 storage 层的 asOf 读取与 fork 测试）。
 2. **`// @options:` 的持久化 deadline**：宿主执行剩余预算；durable 需要把
    `timeout_ms` 并进 run 文档 deadline（现在固定 30s 兜底）。
-3. **声明段渲染**：TypeScript declarations + inline token 预算（阶段 4 差分项）；
-   `deferred` 排除的集合已由 `declaredTools()` 做死。
-4. **durable 的 `structured`/`deferred`/`namespace` 面**：`ToolDecl` 还没有
-   `structuredOutputSchema`/描述/namespace 字段，Rust 现在发字符串面（宿主兼容）；
-   `models.*` 的内部工具也还没在产品工具表里注册（`pi.codemode.models.classify` /
-   `…generateImages`，`callers:["tools"]`）。
-5. **模型调用的并发上限**：宿主只标 `waiting`，串行执行归启动方。
-6. **constrained sampling grammar**、上游差分矩阵、§10.2 全窗口 kill -9：
-   阶段 4；`models.classify` 的 provider 级能力探测也归 durable（宿主只能判 catalog/声明）。
+3. **durable 的 `structured`/`deferred`/`namespace`/schema 面**：`ToolDecl` 还没有
+   `structuredOutputSchema`/描述/namespace 字段，Rust 现在发字符串面（宿主已兼容结构化
+   形状并有判据）；`models.*` 的内部工具也还没在产品工具表里注册
+   （`pi.codemode.models.classify` / `…generateImages`，`callers:["tools"]`）。
+4. **声明段的内联位置**：宿主只产出 `state.declaration.text`；把它放进 system 段的那一步
+   归 durable（本票/本车道不改 Rust）。
+5. **constrained sampling 的 provider 应用**：宿主只给 grammar 声明与能力位
+   （`capabilities.constrainedSampling`）；真正按 grammar 约束解码是 pi-ai/provider 层，
+   **不宣称已支持**。
+6. **上游差分矩阵**、§10.2 全窗口 kill -9（归阶段 4 的其他车道）；
+   `models.classify` 的 provider 级能力探测也归 durable（宿主只能判 catalog/声明）。
+
+## 15. constrained sampling（阶段 4）
+
+- `hello` 的 `constrainedSampling` 是**工具声明字段**（与上游 `createCodemodeTool` 同形）：
+
+  ```jsonc
+  { "type": "grammar", "variants": { "openai_lark": "<CODEMODE_SOURCE_GRAMMAR>" } }
+  ```
+
+  grammar 逐字等于上游 `pi-codemode/src/source.ts`（固定 0.3.1 基线），判据
+  `tests/constrained-sampling.mjs` 用上游文本做差分夹具。它**只固定选项行的形状**；
+  options JSON 与代码仍由 `parseCodemodeSource` 校验。
+- 每帧 `begin`/`loadSnapshot` 的 `capabilities.constrainedSampling` 是驱动方对
+  **provider 是否支持**的声明。只有它为 `true`，`state.constrainedSampling` 才报
+  `applied:true` / `providerSupports:true`；否则报 `applied:false` +
+  `reason:"the provider does not advertise grammar support; arguments are validated normally"`，
+  **不宣称 provider 已支持**，普通参数校验照旧（`bad_options` 等）。
+- 宿主不实现 provider 侧的约束解码，也不因为「有 grammar」跳过校验。
+
+## 16. 语言差异台账
+
+djs 与 QuickJS 的合法差异、影响面与夹具在 `docs/codemode.md` §5 的宿主小节，逐行
+对应 `tests/language.mjs` 的断言。判据纪律：差异**不隐瞒**（缺的不补、多的不删），
+但越过「脚本语义里模型可依赖的部分 / 工具调用身份与顺序 / 输出与 store 的可观察结果 /
+snapshot 确定性」这条线的，就不是差异而是 bug。

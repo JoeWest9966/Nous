@@ -16,10 +16,12 @@
 import { createHash } from "node:crypto";
 import { RunExit, Sandbox, SandboxError } from "@earendil-works/djs";
 
-import { parseCodemodeSource } from "./source.mjs";
+import { constrainedSamplingDeclaration, parseCodemodeSource } from "./source.mjs";
+import { DEFAULT_INLINE_BUDGET, codemodeSection } from "./declarations.mjs";
 import { StoreBuffer } from "./store.mjs";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
+  OUTPUT_LIMITS,
   OutputBuffer,
   OutputLimitError,
   consoleArg,
@@ -27,11 +29,13 @@ import {
   formatResult,
   imageBlock,
   noFiles,
+  resolveOutputLimits,
   valueText,
 } from "./output.mjs";
 import {
   aliasesOf,
   allTools,
+  declaredTools,
   discoveryFunctions,
   missingMemberMessage,
   normalizeFace,
@@ -83,6 +87,11 @@ export class RunHost {
     this.modelsEnabled = false;
     this.capabilities = {};
     this.options = {};
+    this.inlineBudget = DEFAULT_INLINE_BUDGET;
+    this.declaration = undefined; // 本次 run 的 codemode system section（含 inline 预算）
+    this.outputLimits = { ...OUTPUT_LIMITS };
+    this.providerSupportsGrammar = false;
+    this.admittedModels = new Set(); // 已放出槽位的内部模型调用 id（FIFO 准入账本）
     this.rows = new Map(); // VM call id -> 结果里展示的行
     this.violation = null; // { code, message } 预算违规先记，state 帧里结算
     this.generatedImages = 0;
@@ -109,10 +118,22 @@ export class RunHost {
     models,
     output,
     outputDir,
+    inlineBudget,
+    outputLimits,
   }) {
     this.toolFace = Array.isArray(tools) ? tools : null;
     this.face = normalizeFace(this.toolFace ?? TOOL_IDENTITIES);
     this.namespaces = normalizeNamespaces(namespaces, this.face);
+    // 声明段：deferred/hidden 的排除在 declaredTools()/normalizeFace()，这里只渲染 + 预算。
+    this.inlineBudget =
+      typeof inlineBudget === "number" && Number.isSafeInteger(inlineBudget) && inlineBudget >= 0
+        ? inlineBudget
+        : DEFAULT_INLINE_BUDGET;
+    this.declaration = codemodeSection(declaredTools(this.face), this.namespaces, this.inlineBudget);
+    // Harness 的 outputLimits（工具声明的 4 MiB / 100k 行）；不合法在起沙箱之前就拒。
+    this.outputLimits = resolveOutputLimits(outputLimits);
+    // grammar 只在驱动方声明 provider 支持时才算「已应用」；不支持就照常做参数校验。
+    this.providerSupportsGrammar = capabilities?.constrainedSampling === true;
     this.store = new StoreBuffer(store ?? {});
     if (storeWrites !== undefined) this.store.restoreWrites(storeWrites);
     this.catalog = normalizeCatalog(models);
@@ -311,6 +332,8 @@ export class RunHost {
     models,
     output,
     outputDir,
+    inlineBudget,
+    outputLimits,
   }) {
     // `// @options:`：解析错误（空脚本 / 未知字段 / 不在首行）在起沙箱之前就是 bad_options。
     const parsed = parseCodemodeSource(code);
@@ -325,6 +348,8 @@ export class RunHost {
       models,
       output,
       outputDir,
+      inlineBudget,
+      outputLimits,
     });
     // 帧是 JSON，BigInt 走不进来：seed 允许 number/string，统一转 BigInt
     this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
@@ -364,6 +389,11 @@ export class RunHost {
       this.audit.record(this.id, "settle_unknown", { callId });
       return { settled: false };
     }
+    // 付费模型调用按槽位真串行：排队中的 id 还没被放出，settle 它是越权（no-op + 审计）。
+    if (internalToolOf(target.fn) !== undefined && !this.admittedModels.has(target.id)) {
+      this.audit.record(this.id, "settle_unknown", { callId, reason: "queued" });
+      return { settled: false, queued: true };
+    }
     const settlement = ok
       ? { ok: true, value }
       : { ok: false, value: rejectionError(value, properties) };
@@ -372,6 +402,8 @@ export class RunHost {
       this.virtualNow = now;
     }
     this.run.settle(callId, settlement);
+    // 槽位立刻释放：下一次 #presentCalls 按 FIFO 放出排在最前的那个。
+    this.admittedModels.delete(callId);
     // `toolError`：结构化工具的错误结果即使 resolve，结果行仍是 error（上游 `finishRow`）。
     this.#finishRow(
       callId,
@@ -465,12 +497,14 @@ export class RunHost {
       throw error;
     }
     this.audit.record(this.id, "snapshot", { bytes: payload.length, deliveries: deliveries.length });
+    const presented = this.#presentCalls();
     return {
       payloadB64: Buffer.from(payload).toString("base64"),
       bytes: payload.length,
       sha256: createHash("sha256").update(payload).digest("hex"),
       deliveries,
-      openCalls: this.#presentCalls(),
+      openCalls: presented.calls,
+      queuedCalls: presented.queued,
       fuelUsed: this.run.fuelUsed,
       // §6.2：text/console 只积累缓冲，随提交窗口（这里随 snapshotData 帧）交给驱动方持久化
       output: this.outputBuffer.items,
@@ -502,6 +536,8 @@ export class RunHost {
     capabilities,
     models,
     outputDir,
+    inlineBudget,
+    outputLimits,
   }) {
     // 恢复时也要重新读 options 行：截断预算（max_output_tokens）必须与第一次一致。
     if (typeof code === "string") {
@@ -521,6 +557,8 @@ export class RunHost {
       models,
       output,
       outputDir,
+      inlineBudget,
+      outputLimits,
     });
     if (startedAt !== undefined || seed !== undefined) {
       this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
@@ -572,6 +610,40 @@ export class RunHost {
 
   // ── 状态帧数据（给 host.mjs 组帧） ────────────────────────────────────────
 
+  /** 声明段给驱动方的内容：文本 + 预算/估算 + 被排除的工具（deferred 与没放下的）。 */
+  #declarationFrame() {
+    const section = this.declaration;
+    return {
+      text: section.text,
+      budget: section.budget,
+      tokens: section.tokens,
+      declared: section.declared,
+      unlisted: section.unlisted,
+      // deferred 是策略排除（不是预算排除），单独列出来便于对账
+      deferred: this.face.entries
+        .filter((tool) => tool.deferred === true && tool.hidden !== true)
+        .map((tool) => tool.name),
+    };
+  }
+
+  /**
+   * constrained sampling：宿主给出 grammar 声明；只有驱动方声明 provider 支持时才报
+   * `applied:true`。不支持时不宣称 provider 已支持，参数校验照常（`parseCodemodeSource`）。
+   */
+  #constrainedSamplingFrame() {
+    const declaration = constrainedSamplingDeclaration();
+    if (this.providerSupportsGrammar) {
+      return { ...declaration, applied: true, providerSupports: true };
+    }
+    return {
+      ...declaration,
+      applied: false,
+      providerSupports: false,
+      reason:
+        "the provider does not advertise grammar support; arguments are validated normally",
+    };
+  }
+
   #optionsFrame() {
     return {
       maxOutputTokens: this.options?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
@@ -587,21 +659,43 @@ export class RunHost {
   }
 
   /**
-   * run.calls 的**durable 视图**：驱动方要执行的 nested 工具调用。
-   * - 普通工具：`fn: tools.<原名>`（不是 jsName —— nested 任务名是原名），带 `structured`；
-   * - `models.classify` / `generateImages`：内部工具 `pi.codemode.models.*`，
-   *   `args` 是 `[{model:{provider,id}, context}]`（头部/凭据等脚本伪造的字段不外传）。
+   * run.calls 的**durable 视图** + 付费模型调用的**真排队**。
+   *
+   * 普通工具照旧立刻呈现。`models.classify` / `generateImages` 每次最多
+   * [`MAX_CONCURRENT_MODEL_CALLS`] 个进 `calls`（按 call id 升序 = 脚本调用顺序），其余进
+   * `queuedCalls`：它们**没有 nested 任务身份**（驱动方不该拿它建任务）、没有副作用、也不
+   * 许被 settle。槽位空出来后下一次 `advance` 按 FIFO 放出最前面的一个 —— 不是阶段 3 那种
+   * 「先建任务再打 waiting 标记、串行甩给启动方」。
    */
   #presentCalls() {
+    const open = [...this.run.calls];
+    const openIds = new Set(open.map((call) => call.id));
+    // 结算/取消掉的调用释放槽位（`settle()` 里也会立刻删；这里兜住 abort/重放路径）。
+    for (const id of [...this.admittedModels]) if (!openIds.has(id)) this.admittedModels.delete(id);
     const calls = [];
-    let modelOpen = 0;
-    for (const call of [...this.run.calls]) {
+    const queued = [];
+    for (const call of open) {
       const internal = internalToolOf(call.fn);
       if (internal !== undefined) {
         // 行/参数只带规范化后的 `{model:{provider,id}, context}`：脚本伪造的
         // headers/baseUrl 既不外传给驱动方，也不进结果里的调用摘要。
         const view = modelView(call.args);
-        modelOpen++;
+        if (!this.admittedModels.has(call.id)) {
+          if (this.admittedModels.size >= MAX_CONCURRENT_MODEL_CALLS) {
+            this.#ensureRow(call.id, displayName(internal), view.args, "queued");
+            queued.push({
+              id: call.id,
+              fn: `tools.${internal}`,
+              name: internal,
+              target: "internal",
+              args: view.args,
+              structured: true,
+              queued: true,
+            });
+            continue;
+          }
+          this.admittedModels.add(call.id);
+        }
         calls.push({
           id: call.id,
           fn: `tools.${internal}`,
@@ -609,8 +703,6 @@ export class RunHost {
           target: "internal",
           args: view.args,
           structured: true,
-          // 上游同时最多 4 个付费模型调用在飞；宿主不启动调用，只把排队信息交给启动方。
-          ...(modelOpen > MAX_CONCURRENT_MODEL_CALLS ? { waiting: true } : {}),
         });
         this.#ensureRow(call.id, displayName(internal), view.args);
         continue;
@@ -628,13 +720,30 @@ export class RunHost {
       });
       this.#ensureRow(call.id, name, call.args);
     }
-    return calls;
+    return { calls, queued };
   }
 
-  #ensureRow(id, name, args) {
+  #ensureRow(id, name, args, status = "running") {
     if (this.rows.has(id)) return;
     const json = args === undefined ? "" : (JSON.stringify(args) ?? "");
-    this.rows.set(id, { id, name, args: cut(json, ARGS_PREVIEW_CHARS), status: "running" });
+    this.rows.set(id, { id, name, args: cut(json, ARGS_PREVIEW_CHARS), status });
+  }
+
+  /**
+   * 终止时补上「脚本结束时还没结算」的行：djs 的 `run.dropped` 里有它们的 id/fn/args，
+   * 上游要求未启动的调用在 details 里也是 `cancelled`（不是从列表里消失）。
+   */
+  #ensureDroppedRows() {
+    if (!this.run) return;
+    for (const call of this.run.dropped ?? []) {
+      const internal = internalToolOf(call.fn);
+      if (internal !== undefined) {
+        this.#ensureRow(call.id, displayName(internal), modelView(call.args).args, "queued");
+        continue;
+      }
+      const tool = this.face.byIdentity.get(call.fn);
+      this.#ensureRow(call.id, tool?.name ?? call.fn.replace(/^tools\./, ""), call.args, "queued");
+    }
   }
 
   #finishRow(id, ok, message) {
@@ -647,7 +756,7 @@ export class RunHost {
   #rows() {
     return [...this.rows.values()]
       .sort((a, b) => a.id - b.id)
-      .map((row) => (row.status === "running" ? { ...row, status: "cancelled" } : row));
+      .map((row) => (row.status === "running" || row.status === "queued" ? { ...row, status: "cancelled" } : row));
   }
 
   #wallMs() {
@@ -673,6 +782,7 @@ export class RunHost {
       wallMs: this.#wallMs(),
       maxOutputTokens: this.options?.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
       calls: this.#rows(),
+      limits: this.outputLimits,
       write: this.fileWriter,
     });
     return this.formatted;
@@ -680,6 +790,7 @@ export class RunHost {
 
   async #state() {
     const run = this.run;
+    const presented = this.#presentCalls();
     const state = {
       run: this.id,
       state: run.state,
@@ -687,7 +798,12 @@ export class RunHost {
       heapBytes: this.sandbox.heapSize,
       outputBytes: this.outputBuffer.bytes,
       output: this.outputBuffer.items,
-      calls: this.#presentCalls(),
+      calls: presented.calls,
+      // 付费模型调用排队：不是 nested 任务，驱动方别执行；槽位空出来下一次 advance 放一个
+      queuedCalls: presented.queued,
+      // codemode system section 的 TS 声明段（驱动方内联进 system 段；没有就不给）
+      ...(this.declaration === undefined ? {} : { declaration: this.#declarationFrame() }),
+      constrainedSampling: this.#constrainedSamplingFrame(),
       options: this.#optionsFrame(),
       deadline: this.#deadlineFrame(),
       // 窗口/终态都可能提交它：成功终态由驱动方应用，threw 时下面清空（失败不写）。
@@ -711,6 +827,7 @@ export class RunHost {
       state.dropped = [...run.dropped].map((call) => call.id);
     }
     if (run.state === "done" || run.state === "threw") {
+      this.#ensureDroppedRows();
       const formatted = await this.#formatted(run);
       // 结果排版（token 截断 + 完整输出文件 + 失败时的已完成调用摘要）。
       state.result = formatted.content;

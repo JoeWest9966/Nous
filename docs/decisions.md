@@ -5076,3 +5076,24 @@ open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nou
    `{type:"string"}`，结构化工具的输出 schema 等 `pi_ai::Tool` 有字段再补，不许先编；
    ③ 旧 run 文档的字符串面升级是单向兼容，删掉 `from_persisted` 就等于让阶段 2 的在飞
    run 不可恢复。
+## 2026-12-05 · #161 阶段 4（宿主车道）：声明段薄适配、`models.*` 真排队、constrained grammar 只给能力位
+
+1. **声明段在宿主侧自渲染，不装 pi-codemode/quickjs**：`prototype/codemode/host/declarations.mjs`
+   按上游 `pi-codemode/src/declarations.ts` + `pi-durable/src/codemode/describe.ts` 的规则实现
+   （JSON Schema→TS、inline 预算轮流放、deferred/hidden 排除），差分判据用上游规则下写死的
+   期望文本逐字节比对。理由：票面禁止为复用 `declarations` 把 quickjs-wasi 装回生产依赖；
+   剩下的是纯字符串处理，搬进 Rust 只是重复实现。
+2. **`models.*` 付费调用改成宿主侧 4 槽 FIFO 真排队**：只有前 4 个进 `calls`（有 nested 任务
+   身份），其余进 `queuedCalls`；槽空后下一次 `advance` 放一个，越权 `settle` 是 no-op +
+   审计 `settle_unknown(reason:"queued")`。理由：阶段 3 只打 `waiting` 标记，把串行责任甩给
+   启动方；宿主不真扣住队列，nested 准入与费用上限就做不死（上游同数：同时最多 4 个）。
+   没有降到 1 串行的原因：上游语义是「最多四个」，减到 1 是不必要的行为差。
+3. **constrained sampling 只给声明与能力位**：宿主暴露
+   `{type:"grammar",variants:{openai_lark:…}}`（与上游逐字一致）+ 每 run 的
+   `capabilities.constrainedSampling`；只有驱动方声明 provider 支持才报 `applied:true`，
+   否则普通参数校验。理由：约束解码是 pi-ai/provider 层的事，宿主不能假装 provider 已支持。
+
+**反悔点**：① 若 durable 侧要自己渲染声明段（system 段缓存/差分），让宿主只回
+`declared` + schema 数据、`text` 变可选，别两边各渲染一份；② 若上游改并发上限，宿主
+`MAX_CONCURRENT_MODEL_CALLS` 跟着改，别让队列语义与上游漂移；③ 若 pi-ai 的 grammar
+variant 名不再是 `openai_lark`，先改 `tests/constrained-sampling.mjs` 的上游夹具，再改实现。

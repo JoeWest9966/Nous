@@ -1352,3 +1352,10 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   30s 兜底当 `budgets.deadlineMs` 固定发下去 —— 上限把声明的 timeout 削掉了。
 - 解：驱动方先读首行 `timeout_ms` 再决定 `budgets.deadlineMs = max(30s, timeout_ms)`；持久值仍以
   宿主帧报回的 `deadline` 为准。判据 `c161_p4a_real_host_reports_timeout_ms_in_the_run_deadline`。#161 4
+## 2026-12-05 · 行数上限很小时截断算出负的行预算
+
+- 症状：`outputLimits.maxLines` 很小（如 10）时 `(maxLines - 100) / 2` 是负数，`slice(0, -34)`
+  从尾部切，截断后的首段诡异甚至为空。
+- 根因：行预算拿固定 margin 100 拍脑袋，没跟真实上限绑定。
+- 解：首/尾行数直接由 `maxLines` 分半（各至少 1 行），`lines > maxLines` 才按行截断；
+  判据 `tests/truncation.mjs` 的 `line-boundary`（10 行不截、11 行截）。#161 4

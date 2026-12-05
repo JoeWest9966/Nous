@@ -194,9 +194,9 @@ export async function run(work, auditFile) {
     assert.match(state.value, /no model catalog/);
   }
 
-  // 5. 并发上限：第 5 个在飞调用标 waiting（启动方据此串行；宿主不启动调用）
+  // 5. 并发上限：第 5 个**真排队**（stage 4：不是只打 waiting；槽位空出来才放出）
   {
-    const state = await client.send({
+    let state = await client.send({
       type: "begin",
       run: "r-models-waiting",
       models: MODELS,
@@ -206,14 +206,24 @@ export async function run(work, auditFile) {
       `,
     });
     assert.equal(state.state, "idle");
-    assert.equal(state.calls.length, 5);
-    assert.deepEqual(state.calls.map((call) => call.waiting === true), [false, false, false, false, true]);
-    for (const call of state.calls) {
+    assert.equal(state.calls.length, 4, "最多 4 个在飞（上游同数）");
+    assert.equal(state.queuedCalls.length, 1, "第 5 个不进 calls（没有 nested 任务身份）");
+    const queuedId = state.queuedCalls[0].id;
+    assert.equal(state.calls.some((call) => call.id === queuedId), false);
+    for (const [index, call] of state.calls.entries()) {
       await client.send({
         type: "settle", run: "r-models-waiting", callId: call.id, ok: true,
-        value: { answers: {}, stopReason: "stop" },
+        value: { answers: { q: index + 1 }, stopReason: "stop" },
       });
     }
+    state = await client.send({ type: "advance", run: "r-models-waiting" });
+    assert.equal(state.state, "idle");
+    assert.deepEqual(state.calls.map((call) => call.id), [queuedId], "FIFO 放出排队的那一个");
+    assert.deepEqual(state.queuedCalls, []);
+    await client.send({
+      type: "settle", run: "r-models-waiting", callId: queuedId, ok: true,
+      value: { answers: { q: 5 }, stopReason: "stop" },
+    });
     const done = await client.send({ type: "advance", run: "r-models-waiting" });
     assert.equal(done.state, "done");
     assert.equal(done.value.length, 5);
@@ -256,6 +266,6 @@ export async function run(work, auditFile) {
   return {
     name: "models",
     ok: true,
-    checks: ["catalog", "classify-internal-tool", "generateImages", "refusals", "no-catalog", "waiting", "provider-error"],
+    checks: ["catalog", "classify-internal-tool", "generateImages", "refusals", "no-catalog", "model-queue", "provider-error"],
   };
 }

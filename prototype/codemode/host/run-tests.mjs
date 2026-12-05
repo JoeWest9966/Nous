@@ -3,6 +3,7 @@
 // 阶段 1：顺序 / Promise.all / 跨进程恢复 / 版本拒绝重放 + 安全负向。
 // 阶段 3：options 行、store/load、text/image/console 与截断、工具发现、
 // structuredOutput 特例、models.*。
+// 阶段 4（p4b）：声明段渲染、constrained sampling、models.* 真串行、截断边界、语言差异台账。
 // 全部走帧协议（宿主是独立子进程），预算表写 budget-phase1.json（各场景的行都追加在里面）。
 import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,11 @@ const scenarios = [
   { name: "discovery" },
   { name: "structured-output" },
   { name: "models" },
+  { name: "declarations", settle: false },
+  { name: "constrained-sampling", settle: false },
+  { name: "model-serial" },
+  { name: "truncation", settle: false },
+  { name: "language", settle: false },
 ];
 
 for (const scenario of scenarios) {
