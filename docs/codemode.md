@@ -14,8 +14,8 @@ Nous 要完整 Code Mode，**VM 用官方 `@earendil-works/djs`（精确锁 0.3.
 |---|---|---|
 | 0 纵向原型 | ✅ | `prototype/codemode/`（`npm test`） |
 | 1 宿主与协议 | ✅ | `prototype/codemode/host/` + `PROTOCOL.md`（`npm test`） |
-| 2 durable 主链 | ◐ 进行中 | 本地分支 `feat/issue-161-phase2-mainchain`（wip `9edf7c66`），**未合 main** |
-| 3 上游完整功能面 | ⏳ 未做 | 本文件 §4 清单 |
+| 2 durable 主链 | ✅（2a） | `Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs` 已合 main；§10.2 全窗口 kill -9 矩阵仍归阶段 4 |
+| 3 上游完整功能面 | ◐ 宿主侧已落 | `prototype/codemode/host/`（`node run-tests.mjs` 12 组）+ 本文件 §4；durable 侧的 store 可见性矩阵 / 声明段渲染 / `ToolDecl` 描述面未做 |
 | 4 发布与恢复验收 | ◐ 文档在写 | 本文件 + `spec-from-pi-durable.md` §1.1；测试矩阵 ⏳ |
 
 **阶段 0/1 的绿色只证明宿主 + djs 语义可用，不证明生产可用**；阶段 2 分支上的判据也不会
@@ -81,23 +81,23 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
   实施者不得私自 fork 或引入第二引擎。
 - 升级造成的语言/调度差异：合法与否按 §5 台账判，不按「新版默认就对」判。
 
-## 4. 上游完整功能面清单（阶段 3，当前全 ⏳）
+## 4. 上游完整功能面清单（阶段 3）
 
-以下十项来自票面 §4，**都还没做**；做完之前 `codemode` 只能算「能跑一段 JS」的骨架，
-不能算完整 Code Mode。
+以下十项来自票面 §4。状态分「宿主侧」与「durable 侧」两栏：宿主侧（沙箱里的脚本面）
+已在 `prototype/codemode/host/` 落地并有判据；durable 侧还没接的项在「验收要点」里点名。
 
-| # | 功能面 | 状态 | 验收要点 |
-|---|---|---|---|
-| 1 | `codemode` 工具注册 | ⏳ | `callers:["model"]`、`replay:"safe"`；脚本不能递归启动 codemode |
-| 2 | `tools.<name>(args)` | ⏳ | 非法标识符映射/alias、`ALL_TOOLS`、参数与结果 JSON round trip、工具错误 reject、`structuredOutput` 特例 |
-| 3 | `text` / `image` / `console.*` / `exit` | ⏳ | 顶层 `await/return`、`Promise.all`、dropped-call 清理 |
-| 4 | 首行 `// @options:` | ⏳ | `max_output_tokens`、`timeout_ms`；解析错误/未知字段/空脚本规则与上游一致 |
-| 5 | `store` / `load` | ⏳ | 每会话 JSON store、大小限制、成功原子写、失败不写、rewind / fork-asOf |
-| 6 | codemode system section | ⏳ | 工具 TS declarations、inline token budget、namespaces、deferred 工具排除 |
-| 7 | 工具发现 | ⏳ | `searchTools()` / `describeTool()` / `describeNamespace()`；**不等于**移植独立 `tool-search` 扩展 |
-| 8 | 输出与展示 | ⏳ | 输出格式、错误中已完成 calls 摘要、token 截断、完整输出临时文件、`pi.live.nestedTools` |
-| 9 | `models.*` | ⏳ | catalog / classify / generateImages 与内部工具权限、并发、隐藏声明；provider 不支持时返回真实工具错误，不静默伪造 |
-| 10 | constrained sampling grammar | ⏳ | provider 支持才接同一生成路径；不支持就保持普通参数校验，不宣称已支持 |
+| # | 功能面 | 宿主侧 | durable 侧 | 验收要点 |
+|---|---|---|---|---|
+| 1 | `codemode` 工具注册 | ➖ | ✅ 2a | `callers:["model"]`、`replay:"safe"`；脚本不能递归启动 codemode（判据 `c161_script_cannot_recurse_into_codemode`） |
+| 2 | `tools.<name>(args)` | ✅ | ◐ | 非法标识符映射/alias、`ALL_TOOLS`、错误 reject、`structuredOutput` 特例（`tests/discovery.mjs` / `tests/structured-output.mjs`）。**durable 缺**：`ToolDecl` 没有 `structuredOutputSchema`，Rust 现在发的是字符串面 |
+| 3 | `text` / `image` / `console.*` / `exit` | ✅ | ◐ | 顶层 `await/return`、`Promise.all`、dropped-call 清理、内容类型与图片文件（`tests/output.mjs` / `tests/exit.mjs`）。**durable 缺**：结果排版仍只用 `text` 字段（图片/截断路径未接 `state.result`） |
+| 4 | 首行 `// @options:` | ✅ | ◐ | `max_output_tokens`、`timeout_ms`；解析错误/未知字段/空脚本规则与上游一致（`tests/options.mjs`）。**durable 缺**：`timeout_ms` 未并进 run 文档 deadline（现在仍固定 30s 兜底） |
+| 5 | `store` / `load` | ✅ | ◐ | 每会话 JSON store、256K/1M 字符、成功才写、失败不写、exit 保留、重放幂等、fork-asOf 起点（`tests/store.mjs`）。**durable 缺**：rewind / fork-asOf 的存储层读值矩阵 |
+| 6 | codemode system section | ◐ | ⏳ | namespaces 归组与 deferred 排除的集合已做死（`declaredTools()`）；TypeScript declarations 与 inline token 预算是阶段 4 差分项 |
+| 7 | 工具发现 | ✅ | ➖ | `searchTools()` / `describeTool()` / `describeNamespace()`（BM25、namespace 过滤、hidden/deferred 规则，`tests/discovery.mjs`）；**不等于**移植独立 `tool-search` 扩展 |
+| 8 | 输出与展示 | ✅ | ◐ | 输出格式、错误中已完成 calls 摘要、token 截断、完整输出临时文件（`tests/output.mjs`）。`pi.live.nestedTools` 运行中展示归 durable/桌面（不新增桌面外观） |
+| 9 | `models.*` | ✅ | ⏳ | catalog / classify / generateImages 的 durable 视图、能力闸门、真实错误、`waiting` 标记（`tests/models.mjs`）。**durable 缺**：内部工具 `pi.codemode.models.*` 还没在工具表注册（`callers:["tools"]`）、并发上限实串行 |
+| 10 | constrained sampling grammar | ➖ | ⏳ | provider 支持才接同一生成路径；不支持就保持普通参数校验，不宣称已支持 |
 
 **禁止**：为了复用 `parseCodemodeSource` 或 declarations 把 `quickjs-wasi` 装回生产依赖。
 需要薄适配的部分按上游行为实现并做差分一致。
@@ -153,10 +153,16 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
 - `timeout_ms` 用**持久化 deadline**，重启不能让超时无限延长；fuel 预算跨 snapshot 累计。
 - run 终结后按 task-scope 规则退役 run/journal；conversation 的 store 按文档生命周期保留。
 
-### 6.3 store 限制（阶段 3 定）
+### 6.3 store 限制（#161 阶段 3 宿主侧定值）
 
-`pi.codemode.store` 的大小上限、rewind/fork-asOf 语义按票面 §5 / §8 在阶段 3 落；
-在定值之前不写「已限制」，也不把 store 放进 Node 进程或全局变量。
+- 单值 **256K 字符**、整库 **1M 字符**（key + JSON 文本，与上游
+  `MAX_STORE_VALUE_CHARS` / `MAX_STORE_TOTAL_CHARS` 同数）；超限是脚本可捕获的
+  `RangeError`，被拒的值不进写入批次（`prototype/codemode/host/store.mjs`，
+  判据 `tests/store.mjs`）。
+- `store(key, undefined)` 删除；写入只缓冲成 `{set,delete}`，**成功终态**（含 `exit()`）
+  才与结果同批提交，`threw` 不带写入。
+- rewind / fork-asOf 的**宿主侧**语义已判据（fork 点 = 帧里给的 store 快照，重放产出
+  同一批写入）；durable 的存储层读值矩阵（跨 fork 读旧值）仍未做。
 
 ## 7. 持久化模型（设计口径，阶段 2 落）
 
@@ -171,9 +177,12 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
 `<codemodeCallId>/c<n>`，不用 pid / 进程内计数器 / 到达顺序。settle 后、提交前崩溃：
 从上一份已提交 snapshot 重交付同一 `NestedCallDoc` 结果，不得重跑副作用。
 
-> **占位（代码车道回填）**：阶段 2 的具体事务接缝（`ToolTx` / `ResultWithWrites` /
-> nested 准入构造）与判据测试名在 `feat/issue-161-phase2-mainchain` 落地后回填到本文件
-> §7 与 `decisions.md` 2026-12-26 条目；**在那之前本文件不宣布它们已落**。
+> **阶段 2 事务接缝（已合 main）**：`ToolTx::commit_batch`（窗口的 run + journal +
+> snapshot + open-call→nested 子任务 + `NestedCallDoc` 成员 + `pi.live` 槽同一事务）、
+> 终态 `ToolRun::ResultWithWrites`（outcome/journal 与 `pi.tool-result`、任务终态同批）、
+> 准入/交付/恢复/divergence 在 `Nous/Sessions/src/codemode/driver.rs`；判据
+> `c161_codemode_mainchain.rs`（10 条）+ `tasks_tool_tx.rs` + `frame_proc.rs`。
+> 阶段 3 只补两处宿主载荷（`loadSnapshot` 的 `code` / `storeWrites`），边界不变。
 
 ## 8. 证据怎么跑
 

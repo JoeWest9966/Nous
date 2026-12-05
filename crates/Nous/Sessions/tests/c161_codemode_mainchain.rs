@@ -1063,9 +1063,12 @@ impl HostSpawner for RejectOnceSpawner {
 
 #[tokio::test]
 async fn c161_snapshot_rejection_falls_back_to_deliveries_replay() {
+    // text 在 park 之前就进了缓冲：重放帧必须带回它（不回灌 = 窗口提交把 output 覆盖成空，
+    // 结果 entry 里模型的输出凭空消失）。这也是「重放不重复记」的判据。
+    let script = "text(\"shown-before-park\");\nconst c = await tools.echo({ v: 1 });\nreturn \"got \" + c;";
     let rig = open_rig("replay", RejectOnceSpawner::wrap(spawner())).await;
     let scheduler = rig.scheduler().await;
-    let id = rig.start_codemode(&scheduler, SIMPLE_SCRIPT).await;
+    let id = rig.start_codemode(&scheduler, script).await;
 
     // 第一拍 park（记下文档 id）；第二拍 loadSnapshot 被拒 → begin+deliveries
     // 重放 → settle → done。
@@ -1101,6 +1104,35 @@ async fn c161_snapshot_rejection_falls_back_to_deliveries_replay() {
         .filter(|t| t["input"]["kind"] == json!("nested"))
         .collect();
     assert_eq!(nested.len(), 1, "重放不重复准入");
+    // 结果 entry：park 前的 text 只出现一次（回灌一次、重放桩不重记）。
+    let entry_id = terminal["state"]["outcome"]["result"]["entryId"]
+        .as_i64()
+        .unwrap();
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 2,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items;
+    let entry = entries
+        .iter()
+        .find(|e| e["id"].as_i64() == Some(entry_id))
+        .expect("codemode 结果 entry 在转录里");
+    let text = entry["model"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        text.matches("shown-before-park").count(),
+        1,
+        "重放必须回灌已持久化的 output，且不重复记：{text:?}"
+    );
+    assert!(text.contains("got echo-1"), "脚本结果仍在：{text:?}");
 }
 
 // ── 判据 8：三件文档（store 占位：rewindable / asOf / start 快照 / 失败不写） ──

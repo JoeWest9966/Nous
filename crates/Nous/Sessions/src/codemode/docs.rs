@@ -194,8 +194,10 @@ pub fn empty_store_writes() -> Value {
 
 /// 把一次成功脚本的 store 写入应用到 values 上（票 §5：delete 先、set 后，逐 key）。
 ///
-/// TODO(#161 阶段 3)：脚本 `store`/`load` sync 函数、rewind 与 fork-asOf 的可见性判据
-/// 仍在阶段 3；2a 只保证文档存在、start 快照进 run、且写入只在成功终态随结果同批提交。
+/// #161 阶段 3：脚本面的 `store()`/`load()` 已由宿主提供（`prototype/codemode/host/store.mjs`，
+/// 判据 `tests/store.mjs`），这里只负责**提交**：成功终态与结果同批应用，失败不写。
+/// 仍未做完（durable 侧）：rewind / fork-asOf 的存储层可见性判据（文档已声明
+/// `history:"rewindable"` / `fork:"asOf"`，但跨 fork 的读值矩阵还没测）。
 pub fn apply_store_writes(values: &Value, writes: &Value) -> Result<Value, String> {
     let mut values = values
         .as_object()

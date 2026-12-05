@@ -3,8 +3,8 @@
     "name": "sequential",
     "ok": true,
     "budget": {
-      "fuelUsed": 183,
-      "heapBytes": 189904,
+      "fuelUsed": 1054,
+      "heapBytes": 203592,
       "outputBytes": 0
     }
   },
@@ -12,17 +12,17 @@
     "name": "promise-all",
     "ok": true,
     "budget": {
-      "fuelUsed": 825,
-      "heapBytes": 191800
+      "fuelUsed": 2131,
+      "heapBytes": 205776
     }
   },
   {
     "name": "restore-cross-process",
     "ok": true,
     "budget": {
-      "snapshotBytes": 2257,
+      "snapshotBytes": 2376,
       "deliveries": 1,
-      "fuelUsed": 203
+      "fuelUsed": 1074
     }
   },
   {
@@ -38,8 +38,8 @@
       "dropped": 1
     },
     "budget": {
-      "fuelUsed": 117,
-      "heapBytes": 190024,
+      "fuelUsed": 988,
+      "heapBytes": 203760,
       "outputBytes": 0
     }
   },
@@ -55,6 +55,81 @@
       "output-bytes-cap",
       "deadline-interrupt",
       "snapshot-integrity-gate"
+    ]
+  },
+  {
+    "name": "options",
+    "ok": true,
+    "checks": [
+      "max_output_tokens",
+      "timeout_ms",
+      "bad_options-rules",
+      "deadline"
+    ]
+  },
+  {
+    "name": "store",
+    "ok": true,
+    "checks": [
+      "success",
+      "limits",
+      "failure-no-write",
+      "exit",
+      "replay",
+      "fork-asOf",
+      "restore"
+    ]
+  },
+  {
+    "name": "output",
+    "ok": true,
+    "checks": [
+      "text-console-layout",
+      "image-unsupported",
+      "image-validation",
+      "image-file",
+      "truncate",
+      "no-files",
+      "failure-message"
+    ]
+  },
+  {
+    "name": "discovery",
+    "ok": true,
+    "checks": [
+      "all-tools",
+      "searchTools",
+      "describeTool",
+      "describeNamespace",
+      "deferred",
+      "hidden",
+      "aliases",
+      "missing-member"
+    ]
+  },
+  {
+    "name": "structured-output",
+    "ok": true,
+    "checks": [
+      "structured-error-resolves",
+      "schemaless-rejects",
+      "diagnostics-fallback",
+      "structured-no-value",
+      "success-shapes",
+      "message-object"
+    ]
+  },
+  {
+    "name": "models",
+    "ok": true,
+    "checks": [
+      "catalog",
+      "classify-internal-tool",
+      "generateImages",
+      "refusals",
+      "no-catalog",
+      "waiting",
+      "provider-error"
     ]
   }
 ]

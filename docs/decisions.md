@@ -4931,7 +4931,47 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 截断与完整输出文件、`store/load` 脚本面、discovery（searchTools/describeTool）、
 `models.*`、namespaces、constrained sampling、上游差分、§10.2 全窗口 kill -9 矩阵。
 
----
+## 2026-12-05 · #161 阶段 3：功能面放宿主，durable 只带两样东西
+
+1. **范围**：阶段 3 的十条功能面里，凡是不需要 storage 事务的都在
+   `prototype/codemode/host/` 做死（options / store 缓冲语义 / exit 保留写入 /
+   text-image-console / 工具发现 / token 截断与完整输出文件 / structuredOutput 结局 /
+   models.* 的 catalog 与内部工具视图），判据是 `node run-tests.mjs` 的 12 组场景。
+   durable 侧本阶段**只改两处协议载荷**：`loadSnapshot` 带 `code` 与 `storeWrites`、
+   快照续跑（恢复后 `load()` 必须看到快照前缓冲的写入；`// @options:` 的截断预算
+   不能在恢复后变）。
+2. **`store` 在重放期间照常写缓冲**（上游 prelude 对 store 是重放桩）：阶段 2a 的重放
+   路径 `begin(code,{deliveries})` 不带回已缓存的 `storeWrites`，若这里也做桩，重放
+   会把之前缓冲的写入丢掉。确定性保证重跑产出的写入逐字相同，且只有成功终态才提交。
+   反悔点：等 durable 把 `storeWrites` 也回灌进重放帧（现在只回灌 loadSnapshot），
+   可以改成上游那种纯桩并加一条「重放零写入」判据。
+3. **不开 djs `jsonBoundary`**：它把脚本的 return 值在 VM 里 JSON 往返，巨型结果的
+   负向哨兵会从 `result_oversized` 改道成 `budget_fuel`（见 pitfalls）。JSON 契约在
+   宿主跨界处兑现（sync 助手各自 stringify，工具参数/结果本来就是帧里的 JSON）。
+   反悔点：如果以后要承认真实对象/Maps 跨 sync 助手（而不是 JSON），再开它并重写那条判据。
+4. **`models.*` 的两半分开**：catalog 是宿主 global（答案来自 run 启动时的 catalog
+   快照）；`classify`/`generateImages` 呈现成内部工具
+   `pi.codemode.models.classify` / `…generateImages` 的 durable 视图（`args` 只带
+   `{provider,id}` + context，脚本伪造的 headers/baseUrl 不外传）。能力缺席 / 模型不存在
+   / context 形状不对，在**起 nested 任务之前**由宿主结算成真实错误（审计
+   `model_refused`，结果行 error），不落空任务、不伪造成功；provider 级失败仍由内部
+   工具结果如实回传（`stopReason`/`errorMessage`）。反悔点：若产品工具表把内部工具注册
+   好之后发现「宿主先拒」与「任务先建后失败」的可观测性不一致，可以把闸门降级成
+   `waiting` 提示，让任务机器统一失败。
+5. **结果排版与文件在宿主做**（`formatResult` + 注入 writer）：文件能力由
+   `capabilities.outputFiles` 与 `outputDir` 给，关掉就如实写「无法保存」。durable 现在
+   仍用自己的 `output_text` 拼结果（只读 `text` 字段）；等它改用 `state.result` 后，
+   token 截断与图片路径才对模型生效 —— 这是阶段 4 的接线项，不是本阶段能悄悄改宽的。
+
+**阶段 3 宿主侧做完的**：options 行、store/load（缓冲 + 大小限制 + 成功才写 + rewind/
+fork-asOf 的宿主侧可见性）、exit 保留输出/写入、text/image/console 内容类型（无图片
+能力给 `unsupported_capability`）、工具发现（BM25 + namespaces + deferred/hidden 规则）、
+token 截断 + `output.txt`/`image-N.*`、structuredOutput 特例、models.* 的 catalog/内部
+工具视图/能力闸门、失败时的已做调用摘要。**仍未做**：durable 侧的 rewind/fork 存储层
+判据、`timeout_ms` 并入 run 文档 deadline、TypeScript 声明段渲染（inline 预算）、
+`ToolDecl` 的 structured/deferred/namespace 描述面、内部模型工具在工具表里注册、
+模型调用并发上限的实际串行、constrained sampling 与上游差分矩阵。
+
 ---
 
 ## 2026-12-26 · #161 阶段 4：Code Mode 用户拍板——官方 djs 不 fork + 适配层与宿主外置 + 帧协议独立版本
