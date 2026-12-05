@@ -79,8 +79,8 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
   │ loadSnapshot(payload+sha256+code+output+store+storeWrites) → 完整性闸 → fresh Sandbox.loadSnapshot
   │ ←──── state(idle, 同一 open call ids/参数, fuelUsed 累计)
   │ （快照被拒时）
-  │ begin(code, {deliveries, store, storeWrites}) ─→ 重放：text/image/console 是无副作用桩，
-  │                                                   async 工具零执行
+  │ begin(code, {deliveries, output, store, storeWrites}) ─→ 重放：text/image/console 是无副作用桩，
+  │                                                   async 工具零执行；`output` 回灌已持久化缓冲
 ```
 
 关键边界（做死）：
@@ -269,7 +269,7 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 - `snapshotData.output` + `storeWrites` + `deliveries` 必须与 snapshot payload
   **同事务**持久化（`pi.codemode.run` 文档）；恢复时 `loadSnapshot` 帧带
   `code` / `output` / `store` / `storeWrites` 回灌（`driver.rs` 已带）。
-- 快照拒绝分支：`snapshot_rejected` → `begin(code, {deliveries, store, storeWrites})` 重放
+- 快照拒绝分支：`snapshot_rejected` → `begin(code, {deliveries, output, store, storeWrites})` 重放
   （宿主已保证重放期间 text/image/console 是桩、async 工具与模型调用零执行）；
   重放后 divergence 判定归 Rust（比对 call 序列/参数）。
 - `settle` 顺序：djs 一次只应用一个 delivery，位置不依赖 settle 顺序（promise-all

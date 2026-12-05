@@ -70,14 +70,17 @@ export async function run(work, auditFile) {
     assert.equal(rejected.code, "snapshot_rejected", "djs 拒载映射为 snapshot_rejected");
     assert.equal(rejected.djsKind, "misuse", "阶段 0 实测：拒载 kind=misuse");
 
-    // 重放：begin(code, {deliveries})——宿主的重放桩保证 text 不重记、工具零执行
-    const replayState = await client.send({ type: "begin", run: "r-replay", code: CODE, deliveries: snap.deliveries });
+    // 重放：begin(code, {deliveries, output})——重放桩保证 text 不重记、工具零执行；
+    // output 回灌已持久化的缓冲（否则窗口提交会把 run 文档里的 output 覆盖成空）。
+    const replayState = await client.send({
+      type: "begin", run: "r-replay", code: CODE, deliveries: snap.deliveries, output: snap.output,
+    });
     assert.equal(replayState.type, "state");
     assert.equal(replayState.state, "idle");
     assert.equal(replayState.calls.length, 1);
     assert.equal(replayState.calls[0].id, snap.openCalls[0].id, "重放到同一 idle 点：下一个 call id 一致");
     assert.deepEqual(replayState.calls[0].args, [42], "重放后参数一致");
-    assert.equal(replayState.output.length, 0, "重放期间 text 是无副作用桩，不重记输出");
+    assert.deepEqual(replayState.output, snap.output, "重放期间 text 是无副作用桩，不重记输出（缓冲回灌一次）");
     assert.equal(replayState.budget, undefined, "重放期间无预算违规");
 
     // 续跑（text 已经交过，重放桩之外不应再有新 text；第二个 call 结束即 done）
@@ -86,8 +89,9 @@ export async function run(work, auditFile) {
     assert.equal(done.state, "done");
     assert.deepEqual(done.value, baselineValue, "重放续跑结果与基线一致");
     assert.deepEqual(toolLog.map((t) => t.args), [[42]], "重放期间零新工具执行，续跑只执行新 call");
-    // 基线里 text 在交付后执行；重放期间它是桩，续跑段也不会再执行——所以输出缓冲为空
-    assert.equal(done.output.length, 0, "基线的 text 已随快照缓冲交过（重放不带走），重放段不重复出现");
+    // 基线里 text 在交付后执行；重放期间它是桩，续跑段也不会再执行——缓冲只有回灌的那一份
+    assert.deepEqual(done.output, snap.output, "text 全程只出现一次（回灌的缓冲，重放不重复记）");
+    assert.deepEqual(done.output.map((item) => item.text), ["got 42"]);
     await client.end();
   }
 

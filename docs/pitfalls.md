@@ -1326,3 +1326,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：显式给的输出目录没人建（默认 tmpdir 是 `mkdtemp` 建的，所以只有这条路径漏）。
 - 解：writer 写前 `mkdir(recursive)`；文件能力可关，关了就如实说「无法保存」。
   `output.mjs` / `tests/output.mjs`。#161 3
+
+## 2026-12-05 · 快照拒载后的重放会把 run 的 buffered output 覆盖成空
+
+- 症状：脚本在交付后 `text()` 了内容，快照被新 djs 拒载、走 `begin+deliveries` 重放，
+  续跑后的窗口提交把 `pi.codemode.run.output` 写成 `[]`（模型的输出凭空消失）。
+- 根因：重放期间 text/console 是无副作用桩（对），但驱动方没把已持久化的 output 回灌，
+  宿主缓冲从空开始，下一次 `snapshotData.output` 就是空的。
+- 解：重放 `begin` 帧带 `output`（与 `loadSnapshot` 同字段），宿主回灌、桩只防重复记；
+  判据 `tests/reject-replay.mjs` 断言 `done.output == snap.output`。#161 3
