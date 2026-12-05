@@ -124,7 +124,7 @@ struct SnapshotData {
 
 /// `state` 帧或 `error` 帧（error 是脚本级结局：预算 / 引擎，不是宿主死亡）。
 enum FrameOutcome {
-    State(VmState),
+    State(Box<VmState>),
     Error { code: String, message: String },
 }
 
@@ -283,11 +283,11 @@ impl CodeModeBackend {
             FrameOutcome::Error { code, message } => Ok(ToolRun::Result(error_result(&code, &message))),
             FrameOutcome::State(mut vm) => {
                 if vm.state == "idle" && vm.calls.is_empty() {
-                    vm = self.empty_advances(tx, host.as_ref(), &request, &params, vm)?;
+                    *vm = self.empty_advances(tx, host.as_ref(), request, &params, *vm)?;
                 }
                 match vm.state.as_str() {
                     "idle" => {
-                        let snap = self.snapshot(tx, host.as_ref(), &request, deadline)?;
+                        let snap = self.snapshot(tx, host.as_ref(), request, deadline)?;
                         self.commit_window(
                             tx,
                             request,
@@ -426,7 +426,7 @@ impl CodeModeBackend {
             }
             FrameOutcome::State(mut state) => {
                 if state.state == "idle" && state.calls.is_empty() {
-                    state = self.empty_advances(tx, host.as_ref(), request, &params, state)?;
+                    *state = self.empty_advances(tx, host.as_ref(), request, &params, *state)?;
                 }
                 match state.state.as_str() {
                     "idle" => {
@@ -494,7 +494,7 @@ impl CodeModeBackend {
             )
             .map_err(Attempt::from_host)?;
         match parse_state_frame(&frame)? {
-            FrameOutcome::State(vm) => Ok(vm),
+            FrameOutcome::State(vm) => Ok(*vm),
             FrameOutcome::Error { code, message } => {
                 if code != "snapshot_rejected" {
                     // integrity（我们自己的数据坏了）/ budget_snapshot：不可恢复。
@@ -517,7 +517,7 @@ impl CodeModeBackend {
                     )
                     .map_err(Attempt::from_host)?;
                 match parse_state_frame(&frame)? {
-                    FrameOutcome::State(vm) => Ok(vm),
+                    FrameOutcome::State(vm) => Ok(*vm),
                     FrameOutcome::Error { code, message } => Err(Attempt::fatal(format!(
                         "codemode replay (begin+deliveries) failed: {code}: {message}"
                     ))),
@@ -585,7 +585,7 @@ impl CodeModeBackend {
                 .request(json!({ "type": "advance", "run": request.call_id }), timeout)
                 .map_err(Attempt::from_host)?;
             vm = match parse_state_frame(&frame)? {
-                FrameOutcome::State(vm) => vm,
+                FrameOutcome::State(vm) => *vm,
                 FrameOutcome::Error { code, message } => {
                     return Err(Attempt::fatal(format!("advance failed: {code}: {message}")))
                 }
@@ -667,7 +667,6 @@ impl CodeModeBackend {
         let snap = snap.clone();
         let settled = settled.to_vec();
         let existing = existing.map(|(run, journal)| (run.clone(), journal.clone()));
-        let window_seq = window_seq;
         let call_id = request.call_id.clone();
         let live = live;
         let child_ids = tx
@@ -1061,7 +1060,7 @@ fn derive_seed(task: Id) -> u64 {
 /// `state` / `error` 帧的解析（协议 §2）。形状不对 = 协议错误（Fatal）。
 fn parse_state_frame(frame: &Value) -> Result<FrameOutcome, Attempt> {
     match frame.get("type").and_then(Value::as_str) {
-        Some("state") => Ok(FrameOutcome::State(VmState {
+        Some("state") => Ok(FrameOutcome::State(Box::new(VmState {
             state: frame
                 .get("state")
                 .and_then(Value::as_str)
@@ -1086,7 +1085,7 @@ fn parse_state_frame(frame: &Value) -> Result<FrameOutcome, Attempt> {
                 .get("storeWrites")
                 .cloned()
                 .unwrap_or_else(docs::empty_store_writes),
-        })),
+        }))),
         Some("error") => Ok(FrameOutcome::Error {
             code: frame
                 .get("code")
