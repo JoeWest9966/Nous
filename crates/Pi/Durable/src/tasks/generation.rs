@@ -2826,6 +2826,9 @@ pub struct ToolMachinery {
     pub backend: Arc<dyn ToolBackend>,
     /// `beforeTool` / `afterTool` 链（#159① 的进程外 hook 帧路由；fail-closed 在链里）。
     pub hooks: Arc<dyn ToolHookRegistry>,
+    /// #161 窗口 8：释放闸门（可选）。装了它，调度器在预留 `pi.tool` 子任务前问一次
+    /// （Code Mode 用它先读父任务的持久 deadline、再决定放不放 owned nested）。
+    pub release_gate: Option<Arc<dyn crate::tasks::ReleaseGate>>,
 }
 
 /// 一次 `pi.tool-result` 与它槽上的 `entry` **同一批**写：`commit_then` 的 `next_of` 把铸出来
@@ -4786,11 +4789,16 @@ pub fn generation_registry_full(
         generation_spec_full(backend.clone(), hooks.clone(), tools.clone()),
         crate::tasks::compaction::compaction_spec(backend, Some(hooks.clone())),
     ];
+    let release_gate = tools.as_ref().and_then(|tools| tools.release_gate.clone());
     if let Some(tools) = tools {
         specs.push(tool_spec(tools.backend, tools.hooks));
     }
     specs.extend(hooks.task_specs());
-    Arc::new(StaticRegistry::new(specs))
+    let registry = StaticRegistry::new(specs);
+    match release_gate {
+        Some(gate) => Arc::new(registry.with_release_gate(gate)),
+        None => Arc::new(registry),
+    }
 }
 
 /// 按终态 outcome 结算 submission：`completed` → done；`failed` → 读 reason 后 unanswered。

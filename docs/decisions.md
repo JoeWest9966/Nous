@@ -5037,3 +5037,42 @@ open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nou
 删掉（它是这条语义的判据）；② `ArmedSpawner` / `HoldFinal` 只是判据载体，不许被生产
 拿去当 feature flag；③ 若在 2a 之后给 codemode 加「窗口提交前可观察」的新文档，窗口 1
 的「杀点无提交」断言要跟着改，不能靠注释放宽。
+
+## 2026-12-05 · #161 阶段 4（p4a）：Rust 侧的五个收口点与两条已知边界
+
+1. **工具面是结构化数据，不是字符串数组**：`ToolDecl` 补 `description` / `namespace` /
+   `structured` / `hidden` / `input_schema`；驱动方 `begin` / `loadSnapshot` 帧发对象
+   （PROTOCOL §6 的形状，宿主两种都收），并同时下发 `namespaces` 与
+   `declarations: {budgetTokens: 3000, charsPerToken: 4}`。TS 文本渲染归宿主车道（p4b），
+   Rust 只产出数据 —— 两边各自算一份声明成本才会漂移。
+   工具面**同时**是 run 文档的启动快照（`toolFace` / `namespaces` / `declarations` /
+   `capabilities`），恢复时原样读回；旧文档的字符串面由 `face::from_persisted` 升级，
+   不丢已有 run 的可恢复性。
+2. **`timeout_ms` 是持久 deadline**（票 §7.5）：`begin` 帧的 `budgets.deadlineMs` 是宿主
+   deadline 的**上限**（PROTOCOL §4 的 min），所以 Rust 侧先读首行 `// @options:` 的
+   `timeout_ms` 再决定给多少预算（否则固定 30s 会把 120s 削成 30s）；窗口 0 以宿主
+   `state`/`snapshotData` 帧报回的 `deadline` 落库，之后每次恢复只读这一个值。
+   解析只取 `timeout_ms` 一项，完整校验与错误文案仍归宿主 `parseCodemodeSource`。
+3. **release 闸门**（窗口 8）：`pi_durable::tasks::ReleaseGate` 挂在 `TaskRegistry` 上，
+   调度器在预留 **run** invocation 前问一次（`Allow` / `Defer` / `Refuse`）。
+   Code Mode 的实现（`CodemodeReleaseGate`）用已提交事实判两件事：父任务
+   `pi.codemode.run.deadline` 过期 → `Refuse`（子任务按通用 abort 收敛，父任务随后
+   结算 `budget_deadline`）；同一 owner 下 `running` 的模型调用到 4 条 → `Defer`
+   （保持 `pending`，不 abort、不丢）。`Refuse` 的原因写 `memos.releaseRefusal` 再打
+   abort 标记，不另造一条 terminal 捷径。反悔点：闸门只影响「放不放」，不许在里面写状态。
+4. **`models.*` 内部工具**：`pi.codemode.models.classify` / `…generateImages` 进生产
+   `ToolSet`（`callers:["tools"]` + hidden + structured），模型面看不见、codemode 工具面
+   带 `hidden:true` 交给宿主。**本仓没有按模型类型解析的 catalog / `Models` 面**
+   （`pi_ai::Provider` 只按 id 给 chat 模型），所以 `capabilities.models` 如实关掉、
+   执行返回真实错误 `unsupported_capability`，不伪造 `structuredOutput`、不落空任务。
+   接真 catalog 是「`pi_ai` 出 `Models` 面」之后的新票，不在本票里假装做到。
+5. **结构化工具不做文本折叠**：nested 结果原来对任何工具都把错误文本折成
+   `structuredOutput`；对声明了 `structuredOutputSchema` 的工具这是伪造值（上游 §7.6：
+   错误结果**不带值就没有** `structuredOutput`）。现在 `nested_result_of` 收 `structured`
+   标志，结构化工具只用真实 `structured_output`。schema-less 工具照旧折叠。
+
+**反悔点**：① `models` 的并发上限按上游是 4（不是 1）；宿主侧真串行后，Rust 闸门只做
+   上限兜底，别改成「一次只放一条」；② 声明数据里 `outputSchema` 只在 schema-less 时写
+   `{type:"string"}`，结构化工具的输出 schema 等 `pi_ai::Tool` 有字段再补，不许先编；
+   ③ 旧 run 文档的字符串面升级是单向兼容，删掉 `from_persisted` 就等于让阶段 2 的在飞
+   run 不可恢复。

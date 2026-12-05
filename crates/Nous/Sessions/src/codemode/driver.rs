@@ -40,14 +40,16 @@ use pi_durable::Id;
 use serde_json::{json, Value};
 
 use crate::codemode::docs::{self, JournalDoc, OpenCall, RunDoc, SnapshotRef};
+use crate::codemode::face::{self, FaceSnapshot};
 use crate::codemode::host::{HostFailure, HostProcess, HostSpawner, CODEMODE_PROTOCOL};
 
 /// codemode 工具名（`ToolSet` 里的注册名；`callers:["model"]`、`replay:"safe"`）。
 pub const CODEMODE_TOOL: &str = "codemode";
 
-/// run 级 deadline（注入钟的 ms；阶段 3 接 `// @options:` 的 `timeout_ms`）。
-/// 与宿主默认 `deadlineMs` 同数（PROTOCOL §4）。
-const DEADLINE_MS: i64 = 30_000;
+/// 没有 `// @options: timeout_ms` 时的兜底 deadline（注入钟的 ms；与宿主默认
+/// `deadlineMs` 同数，PROTOCOL §4）。有 `timeout_ms` 时以宿主 `state`/`snapshotData` 帧
+/// 报回的**持久 deadline** 为准（`face::FALLBACK_DEADLINE_MS` 只是本次 begin 的预算）。
+const DEADLINE_MS: i64 = face::FALLBACK_DEADLINE_MS;
 /// 宿主死亡的重试上限：每次都从最后提交点重来，超限结算 `tool_error`。
 const HOST_ATTEMPTS: usize = 3;
 /// `idle` 且没有 open call 的推进上限（防呆循环）。
@@ -78,8 +80,11 @@ struct RunParams {
     code: String,
     started_at: Value,
     seed: Value,
+    /// 持久 deadline（epoch ms，注入钟）：窗口 0 的 `// @options: timeout_ms` 由宿主报回，
+    /// 之后每次恢复从 run 文档读回（重启不让超时无限延长，票 §7.5）。
     deadline: i64,
-    tool_face: Vec<String>,
+    /// 启动面快照（结构化工具面 + namespace + 声明预算 + 能力位）。
+    face: FaceSnapshot,
     /// 启动时 `pi.codemode.store.values` 快照（阶段 3 的 `load()` 看这一份）。
     store: Value,
 }
@@ -97,6 +102,8 @@ struct VmState {
     dropped: Vec<i64>,
     /// 尚未落到 store 的缓冲写入（见 [`SnapshotData::store_writes`]）。
     store_writes: Value,
+    /// 宿主报回的持久 deadline（`startedAt + timeout_ms`；没有 options 时缺席）。
+    deadline: Option<i64>,
 }
 
 /// 一个 open call（VM 侧）。
@@ -120,6 +127,8 @@ struct SnapshotData {
     /// 尚未落到 store 的脚本写入缓冲（阶段 3 的 `store()`；2a 宿主没有这个 sync
     /// 函数，帧里缺席 = 空）。随提交窗口持久化，成功终态才应用（票 §5）。
     store_writes: Value,
+    /// 宿主报回的持久 deadline（`snapshotData` 的交叉校验用；窗口 0 已定形时不再覆盖）。
+    deadline: Option<i64>,
 }
 
 /// `state` 帧或 `error` 帧（error 是脚本级结局：预算 / 引擎，不是宿主死亡）。
@@ -146,15 +155,12 @@ impl CodeModeBackend {
     /// 不在面上：脚本递归调 `tools.codemode` 是 JS 错误，不是嵌套调用。
     /// 名字是 djs 的点号命名（`tools.<name>`：沙箱按点号拆出 `tools` 命名空间，
     /// 票 §3.2「稳定命名的 async host functions」）。
-    fn tool_face(&self, conversation: Id) -> Result<Vec<String>, Attempt> {
+    fn tool_face(&self, conversation: Id) -> Result<FaceSnapshot, Attempt> {
         let callable = self
             .inner
             .callable(conversation)
             .ok_or_else(|| Attempt::fatal("codemode needs the callable face (agent.callable)"))?;
-        Ok(callable
-            .into_iter()
-            .map(|decl| format!("tools.{}", decl.name))
-            .collect())
+        Ok(face::snapshot(&callable))
     }
 
     fn spawn_host(&self) -> Result<Box<dyn HostProcess>, Attempt> {
@@ -236,7 +242,15 @@ impl CodeModeBackend {
         code: &str,
     ) -> Result<ToolRun, Attempt> {
         let now = tx.now_ms();
-        let deadline = now + DEADLINE_MS;
+        // 兜底 deadline（没有 `// @options: timeout_ms` 时用）。宿主报回的持久 deadline 会
+        // 覆盖它 —— 见下面 `FrameOutcome::State` 分支（票 §7.5）。
+        //
+        // `budgets.deadlineMs` 是宿主 deadline 的上限（PROTOCOL §4 的 min）：如果把 30s 固定
+        // 发下去，`timeout_ms: 120000` 会被削成 30s，持久 deadline 就永远不是声明的那个。
+        let granted_deadline_ms = face::declared_timeout_ms(code)
+            .unwrap_or(DEADLINE_MS)
+            .max(DEADLINE_MS);
+        let fallback_deadline = now + granted_deadline_ms;
         // 确定性参数从 durable 任务身份派生（同一任务重试 = 同一参数），随窗口 0 持久化。
         // store 是 conversation 文档：第一次 codemode 运行时建（与 run/journal 同一批），
         // 之后每次 run 只读 `values` 快照进 run 文档（票 §5 的 start.store）。
@@ -252,42 +266,40 @@ impl CodeModeBackend {
             .as_ref()
             .and_then(|doc| doc.value.get("values").cloned())
             .unwrap_or_else(|| json!({}));
-        let params = RunParams {
+        let mut params = RunParams {
             code: code.to_string(),
             started_at: json!(now),
             seed: json!(derive_seed(tx.task_id()).to_string()),
-            deadline,
-            tool_face: self.tool_face(tx.conversation_id())?,
+            deadline: fallback_deadline,
+            face: self.tool_face(tx.conversation_id())?,
             store,
         };
         let host = self.spawn_host()?;
         self.hello(tx, host.as_ref(), &params)?;
-        let (remaining, timeout) = self.budget(tx, deadline);
+        let (remaining, timeout) = self.budget(tx, fallback_deadline);
         let frame = host
-            .request(
-                json!({
-                    "type": "begin",
-                    "run": request.call_id,
-                    "code": code,
-                    "tools": params.tool_face,
-                    "startedAt": now,
-                    "seed": params.seed,
-                    "budgets": { "deadlineMs": remaining },
-                }),
-                timeout,
-            )
+            .request(begin_frame(request, &params, remaining, None), timeout)
             .map_err(Attempt::from_host)?;
         match parse_state_frame(&frame)? {
             // begin 就失败（语法 / 预算 / 引擎）：run 没到过 idle 点，没有可恢复的东西，
             // 不建文档（失败执行无写入），错误结果直接回模型。
             FrameOutcome::Error { code, message } => Ok(ToolRun::Result(error_result(&code, &message))),
             FrameOutcome::State(mut vm) => {
+                // `// @options: timeout_ms`（票 §7.5）：宿主报回的 deadline 才是持久 deadline，
+                // 兜底 30s 只在没有 options 时成立。窗口 0 提交之后重启读的就是这一个值。
+                if let Some(deadline) = vm.deadline {
+                    params.deadline = deadline;
+                }
                 if vm.state == "idle" && vm.calls.is_empty() {
                     *vm = self.empty_advances(tx, host.as_ref(), request, &params, *vm)?;
                 }
                 match vm.state.as_str() {
                     "idle" => {
-                        let snap = self.snapshot(tx, host.as_ref(), request, deadline)?;
+                        let snap = self.snapshot(tx, host.as_ref(), request, params.deadline)?;
+                        // 两份帧都报 deadline；快照这份更晚、更权威（同一次 begin 的 options）。
+                        if let Some(deadline) = snap.deadline {
+                            params.deadline = deadline;
+                        }
                         self.commit_window(
                             tx,
                             request,
@@ -344,7 +356,7 @@ impl CodeModeBackend {
             started_at: run.started_at.clone(),
             seed: run.seed.clone(),
             deadline: run.deadline,
-            tool_face: run.tool_face.clone(),
+            face: run.face.clone(),
             store: run.store.clone(),
         };
 
@@ -478,22 +490,25 @@ impl CodeModeBackend {
         let (remaining, timeout) = self.budget(tx, run.deadline);
         let frame = host
             .request(
-                json!({
-                    "type": "loadSnapshot",
-                    "run": request.call_id,
-                    "payloadB64": snapshot.payload_b64,
-                    "sha256": snapshot.sha256,
-                    "bytes": snapshot.bytes,
-                    "output": run.output,
-                    "startedAt": run.started_at,
-                    "seed": run.seed,
-                    "tools": run.tool_face,
-                    // 阶段 3：恢复要带回**原脚本**（宿主重读 `// @options:`，截断预算不能变）
-                    // 和尚未提交的 store 写入（脚本 `load()` 在恢复后必须看到它们）。
-                    "code": run.code,
-                    "storeWrites": run.store_writes,
-                    "budgets": { "deadlineMs": remaining },
-                }),
+                {
+                    let mut frame = json!({
+                        "type": "loadSnapshot",
+                        "run": request.call_id,
+                        "payloadB64": snapshot.payload_b64,
+                        "sha256": snapshot.sha256,
+                        "bytes": snapshot.bytes,
+                        "output": run.output,
+                        "startedAt": run.started_at,
+                        "seed": run.seed,
+                        // 阶段 3：恢复要带回**原脚本**（宿主重读 `// @options:`，截断预算不能变）
+                        // 和尚未提交的 store 写入（脚本 `load()` 在恢复后必须看到它们）。
+                        "code": run.code,
+                        "storeWrites": run.store_writes,
+                        "budgets": { "deadlineMs": remaining },
+                    });
+                    frame_with_face(&mut frame, &run.face);
+                    frame
+                },
                 timeout,
             )
             .map_err(Attempt::from_host)?;
@@ -505,24 +520,23 @@ impl CodeModeBackend {
                     return Err(Attempt::fatal(format!("loadSnapshot failed: {code}: {message}")));
                 }
                 let deliveries = docs::all_deliveries(journal);
+                // 重放 begin 用**run 文档**的参数（原脚本 / 原确定性参数 / 原面），不是当前内存里的。
+                let mut frame = json!({
+                    "type": "begin",
+                    "run": request.call_id,
+                    "code": run.code,
+                    "startedAt": run.started_at,
+                    "seed": run.seed,
+                    "deliveries": deliveries,
+                    // 已持久化的缓冲要回灌：重放桩不重记 text/console，窗口提交会用这份缓冲
+                    // 覆盖 run 文档的 output（不回灌 = 丢输出）。
+                    "output": run.output,
+                    "storeWrites": run.store_writes,
+                    "budgets": { "deadlineMs": remaining },
+                });
+                frame_with_face(&mut frame, &run.face);
                 let frame = host
-                    .request(
-                        json!({
-                            "type": "begin",
-                            "run": request.call_id,
-                            "code": run.code,
-                            "tools": run.tool_face,
-                            "startedAt": run.started_at,
-                            "seed": run.seed,
-                            "deliveries": deliveries,
-                            // 已持久化的缓冲要回灌：重放桩不重记 text/console，窗口提交
-                            // 会用这份缓冲覆盖 run 文档的 output（不回灌 = 丢输出）。
-                            "output": run.output,
-                            "storeWrites": run.store_writes,
-                            "budgets": { "deadlineMs": remaining },
-                        }),
-                        timeout,
-                    )
+                    .request(frame, timeout)
                     .map_err(Attempt::from_host)?;
                 match parse_state_frame(&frame)? {
                     FrameOutcome::State(vm) => Ok(*vm),
@@ -869,7 +883,7 @@ fn window_writes(
                     &params.started_at,
                     &params.seed,
                     params.deadline,
-                    &params.tool_face,
+                    &params.face,
                     Some(&snapshot_ref),
                     &snap.output,
                     &open_calls,
@@ -923,6 +937,38 @@ fn window_writes(
         .collect();
     writes.extend(nested_member_writes(&members, live, task, call_id)?);
     Ok(writes)
+}
+
+/// `begin` 帧：脚本 + 确定性参数 + **结构化工具面** + namespace / 声明预算 / 能力位。
+/// `deliveries` 只在拒载重放路径给（`begin(deliveries)`）。
+fn begin_frame(
+    request: &ToolRunRequest,
+    params: &RunParams,
+    remaining_ms: i64,
+    deliveries: Option<Vec<Value>>,
+) -> Value {
+    let mut frame = json!({
+        "type": "begin",
+        "run": request.call_id,
+        "code": params.code,
+        "startedAt": params.started_at,
+        "seed": params.seed,
+        "budgets": { "deadlineMs": remaining_ms },
+    });
+    if let Some(deliveries) = deliveries {
+        frame["deliveries"] = json!(deliveries);
+    }
+    frame_with_face(&mut frame, &params.face);
+    frame
+}
+
+/// 把启动面快照写进 `begin` / `loadSnapshot` 帧（两份帧的字段必须同形：快照里按名字引用的
+/// host function 才与恢复时的面一致）。
+fn frame_with_face(frame: &mut Value, face: &FaceSnapshot) {
+    frame["tools"] = json!(face.tools);
+    frame["namespaces"] = json!(face.namespaces);
+    frame["declarations"] = face.declarations.clone();
+    frame["capabilities"] = face.capabilities.clone();
 }
 
 /// park 在一批 nested 上（policy `allSettled`：全终态才醒，错误也是一次交付）。
@@ -1093,6 +1139,7 @@ fn parse_state_frame(frame: &Value) -> Result<FrameOutcome, Attempt> {
                 .get("storeWrites")
                 .cloned()
                 .unwrap_or_else(docs::empty_store_writes),
+            deadline: frame.get("deadline").and_then(Value::as_i64),
         }))),
         Some("error") => Ok(FrameOutcome::Error {
             code: frame
@@ -1168,6 +1215,9 @@ fn parse_snapshot(frame: &Value) -> Result<SnapshotData, Attempt> {
             .get("storeWrites")
             .cloned()
             .unwrap_or_else(docs::empty_store_writes),
+        // snapshotData 也报 deadline（面向「快照比 begin 更晚」的路径；只用于第一次提交前的
+        // 交叉校验，run 文档的 deadline 已经在窗口 0 定形）。
+        deadline: frame.get("deadline").and_then(Value::as_i64),
     })
 }
 
@@ -1196,12 +1246,35 @@ impl ToolBackend for CodeModeBackend {
             }
             return Ok(arguments.clone());
         }
+        // #161 阶段 4：`models.*` 内部工具的参数形状（票 §4.9）。provider 能力是执行期的事，
+        // 这里只拒「连形状都不对」的调用 —— 与上游 `ModelCallParameters` 同形。
+        if crate::codemode::models::is_model_tool(&tool.name) {
+            if !arguments.get("model").is_some_and(Value::is_object) {
+                return Err(format!(
+                    "{} expects `model` as an object {{ provider, id }}",
+                    tool.name
+                ));
+            }
+            if !arguments.get("context").is_some_and(Value::is_object) {
+                return Err(format!("{} expects `context` as an object", tool.name));
+            }
+            return Ok(arguments.clone());
+        }
         self.inner.validate(tool, arguments)
     }
 
     async fn execute(&self, request: ToolRunRequest) -> Result<ToolRun, String> {
         if request.tool == CODEMODE_TOOL {
             return self.drive(request).await;
+        }
+        // #161 阶段 4：模型内部工具在这里结算成**真实工具错误**（票 §4.9）：本仓没有按模型
+        // 类型解析的 catalog / provider 面，所以不发给任何 provider、不伪造 structuredOutput。
+        // 给诊断打 `unsupported_capability`，而不是笼统的 `tool_error`。
+        if crate::codemode::models::is_model_tool(&request.tool) {
+            return Ok(ToolRun::Result(ToolExecutionResult::error_with_code(
+                "unsupported_capability",
+                crate::codemode::models::unsupported_message(&request.tool),
+            )));
         }
         self.inner.execute(request).await
     }

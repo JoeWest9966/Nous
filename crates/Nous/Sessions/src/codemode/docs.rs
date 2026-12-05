@@ -58,8 +58,9 @@ pub struct RunDoc {
     pub seed: Value,
     /// 持久化 deadline（epoch ms，注入钟；重启不让超时无限延长，票 §7.5）。
     pub deadline: i64,
-    /// 启动时工具面快照（重放看到同一工具面，票 §5）。
-    pub tool_face: Vec<String>,
+    /// 启动时工具面快照（重放看到同一工具面，票 §5）。阶段 4 起是结构化对象
+    /// （`face::entries` 的形状）；旧文档里的字符串由 `face::from_persisted` 升级。
+    pub face: crate::codemode::face::FaceSnapshot,
     pub snapshot: Option<SnapshotRef>,
     /// 缓冲 output（text/console；随提交窗口走，票 §6.2）。
     pub output: Vec<Value>,
@@ -108,7 +109,7 @@ pub fn run_value(
     started_at: &Value,
     seed: &Value,
     deadline: i64,
-    tool_face: &[String],
+    face: &crate::codemode::face::FaceSnapshot,
     snapshot: Option<&SnapshotRef>,
     output: &[Value],
     open_calls: &[OpenCall],
@@ -123,7 +124,11 @@ pub fn run_value(
         "startedAt": started_at,
         "seed": seed,
         "deadline": deadline,
-        "toolFace": tool_face,
+        // 启动面快照：结构化工具面 + namespace + 声明预算 + 能力位（票 §5）。
+        "toolFace": face.tools,
+        "namespaces": face.namespaces,
+        "declarations": face.declarations,
+        "capabilities": face.capabilities,
         "snapshot": snapshot.map(|s| json!({
             "payloadB64": s.payload_b64,
             "bytes": s.bytes,
@@ -301,17 +306,7 @@ pub fn parse_run(doc: &pi_durable::StoredDocument) -> Result<RunDoc, String> {
             .get("deadline")
             .and_then(Value::as_i64)
             .ok_or_else(|| bad("deadline"))?,
-        tool_face: value
-            .get("toolFace")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        face: crate::codemode::face::FaceSnapshot::from_run(value),
         snapshot: value.get("snapshot").and_then(|s| {
             if s.is_null() {
                 return None;
