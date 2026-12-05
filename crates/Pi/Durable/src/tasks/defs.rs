@@ -142,6 +142,39 @@ pub trait TaskRegistry: Send + Sync {
     fn extension_of(&self, _kind: &str) -> Option<String> {
         None
     }
+
+    /// #161 窗口 8：任务被**释放**（run invocation 预留）之前的闸门。
+    ///
+    /// 默认没有闸门（`None`）。有闸门时调度器在预留前问一次，见 [`ReleaseGate`]。
+    fn release_gate(&self) -> Option<Arc<dyn ReleaseGate>> {
+        None
+    }
+}
+
+/// 一条待跑任务「现在放不放」的判决（[`ReleaseGate::release`]）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// 放行（照常预留 + 跑）。
+    Allow,
+    /// 现在还不到释放的时候：保持 `pending`，下一次调度 pass 再问。
+    /// **不是失败**（不写标记、不结终态）—— 用于并发上限这类「等别人腾位」的情况。
+    Defer,
+    /// 不释放：父级已经放弃这条任务（超时 / 取消）。调度器给它打 abort 标记，
+    /// 由 abort handler 按通用语义收敛（写 `aborted` outcome）。
+    Refuse(String),
+}
+
+/// **release 闸门**：调度器在把一条 `pending` 任务预留成 `running`（起 run invocation）之前
+/// 问它一次。
+///
+/// 动机（票 #161 §7.5）：重启不能让超时无限延长 —— 已准入但没跑过的 owned nested 不能先被
+/// 放跑、再让父级在 resume 里发现 deadline 过期。闸门拿得到 `Storage`（读父任务的持久
+/// `pi.codemode.run.deadline`）与注入钟的 `now_ms`，所以判定只看**已提交事实**。
+///
+/// 边界：闸门只影响「放不放」这一个点。它不推进状态、不写库；`Defer` 不改变任何记录，
+/// `Refuse` 由调度器写 abort 标记（与 `abort_task` 同一条路）。
+pub trait ReleaseGate: Send + Sync {
+    fn release(&self, storage: &crate::Storage, record: &TaskRecord, now_ms: i64) -> Release;
 }
 
 struct StaticState {
@@ -158,6 +191,8 @@ struct StaticState {
 /// 可重发（[`publish`](Self::publish)）：换了定义对象的 kind 代次 +1，没换的不动。
 pub struct StaticRegistry {
     state: Mutex<StaticState>,
+    /// #161 窗口 8：释放闸门（可选；没有 = 一律放行）。
+    release_gate: Option<Arc<dyn ReleaseGate>>,
 }
 
 impl StaticRegistry {
@@ -169,9 +204,17 @@ impl StaticRegistry {
                 owners: BTreeMap::new(),
                 next_publication: 0,
             }),
+            release_gate: None,
         };
         registry.publish(specs);
         registry
+    }
+
+    /// 装上释放闸门（链式；同一个 registry 只一个）。
+    #[must_use]
+    pub fn with_release_gate(mut self, gate: Arc<dyn ReleaseGate>) -> Self {
+        self.release_gate = Some(gate);
+        self
     }
 
     /// 重新发布一批定义。**只给换了对象的 kind 前进代次**：同一个 `Arc` 再发布一次，
@@ -250,6 +293,10 @@ impl TaskRegistry for StaticRegistry {
             .get(kind)
             .cloned()
     }
+
+    fn release_gate(&self) -> Option<Arc<dyn ReleaseGate>> {
+        self.release_gate.clone()
+    }
 }
 
 /// 一个恒为空的 registry（缺定义：`missing_task`）。
@@ -302,4 +349,66 @@ pub fn phase_of(task: &TaskRecord) -> Option<String> {
         .and_then(|checkpoint| checkpoint.get("phase"))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 闸门是 registry 的附加面：默认没有（调度行为不变），装上才被问到。
+    #[test]
+    fn c161_p4a_release_gate_is_optional_and_carried_by_the_registry() {
+        let registry = StaticRegistry::new(Vec::new());
+        assert!(registry.release_gate().is_none(), "默认没有闸门 = 一律放行");
+        assert!(EmptyRegistry.release_gate().is_none());
+
+        struct AllowAll;
+        impl ReleaseGate for AllowAll {
+            fn release(
+                &self,
+                _storage: &crate::Storage,
+                _record: &TaskRecord,
+                _now_ms: i64,
+            ) -> Release {
+                Release::Defer
+            }
+        }
+        let registry = StaticRegistry::new(Vec::new()).with_release_gate(Arc::new(AllowAll));
+        let gate = registry.release_gate().expect("装上的闸门必须能取回");
+        // 闸门判决的三个值是封闭的：Allow / Defer / Refuse(原因)。
+        assert_eq!(
+            gate.release(
+                // 这个测试不真读存储；`release` 的实现自己决定用不用它。
+                &crate::Storage::open(std::env::temp_dir().join(format!(
+                    "nous-p4a-gate-{}-{}.sqlite",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                )))
+                .expect("打开临时库"),
+                &TaskRecord {
+                    id: 1,
+                    conversation_id: 1,
+                    kind: "pi.tool".to_string(),
+                    version: 1,
+                    input: serde_json::json!({}),
+                    owner: None,
+                    background: false,
+                    abort_requested: false,
+                    abort_reason: None,
+                    abandon_on_restart: None,
+                    started_at: None,
+                    ended_at: None,
+                    restarts: None,
+                    state: serde_json::json!({}),
+                    memos: None,
+                },
+                0,
+            ),
+            Release::Defer
+        );
+        assert_eq!(Release::Refuse("deadline".into()), Release::Refuse("deadline".into()));
+    }
 }

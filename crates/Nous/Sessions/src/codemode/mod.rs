@@ -23,7 +23,15 @@
 
 pub mod docs;
 pub mod driver;
+pub mod face;
+pub mod gate;
 pub mod host;
+pub mod models;
 
 pub use driver::{CodeModeBackend, CodemodeStubTool, CODEMODE_TOOL};
+pub use gate::CodemodeReleaseGate;
 pub use host::{HostFailure, HostProcess, HostSpawner, NodeHostSpawner};
+pub use models::{
+    is_model_tool, ModelCallTool, CLASSIFY_TOOL, GENERATE_IMAGES_TOOL, INTERNAL_PREFIX,
+    MAX_CONCURRENT_MODEL_CALLS,
+};

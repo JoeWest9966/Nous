@@ -1344,3 +1344,11 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   宿主缓冲从空开始，下一次 `snapshotData.output` 就是空的。
 - 解：重放 `begin` 帧带 `output`（与 `loadSnapshot` 同字段），宿主回灌、桩只防重复记；
   判据 `tests/reject-replay.mjs` 断言 `done.output == snap.output`。#161 3
+
+## 2026-12-05 · `timeout_ms` 被固定 30s 的 `budgets.deadlineMs` 削成 30s
+
+- 症状：脚本写 `// @options: {"timeout_ms": 120000}`，run 文档的 `deadline` 仍是 `startedAt + 30000`。
+- 根因：宿主 `deadline = startedAt + min(timeout_ms, budgets.deadlineMs)`（协议 §4），而驱动方把
+  30s 兜底当 `budgets.deadlineMs` 固定发下去 —— 上限把声明的 timeout 削掉了。
+- 解：驱动方先读首行 `timeout_ms` 再决定 `budgets.deadlineMs = max(30s, timeout_ms)`；持久值仍以
+  宿主帧报回的 `deadline` 为准。判据 `c161_p4a_real_host_reports_timeout_ms_in_the_run_deadline`。#161 4

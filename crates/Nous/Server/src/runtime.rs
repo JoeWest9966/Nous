@@ -315,6 +315,11 @@ fn assemble_in(
             .with_callers(pi_durable::harness::registry::Callers::model_only())
             .with_replay(pi_durable::tasks::effect::Replay::Safe),
         );
+        // #161 阶段 4：`models.*` 的内部工具（`pi.codemode.models.classify` /
+        // `…generateImages`）——`callers:["tools"]`、隐藏声明，模型面看不见；
+        // Code Mode 的嵌套调用按名字解析到它们。能力缺席时执行返回真实错误
+        // （`unsupported_capability`），不伪造。
+        nous_sessions::codemode::models::register(&mut driver_tools);
         let _ = spawner;
     }
     let driver_tools = Arc::new(driver_tools);

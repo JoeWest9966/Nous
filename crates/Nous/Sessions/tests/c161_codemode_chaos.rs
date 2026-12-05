@@ -58,8 +58,8 @@ use pi_durable::{
     DocumentPoint, EntryQuery, Storage, StorageWrite, TaskQuery,
 };
 use nous_sessions::codemode::{
-    CodeModeBackend, CodemodeStubTool, HostFailure, HostProcess, HostSpawner, NodeHostSpawner,
-    CODEMODE_TOOL,
+    CodeModeBackend, CodemodeReleaseGate, CodemodeStubTool, HostFailure, HostProcess, HostSpawner,
+    NodeHostSpawner, CODEMODE_TOOL,
 };
 use nous_sessions::turn::{TurnRuntime, ToolSet};
 use serde_json::{json, Value};
@@ -325,10 +325,15 @@ async fn open_world(path: PathBuf, echo: Echo, cfg: WorldConfig) -> World {
         None => codemode,
     };
     // 每次「重开」都走 `Scheduler::open` 的全局对账（running → pending + restarts+1）。
+    // #161 窗口 8：生产同样的释放闸门（reserve 前读 parent 的持久 deadline）。
     let scheduler = Scheduler::open(
         session,
         clock,
-        tool::tool_registry(backend.clone(), cfg.hooks),
+        tool::tool_registry_with_gate(
+            backend.clone(),
+            cfg.hooks,
+            CodemodeReleaseGate::arc(),
+        ),
         pi_durable::tasks::limit::RestartLimit::default(),
     )
     .await
@@ -2084,13 +2089,11 @@ async fn c161_w10_deadline_after_downtime_settles_once_without_replaying_the_set
     );
 }
 
-/// **待阶段 3（已知空隙）**：重开时「已准入但没跑过」的 owned nested 会先被调度器放跑，
-/// 之后 codemode 才在 resume 里看到持久 deadline 过期。严格读 §7.5（重启不能让超时无限
-/// 延长）应先是父的 deadline 判定、再决定是否放子任务；但那要求调度器在 release 前问
-/// parent 的持久 deadline（2a 没有这条接缝）。先按理想行为钉成 `#[ignore]`，阶段 3 改实现
-/// 时把它翻绿（不许删）。
+/// **#161 阶段 4 翻绿**：重开时「已准入但没跑过」的 owned nested 不许先被调度器放跑。
+/// 严格读 §7.5（重启不能让超时无限延长）要求先是父的 deadline 判定、再决定是否放子任务 ——
+/// 这条接缝是 `pi_durable::tasks::ReleaseGate`（`Scheduler` 在预留 run invocation 前问一次），
+/// Code Mode 的实现读父任务持久化的 `pi.codemode.run.deadline`（`CodemodeReleaseGate`）。
 #[tokio::test]
-#[ignore = "待阶段3：deadline 到期后不释放已准入的 owned nested（需 release 前读 parent deadline）"]
 async fn c161_w10_deadline_expired_before_releasing_an_admitted_child() {
     let path = temp_db("w10-deadline-open-child");
     let world = open_world(

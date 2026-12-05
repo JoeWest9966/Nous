@@ -340,12 +340,21 @@ impl TurnDriver for HarnessTurnDriver {
             )) as Arc<dyn pi_durable::tasks::tool::ToolBackend>,
             None => tool_backend,
         };
+        // #161 窗口 8：开 Code Mode 时装上释放闸门 —— 调度器在预留 owned nested 之前读
+        // 父任务的持久 `pi.codemode.run.deadline`（超时就不放跑子任务），并按上游上限
+        // 限制在飞的模型调用。没开 Code Mode 就没有闸门（行为不变）。
+        let release_gate: Option<Arc<dyn pi_durable::tasks::ReleaseGate>> =
+            self.codemode.clone().map(|_| {
+                crate::codemode::CodemodeReleaseGate::arc()
+                    as Arc<dyn pi_durable::tasks::ReleaseGate>
+            });
         let machinery = ToolMachinery {
             backend: tool_backend,
             hooks: self
                 .tool_hooks
                 .clone()
                 .unwrap_or_else(|| Arc::new(NoToolHooks)),
+            release_gate,
         };
         let outcome = generation::run_generation_with_tools(
             self.session.clone(),

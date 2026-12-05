@@ -67,14 +67,29 @@ impl ToolSet {
     }
 
     /// 目录里的全部声明，按名字序（缺省声明的补上 `ToolDecl::new`）。
+    ///
+    /// #161 阶段 4（p4a）：声明里的 `description` / `input_schema` 从工具本体的 schema 补上
+    /// —— 声明段渲染 TypeScript 签名要用它，而调用方（`nous.json` / 扩展握手）不一定写。
+    /// 显式写过的不覆盖（清单是权威，工具 schema 只是缺省来源）。
     pub fn declarations(&self) -> Vec<ToolDecl> {
         self.tools
             .keys()
             .map(|name| {
-                self.declarations
+                let mut decl = self
+                    .declarations
                     .get(name)
                     .cloned()
-                    .unwrap_or_else(|| ToolDecl::new(name.clone()))
+                    .unwrap_or_else(|| ToolDecl::new(name.clone()));
+                if let Some(tool) = self.tools.get(name) {
+                    let schema = tool.schema();
+                    if decl.description.is_none() && !schema.description.is_empty() {
+                        decl.description = Some(schema.description.clone());
+                    }
+                    if decl.input_schema.is_none() && !schema.parameters.is_empty() {
+                        decl.input_schema = Some(schema.parameters.as_value().clone());
+                    }
+                }
+                decl
             })
             .collect()
     }
