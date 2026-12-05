@@ -4914,3 +4914,147 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **反悔点**：① 若阶段 2 发现一问一答的串行帧不够（并发 nested 完成乱序交付），
    先在协议加 req 配对语义而不是开第二条通道；② 预算默认值以
    `tests/security.mjs` 的恶意脚本矩阵为准校准，别照抄宣传数字。
+---
+
+## 2026-12-05 · #161 阶段 2a：Code Mode 接进生产主链（原子准入 / 交付 / 终态的落法）
+
+1. **驱动放 `Nous/Sessions/src/codemode/`，不新建 crate**：`CodeModeBackend` 是
+   `ToolBackend` 的包装（`codemode` 进状态机，其余原样转 `SessionToolBackend`），
+   所以工具轮、gate/park、`NestedCallDoc`、`pi.live.nestedTools`、replay 策略都还是
+   #160 A–G 那一套 —— Code Mode 不复制工具管道，也不直接调工具实现。
+2. **宿主进程每次 invocation 现起现死**：park 期间没有活宿主（`NodeHostSpawner` 用
+   `library_extend::spawn::FrameProc`，与扩展进程同一创建点/隔离）。因此「宿主死亡
+   不是脚本结局」是**结构性**保证：恢复只可能来自已提交的 `pi.codemode.run`，Node
+   内存里的 run 永远不是证据（票 §10.3 ⑤）。宿主死亡/帧超时按 `HOST_ATTEMPTS`
+   从最后提交点重试；只有 abort/deadline/divergence 才结算失败。
+3. **原子边界靠 `ToolTx::commit_batch`**（新增内核接缝）：`run` + `journal` + 新
+   nested 子任务 + `NestedCallDoc` 成员 + `pi.live` 槽在**同一个 storage transaction**
+   提交；子任务 id 在同批 `mint`，映射/成员/槽用 `writes_of` 拿到 id 后才拼。绝不允许
+   「先提交 snapshot 再非原子建 nested」或「先跑工具后补身份」（票 §6.1）。终态用
+   `ToolRun::ResultWithWrites` 把 outcome/journal 与 `pi.tool-result`、任务终态放进
+   同一次提交（票 §6.3；`ToolFinishPlan::extra`）。
+4. **settle 顺序按 VM call id 升序**：djs 的 promise 位置不依赖 settle 顺序（阶段 1
+   promise-all 判据），固定顺序让 deliveries 台账与重试稳定；`n` 不是连续序号
+   （`text` 也占号），映射只信 run 文档的 open-call 表。
+5. **`pi.codemode.store` 本阶段只做占位**：文档在窗口 0 与 run/journal 同批建
+   （`history:"rewindable"` / `fork:"asOf"`），`values` 快照进 run 文档的 `store`
+   字段；`storeWrites` 缓冲随窗口持久化，但只有成功终态才应用（失败不写）。脚本的
+   `store()` / `load()` sync 函数、rewind 与 fork-asOf 的可见性判据归阶段 3
+   （#161 §9 阶段 3），**不是** 2a 的完成声明。反悔点：若阶段 3 发现 store 写入要在
+   中间窗口就对外可见（而不是只随终态），必须先在 wire/协议里加提交语义，不能偷偷
+   把 2a 的「终态应用」改宽。
+6. **`exit()` 补进宿主**：sync 宿主函数抛 djs `RunExit`，state 帧以 `done +
+   exited:true` 收尾（脚本不可捕获），未 await 的 open call 进 `dropped`。它们从未被
+   准入成 nested 任务；已准入的在飞 nested 由任务机器结算时的 abort-mark 按 ownership
+   收掉（abort/dropped 的级联同一条路）。
+
+**2a 明确未做（阶段 3/4 接手）**：`// @options:`、`text/image` 完整输出格式、token
+截断与完整输出文件、`store/load` 脚本面、discovery（searchTools/describeTool）、
+`models.*`、namespaces、constrained sampling、上游差分、§10.2 全窗口 kill -9 矩阵。
+
+## 2026-12-05 · #161 阶段 3：功能面放宿主，durable 只带两样东西
+
+1. **范围**：阶段 3 的十条功能面里，凡是不需要 storage 事务的都在
+   `prototype/codemode/host/` 做死（options / store 缓冲语义 / exit 保留写入 /
+   text-image-console / 工具发现 / token 截断与完整输出文件 / structuredOutput 结局 /
+   models.* 的 catalog 与内部工具视图），判据是 `node run-tests.mjs` 的 12 组场景。
+   durable 侧本阶段**只改两处协议载荷**：`loadSnapshot` 带 `code` 与 `storeWrites`、
+   快照续跑（恢复后 `load()` 必须看到快照前缓冲的写入；`// @options:` 的截断预算
+   不能在恢复后变）。
+2. **`store` 在重放期间照常写缓冲**（上游 prelude 对 store 是重放桩）：阶段 2a 的重放
+   路径 `begin(code,{deliveries})` 不带回已缓存的 `storeWrites`，若这里也做桩，重放
+   会把之前缓冲的写入丢掉。确定性保证重跑产出的写入逐字相同，且只有成功终态才提交。
+   反悔点：等 durable 把 `storeWrites` 也回灌进重放帧（现在只回灌 loadSnapshot），
+   可以改成上游那种纯桩并加一条「重放零写入」判据。
+3. **不开 djs `jsonBoundary`**：它把脚本的 return 值在 VM 里 JSON 往返，巨型结果的
+   负向哨兵会从 `result_oversized` 改道成 `budget_fuel`（见 pitfalls）。JSON 契约在
+   宿主跨界处兑现（sync 助手各自 stringify，工具参数/结果本来就是帧里的 JSON）。
+   反悔点：如果以后要承认真实对象/Maps 跨 sync 助手（而不是 JSON），再开它并重写那条判据。
+4. **`models.*` 的两半分开**：catalog 是宿主 global（答案来自 run 启动时的 catalog
+   快照）；`classify`/`generateImages` 呈现成内部工具
+   `pi.codemode.models.classify` / `…generateImages` 的 durable 视图（`args` 只带
+   `{provider,id}` + context，脚本伪造的 headers/baseUrl 不外传）。能力缺席 / 模型不存在
+   / context 形状不对，在**起 nested 任务之前**由宿主结算成真实错误（审计
+   `model_refused`，结果行 error），不落空任务、不伪造成功；provider 级失败仍由内部
+   工具结果如实回传（`stopReason`/`errorMessage`）。反悔点：若产品工具表把内部工具注册
+   好之后发现「宿主先拒」与「任务先建后失败」的可观测性不一致，可以把闸门降级成
+   `waiting` 提示，让任务机器统一失败。
+5. **结果排版与文件在宿主做**（`formatResult` + 注入 writer）：文件能力由
+   `capabilities.outputFiles` 与 `outputDir` 给，关掉就如实写「无法保存」。durable 现在
+   仍用自己的 `output_text` 拼结果（只读 `text` 字段）；等它改用 `state.result` 后，
+   token 截断与图片路径才对模型生效 —— 这是阶段 4 的接线项，不是本阶段能悄悄改宽的。
+
+**阶段 3 宿主侧做完的**：options 行、store/load（缓冲 + 大小限制 + 成功才写 + rewind/
+fork-asOf 的宿主侧可见性）、exit 保留输出/写入、text/image/console 内容类型（无图片
+能力给 `unsupported_capability`）、工具发现（BM25 + namespaces + deferred/hidden 规则）、
+token 截断 + `output.txt`/`image-N.*`、structuredOutput 特例、models.* 的 catalog/内部
+工具视图/能力闸门、失败时的已做调用摘要。**仍未做**：durable 侧的 rewind/fork 存储层
+判据、`timeout_ms` 并入 run 文档 deadline、TypeScript 声明段渲染（inline 预算）、
+`ToolDecl` 的 structured/deferred/namespace 描述面、内部模型工具在工具表里注册、
+模型调用并发上限的实际串行、constrained sampling 与上游差分矩阵。
+
+---
+
+## 2026-12-26 · #161 阶段 4：Code Mode 用户拍板——官方 djs 不 fork + 适配层与宿主外置 + 帧协议独立版本
+
+**背景**：`not-ported.md` 的 codemode「不采纳」由 #161 正式反转（原判据「旧面板一行都没
+import」作废）。阶段 0（纵向原型）与阶段 1（宿主 + 帧协议）已并入 main；本条只记**用户级拍板
+与理由**，不宣布阶段 2 之后任何实现已落。阶段 1 的五条工程决定见 2026-12-05 条目，本条不重复、
+不覆盖。
+
+**用户拍板（用官方 djs，不 fork）**：
+
+1. **引擎唯一来源是官方 `@earendil-works/djs`，首版精确锁 0.3.1**（研究 commit
+   `21eda41a0258f8a9501971e0ecf0936f5e5fecdc`）。不 fork、不 vendor 引擎源码、不自研 JS 引擎、
+   不修改官方包内部实现，也不维护 QuickJS / djs 双生产后端。理由：QuickJS 宿主只是上游的
+   行为参考；先移植 QuickJS 再二次迁移等于同一件事做两遍，且会把引擎维护责任揽到自己身上。
+   官方引擎只负责 VM，durable 语义仍归 Nous。
+2. **宿主进程外置**（阶段 1 已定型）：独立 Node >= 20 进程，经 stdio 上的 length-prefixed
+   帧与 Nous 通信，与 `nous-app` / NousDesk 隔离。理由：JS/WASM 引擎崩溃、内存与预算
+   不能污染内核进程；扩展外置是 #132 的「唯一结构性偏离」，Code Mode 宿主沿用同一条纪律，
+   不另造内嵌引擎。Node 运行时是**已声明**的外部依赖，发布说明必须写清。
+3. **帧协议独立版本 `CODEMODE_PROTOCOL=1`**（阶段 1 已定型，本条记依据）：形状照扩展帧
+   （4 字节大端长度 + JSON、1MB/方向、未知字段透传、版本不符拒载），但**版本号不跟扩展协议
+   v4 绑定**。理由：两个进程族语义不同步演进，硬绑版本只会制造假耦合；版本不符回
+   `version_mismatch` 并退出码 78。
+
+**阶段 2 原子边界的占位（不在本条替代码车道宣布落地）**：按票面 §6，初始 run、snapshot、
+open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nous storage transaction**
+提交，提交成功后才执行 nested；settle/advance 后的新 snapshot + journal + 缓冲 output/store，
+以及新嵌套准入，同样一次提交。代码车道在本地分支 `feat/issue-161-phase2-mainchain` 做的
+`ToolTx` / `ResultWithWrites` 等接缝**尚未合 main**，本条只留位置：合并后由该车道回填
+**具体类型名、事务边界、负向哨兵测试名**，不得用本条的「设计已定」冒充「实现已落」。
+
+**判据**：`docs/spec-from-pi-durable.md` §1.1（四层与阶段真实状态）、`docs/codemode.md`
+（升级策略 / 适配层职责 / 合法语言差异 / 预算与快照限制）、`docs/not-ported.md` 的 codemode
+墓碑行；阶段 0/1 证据为 `prototype/codemode/` 与 `prototype/codemode/host/` 的 `npm test`。
+
+**反悔点**：① 官方包若停止维护或出现安全问题，先由用户重新拍板（换版本 / 换引擎 / fork
+   都是新决定），实施者不得私自 fork 或引第二引擎；② 官方若发布可复用的 durable adapter，
+   另开评审决定是否替换 Nous 适配层，之前不假设官方维护任务语义；③ 阶段 2 若发现串行帧不够，
+   按 2026-12-05 反悔点先加 req 配对，不开第二条通道；④ 预算与 store/snapshot 上限按本地
+   基准 + 恶意脚本校准，数值改动不回写成语言差异。
+
+## 2026-12-05 · #161 阶段 2：§10.2 全窗口 kill -9 矩阵的落点与一条已知空隙
+
+1. **矩阵放新文件 `crates/Nous/Sessions/tests/c161_codemode_chaos.rs`**（15 条 + 1 条
+   `#[ignore]`），判据载体与主链同一条（真 Node 宿主 / 真 SQLite / 真调度器）。「kill -9」
+   一律是丢掉全部句柄（Session / Scheduler / backend / 宿主进程）后同库重开；宿主每次
+   invocation 现起现死，所以「杀 Node」与「二者同时杀」在存储上同一件事；窗口 1/2 的
+   「杀 nous-app」用杀点上的只读库事实证明（`run` 文档不在、nested 为 0），不是散文。
+2. **窗口 8（终态边界前）不引入生产钩子**：测试侧 `ToolBackend` 包装在
+   `ToolRun::ResultWithWrites` 返回后 `pending`，abort 掉驱动 future = 「终态结果已算、
+   提交没发生」；`dropped` 的断言读这份未提交写里的 run 文档 outcome。
+3. **已知空隙（待阶段 3）**：重开时 run 的持久 deadline 已过，但「已准入、没跑过」的
+   owned nested 会先被调度器放跑，之后 codemode 才在 resume 里看到 deadline 过期。
+   §7.5 严格读法应先是父的 deadline 判定、再决定是否 release 子任务；2a 没有
+   「release 前读 parent 的持久 deadline」这条接缝。按理想行为钉成
+   `c161_w10_deadline_expired_before_releasing_an_admitted_child` 的 `#[ignore]`。
+4. **余量**：`// @options:`、`store()/load` 脚本面、discovery / `models.*` / 人工审批
+   parked 归阶段 3；本矩阵的 parked 用 gate sleep（慢工具），不是人工审批。
+   `text/image` 完整输出格式与 token 截断同理。
+
+**反悔点**：① 阶段 3 在 release 前加 deadline 闸时，那条 `#[ignore]` 必须**翻绿**而不是
+删掉（它是这条语义的判据）；② `ArmedSpawner` / `HoldFinal` 只是判据载体，不许被生产
+拿去当 feature flag；③ 若在 2a 之后给 codemode 加「窗口提交前可观察」的新文档，窗口 1
+的「杀点无提交」断言要跟着改，不能靠注释放宽。

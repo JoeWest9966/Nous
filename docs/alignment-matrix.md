@@ -146,7 +146,7 @@
 | HTTP+SSE | ✅ | 模型可见声明只留 pi-ai `Tool` 字段；`pi.tool-result` entry + `pi.live.tools[].entry` 同一提交 |
 | kill-9 | ✅ | `a160_crash_during_execute_recovers_without_duplicate_side_effects`；`s157_a_crash_in_execute_with_the_implementation_gone_yields_interrupted` |
 | 客户端夹具 | ✅ | 场景 `nested`（`parentCallId` / `taskId` / `summary` 形状）；`fixtures/desk-79/nested.*` |
-| 备注 | — | **不采纳**：`tool_search` 本体、`images`（见 `not-ported.md`）；codemode ⏳ #161 |
+| 备注 | — | **不采纳**：`tool_search` 本体、`images`（见 `not-ported.md`）；codemode 2a 主链 ◐ #161，阶段 3 未完 |
 
 ## §7.3 park
 
@@ -178,9 +178,12 @@
 
 ## §7.6 codemode / tool-search
 
-| 层 | 状态 | 证据 |
+**codemode 已由 #161 正式反转（官方 `@earendil-works/djs` 0.3.1，不 fork）**。总状态与阶段表只认
+`docs/spec-from-pi-durable.md` §1.1；口径/升级策略见 `docs/codemode.md`。
+
+| 层 | 状态 | 证据 / 缺口 |
 |---|---|---|
-| codemode | ⏳ | **待做（#161）**：原「不采纳」已正式反转（官方 djs 包）；进程外 hook / 生产 `pi.tool` / 恢复底座齐后施工。不是分歧，是排期 |
+| codemode 2a 主链 | ◐ | **核心纵切已落（#161 2a）**：`Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs`（端到端 / 原子准入 / 宿主死亡 / 重放 / abort / exit / store 占位）；§10.2 的 10 窗口 kill -9 矩阵已落（`c161_codemode_chaos.rs`，15 条 + 1 条 deadline 空隙 `#[ignore]`，待阶段 3）；阶段 3 的完整功能面仍待做 |
 | tool-search / images | ✅ 不采纳 | `not-ported.md`（决定 #132，带反悔点） |
 
 ## §8.2 `pi.live`（类型面 + 提交纪律 + 槽全生命周期）
@@ -291,4 +294,4 @@
 | signal `migrate` 经扩展 IPC 路由 | 后续票（扩展清单加 signal 声明时） |
 | head rebaseline 的 `ContextEdit` 批量 omit、`toolsAdded`/`toolsRemoved` 工具表 diff | #160 H 之后的票（spec §7.4 行已注） |
 | 工具 append 流中途的定点 kill -9 窗口 | chaos 矩阵「诚实的余量」段；纪律由 d4 / s159 覆盖 |
-| codemode 全套 | #161（已拍板官方 djs，blocked by #159/#160） |
+| codemode 全套 | #161（2a 主链 + §10.2 窗口矩阵已落；阶段 3/4 的功能面待做） |

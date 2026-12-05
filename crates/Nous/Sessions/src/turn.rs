@@ -169,6 +169,10 @@ pub struct HarnessTurnDriver {
     /// #160 A：判据注入的 ToolBackend（生产是 SessionToolBackend；这里给「走同一条
     /// pi.generation + pi.tool + 调度器 + SQLite 生产驱动、只换工具后端叶子」的判据用。
     tool_backend_override: Option<Arc<dyn pi_durable::tasks::tool::ToolBackend>>,
+    /// #161 2a：Code Mode 宿主面。`Some` 时工具后端包上
+    /// [`codemode::CodeModeBackend`](crate::codemode::CodeModeBackend)（`codemode` 进
+    /// 状态机，其余原样转 SessionToolBackend）；`None` = 没配 Code Mode。
+    codemode: Option<Arc<dyn crate::codemode::HostSpawner>>,
     /// #160 B：判据注入的 `maxTurns`（`with_max_turns`）。
     max_turns: Option<u64>,
 }
@@ -185,6 +189,7 @@ impl HarnessTurnDriver {
             tool_hooks: None,
             ext_tools: None,
             tool_backend_override: None,
+            codemode: None,
             max_turns: None,
         }
     }
@@ -233,6 +238,14 @@ impl HarnessTurnDriver {
         backend: Arc<dyn pi_durable::tasks::tool::ToolBackend>,
     ) -> Self {
         self.tool_backend_override = Some(backend);
+        self
+    }
+
+    /// #161 2a：装上 Code Mode（宿主面由组装根解析 `NOUS_CODEMODE_HOST` 后传入；
+    /// 这里不读 env —— 地址/路径单来源）。`codemode` 工具的声明（callers/model、
+    /// replay/safe）由组装根进 `ToolSet`；这里只接执行面。
+    pub fn with_codemode(mut self, spawner: Arc<dyn crate::codemode::HostSpawner>) -> Self {
+        self.codemode = Some(spawner);
         self
     }
 
@@ -319,6 +332,14 @@ impl TurnDriver for HarnessTurnDriver {
                     self.ext_tools.clone(),
                 )),
             };
+        // #161 2a：装了 Code Mode 就包上驱动（codemode 进状态机，其余原样转内层）。
+        let tool_backend = match self.codemode.clone() {
+            Some(spawner) => Arc::new(crate::codemode::CodeModeBackend::new(
+                tool_backend,
+                spawner,
+            )) as Arc<dyn pi_durable::tasks::tool::ToolBackend>,
+            None => tool_backend,
+        };
         let machinery = ToolMachinery {
             backend: tool_backend,
             hooks: self

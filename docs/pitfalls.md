@@ -1299,3 +1299,48 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：djs 的 call id 是宿主调用序号（sync/async 都占号），不是「工具调用序号」。
 - 解：判据只断言「跨 snapshot/load/replay 后 id 稳定」；嵌套身份映射用 open-call
   表，别假设 `n+1`。（#161 阶段 1）
+- 症状：窗口 0 直接给 `pi.codemode.store` 写 `DocumentChange`，或等窗口提交后才建它。
+- 根因：store 是 conversation scope，第一次 codemode run 之前根本不存在记录。
+- 解：窗口 0 先读它；缺失就在**同一批** `commit_batch` 里 `DocumentCreate`（与
+  run/journal/nested 同事务），之后只读 `values` 快照进 run 文档。#161 2a。
+
+## 2026-12-05 · codemode 判据的宿主依赖安装被并行判据互相拆台
+
+- 症状：`npm install` 报 `ENOTEMPTY ... @earendil-works/djs/dist`，随后宿主起进程即
+  `ERR_MODULE_NOT_FOUND`；`c161_codemode_mainchain` 与 `c161_codemode_chaos` 并行跑时必现。
+- 根因：rsync 不带 `node_modules`，两个判据二进制（以及 chaos 内的并行用例）同时进
+  `ensure_host_deps` 互相删半成品；且「目录存在」不等于装完（`dist/index.js` 可能缺）。
+- 解：用宿主目录里的 `.npm-install.lock` 目录锁串行化安装，完成标记改成
+  `node_modules/@earendil-works/djs/dist/index.js`；装失败先删 `node_modules` 重来。
+  （#161 阶段 2 §10.2，两份判据同一份 helper）
+## 2026-12-05 · djs 的 settle 用对象值时，脚本只看到 "[object Object]"
+
+- 症状：`settle(ok:false, value:{message:"tool boom"})`，脚本 `catch(e)` 的
+  `e.message` 是 `[object Object]`（自有属性 `code`/`structuredOutput` 倒是过去了）。
+- 根因：djs 对结算的错误值用 `String(value)` 当 message，只把**自有属性**拷到 Error 上。
+- 解：settle 帧的 message 单独给字符串、附加属性走 `properties`，宿主拼成 host `Error`
+  （`engine.mjs` 的 `rejectionError`）；判据 `tests/structured-output.mjs` 第 6 段。#161 3
+
+## 2026-12-05 · 开 djs `jsonBoundary` 会让「巨型结果被帧上限拦」改道成 fuel
+
+- 症状：`return "x".repeat(64MB)` 从 `result_oversized` 变成 `budget_fuel`（2M fuel 烧完）。
+- 根因：`jsonBoundary` 在 VM 里先做 `JSON.parse(JSON.stringify(v))`，64MB 往返要几百万 fuel。
+- 解：不开 `jsonBoundary`；JSON 往返契约在宿主跨界处兑现（sync 助手各自 stringify，
+  工具参数/结果本来就是帧里的 JSON）。同一条判据在 `tests/security.mjs` 继续红不了。#161 3
+
+## 2026-12-05 · 结果文件目录不存在时 `writeFile` 直接 ENOENT
+
+- 症状：`outputDir` 指到一个还不存在的目录，图片/`output.txt` 全部写失败，结果里是
+  「could not be saved: ENOENT」而不是文件。
+- 根因：显式给的输出目录没人建（默认 tmpdir 是 `mkdtemp` 建的，所以只有这条路径漏）。
+- 解：writer 写前 `mkdir(recursive)`；文件能力可关，关了就如实说「无法保存」。
+  `output.mjs` / `tests/output.mjs`。#161 3
+
+## 2026-12-05 · 快照拒载后的重放会把 run 的 buffered output 覆盖成空
+
+- 症状：脚本在交付后 `text()` 了内容，快照被新 djs 拒载、走 `begin+deliveries` 重放，
+  续跑后的窗口提交把 `pi.codemode.run.output` 写成 `[]`（模型的输出凭空消失）。
+- 根因：重放期间 text/console 是无副作用桩（对），但驱动方没把已持久化的 output 回灌，
+  宿主缓冲从空开始，下一次 `snapshotData.output` 就是空的。
+- 解：重放 `begin` 帧带 `output`（与 `loadSnapshot` 同字段），宿主回灌、桩只防重复记；
+  判据 `tests/reject-replay.mjs` 断言 `done.output == snap.output`。#161 3

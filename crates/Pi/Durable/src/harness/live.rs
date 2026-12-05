@@ -1116,6 +1116,20 @@ pub fn admit_nested_slot(
     snapshot: &crate::StoredDocument,
     slot: &NestedToolSlot,
 ) -> Result<Option<StorageWrite>, HarnessError> {
+    admit_nested_slots(live, snapshot, std::slice::from_ref(slot))
+}
+
+/// 批量嵌套槽准入（#161 2a）：一个提交窗口里的多个嵌套调用，槽**合进同一条写** ——
+/// 对同一份 live 快照各出一条 delta 会撞版本接续（一批里第二条的 version 对不上
+/// 第一条推进过的基线）。与 [`admit_tool_slots`] 同构。
+pub fn admit_nested_slots(
+    live: Id,
+    snapshot: &crate::StoredDocument,
+    slots: &[NestedToolSlot],
+) -> Result<Option<StorageWrite>, HarnessError> {
+    if slots.is_empty() {
+        return Ok(None);
+    }
     let current = Revision::new(snapshot.version as u64);
     let mut draft = Draft::new(&snapshot.value, current);
     if snapshot
@@ -1132,10 +1146,13 @@ pub fn admit_nested_slot(
         .get("nestedTools")
         .and_then(Value::as_array)
         .map_or(0, Vec::len);
-    let value = serde_json::to_value(slot).map_err(|error| HarnessError::Shape(error.to_string()))?;
-    draft
-        .set(&[Seg::key("nestedTools"), Seg::index(base)], value)
-        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    for (offset, slot) in slots.iter().enumerate() {
+        let value =
+            serde_json::to_value(slot).map_err(|error| HarnessError::Shape(error.to_string()))?;
+        draft
+            .set(&[Seg::key("nestedTools"), Seg::index(base + offset)], value)
+            .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    }
     Ok(Some(delta_write(live, snapshot, draft)?))
 }
 
