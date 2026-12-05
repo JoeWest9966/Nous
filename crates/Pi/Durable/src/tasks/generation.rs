@@ -1345,13 +1345,7 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
     let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
-    let start = marker.and_then(|entry| match entry.get("head") {
-        Some(Value::String(text)) if text == "self" => {
-            entry.get("id").and_then(Value::as_i64)
-        }
-        Some(value) => value.as_i64(),
-        None => None,
-    });
+    let start = marker.and_then(|entry| crate::harness::edits::head_start(entry));
     let marker_id = marker.and_then(|entry| entry.get("id").and_then(Value::as_i64));
     // 活动 entry 的顺序：标记在前，然后是非标记且 id >= 起点的 entry（升序）。
     let mut active: Vec<&Value> = Vec::new();
@@ -1369,20 +1363,16 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
         active.push(entry);
     }
     // edits：同一 target 最新一条赢（按 entry 顺序覆盖）。
-    let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
-    for entry in entries {
-        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
-            for edit in list {
-                if let Some(target) = edit.get("target").and_then(Value::as_i64) {
-                    edits.insert(target, edit.clone());
-                }
-            }
-        }
-    }
+    let edits = crate::harness::edits::effective_edits(entries.iter().map(|entry| {
+        (
+            entry.get("id").and_then(Value::as_i64).unwrap_or(0),
+            entry,
+        )
+    }));
     let mut messages = Vec::new();
     for entry in &active {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-        if let Some(edit) = edits.get(&id) {
+        if let Some((_, edit)) = edits.get(&id) {
             match edit.get("action").and_then(Value::as_str) {
                 Some("omit") => continue,
                 Some("replace") => {
@@ -1442,7 +1432,7 @@ enum Baseline {
 }
 
 /// 一条 entry 自己（`model`）或它的 `replace` edit 是否带 system 消息（上游 `carriesSystemMessage`）。
-fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
+fn carries_system_message(entry: &Value, edits: &crate::harness::edits::EffectiveEdits<'_>) -> bool {
     let is_system = |message: &Value| role_of(message) == "system";
     let own = entry
         .get("model")
@@ -1452,7 +1442,7 @@ fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
         return true;
     }
     let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-    edits.get(&id).is_some_and(|edit| {
+    edits.get(&id).is_some_and(|(_, edit)| {
         edit.get("action").and_then(Value::as_str) == Some("replace")
             && edit
                 .get("messages")
@@ -1464,7 +1454,7 @@ fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
 fn baseline_of(
     marker_id: Option<i64>,
     entries: &[Value],
-    edits: &BTreeMap<i64, Value>,
+    edits: &crate::harness::edits::EffectiveEdits<'_>,
 ) -> Baseline {
     for entry in entries {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);

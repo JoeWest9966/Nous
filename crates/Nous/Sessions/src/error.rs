@@ -6,11 +6,16 @@
 //! 而这个错误要穿过三层（`SessionSource` / `CommandSource` / handler），三层的返回类型必须
 //! 是同一个，所以它得住在**拥有这三层**的地方 —— 本 crate。
 //!
-//! ## 十个变体是照抄，不是重新设计
+//! ## 变体是照抄，不是重新设计
 //!
-//! 与 `ServerError` 一对一（搬家前后状态码与文案逐字不变）；`server` 侧有一层
-//! `From<SessionError> for ServerError` 把老调用点接住，等 17 条端点全搬完就只剩
+//! 十一个变体与 `ServerError` 一对一（搬家前后状态码与文案逐字不变）；`server` 侧有一层
+//! `From<SessionError> for ServerError` 把老调用点接住，等 18 条端点全搬完就只剩
 //! `into_refusal()` 一个出口。
+//!
+//! 第十二个变体 [`SessionError::IncompleteToolGroup`] 是**新的**：`ServerError` 没有对应的
+//! 结构化 400（`Validation` 只能带 `{field, problem}` 两格），而 #165 的校验要回一张缺口表。
+//! 它只在本 crate 的 `IntoResponse` 里成形；`server` 那层过渡用的 `From` 把它降成 `BadRequest`
+//! 文案（那条路上没有 handler 会产出它）。
 
 use serde_json::json;
 
@@ -26,6 +31,13 @@ pub enum SessionError {
     Conflict(String),
     /// 内容闸未过：400 + `{field, problem}`（私库发布前校验）。
     Validation { field: String, problem: String },
+    /// 工具调用组只选了一半（#165 校验 / #167 回包体）：400 + `{error, gaps}`。
+    ///
+    /// `gaps` 是**机器可读**的缺口表（`{callId, selectedEntryId, missingEntryId}`），
+    /// 不把 id 拼进 `error` 字符串里 —— Desk 与判据都解析这个数组。
+    IncompleteToolGroup {
+        gaps: Vec<pi_durable::session::commands::ToolGroupGap>,
+    },
     /// HTTP 412：If-Match 乐观锁不匹配。409 是「现在不行」，412 是「你手里的版本过期了」。
     PreconditionFailed(String),
     /// HTTP 423：目标被锁定。不是 403 —— 403 是「你没权限」，锁是「谁都得先解锁」。
@@ -48,6 +60,7 @@ impl SessionError {
             SessionError::NotFound(_) => 404,
             SessionError::Conflict(_) => 409,
             SessionError::Validation { .. } => 400,
+            SessionError::IncompleteToolGroup { .. } => 400,
             SessionError::PreconditionFailed(_) => 412,
             SessionError::Locked(_) => 423,
             SessionError::ServiceUnavailable(_) => 503,
@@ -69,6 +82,9 @@ impl SessionError {
             | SessionError::TooLarge(message)
             | SessionError::Internal(message) => message,
             SessionError::Validation { .. } => "内容闸未过",
+            SessionError::IncompleteToolGroup { .. } => {
+                "tool call groups must be excluded or restored together"
+            }
         }
     }
 
@@ -76,9 +92,16 @@ impl SessionError {
     /// `IntoResponse` 逐字一致。
     pub fn body(&self) -> serde_json::Value {
         let mut body = json!({ "error": self.message() });
-        if let SessionError::Validation { field, problem } = self {
-            body["field"] = json!(field);
-            body["problem"] = json!(problem);
+        match self {
+            SessionError::Validation { field, problem } => {
+                body["field"] = json!(field);
+                body["problem"] = json!(problem);
+            }
+            // #167：`gaps` 是 400 体里的机器可读部分（一格里一条缺口）。
+            SessionError::IncompleteToolGroup { gaps } => {
+                body["gaps"] = serde_json::to_value(gaps).unwrap_or_else(|_| json!([]));
+            }
+            _ => {}
         }
         body
     }
@@ -117,6 +140,10 @@ pub fn from_command(error: pi_durable::session::commands::CommandError) -> Sessi
         CommandError::BadRequest(message) => SessionError::BadRequest(message),
         CommandError::NotFound(message) => SessionError::NotFound(message),
         CommandError::Conflict(message) => SessionError::Conflict(message),
+        // #165 的校验在 durable 里结构化给出；#167 把 `gaps` 原样搬进 400 回包体。
+        CommandError::IncompleteToolGroup { gaps } => {
+            SessionError::IncompleteToolGroup { gaps }
+        }
         CommandError::Session(pi_durable::session::SessionError::Closed) => {
             SessionError::Conflict("session is closed".to_string())
         }

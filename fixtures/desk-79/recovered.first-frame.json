@@ -15,6 +15,8 @@
   ],
   "entries": [
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 12,
       "kind": "pi.assistant",
       "model": [
@@ -33,6 +35,8 @@
       "text": "half an answer + rest"
     },
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 11,
       "kind": "pi.user",
       "model": [

@@ -51,7 +51,7 @@ use crate::source::SessionSource;
 /// `hub` 决定事件往哪扇。
 pub fn router(state: Arc<AppState>) -> Router {
     let router = Router::new()
-        // 17 条会话端点里只有这一条留在 server：它要宿主组装根（driver / completions）
+        // 18 条会话端点里只有这一条留在 server：它要宿主组装根（driver / completions）
         // 与提示词注入（`nous-prompts` / skills 库），都是 app 层的装配物。
         .route("/v1/sessions/{id}/messages", post(messages));
     // 设备 / 模型 / 自省（`_routes` / `capabilities` / `openapi.json`）/ 插件 README

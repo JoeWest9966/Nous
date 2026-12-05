@@ -37,6 +37,8 @@
   ],
   "entries": [
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 21,
       "kind": "pi.user",
       "model": [
@@ -50,6 +52,8 @@
       "text": "new context"
     },
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 20,
       "kind": "pi.compaction",
       "model": [
@@ -68,6 +72,8 @@
       "text": "<summary>old context</summary>"
     },
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 10,
       "kind": "pi.user",
       "model": [

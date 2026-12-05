@@ -625,6 +625,9 @@ async fn capabilities_declare_agent_granularity() {
     assert_eq!(agent["features"]["steer"], json!(false));
     assert_eq!(agent["features"]["compaction"]["configure"], json!(true));
     assert_eq!(agent["features"]["compaction"]["manual"], json!(false));
+    // #167：会话上下文排除（`POST /v1/sessions/:id/context/exclusions`）已落地。
+    // 老客户端不读这一格，行为不变；Desk 只凭它决定要不要显示排除/恢复入口。
+    assert_eq!(agent["features"]["contextExclusions"], json!(true));
     assert_eq!(agent["features"]["nestedTools"]["snapshot"], json!(true));
     assert_eq!(agent["features"]["nestedTools"]["events"], json!(false));
     assert_eq!(agent["features"]["backgroundTasks"]["signal"], json!(true));

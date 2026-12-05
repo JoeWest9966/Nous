@@ -11,7 +11,7 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 - 场景只写一次库（幂等）：同一个 `NOUS_DB` 重启不会重复 seed。
 - `NOUS_FAUX_SCENARIO` 只给验收；不设 = 零行为变化。
 
-## 目录（票面第 6 节的 11 条）
+## 目录（票面第 6 节的 11 条 + `#168` 追加的 1 条）
 
 | # | 名字 | 来源 | 证据 | 能画什么 |
 |---|---|---|---|---|
@@ -26,6 +26,7 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 | 9 | `compaction` | 状态 | 静态状态布景 | `live.compactions` / `compactionFailure` / `pi.compaction` entry 与 `firstKept` 边界 |
 | 10 | `recovered` | 状态 | 静态状态布景 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清（扩展那一半看 `pi.ext` 文档 / `/v1/extensions`，本场景不伪造扩展进程） |
 | 11 | `slow-stream` | provider | 真行为驱动 | 40 token/s 的长回答：多帧 `message_update`，客户端可自己验慢消费者 |
+| 0 | `context-edit` | 状态 | 静态状态布景 | `#168` 追加（不在 §6 编号里，`covers: 0`）：**空闲**会话 + 三段带 `model` 的历史（10 / 11 / 12），**起点没有任何排除**。客户端自己 POST `/v1/sessions/1/context/exclusions`（`exclude` / `restore`），看 `entry_appended`（`kind: pi.context-edit`，全量 `edits`）与重连 `snapshot` 的 `contextExcluded` / `contextExcludedBy` |
 
 **证据那一列怎么读（`#160` F5）**：只有「真行为驱动」能当**功能本体 / 恢复语义通过**的证据；
 「静态状态布景」只证明「客户端要画的那个形状存在」，转移动本身由 #133–#155 各自的判据与
@@ -60,11 +61,20 @@ provider/驱动场景的帧序列（`*.frames.jsonl`）。生成器是
 `crates/Nous/Server/tests/desk_frames.rs`：既校验夹具本身的形状，也真起进程比对**键集**——
 夹具与引擎漂了就是红。Desk 侧只读这些 JSON 与 `wire.md`，不需要读 Rust 类型。
 
+## 收尾一句：场景里**不能**证明的那一半
+
+`context-edit` 场景证明的是「SSE / 快照 / 能力门」这条客户端可见的链路。**「exclude 之后模型取材
+真的变了」不在 faux 里证明** —— faux provider 不记录请求。那一半在内核的 `FakeBackend` 判据：
+`crates/Pi/Durable/tests/context_edit_generation.rs`（`ctx168_` 前缀，读每次 provider 请求的
+`messages` 全量）。两层各管一半，别拿场景的绿当成取证的绿。
+
 ## 判据
 
 - `crates/Nous/Server/tests/faux_scenarios.rs`：逐条起真进程、读 SSE 首帧、按场景断言；
-  `multi-message` / `slow-stream` 还断言帧序列，`steer-followup` 断言准入 / abort 的真链路；
-  未知名字断言拒绝启动。
+  `multi-message` / `slow-stream` 还断言帧序列；`steer-followup` 断言准入 / abort 的真链路；
+  `context-edit` 还断言「一次 exclude 恰一帧
+  `entry_appended`、重连快照灰态一致、restore 帧带原始 `messages`」（`#168`）；未知名字断言拒绝启动。
 - `nous_server::scenarios::CATALOG` 的 11 条与票面编号一一对应，`Evidence` 与本文表一致
-  （单元测试）。
+  （单元测试）；`covers: 0` 是后续票追加的场景
+  （`context-edit`），单元测试显式列出它，不许悄悄多一条。
 - 能力块（`/v1/capabilities.agent`）说明这些场景对应的功能是否已实现 —— 场景不改变能力声明。

@@ -24,7 +24,7 @@
 
 | 上游章节 | 内容 | 状态 |
 |---|---|---|
-| §2 Core records / entries / submissions | 会话、entry、fork、submission | 已落 |
+| §2 Core records / entries / submissions | 会话、entry、fork、submission | 已落（`pi.context-edit` 是新增 kind，见 #164 / `docs/decisions.md` 2026-12-22） |
 | §3 Documents | 文档域、rewind、fork-asOf | 已落（`pi.ext` 是新增 kind，见 C2 #145） |
 | §4 / §4.1 事务 / deferred commit | 提交线、延后落库 | 提交线已落；**deferred 不做**（永久，见 §3） |
 | §5.1 Task 定义 / 记录 | 任务状态机、memos、restarts、version 拒载 | 已落（A1 #133：`pi_durable::tasks` + `session::tasks::TaskHost`；调度循环仍在 A2） |

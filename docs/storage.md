@@ -454,7 +454,7 @@ bug 变成「事件静默丢失」比崩掉更难查。
 加方法」，而这三条命令本来就不该是 `Session` 的方法：它们要**先读后写**（幂等查找、活跃任务
 检查），而 `Session::commit` 只收一批已经定好的写。
 
-**代价**：公开面多一行就多一条兼容义务。`#22` 之后要改 `CommandError` 的四个分类、或去掉
+**代价**：公开面多一行就多一条兼容义务。`#22` 之后要改 `CommandError` 的五个分类、或去掉
 `ToolChange` 的某个变体，都得先看 `nous-server` 的路由映射与 `tests/{commands,harness_projection}.rs`。
 
 ## 12. 与上游的故意差别
