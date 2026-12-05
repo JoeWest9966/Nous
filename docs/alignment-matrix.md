@@ -146,7 +146,7 @@
 | HTTP+SSE | ✅ | 模型可见声明只留 pi-ai `Tool` 字段；`pi.tool-result` entry + `pi.live.tools[].entry` 同一提交 |
 | kill-9 | ✅ | `a160_crash_during_execute_recovers_without_duplicate_side_effects`；`s157_a_crash_in_execute_with_the_implementation_gone_yields_interrupted` |
 | 客户端夹具 | ✅ | 场景 `nested`（`parentCallId` / `taskId` / `summary` 形状）；`fixtures/desk-79/nested.*` |
-| 备注 | — | **不采纳**：`tool_search` 本体、`images`（见 `not-ported.md`）；codemode ⏳ #161 |
+| 备注 | — | **不采纳**：`tool_search` 本体、`images`（见 `not-ported.md`）；codemode 已采纳（#161），分层状态见 §7.6 / `spec-from-pi-durable.md` §1.1 |
 
 ## §7.3 park
 
@@ -178,9 +178,16 @@
 
 ## §7.6 codemode / tool-search
 
-| 层 | 状态 | 证据 |
+**codemode 已由 #161 正式反转（官方 `@earendil-works/djs` 0.3.1，不 fork）**。总状态与阶段表只认
+`docs/spec-from-pi-durable.md` §1.1；口径/升级策略见 `docs/codemode.md`。
+
+| 层 | 状态 | 证据 / 缺口 |
 |---|---|---|
-| codemode | ⏳ | **待做（#161）**：原「不采纳」已正式反转（官方 djs 包）；进程外 hook / 生产 `pi.tool` / 恢复底座齐后施工。不是分歧，是排期 |
+| 库层（Rust 适配层） | ◐ | 阶段 2 主链在本地分支 `feat/issue-161-phase2-mainchain`（wip `9edf7c66`）：`crates/Nous/Sessions/src/codemode/{docs,driver,host}.rs`、`tests/c161_codemode_mainchain.rs` 草稿，**未合 main、未过发布门**；阶段 3 功能面 ⏳ |
+| 生产路径 | ⏳ | 阶段 2 未合入；原子准入/交付、终态/abort/恢复未接生产 `pi.tool`（票面 §6） |
+| HTTP+SSE | ⏳ | 无 codemode 专属投影；脚本输出与 nested 槽只有通用 `pi.live` 形状（票面 §4.8） |
+| kill-9 | ⏳ | 票面 §10.2 十个窗口未跑 |
+| 原型（不接生产） | ✅ | 阶段 0 `prototype/codemode/`（顺序 / Promise.all / 跨进程恢复 / 拒绝重放）；阶段 1 `prototype/codemode/host/`（帧协议 v1 / 预算 / 审计 / 安全负向） |
 | tool-search / images | ✅ 不采纳 | `not-ported.md`（决定 #132，带反悔点） |
 
 ## §8.2 `pi.live`（类型面 + 提交纪律 + 槽全生命周期）
@@ -291,4 +298,4 @@
 | signal `migrate` 经扩展 IPC 路由 | 后续票（扩展清单加 signal 声明时） |
 | head rebaseline 的 `ContextEdit` 批量 omit、`toolsAdded`/`toolsRemoved` 工具表 diff | #160 H 之后的票（spec §7.4 行已注） |
 | 工具 append 流中途的定点 kill -9 窗口 | chaos 矩阵「诚实的余量」段；纪律由 d4 / s159 覆盖 |
-| codemode 全套 | #161（已拍板官方 djs，blocked by #159/#160） |
+| codemode 全套 | #161（已拍板官方 djs 0.3.1）：阶段 2 代码车道本地分支未合 → 3 功能面 → 4 发布/恢复验收；状态见 `spec-from-pi-durable.md` §1.1 |

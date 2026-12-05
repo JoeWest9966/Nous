@@ -4893,3 +4893,46 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **反悔点**：① 若阶段 2 发现一问一答的串行帧不够（并发 nested 完成乱序交付），
    先在协议加 req 配对语义而不是开第二条通道；② 预算默认值以
    `tests/security.mjs` 的恶意脚本矩阵为准校准，别照抄宣传数字。
+
+---
+---
+
+## 2026-12-26 · #161 阶段 4：Code Mode 用户拍板——官方 djs 不 fork + 适配层与宿主外置 + 帧协议独立版本
+
+**背景**：`not-ported.md` 的 codemode「不采纳」由 #161 正式反转（原判据「旧面板一行都没
+import」作废）。阶段 0（纵向原型）与阶段 1（宿主 + 帧协议）已并入 main；本条只记**用户级拍板
+与理由**，不宣布阶段 2 之后任何实现已落。阶段 1 的五条工程决定见 2026-12-05 条目，本条不重复、
+不覆盖。
+
+**用户拍板（用官方 djs，不 fork）**：
+
+1. **引擎唯一来源是官方 `@earendil-works/djs`，首版精确锁 0.3.1**（研究 commit
+   `21eda41a0258f8a9501971e0ecf0936f5e5fecdc`）。不 fork、不 vendor 引擎源码、不自研 JS 引擎、
+   不修改官方包内部实现，也不维护 QuickJS / djs 双生产后端。理由：QuickJS 宿主只是上游的
+   行为参考；先移植 QuickJS 再二次迁移等于同一件事做两遍，且会把引擎维护责任揽到自己身上。
+   官方引擎只负责 VM，durable 语义仍归 Nous。
+2. **宿主进程外置**（阶段 1 已定型）：独立 Node >= 20 进程，经 stdio 上的 length-prefixed
+   帧与 Nous 通信，与 `nous-app` / NousDesk 隔离。理由：JS/WASM 引擎崩溃、内存与预算
+   不能污染内核进程；扩展外置是 #132 的「唯一结构性偏离」，Code Mode 宿主沿用同一条纪律，
+   不另造内嵌引擎。Node 运行时是**已声明**的外部依赖，发布说明必须写清。
+3. **帧协议独立版本 `CODEMODE_PROTOCOL=1`**（阶段 1 已定型，本条记依据）：形状照扩展帧
+   （4 字节大端长度 + JSON、1MB/方向、未知字段透传、版本不符拒载），但**版本号不跟扩展协议
+   v4 绑定**。理由：两个进程族语义不同步演进，硬绑版本只会制造假耦合；版本不符回
+   `version_mismatch` 并退出码 78。
+
+**阶段 2 原子边界的占位（不在本条替代码车道宣布落地）**：按票面 §6，初始 run、snapshot、
+open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nous storage transaction**
+提交，提交成功后才执行 nested；settle/advance 后的新 snapshot + journal + 缓冲 output/store，
+以及新嵌套准入，同样一次提交。代码车道在本地分支 `feat/issue-161-phase2-mainchain` 做的
+`ToolTx` / `ResultWithWrites` 等接缝**尚未合 main**，本条只留位置：合并后由该车道回填
+**具体类型名、事务边界、负向哨兵测试名**，不得用本条的「设计已定」冒充「实现已落」。
+
+**判据**：`docs/spec-from-pi-durable.md` §1.1（四层与阶段真实状态）、`docs/codemode.md`
+（升级策略 / 适配层职责 / 合法语言差异 / 预算与快照限制）、`docs/not-ported.md` 的 codemode
+墓碑行；阶段 0/1 证据为 `prototype/codemode/` 与 `prototype/codemode/host/` 的 `npm test`。
+
+**反悔点**：① 官方包若停止维护或出现安全问题，先由用户重新拍板（换版本 / 换引擎 / fork
+   都是新决定），实施者不得私自 fork 或引第二引擎；② 官方若发布可复用的 durable adapter，
+   另开评审决定是否替换 Nous 适配层，之前不假设官方维护任务语义；③ 阶段 2 若发现串行帧不够，
+   按 2026-12-05 反悔点先加 req 配对，不开第二条通道；④ 预算与 store/snapshot 上限按本地
+   基准 + 恶意脚本校准，数值改动不回写成语言差异。
