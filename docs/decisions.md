@@ -4843,3 +4843,29 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 编译机全绿，`check-plugins.sh` 本机恒红 1 的根因见 pitfalls 2026-12-26。
 
 **反悔点**：本条只是清点，不改任何行为；某条分歧要反转时按各自原条目的反悔点走。
+
+## 2026-12-26 · #160 H 追记：发布门判据重签（词表基线 / spawn 基线 / 7b 契约锚）
+
+**背景**：H4 复核发现 `scripts/verify.sh` 第 5 段在集成线上**并非全绿**，三类根因各不相同：
+
+1. **判据 3（S8 词表）真红**：基线停在 #127 签字（2026-12-01，99 行），agent 完整重写
+   （#133–#160）把命中推到 244 行 —— 新增 145 行全是 `block` / `resolve` / `prompt` /
+   `template` 四个既有词在 kernel 的新用法（`skill` / `preset` / `board` 仍零命中）。
+   按基线文件自己的惯例**重签**：`docs/boundary-baseline.txt` 追加「#160 H 签字」段逐行
+   判定；pattern 与「只减不增」规则一字未动。
+2. **判据 6（spawn 集合）真红**：B5 #142 给 `crates/Nous/EnvLocal/src/lib.rs` 加了
+   `tokio::process::Command` 构造点，基线没跟（spawn_files 5→6，按 #89 先例签字追加，
+   platform 层，判据 6 内核零进程 / 判据 12 app 唯一 spawn 不受影响）。
+3. **判据 7b 恒红 30+ 提交**：其前提「wire.md 只是端点索引、不写字段清单」自 #156
+   （Agent 客户端契约进 wire.md）起被宪法推翻 —— 字段示例就是 wire.md 的正文。
+   恒红的判据等于没有判据，按「先修判据」重签为**契约锚唯一**：wire.md 的
+   `<!-- agent-capabilities:start/end -->` 块恰好一份且带 json 栅栏；块内容的漂移由
+   `client_contract.rs` 的 capabilities 判据守（生成物对源码），7b 只守锚。
+
+**环境根因（另记 pitfalls）**：编译机同步不含 `.git`，全部 `git grep` / `git ls-files`
+判据在第 5 段变空集（假红 + 假绿）；跑法见 pitfalls 2026-12-26 第二条。
+
+**反悔点**：① 词表重签若误收了真业务词（discovery 回潮），下一轮 c3 比对会立即再红 ——
+重签没有豁免权；② 7b 改判据若想回到「wire.md 无字段清单」，必须同时把 agent 契约示例
+搬出 wire.md 并改 AGENTS.md 的宪法条款，那是大动作，不是本条的反悔方向；③ spawn 基线
+以后每加一个 platform 构造点仍须签字，不许静默改数。

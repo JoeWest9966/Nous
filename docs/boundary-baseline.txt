@@ -20,9 +20,10 @@
 #   数的是**构造点**（谁建了进程），不是 `.spawn()`：`os_env.rs:443` 的 `cmd.status()`
 #   也在创建进程，`\.spawn\(\)` 数不到它。判据 12 用同一条 pattern（同一个概念不许两种写法）。
 #   判定口径变更（2026-11-17，集合成员不变、仍是 2 个）：`.spawn\(` → 构造点；
-spawn_files=5
+spawn_files=6
 #   crates/Nous/Tools/src/os_env.rs      为什么留着：终端会话的唯一执行面（shell 与 taskkill）
 #   crates/Library/Extend/src/spawn.rs         为什么留着：扩展子进程的唯一创建处（S1 白名单第二个位置）
+#   crates/Nous/EnvLocal/src/lib.rs    为什么留着：B5 #142 ExecutionEnv 的本地工具执行面（platform 层，tokio Command 构造点）
 #   crates/Nous/EnvSsh/src/mux.rs       为什么留着：#78 的 ssh ControlMaster 多路复用建进程（platform 层）
 #   crates/Nous/EnvSsh/src/remote.rs    为什么留着：#78 的 ssh/scp 远端执行建进程（platform 层）
 #   crates/Nous/Repo/src/git.rs          为什么留着：#75 私库 git 发布/归档/variant/upstream 的唯一 git 调用面（platform 层）
@@ -33,6 +34,10 @@ spawn_files=5
 #   + crates/Nous/EnvSsh/src/mux.rs / remote.rs   #78 的 ExecutionEnv 远端实现；platform 层允许进程，判据 6 的内核层零进程与判据 12 的 app 唯一 spawn 都没动。
 #   + crates/Nous/Repo/src/git.rs                  #75 私库 git 调用面；docs/plugins.md 明写“唯一的 git 进程调用面”。
 #   三条都是判据原先漏收的真实 platform 构造点，不是给 app 开第二 spawn 口；不删断言、不减检查范围。
+# 成员变更（#160 H 签字，2026-12-26）：+1 platform 层构造点（5→6）。
+#   + crates/Nous/EnvLocal/src/lib.rs   B5 #142 落地时漏收：EnvLocal 本地执行 env 用
+#     tokio::process::Command 跑工具，与 EnvSsh 两个文件同性质（platform 允许进程）；
+#     判据 6 的内核零进程、判据 12 的 app 唯一 spawn 都不受影响。
 
 # 排除项（不数；逐行写理由。判据 6 会从集合里减掉这些路径）
 #   crates/Nous/Tools/src/output_decode.rs:198   为什么排除：在 `#[cfg(windows)] fn console_code_page` **整块**里（Linux 不编）。
@@ -183,3 +188,155 @@ crates/Pi/Durable/tests/session_template.rs:     assert_eq!(items[0].template.as
 crates/Pi/Durable/src/storage/sessions.rs:             template: templates.get(id).cloned(),  # #127：#72 的 template 单例文档读口，局部名同义（与上面 `get(&id)` 是等价读法）
 crates/Pi/Durable/src/storage/sessions.rs:                 if let (Ok(id), Some(template)) = (key.parse::<i64>(), value.as_str()) {  # #127：从旧库 templates 文档逐项取 template，局部名不是 discovery
 crates/Pi/Durable/src/storage/sessions.rs:                     templates.insert(id, template.to_string());  # #127：template 值入局部 map 供会话读口用
+
+# ── #160 H 签字（重签，2026-12-26）──────────────────────────────────
+# #127 之后 agent 完整重写（#133–#160，20 张子票）把 S8 词表命中从 99 推到
+# 244：新增 145 行全部来自 provider 消息 block / 注册表 resolve /
+# system prompt / #72 template 局部名四类既有词的新用法，没有出现新的业务词
+# （skill / preset / board 在 kernel 仍零命中）。逐行判定如下；本段是重签，不是放宽 ——
+# 判据 3 的 pattern 与「只减不增」规则一字未动。
+crates/Pi/Durable/src/harness/agent.rs: pub fn resolve(state: &AgentState, snapshot: &RegistrySnapshot, selection: &[String]) -> Agent {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/harness/agent.rs:         let agent = resolve(&AgentState::default(), &snapshot, &["core".into(), "overlay".into()]);  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/harness/compaction.rs:         for block in blocks {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:             if block.get("type").and_then(Value::as_str) == Some("text") {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                 chars += block.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) as i64;  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                 for block in blocks {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                     match block.get("type").and_then(Value::as_str) {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                             chars += block.get("text").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) as i64;  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                             chars += block.get("thinking").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) as i64;  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                             chars += block.get("name").and_then(Value::as_str).map(|t| t.chars().count()).unwrap_or(0) as i64;  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                             chars += safe_json_len(block.get("arguments").unwrap_or(&Value::Null));  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                         .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                         .filter_map(|block| block.get("id").and_then(Value::as_str).map(str::to_string))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                     .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                     .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                     .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                     .map(|block| {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                         let name = block.get("name").and_then(Value::as_str).unwrap_or("");  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                         let args = block  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:         .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:         .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:         .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/compaction.rs:                         .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/harness/registry.rs: //! A2 的调度器按 kind 解析任务定义（其 `TaskRegistry::resolve`）。本模块的快照  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/session/commands.rs: /// 调用方（`ToolSet` / `harness::agent::resolve`）。没有文档 = 全缺省（不是错）。  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/session/commands.rs:     // `template` 有**两份住处**，这里必须同时写：  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:     // - `pi.agent.template`（上面那份 value，会话自己的配置，`session_skills` 之类读它）；  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:     // 早先这里只写前者，于是 `POST /config {"template":…}` 回包正确、`GET /v1/sessions`  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:     // 统一按 `create_conversation` 的写法：`templates[id] = template`。  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:     if let Some(template) = patch.get("template") {  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:             templates[id.to_string()] = template.clone();  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/session/commands.rs:                 for block in content {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/session/commands.rs:                     if block.get("type").and_then(Value::as_str) != Some("toolCall") {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/session/commands.rs:                     if let Some(call) = block.get("id").and_then(Value::as_str) {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/session/system.rs:             .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/session/system.rs: /// deterministic，嵌时间会每轮追加一条 delta 并废掉 provider 的 prompt cache）。  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/src/session/tasks.rs:         match version::resolve(current, definition, migrator) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/compaction.rs:     let template = CompactionStatus {  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/tasks/compaction.rs:                     ..template  # #160H：#72 template 单例读口的局部名沿用（#127 同判）
+crates/Pi/Durable/src/tasks/defs.rs:     fn resolve(&self, kind: &str) -> Option<Arc<TaskSpec>>;  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/defs.rs:         self.resolve(kind).map(|spec| DefinitionIdentity::of_spec(&spec))  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/defs.rs:     fn resolve(&self, kind: &str) -> Option<Arc<TaskSpec>> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/defs.rs:     fn resolve(&self, _kind: &str) -> Option<Arc<TaskSpec>> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/generation.rs:             .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/generation.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/generation.rs:         || text.contains("prompt is too long")  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/src/tasks/generation.rs:                 .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/generation.rs:                             blocks.iter().any(|block| {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/generation.rs:                                 block.get("type").and_then(Value::as_str) == Some("toolCall")  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: //! - [`Decision`]：`beforeTool` 的回答——改参数 / `block(文本)` / `sleep(GateSleep)` / 通过。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: //! - [`run_before_chain`]：按扩展顺序跑一条 `beforeTool` 链。参数替换按序生效；**第一个 `block`  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: //!   或 `sleep` 短路整条链**，之后不再问后面的扩展。`beforeTool` 的普通 throw = `block` 该工具。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: //! - **gate 类（能 `block` / `sleep` 的）fail-closed**：熔断时危险工具**不能**放行，返回  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: //!   `block("审批扩展不可用…")`。宁可挡住，也不能在审批者缺席时静默认可。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: /// 一个审批 / gate 扩展熔断时的 `block` 文案：**明说「审批扩展不可用」**，不静默放行。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:     /// 普通 throw：`beforeTool` → block 该工具；`afterTool` → onReport 后继续。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:     /// 能 `block` / `sleep` 的 gate（审批 / 计划模式）。熔断 → fail-closed。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: /// - **第一个 `block` 或 `sleep` 短路整条链**，之后不再问；  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: /// - 普通 throw = `block` 该工具（错误文本就是 block 文本）；  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs: /// - gate 类扩展熔断 → `block(审批扩展不可用…)`；observer 类熔断 → 跳过。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:                 // spec §7.2 表：beforeTool 的普通 throw = block tool with error text。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:     // c3：参数替换按扩展顺序累积，第一个 block 短路整条链（后面的不再问）。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:         assert_eq!(after.asked(), 0, "block 之后不再问后面的扩展");  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:     // c3：beforeTool 的普通 throw = block 该工具（错误文本就是 block 文本）。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:     // c3：gate 熔断 → fail-closed（block 文案明说「审批扩展不可用」）；observer 熔断 → 跳过。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:             other => panic!("gate 熔断必须 block，得到 {other:?}"),  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/hooks.rs:         assert_eq!(gate.asked(), 0, "gate 熔断不调用本体，直接 block");  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/mod.rs: //! | 定义版本变化 | [`version::resolve`] | 定义旧 → `task_too_old`；定义新 → 只走相邻迁移链 |  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/mod.rs:     check_migrated, missing_migration_message, reservable, resolve, MigratedTask, Resolution,  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs:         let Some(spec) = self.registry.resolve(&record.kind) else {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs:             .or_else(|| self.registry.resolve(kind).map(|spec| DefinitionIdentity::of_spec(&spec)))  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs:         let Some(spec) = self.registry.resolve(&record.kind) else {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs:                             match self.registry.resolve(&record.kind) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs:                         match self.registry.resolve(&record.kind) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/scheduler.rs: /// blocked 的那句人话（给人看的 `inspect` 文本；与 `version::resolve` 的口径一致）。  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/signals.rs:     fn resolve(&self, name: &str) -> Option<Arc<SignalDefinition>>;  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/signals.rs:         self.resolve(name).and_then(|def| def.extension.clone())  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/signals.rs:         self.resolve(name)  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/signals.rs:     fn resolve(&self, name: &str) -> Option<Arc<SignalDefinition>> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs: //! - **C3 #146**：`call` 相位里的 gate 链 —— `resolve → repair → validate → beforeTool 链 →  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs: //! [`ToolBackend`] 同时给出 C3 的解析/校验面（[`ToolBackend::resolve`] / [`ToolBackend::validate`]，  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs: /// - [`resolve`](Self::resolve) / [`validate`](Self::validate)：`call` 相位的 `resolve → repair →  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:     fn resolve(&self, name: &str) -> Option<ResolvedTool> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs: /// 流程：restart_limit → resolve → repair+validate → `beforeTool` 链 → 再 validate → intent →  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:     // resolve：工具不在 = tool_unavailable（走过 afterTool 链）。  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:     let Some(tool) = backend.resolve(&call.name) else {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:                 // 理论上 run_before_chain 已把普通 throw 变成 block；兜底。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/tool.rs: /// `until` 又无 signals）走 `invalid_park`，像 block 一样结算。  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/src/tasks/tool.rs:     if backend.resolve(&parsed.tool).is_none() {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:     let resolves = backend.resolve(&parsed.tool).is_some();  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/tool.rs:     fn resolve(&self, _name: &str) -> Option<ResolvedTool> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/version.rs: /// 有 `migrate`；版本更旧 / 无迁移 = `Err(BlockedReason)`。这与 [`resolve`] 的区别是  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/version.rs: /// 解析定义能否接这条记录。等于 `#fit` + `#resolve` 的纯部分：版本相等直接 Ready；定义更新则  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/version.rs: pub fn resolve(  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/src/tasks/version.rs: /// 迁移后的记录再走一遍形状校验（版本必须真的被升上去）。给判据用：`resolve` 的成功路径  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/commands.rs:     let (session, _path) = seeded("live-resolve").await;  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/commands.rs:         "resolve 要在同一次提交里把 pi.live 建出来"  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/commit_with.rs:     fn resolve(&self, name: &str) -> Option<ResolvedTool> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/compaction.rs:                 "role": "assistant", "content": [], "stopReason": "error", "errorMessage": "prompt is too long",  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:         vec![ChatStep::Overflow("prompt is too long".into()), ChatStep::Text("answer after compaction".into())],  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:             ChatStep::Overflow("prompt is too long".into()),  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:             ChatStep::Overflow("prompt is too long".into()),  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:         vec![ChatStep::Overflow("prompt is too long".into())],  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:             ChatStep::Overflow("prompt is too long".into()),  # #160H：agent 重写（#133–#160）的 system prompt / 摘要提示词契约词
+crates/Pi/Durable/tests/compaction.rs:             .and_then(|block| block.get("text"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/context_edit.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/context_edit_window.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/context_projection.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/generation_hooks.rs:                                 .and_then(|block| block.get("text"))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/generation_hooks.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/generation_reset.rs:             .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/generation_task.rs:                 .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/inbox_submissions.rs:             .filter_map(|block| block.get("text").and_then(Value::as_str))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_lifecycle.rs:         tasks::resolve(&record, Some(&definition("ext.task", 2)), None),  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_lifecycle.rs:     match tasks::resolve(&record, None, None) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_signals.rs:     let resolved = registry.resolve("app.answer").unwrap();  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_signals.rs:     assert!(registry.resolve("nope").is_none(), "没注册的名字解析不到");  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_signals.rs:     assert_eq!(registry.resolve("app.answer").unwrap().version, 3);  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_tool_nested.rs:     let agent = agent::resolve(&state, &snapshot, &["core".to_string()]);  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_tool_nested.rs:         .filter_map(|block| block.get("content").and_then(Value::as_array).cloned())  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_nested.rs:         .filter_map(|block| block.get("text").and_then(Value::as_str).map(str::to_string))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_nested.rs:         .filter_map(|block| block.get("content").and_then(Value::as_array).cloned())  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_nested.rs:         .filter_map(|block| block.get("text").and_then(Value::as_str).map(str::to_string))  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs: //! | 参数校验失败 / gate block | `invalid` / `blocked`，不与 unavailable 合并 | `s157_invalid_arguments_and_blocks_...` |  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:     fn resolve(&self, name: &str) -> Option<ResolvedTool> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:     // 后端**有**这个工具（`resolve` 会成功）；`unoffered` 必须让 call 连名字都不解析。  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:     block: bool,  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:         if self.block {  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:         Arc::new(RejectingTool { block: false }),  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:         Arc::new(RejectingTool { block: true }),  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_tool_unavailable.rs:         "gate block 仍是 blocked"  # #160H：agent 重写（#133–#160）的 provider 消息 content block 词，契约类型不是产品语义
+crates/Pi/Durable/tests/tasks_version.rs:     let resolution = tasks::resolve(&stored, Some(&definition(2)), None);  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     match tasks::resolve(&stored, None, None) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     let resolution = tasks::resolve(&stored, Some(&definition(3)), Some(&steps));  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     match tasks::resolve(&stored, Some(&definition(3)), Some(&steps)) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     match tasks::resolve(&stored, Some(&definition(2)), None) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     match tasks::resolve(&stored, Some(&definition(3)), Some(&steps)) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tasks_version.rs:     match tasks::resolve(&stored, Some(&definition(4)), None) {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tool_hooks.rs:     fn resolve(&self, name: &str) -> Option<ResolvedTool> {  # #160H：agent 重写（#133–#160）的注册表/文档解析函数名（C0/C6），不是 discovery
+crates/Pi/Durable/tests/tool_hooks.rs: // ── 判据 2：一天未批 → block("No approval within a day") ──────────────────  # #160H：C3 #146 hook gate 的 block（fail-closed 拒绝词），不是 provider 消息
+crates/Pi/Durable/tests/tool_hooks.rs:     // 推过 deadline → expired → block。  # #160H：C3 #146 hook gate 的 block（fail-closed 拒绝词），不是 provider 消息
+crates/Pi/Durable/tests/tool_hooks.rs:     // 结果 entry 文本里有那句 block 文案。  # #160H：C3 #146 hook gate 的 block（fail-closed 拒绝词），不是 provider 消息
+crates/Pi/Durable/tests/tool_hooks.rs:     assert!(text.contains("No approval within a day"), "block 文案：{text}");  # #160H：C3 #146 hook gate 的 block（fail-closed 拒绝词），不是 provider 消息
+crates/Pi/Durable/tests/tool_hooks.rs:         "block 文案来自扩展：{text}"  # #160H：C3 #146 hook gate 的 block（fail-closed 拒绝词），不是 provider 消息
