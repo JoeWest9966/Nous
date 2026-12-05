@@ -488,6 +488,10 @@ impl CodeModeBackend {
                     "startedAt": run.started_at,
                     "seed": run.seed,
                     "tools": run.tool_face,
+                    // 阶段 3：恢复要带回**原脚本**（宿主重读 `// @options:`，截断预算不能变）
+                    // 和尚未提交的 store 写入（脚本 `load()` 在恢复后必须看到它们）。
+                    "code": run.code,
+                    "storeWrites": run.store_writes,
                     "budgets": { "deadlineMs": remaining },
                 }),
                 timeout,
@@ -511,6 +515,7 @@ impl CodeModeBackend {
                             "startedAt": run.started_at,
                             "seed": run.seed,
                             "deliveries": deliveries,
+                            "storeWrites": run.store_writes,
                             "budgets": { "deadlineMs": remaining },
                         }),
                         timeout,

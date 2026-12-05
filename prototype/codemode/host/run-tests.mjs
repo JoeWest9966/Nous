@@ -1,7 +1,10 @@
-// #161 阶段 1 判据入口：node run-tests.mjs（或 npm test，在 host/ 目录下跑）。
-// 四类场景（顺序 / Promise.all / 跨进程恢复 / 版本拒绝重放）+ 安全负向，
-// 全部走帧协议（宿主是独立子进程），预算表写 budget-phase1.json。
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+// #161 判据入口：node run-tests.mjs（或 npm test，在 host/ 目录下跑）。
+//
+// 阶段 1：顺序 / Promise.all / 跨进程恢复 / 版本拒绝重放 + 安全负向。
+// 阶段 3：options 行、store/load、text/image/console 与截断、工具发现、
+// structuredOutput 特例、models.*。
+// 全部走帧协议（宿主是独立子进程），预算表写 budget-phase1.json（各场景的行都追加在里面）。
+import { mkdtempSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -10,7 +13,24 @@ const here = new URL(".", import.meta.url).pathname;
 const work = mkdtempSync(join(tmpdir(), "codemode-host-"));
 const results = [];
 
-for (const name of ["sequential", "promise-all", "restore", "reject-replay", "exit", "security"]) {
+// settle = 这个场景里应该有工具交付（没有工具调用的场景不要求审计里有 settle）
+const scenarios = [
+  { name: "sequential" },
+  { name: "promise-all" },
+  { name: "restore" },
+  { name: "reject-replay" },
+  { name: "exit" },
+  { name: "security" },
+  { name: "options", settle: false },
+  { name: "store" },
+  { name: "output", settle: false },
+  { name: "discovery" },
+  { name: "structured-output" },
+  { name: "models" },
+];
+
+for (const scenario of scenarios) {
+  const { name } = scenario;
   const auditFile = join(work, `${name}-audit.jsonl`);
   const t0 = performance.now();
   const mod = await import(`./tests/${name}.mjs`);
@@ -24,7 +44,12 @@ for (const name of ["sequential", "promise-all", "restore", "reject-replay", "ex
     const audit = readFileSync(auditFile, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     const events = new Set(audit.map((a) => a.event));
     assert.ok(events.has("begin"), `${name}: 审计缺 begin`);
-    assert.ok(audit.some((a) => a.event === "settle" || a.event === "settle_unknown"), `${name}: 审计缺 settle`);
+    if (scenario.settle !== false) {
+      assert.ok(
+        audit.some((a) => a.event === "settle" || a.event === "settle_unknown" || a.event === "model_refused"),
+        `${name}: 审计缺 settle`,
+      );
+    }
     if (name === "restore" || name === "reject-replay") {
       assert.ok(events.has("snapshot") || events.has("loadSnapshot") || events.has("error"), `${name}: 审计缺快照/拒绝类事件`);
     }
@@ -33,12 +58,16 @@ for (const name of ["sequential", "promise-all", "restore", "reject-replay", "ex
 }
 
 // 负向哨兵：宿主哨兵（async 工具函数被调用）绝不能出现在任何审计里
-for (const f of ["reject-replay-audit.jsonl", "security-audit.jsonl"]) {
-  const p = join(work, f);
-  if (existsSync(p)) {
-    const audit = readFileSync(p, "utf8");
-    assert.ok(!audit.includes("host_boundary_violation"), `负向哨兵被触发：${f}`);
-  }
+for (const file of readdirSync(work)) {
+  if (!file.endsWith("-audit.jsonl")) continue;
+  const audit = readFileSync(join(work, file), "utf8");
+  assert.ok(!audit.includes("host_boundary_violation"), `负向哨兵被触发：${file}`);
+}
+
+// 反向哨兵：`models.*` 拒绝路径必须真的留痕（判据不许空跑）
+{
+  const audit = readFileSync(join(work, "models-audit.jsonl"), "utf8");
+  assert.ok(audit.includes('"model_refused"'), "models 拒绝路径必须在审计里留痕");
 }
 
 rmSync(work, { recursive: true, force: true });

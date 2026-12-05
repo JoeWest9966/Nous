@@ -16,12 +16,16 @@ import { CODEMODE_PROTOCOL, MAX_FRAME_BYTES, makeFrameReader, writeFrame } from 
 import { DEFAULT_BUDGETS, resolveBudgets } from "./budgets.mjs";
 import { Audit } from "./audit.mjs";
 import { RunHost, DJS_VERSION, TOOL_IDENTITIES } from "./engine.mjs";
+import { MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS } from "./store.mjs";
+import { DEFAULT_MAX_OUTPUT_TOKENS } from "./output.mjs";
 import { SandboxError } from "@earendil-works/djs";
 
 const argv = process.argv.slice(2);
 let auditFile = null;
+let outputDir = process.env.CODEMODE_OUTPUT_DIR ?? null;
 for (let i = 0; i < argv.length; i++) {
   if (argv[i] === "--audit") auditFile = argv[++i];
+  else if (argv[i] === "--output-dir") outputDir = argv[++i];
 }
 const audit = new Audit(auditFile ?? process.env.CODEMODE_AUDIT_FILE ?? null);
 const runs = new Map(); // run id -> RunHost（每次 begin 一个独立沙箱，§3.2）
@@ -33,7 +37,8 @@ const KNOWN_KEYS = new Set([
   "v", "type", "req", "run",
   "hello", "begin", "settle", "advance", "snapshot", "loadSnapshot", "abort", "end",
   "code", "params", "deliveries", "startedAt", "seed", "filename", "budgets", "tools",
-  "callId", "ok", "value",
+  "namespaces", "store", "storeWrites", "capabilities", "models", "outputDir",
+  "callId", "ok", "value", "properties", "toolError", "now",
   "payloadB64", "sha256", "bytes", "output",
 ]);
 
@@ -99,7 +104,22 @@ async function handle(request) {
         node: process.versions.node,
         maxFrameBytes: MAX_FRAME_BYTES,
         defaultBudgets: DEFAULT_BUDGETS,
+        defaultMaxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+        maxStoreValueChars: MAX_STORE_VALUE_CHARS,
+        maxStoreTotalChars: MAX_STORE_TOTAL_CHARS,
+        outputDir,
         tools: TOOL_IDENTITIES,
+        // 阶段 3 的功能面（驱动方可据此决定发哪些帧字段；缺席 = 阶段 1/2 行为）
+        features: [
+          "options",
+          "store",
+          "text-image-console",
+          "exit",
+          "tool-discovery",
+          "structured-output",
+          "output-files",
+          "models",
+        ],
       }, request));
       return true;
     }
@@ -114,7 +134,7 @@ async function handle(request) {
         return false;
       }
       const budgets = resolveBudgets(request.budgets);
-      const rh = new RunHost(request.run, budgets, audit);
+      const rh = new RunHost(request.run, budgets, audit, { outputDir });
       runs.set(request.run, rh);
       try {
         const state = await rh.begin({
@@ -125,6 +145,13 @@ async function handle(request) {
           seed: request.seed,
           filename: request.filename,
           tools: request.tools,
+          namespaces: request.namespaces,
+          store: request.store,
+          storeWrites: request.storeWrites,
+          capabilities: request.capabilities,
+          models: request.models,
+          output: request.output,
+          outputDir: request.outputDir ?? outputDir,
         });
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
@@ -141,7 +168,14 @@ async function handle(request) {
         return true;
       }
       try {
-        const r = rh.settle(request.callId, request.ok !== false, request.value);
+        const r = rh.settle(
+          request.callId,
+          request.ok !== false,
+          request.value,
+          request.properties,
+          request.now,
+          request.toolError === true,
+        );
         await send(reply({ type: "ack", ...r }, request));
       } catch (err) {
         await sendError(request, err.code ?? "engine_error", String(err.message));
@@ -180,10 +214,25 @@ async function handle(request) {
         await sendError(request, "bad_request", "loadSnapshot requires payloadB64", { fatal: true });
         return false;
       }
-      const rh = new RunHost(request.run, resolveBudgets(request.budgets), audit);
+      const rh = new RunHost(request.run, resolveBudgets(request.budgets), audit, { outputDir });
       runs.set(request.run, rh);
       try {
-        const state = await rh.load(request.payloadB64, request.sha256, request.bytes, request.output, request.startedAt, request.seed, request.tools);
+        const state = await rh.load({
+          payloadB64: request.payloadB64,
+          sha256: request.sha256,
+          bytes: request.bytes,
+          code: request.code,
+          output: request.output,
+          store: request.store,
+          storeWrites: request.storeWrites,
+          startedAt: request.startedAt,
+          seed: request.seed,
+          tools: request.tools,
+          namespaces: request.namespaces,
+          capabilities: request.capabilities,
+          models: request.models,
+          outputDir: request.outputDir ?? outputDir,
+        });
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
         runs.delete(request.run);

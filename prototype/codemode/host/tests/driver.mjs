@@ -114,3 +114,32 @@ export async function driveToDone(client, runId, state, { onCall = executeTool, 
     state = await client.send({ type: "advance", run: runId });
   }
 }
+
+// ── 阶段 3：按 nested `pi.tool` 结果结算（structuredOutput 特例在 outcome.mjs） ──
+import { outcomeOf, settleFrame } from "../outcome.mjs";
+
+/** 把一个 nested 结果按 `structured` 声明结算回脚本，返回脚本看到的 outcome。 */
+export async function settleNested(client, runId, call, result) {
+  const outcome = outcomeOf(call.name, call.structured === true, result);
+  await client.send({
+    type: "settle",
+    run: runId,
+    callId: call.id,
+    ...settleFrame(outcome),
+    // 结构化工具的错误结果即使 resolve，结果行仍是 error（与上游 `finishRow` 同形）
+    ...(result.isError ? { toolError: true } : {}),
+  });
+  return outcome;
+}
+
+/** 驱动到终止：每个 open call 交给 `nested(call)`（返回 nested 结果）再结算。 */
+export async function driveNested(client, runId, state, { nested, toolLog = [] } = {}) {
+  for (;;) {
+    if (state.type === "error" || state.state === "done" || state.state === "threw") return state;
+    for (const call of state.calls) {
+      toolLog.push({ fn: call.fn, name: call.name, args: call.args });
+      await settleNested(client, runId, call, nested(call));
+    }
+    state = await client.send({ type: "advance", run: runId });
+  }
+}
