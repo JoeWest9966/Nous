@@ -4804,3 +4804,42 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **反悔点**：① 若 `admit_locked` 的这次反向文档读成为提交热点，把锚并进 submissions（新增 type
 或 `request_ids` 表）——**不要**在两个方向各缓存一份。② 若将来给锚加保留窗口，先改 `wire.md`
 （那里现在明确写「不淘汰」），再加淘汰实现。
+
+## 2026-12-26 · #160 H：分歧总清点（收口「唯一结构性偏离」的说法）
+
+**背景**：#160 收口。此前各票的决策里散落着「偏离」「不采纳」的说法，与 §0
+「唯一结构性偏离 = 扩展进程外置」的口径不完全一致（#160 E 已把最大的那处——onYield 同任务
+续跑——改回上游 successor，见 2026-12-24 两条）。本条把**当前仍然成立的分歧**清点成一份
+封闭清单；清单之外的旧说法一律以「已对齐」为准，旧条目不删（追加式），由本条盖「已被
+对齐收口」的章。
+
+**分歧清单（经票面 / 用户拍板，全部带反悔点）**：
+
+1. **扩展进程外置**（一扩展一进程 + 帧协议）——**唯一结构性偏离**（2026-12-10 #132 拍板）。
+   由此派生两条纪律，**都不是独立的第二项偏离**：
+   - 状态搬进提交、进程留在外面（C2 #145 / #159 ②）；
+   - **wraps 走声明式**（C6 #149 方案 1）：同进程装饰对象在进程外做不到，声明 + 宿主解释是
+     外置的必然形态，不是「wrap 语义的分歧」——上游 aspect 语义逐条保留。
+2. **deferred commit 永久不做**（#13 / #154，值级：只做 immediate；数据见 `docs/bench-commit.md`）。
+3. **`pi.usage` 的 `history: rewindable`**（D3 #152 第 4 条，值级，非结构）。
+4. **SSE 事件流取代 watch / ConversationView**（外围：传输层在 agent 对齐范围之外，
+   `wire.md` 按事件钉住；`not-ported.md` 有反悔点）。
+5. **单 SQLite 后端 / 不做多 provider 方言**（#12 / `not-ported.md`，外围）。
+
+**已闭合的「伪分歧」**（旧条目保留、不再算分歧）：
+
+- **onYield 续跑**：2026-12-15 的「同任务 + stretch」已被 #160 E 推翻（2026-12-24），
+  现为上游 successor generation，逐条对齐，不残留可观察差异。
+- **codemode**：原「不采纳」由 #161 正式反转，是排期（待做）不是分歧；`not-ported.md`
+  的那一行已改成墓碑。
+- 群组提交（group commit）：不是对齐分歧，是 benchmark 先行的性能决策（D6 #155）。
+
+**规矩**：今后任何人想登记**新**分歧，必须写清「用户在哪一轮拍板」；实现者默认无权把
+「缺实现」写成「分歧」——缺就是缺，归票（对照 `docs/alignment-matrix.md` 的 ⏳ 行）。
+
+**判据**：`docs/alignment-matrix.md`（#160 H5：spec → 代码 → 生产测试 → 客户端夹具的逐条
+映射，四层状态逐格给证据）；`docs/spec-from-pi-durable.md` §1 表已按四层改造；发布门
+（`cargo test --workspace --no-fail-fast` / clippy / `verify.sh` / `check-plugins.sh`）在
+编译机全绿，`check-plugins.sh` 本机恒红 1 的根因见 pitfalls 2026-12-26。
+
+**反悔点**：本条只是清点，不改任何行为；某条分歧要反转时按各自原条目的反悔点走。

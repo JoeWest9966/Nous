@@ -1263,3 +1263,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 症状：想断言「exclude 在前、restore 在后」，按下标取到反的，判据红在 `action` 上。
 - 根因：`Storage::scan_entries` 的默认顺序是新的在前（`/v1/entries` 同一口径）。
 - 解：涉及「先后」时先按 `id` 升序排一次，再断言（而且顺序本来就该由 id 表达，不由数组位置）。
+
+## 2026-12-26 · check-plugins.sh 在本机恒红一条（mismatched=1）
+
+- 症状：本机跑 `scripts/check-plugins.sh` 永远 `checked=33 mismatched=1`，首行是
+  「✗ cargo metadata 失败：本机不编译」。
+- 根因：本机 `cargo` 是防呆 shim（AGENTS.md「本机只负责对话」），`cargo metadata` 必失败，
+  被脚本计成一条 mismatch —— 红的是**环境**不是清单。
+- 解：这个判据的合法跑法是编译机（`build.sh <key> bg ./scripts/check-plugins.sh`），
+  那边 `checked=33 mismatched=0`、exit 0；`verify.sh` 同理。别在本机结论上做修复。

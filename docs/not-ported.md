@@ -38,7 +38,7 @@
 
 | `packages/durable/src/harness/view.ts` | pi@v1.5.2 | ConversationView 状态视图（窗口 50/100）。本库客户端走 SSE 事件流 + 合帧，`wire.md` 按事件钉住；上游 1.5.0 自己删了 watchEvents 改视图，我们保留下游事件形态（决定：#132 对齐范围，spec-from-pi-durable.md §3） | 2026-12-10 |
 | `packages/durable/src/harness/transcript.ts` | pi@v1.5.2 | 客户端 transcript 的窗口化视图（`31-transcript` 示例）。同上：本库传输层是「snapshot + 补丁流」，不做上游那套 view（决定：#132） | 2026-12-10 |
-| `packages/durable/src/codemode/**` | pi@v1.5.2 | QuickJS 沙箱 + codemode 段：模型写脚本调工具。本库没有这个用法，出现该需求再评（决定：#132） | 2026-12-10 |
+| `packages/durable/src/codemode/**` | pi@v1.5.2 | **已反转（#161）**：原「本库没有这个用法，出现该需求再评」的不采纳决定作废——Nous 要完整 Code Mode，VM 用官方 djs 包。本行是决策史墓碑，不再是当前不采纳项；实施归 #161（决定：#132 → 反转：#161） | 2026-12-26 |
 | `packages/durable/src/tool-search/**` | pi@v1.5.2 | `tool_search` 工具本体（搜索并装载 deferred 工具）。注意：**`deferred` 声明语义在 B4 #141 要做**，不做的只是这个搜索工具（决定：#132） | 2026-12-10 |
 | `packages/durable/src/images/**` | pi@v1.5.2 | 图片适配（fit / resize / EXIF）。本库尚不支持图片输入，支持时再评（决定：#132） | 2026-12-10 |
 | `packages/durable/src/env/node.ts` | pi@v1.5.2 | Node 执行环境实现。本库环境是 Rust 的 `nous-env`，B5 #142 只接 trait 与一致性纪律，不搬 Node 实现（决定：#132） | 2026-12-10 |
