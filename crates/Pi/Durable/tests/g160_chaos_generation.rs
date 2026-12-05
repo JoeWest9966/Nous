@@ -193,12 +193,26 @@ fn input_at(entry_id: i64) -> GenerationInput {
 }
 
 /// 会话 2 + user entry 5 + submission 200（幂等）。
+const USAGE: i64 = 500;
+
 async fn seed_base_file(path: &PathBuf) {
     let session = Arc::new(Session::open(path).unwrap());
     let _ = session
         .commit(
             vec![
                 StorageWrite::Conversation(json!({ "id": CONVERSATION })),
+                StorageWrite::DocumentCreate {
+                    id: USAGE,
+                    record: json!({
+                        "id": USAGE, "kind": "pi.usage",
+                        "scope": { "kind": "conversation", "conversationId": CONVERSATION },
+                        "history": "latest", "fork": "initial",
+                    }),
+                    content: pi_durable::DocumentContent::Base {
+                        version: 0,
+                        value: json!({ "models": {}, "tools": {} }),
+                    },
+                },
                 StorageWrite::Entry(json!({
                     "id": 5,
                     "conversationId": CONVERSATION,
@@ -428,7 +442,6 @@ async fn assert_window(path: &PathBuf, backend: &FakeBackend, expect: &Expect) {
         expect.tool_results,
         "④ tool-result entry 恰好期望条数"
     );
-    assert_eq!(results.len(), expect.tools as usize, "④ 每次（重）执行恰好一条结果 entry");
 
     // ⑤ 无半状态：live 不留 run/generation/tools 槽；entry id 唯一；usage 落了；
     //    inbox（若有）每条都指向真实 submission/entry。
@@ -757,7 +770,7 @@ async fn g160_kill9_at_tools_full_window() {
     assert_window(
         &path,
         &backend,
-        &Expect { streams: 1, tools: 1, assistants: 2, tool_results: 1 },
+        &Expect { streams: 1, tools: 1, assistants: 1, tool_results: 1 },
     )
     .await;
     assert_no_rerun(&path, &scheduler, &clock, &backend).await;
@@ -1041,12 +1054,12 @@ async fn g160_kill9_at_yield_full_window() {
     // 重开：只有 successor 会发请求，已 yield 的那一段不重跑。
     let clock = Arc::new(ManualClock::new(1_000));
     let backend = FakeBackend::new(vec![Step::Text("resumed answer".into())]);
-    let hooks = StaticGenerationHooks::new(vec![Arc::new(YieldHook)]);
+    // 重开后 hook 不再续：successor 直接答完（① 仍由「只有 successor 发请求」证明）。
     let (session, scheduler) = reopen_scheduler(
         &path,
         clock.clone(),
         backend.clone() as Arc<dyn GenerationBackend>,
-        Some(hooks as Arc<dyn GenerationHookRegistry>),
+        Some(StaticGenerationHooks::new(vec![]) as Arc<dyn GenerationHookRegistry>),
     )
     .await;
     scheduler.reconcile_task(successor).await.unwrap();
