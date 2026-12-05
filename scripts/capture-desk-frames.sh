@@ -44,7 +44,7 @@ cleanup() {
 trap cleanup EXIT
 
 # 场景名按票面第 6 节的顺序；与 `scenarios::CATALOG` 一一对应（那条由单元测试守）。
-SCENARIOS="multi-message afterrun retry-poll-limit park approval nested steer-followup reset-handoff compaction recovered slow-stream"
+SCENARIOS="multi-message afterrun retry-poll-limit park approval nested steer-followup reset-handoff compaction recovered slow-stream context-edit"
 
 # 每条场景：SSE 抓多久（毫秒）、要不要先发一条消息（provider 场景才需要）。
 case_timeout() {
