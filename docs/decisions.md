@@ -5037,3 +5037,28 @@ open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nou
 删掉（它是这条语义的判据）；② `ArmedSpawner` / `HoldFinal` 只是判据载体，不许被生产
 拿去当 feature flag；③ 若在 2a 之后给 codemode 加「窗口提交前可观察」的新文档，窗口 1
 的「杀点无提交」断言要跟着改，不能靠注释放宽。
+
+## 2026-12-05 · #161 阶段 4：djs 0.3.0 的真实快照在 0.3.1 上**可加载**，拒载要用真拒绝
+
+1. **旧版 fixture 用「上一版官方包跑本仓宿主」造**：`prototype/codemode/host/fixtures/`
+   签入 `@earendil-works/djs@0.3.0` 导出的 window0 / window1 两份真实 payload（`make.mjs`
+   可逐字重造；宿主版本等于当前锁定时拒绝产出）。这样「升级验收」验的是 djs 的兼容性，
+   不是我们自己重写一遍 JSON。
+2. **实测：0.3.1 接受 0.3.0 的 snapshot**（格式未变）—— 从同一 idle 点续跑，open call
+   的 id/函数/实参逐字相同、`fuelUsed` 连续、续跑结果与同版本新跑一致。所以 §7.1 的
+   「优先 loadSnapshot」是**现行**路径，不是待验设计；§7.2 的拒载分支必须用**真的拒载**
+   验：截断 payload（完整性闸按截断后重算）与缺失 host 函数（工具面里没有 `tools.echo`）
+   都由 djs 以 `kind=misuse` 拒绝，两类在宿主层都映射 `snapshot_rejected`。
+3. **fallback 子矩阵落到两处**：宿主侧 `tests/fallback.mjs`（零新副作用 / 同一 idle 点 /
+   结果同基线 / output 不重复 / 丢 deliveries 时差异可见）；durable 侧 `c161_w9c_*`
+   把拒载挪到**第二个交付窗口之后**，验「后来窗口的 deliveries + 缓冲 output + 未提交
+   store 写入」一次性回灌仍然幂等，且 store 只应用一次。
+4. **§10.2 的剩余窗口补齐形态**：`w3b`（第二波 execute 中途）、`w7b`（人工审批 = gate
+   sleep 在 signal 上，重开后投递 durable signal 才放行）、`w8b`（终态边界**之后**：
+   不启动宿主、store 只应用一次）。三条都走统一的六条断言 `assert_window_invariants`。
+
+**反悔点**：① 下次 djs bump 时，若新版本**拒绝** 0.3.0 fixture，这是合法升级结果 —— 把
+fixture 留着（不许删）、把 `old-snapshot.mjs` 的期望改成「拒绝 → 重放 → 结果一致」，并在
+PR 正文写旧→新与 build 指纹；② `make.mjs` 拒绝用当前锁定版本造 fixture 的闸不许放宽；
+③ 内部工具（`pi.codemode.models.*`）与 TS 声明段仍未接生产工具表，别把宿主侧判据当
+durable 侧已完成。
