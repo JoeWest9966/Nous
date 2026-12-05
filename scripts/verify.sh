@@ -933,8 +933,10 @@ for pkg in meta["packages"]:
 	#    （S12 已落地，不再打 SKIP）。成员与排除项都从 baseline 读，本脚本不写死模块名。
 	c6() {
 		local F
+		# `std::process::id(`（#160 H 补排）与 ExitCode 同类：读自身 pid / 退出码，不创建进程；
+		# 它是 #159 第 4 条在测试辅助 temp_db 里取临时名用的，红它不红真进程。
 		F=$(git grep -nE 'std::process|tokio::process|Command::new|Child' -- $K \
-			| grep -v 'ExitCode' | grep -v '/tests/' | grep -v '/conformance/' || true)
+			| grep -v 'ExitCode' | grep -v 'std::process::id(' | grep -v '/tests/' | grep -v '/conformance/' || true)
 		if [ -n "$F" ]; then echo "内核层出现进程："; printf '%s\n' "$F"; return 1; fi
 
 		local BASE=docs/boundary-baseline.txt
