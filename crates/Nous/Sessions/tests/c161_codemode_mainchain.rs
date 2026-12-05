@@ -74,12 +74,39 @@ fn host_script() -> PathBuf {
 
 /// 宿主的 npm 依赖（`@earendil-works/djs` 精确锁 0.3.1）必须在场 —— 缺了就装；
 /// 装不上就 panic（SKIP 不是 PASS：真 Node 宿主是本票判据的载体，不是可选项）。
+///
+/// 两个判据二进制（主链 / chaos）并行跑时会同时进这里，而 `scripts` 的 rsync 不带
+/// `node_modules`：所以装的时候用**目录锁**串行化，并且用入口文件 `dist/index.js`
+/// 当「装完了」的标记（半装目录存在但入口不在）。`c161_codemode_chaos.rs` 有同一份。
 fn ensure_host_deps() {
     let host_dir = repo_root().join("prototype/codemode/host");
-    let djs = host_dir.join("node_modules/@earendil-works/djs");
-    if djs.is_dir() {
+    let djs = host_dir.join("node_modules/@earendil-works/djs/dist/index.js");
+    if djs.is_file() {
         return;
     }
+    let lock = host_dir.join(".npm-install.lock");
+    let deadline = std::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        match std::fs::create_dir(&lock) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if djs.is_file() {
+                    return;
+                }
+                if std::time::Instant::now() > deadline {
+                    let _ = std::fs::remove_dir(&lock);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(error) => panic!("codemode host deps lock {lock:?}: {error}"),
+        }
+    }
+    let _guard = NpmLock(lock);
+    if djs.is_file() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(host_dir.join("node_modules"));
     let output = StdCommand::new("npm")
         .arg("install")
         .arg("--no-audit")
@@ -92,6 +119,15 @@ fn ensure_host_deps() {
         "npm install failed (node >= 20 与网络都是判据的前置)：{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(djs.is_file(), "npm install 成功但 {} 不在", djs.display());
+}
+
+struct NpmLock(std::path::PathBuf);
+
+impl Drop for NpmLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
 }
 
 fn spawner() -> Arc<dyn HostSpawner> {
