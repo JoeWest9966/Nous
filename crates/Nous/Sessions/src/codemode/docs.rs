@@ -227,11 +227,11 @@ pub fn store_writes_empty(writes: &Value) -> bool {
     let no_set = writes
         .get("set")
         .and_then(Value::as_object)
-        .map_or(true, serde_json::Map::is_empty);
+        .is_none_or(serde_json::Map::is_empty);
     let no_delete = writes
         .get("delete")
         .and_then(Value::as_array)
-        .map_or(true, Vec::is_empty);
+        .is_none_or(Vec::is_empty);
     no_set && no_delete
 }
 
