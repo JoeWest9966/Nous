@@ -1432,7 +1432,7 @@ enum Baseline {
 }
 
 /// 一条 entry 自己（`model`）或它的 `replace` edit 是否带 system 消息（上游 `carriesSystemMessage`）。
-fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
+fn carries_system_message(entry: &Value, edits: &crate::harness::edits::EffectiveEdits<'_>) -> bool {
     let is_system = |message: &Value| role_of(message) == "system";
     let own = entry
         .get("model")
@@ -1442,7 +1442,7 @@ fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
         return true;
     }
     let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-    edits.get(&id).is_some_and(|edit| {
+    edits.get(&id).is_some_and(|(_, edit)| {
         edit.get("action").and_then(Value::as_str) == Some("replace")
             && edit
                 .get("messages")
@@ -1454,7 +1454,7 @@ fn carries_system_message(entry: &Value, edits: &BTreeMap<i64, Value>) -> bool {
 fn baseline_of(
     marker_id: Option<i64>,
     entries: &[Value],
-    edits: &BTreeMap<i64, Value>,
+    edits: &crate::harness::edits::EffectiveEdits<'_>,
 ) -> Baseline {
     for entry in entries {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
