@@ -39,14 +39,14 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 | 方向 | type | 载荷 | 回应 |
 |---|---|---|---|
 | →宿主 | `hello` | （握手，可带任意透传字段） | `ready`：`hostV`、`djs`（包版本）、`node`、`maxFrameBytes`、`defaultBudgets`、`tools`（工具面名字） |
-| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?（覆盖默认预算） | `state` 或 `error` |
+| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?（覆盖默认预算）、`tools`?（#161 2a：工具面名字，生产由 Rust 适配层下发 `agent.callable`；缺席 = 阶段 1 默认面） | `state` 或 `error` |
 | →宿主 | `settle` | `callId`（数字）、`ok`、`value` | `ack`（`settled:true/false`；对未知/重复 id 是 no-op 但审计留痕） |
 | →宿主 | `advance` | — | `state` 或 `error` |
 | →宿主 | `snapshot` | — | `snapshotData` |
-| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`output`?（恢复输出缓冲） | `state` 或 `error` |
+| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`output`?（恢复输出缓冲）、`startedAt`?、`seed`?（#161 2a：**原**确定性参数，恢复的沙箱不得换种子）、`tools`?（#161 2a：**原**工具面 —— 快照引用 host function 名字，面不一致 djs 直接拒载）、`budgets`? | `state` 或 `error` |
 | →宿主 | `abort` | — | `ack`（`aborted:true`） |
 | →宿主 | `end` | — | `bye`，宿主退出 0 |
-| ←宿主 | `state` | `state`（`ready`/`idle`/`done`/`threw`）、`calls`（open call：`id`/`fn`/`args`）、`fuelUsed`、`heapBytes`、`output`（缓冲）、`outputBytes`、`value`?（done）、`error`?/`dropped`?（threw）、`budget`?（预算违规码） | |
+| ←宿主 | `state` | `state`（`ready`/`idle`/`done`/`threw`）、`calls`（open call：`id`/`fn`/`args`）、`fuelUsed`、`heapBytes`、`output`（缓冲）、`outputBytes`、`value`?/`exited`?/`dropped`?（done；`exited` = 脚本 `exit()` 的正常提前结束）、`error`?/`dropped`?（threw）、`budget`?（预算违规码） | |
 | ←宿主 | `snapshotData` | `payloadB64`、`bytes`、`sha256`（宿主算）、`deliveries`（`takeDeliveries()`）、`openCalls`、`fuelUsed`、`output`/`outputBytes`（缓冲随提交窗口走） | |
 | ←宿主 | `error` | `code`、`message`、`fatal`、`djsKind`?（djs 错误 kind） | |
 
@@ -84,6 +84,9 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 
 1. **宿主不直接执行工具**：`begin`/`advance` 期间 async host function 从不被调；
    工具调用只以 `calls[]` 登记，等 `settle` 帧。
+   **`exit()` 是正常提前结束**（#161 2a）：sync 宿主函数抛 djs `RunExit`，run 以
+   `done + exited:true` 收尾（脚本不可捕获），未 await 的 open call 进 `dropped`；
+   驱动方按 ownership 收掉/取消它们，不把它当成 threw。
 2. **text/console 只积累缓冲**：随 `snapshotData` 帧交驱动方持久化（§6.2 的
    「缓冲 output 随提交窗口走」）；宿主自己不落任何业务副作用（审计除外）。
 3. **durable call id 是 djs 的 VM call id**（注意：sync host 调用如 `text` 也占号，
@@ -149,6 +152,6 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
   场景验证）；但 Rust 侧仍应按 NestedCallDoc 完成顺序 settle，别重放乱序。
 - kill -9 矩阵（票面 §10.2）落在提交窗口边界上，属阶段 2 的 durable 主链，本阶段
   只提供了宿主侧的对应能力（snapshot 幂等、deliveries 重放、id 稳定）。
-- 已知缺口（本阶段没做，阶段 2+）：`store` sync 函数（阶段 3 功能面）、
-  `image`/`exit`/options 行、token 截断；审计只落文件不进库；宿主单驱动串行
+- 已知缺口（本阶段没做，阶段 2+）：`store`/`load` sync 函数（阶段 3 功能面）、
+  `image`/options 行、token 截断；`exit()` 已在 2a 补上；审计只落文件不进库；宿主单驱动串行
   （多 run 并存但一问一答，无并发帧交织）。

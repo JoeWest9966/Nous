@@ -4,7 +4,7 @@
     "ok": true,
     "budget": {
       "fuelUsed": 183,
-      "heapBytes": 189776,
+      "heapBytes": 189904,
       "outputBytes": 0
     }
   },
@@ -13,14 +13,14 @@
     "ok": true,
     "budget": {
       "fuelUsed": 825,
-      "heapBytes": 191672
+      "heapBytes": 191800
     }
   },
   {
     "name": "restore-cross-process",
     "ok": true,
     "budget": {
-      "snapshotBytes": 2245,
+      "snapshotBytes": 2257,
       "deliveries": 1,
       "fuelUsed": 203
     }
@@ -29,6 +29,19 @@
     "name": "reject-replay",
     "ok": true,
     "budget": {}
+  },
+  {
+    "name": "exit",
+    "ok": true,
+    "checks": {
+      "exited": true,
+      "dropped": 1
+    },
+    "budget": {
+      "fuelUsed": 117,
+      "heapBytes": 190024,
+      "outputBytes": 0
+    }
   },
   {
     "name": "security-negatives",

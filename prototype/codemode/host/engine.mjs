@@ -4,7 +4,7 @@
 // host-driven run 从不调用它们（djs 契约：call 只进 run.calls，等宿主 settle）；
 // 万一被调用（负向哨兵），立刻报 host_boundary_violation 并作废整个宿主。
 import { createHash } from "node:crypto";
-import { Sandbox, SandboxError } from "@earendil-works/djs";
+import { RunExit, Sandbox, SandboxError } from "@earendil-works/djs";
 
 export const DJS_VERSION = "0.3.1";
 
@@ -21,6 +21,7 @@ export class RunHost {
     this.deadlineAt = 0;
     this.stopped = false; // abort
     this.replaying = false; // begin(deliveries) 期间 text/console 是无副作用重放桩
+    this.toolFace = null; // begin 帧下发的工具面（null = 阶段 1 默认面）
     this.output = []; // [{ kind: "text"|"console", text }]
     this.outputBytes = 0;
     this.violation = null; // { code, message } 预算违规先记，state 帧里结算
@@ -30,7 +31,7 @@ export class RunHost {
     const b = this.budgets;
     const self = this;
     const asyncFunctions = {};
-    for (const name of TOOL_IDENTITIES) {
+    for (const name of this.toolFace ?? TOOL_IDENTITIES) {
       asyncFunctions[name] = async () => {
         // 负向哨兵：host-driven run 永远不该走到这里（§3.2 / §10.3）
         self.violation = {
@@ -57,6 +58,11 @@ export class RunHost {
           const text = typeof value === "string" ? value : JSON.stringify(value);
           self.#addOutput("text", text);
           return undefined;
+        },
+        // #161 2a：`exit()` 是宿主函数（djs RunExit）——脚本不可捕获的正常提前结束。
+        // 正常结束保留已产生的 output；store 写入（阶段 3）也只能随成功结果提交。
+        exit: (value) => {
+          throw new RunExit(value);
         },
       },
       console: {
@@ -88,9 +94,11 @@ export class RunHost {
   }
 
   // —— begin：新脚本（deliveries 非空 = 拒绝快照后的重放路径） ——
-  async begin({ code, params = {}, deliveries, startedAt, seed, filename }) {
+  async begin({ code, params = {}, deliveries, startedAt, seed, filename, tools }) {
     // 帧是 JSON，BigInt 走不进来：seed 允许 number/string，统一转 BigInt
     this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
+    // #161 2a：Rust 适配层下发工具面（生产 pi.tool 的 callable 名）；缺席 = 阶段 1 默认。
+    if (Array.isArray(tools)) this.toolFace = tools.filter((t) => typeof t === "string");
     this.deadlineAt = Date.now() + this.budgets.deadlineMs;
     this.sandbox = await Sandbox.create(this.#sandboxOptions());
     this.replaying = Array.isArray(deliveries) && deliveries.length > 0;
@@ -199,7 +207,15 @@ export class RunHost {
   }
 
   // —— loadSnapshot：先验完整性（sha256 + 字节数），再交给 djs；output 恢复驱动方持久化的缓冲 ——
-  async load(payloadB64, sha256, bytes, output) {
+  // #161 2a：startedAt/seed 也由驱动方从 run 文档回传 —— 恢复的沙箱必须用**原**确定性参数，
+  // 否则重放/恢复后的 Date.now()/随机序列与原 run 分岔。
+  async load(payloadB64, sha256, bytes, output, startedAt, seed, tools) {
+    if (startedAt !== undefined || seed !== undefined) {
+      this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
+    }
+    // #161 2a：恢复的沙箱必须注册**原**工具面（快照引用 host function 名字，
+    // 面不一致 djs 直接拒载）。
+    if (Array.isArray(tools)) this.toolFace = tools.filter((t) => typeof t === "string");
     if (Array.isArray(output)) {
       const bytesSum = output.reduce((n, o) => n + Buffer.byteLength(String(o.text ?? ""), "utf8"), 0);
       if (bytesSum > this.budgets.maxOutputBytes) {
@@ -264,7 +280,13 @@ export class RunHost {
       output: this.output,
       calls: [...run.calls].map((c) => ({ id: c.id, fn: c.fn, args: c.args })),
     };
-    if (run.state === "done") s.value = run.value;
+    if (run.state === "done") {
+      s.value = run.value;
+      // `exit()` 结束的 run（djs Run.exited）：驱动方据此记「正常提前结束」，
+      // 不是脚本 threw。
+      s.exited = run.exited;
+      s.dropped = [...run.dropped].map((c) => c.id);
+    }
     if (run.state === "threw") {
       s.error = { kind: run.error.kind, message: run.error.message };
       // JS 堆顶的 InternalError（out of memory）也是堆闸命中，归一报 budget_heap

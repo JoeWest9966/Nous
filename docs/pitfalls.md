@@ -1299,3 +1299,7 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：djs 的 call id 是宿主调用序号（sync/async 都占号），不是「工具调用序号」。
 - 解：判据只断言「跨 snapshot/load/replay 后 id 稳定」；嵌套身份映射用 open-call
   表，别假设 `n+1`。（#161 阶段 1）
+- 症状：窗口 0 直接给 `pi.codemode.store` 写 `DocumentChange`，或等窗口提交后才建它。
+- 根因：store 是 conversation scope，第一次 codemode run 之前根本不存在记录。
+- 解：窗口 0 先读它；缺失就在**同一批** `commit_batch` 里 `DocumentCreate`（与
+  run/journal/nested 同事务），之后只读 `values` 快照进 run 文档。#161 2a。

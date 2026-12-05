@@ -277,10 +277,47 @@ fn assemble_in(
         "ls".into(),
         nous_tools::tools::create_ls_tool(&tool_ctx, None),
     );
+    // #161 2a：Code Mode（`codemode` 工具，callers=model、replay=safe）。只在
+    // `NOUS_CODEMODE_HOST` 指到宿主脚本时注册（没配 = 功能关着，模型看不见它）。
+    // 真执行走 `CodeModeBackend` 状态机（with_codemode），这里的占位只提供声明面。
+    let codemode_spawner: Option<Arc<dyn nous_sessions::codemode::HostSpawner>> = values
+        .env("NOUS_CODEMODE_HOST")
+        .filter(|host| !host.is_empty())
+        .map(|host| {
+            let node = values
+                .env("NOUS_CODEMODE_NODE")
+                .filter(|node| !node.is_empty())
+                .unwrap_or_else(|| "node".to_string());
+            Arc::new(nous_sessions::codemode::NodeHostSpawner::new(
+                PathBuf::from(node),
+                PathBuf::from(host),
+            )) as Arc<dyn nous_sessions::codemode::HostSpawner>
+        });
+    if codemode_spawner.is_some() {
+        tools.insert(
+            nous_sessions::codemode::CODEMODE_TOOL.to_string(),
+            nous_sessions::codemode::CodemodeStubTool::arc(),
+        );
+    }
     let actor = Actor::system("nous-app");
     let tool_names: Vec<String> = tools.keys().cloned().collect();
     let driver_session = session.clone();
-    let driver_tools = Arc::new(nous_sessions::turn::ToolSet::from(tools));
+    // #161 2a：codemode 的声明面（callers=model、replay=safe）在这里进 ToolSet ——
+    // `ToolSet::from` 只给缺省声明（both/unsafe），对 codemode 是错的。
+    let mut driver_tools = nous_sessions::turn::ToolSet::from(tools);
+    if let Some(spawner) = &codemode_spawner {
+        driver_tools.insert_declared(
+            nous_sessions::codemode::CODEMODE_TOOL,
+            nous_sessions::codemode::CodemodeStubTool::arc(),
+            pi_durable::harness::registry::ToolDecl::new(
+                nous_sessions::codemode::CODEMODE_TOOL,
+            )
+            .with_callers(pi_durable::harness::registry::Callers::model_only())
+            .with_replay(pi_durable::tasks::effect::Replay::Safe),
+        );
+        let _ = spawner;
+    }
+    let driver_tools = Arc::new(driver_tools);
     // 真装配的供应商从元素组的投影里建：密钥引用在这里解成值，解不出来的供应商
     // 被跳选（日志点名），一个都没成就退回离线 provider（轮次会失败，不假装有回答）。
     let (real_provider, provider_notes) = if kind == "faux" {
@@ -354,25 +391,29 @@ fn assemble_in(
         let providers = faux_or_offline.clone();
         let clock = driver_clock.clone();
         let materials = materials.clone();
+        let codemode = codemode_spawner.clone();
         move |sink: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>| {
-            Arc::new(
-                HarnessTurnDriver::new(
-                    driver_session.clone(),
-                    TurnRuntime {
-                        providers: providers.clone(),
-                        tools: driver_tools.clone(),
-                        clock: clock.clone(),
-                        // #159：进程外扩展的 generation hook 帧路由（未装配 = 不问 hook）。
-                        generation_hooks: ext.as_ref().map(|rt| rt.generation_hooks()),
-                    },
-                )
-                .with_actor(driver_actor.clone())
-                .with_event_sink(sink)
-                .with_materials(materials.clone())
-                // #160 A：工具链上的 hook 帧（beforeTool gate fail-closed / afterTool）
-                // 与扩展工具执行（call_tool_resumed）都从同一个扩展运行时走。
-                .with_ext(ext.clone()),
-            ) as Arc<dyn TurnDriver>
+            let mut driver = HarnessTurnDriver::new(
+                driver_session.clone(),
+                TurnRuntime {
+                    providers: providers.clone(),
+                    tools: driver_tools.clone(),
+                    clock: clock.clone(),
+                    // #159：进程外扩展的 generation hook 帧路由（未装配 = 不问 hook）。
+                    generation_hooks: ext.as_ref().map(|rt| rt.generation_hooks()),
+                },
+            )
+            .with_actor(driver_actor.clone())
+            .with_event_sink(sink)
+            .with_materials(materials.clone())
+            // #160 A：工具链上的 hook 帧（beforeTool gate fail-closed / afterTool）
+            // 与扩展工具执行（call_tool_resumed）都从同一个扩展运行时走。
+            .with_ext(ext.clone());
+            // #161 2a：Code Mode（NOUS_CODEMODE_HOST 已解析成宿主面）。
+            if let Some(spawner) = &codemode {
+                driver = driver.with_codemode(spawner.clone());
+            }
+            Arc::new(driver) as Arc<dyn TurnDriver>
         }
     }) as Arc<dyn Fn(Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>) -> Arc<dyn TurnDriver> + Send + Sync>;
     let driver = make_driver(Arc::new(|_| {}));

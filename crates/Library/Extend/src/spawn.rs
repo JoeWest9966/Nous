@@ -422,6 +422,211 @@ impl Drop for ProcExt {
     }
 }
 
+// ── FrameProc：Code Mode 的 Node 宿主进程（#161 2a） ──────────────────────
+
+/// 怎么 spawn 一个帧子进程（Code Mode 的 Node 宿主）。
+#[derive(Debug, Clone)]
+pub struct FrameChildSpec {
+    /// 可执行（生产是 `node`，可用 `NOUS_CODEMODE_NODE` 覆盖）。
+    pub program: PathBuf,
+    /// 参数（生产是 `host.mjs` 的绝对路径）。
+    pub args: Vec<String>,
+    /// env 白名单（`env_clear` 之后只留这些；宿主自己不读任何 env，缺省空）。
+    pub env_allow: BTreeMap<String, String>,
+    /// RSS 硬顶（字节；0 = 不监控）。宿主自身的 VM 堆预算由帧协议下发，这里管的是
+    /// Node 进程的总量。
+    pub rss_limit: u64,
+}
+
+/// 一个帧子进程 + 它的帧通道（一问一答串行，`req` 配对由调用方管）。
+///
+/// 与 [`ProcExt`] 同一创建点、同一隔离机制（fd 表收敛、PDEATHSIG、env 白名单、
+/// RSS 顶），差别只在布局：**0/1 是帧管道**（Code Mode 宿主协议 v1 的形状，
+/// `prototype/codemode/host/PROTOCOL.md`；与扩展协议 v4 是两个进程族，版本号独立），
+/// 没有握手 / 名牌 / call 路由。
+pub struct FrameProc {
+    pub pid: u32,
+    pub flags: Arc<ProcFlags>,
+    writer: Mutex<std::fs::File>,
+    control_rx: Mutex<Receiver<FrameMsg>>,
+    child: Mutex<Child>,
+}
+
+impl FrameProc {
+    /// spawn 一个帧子进程。管道断开即死亡，无心跳（与扩展进程同一条规矩）。
+    pub fn spawn_frame_process(spec: &FrameChildSpec) -> ExtResult<Self> {
+        // host→child: stdin（读端给子进程，写端留父进程）
+        let (child_r, host_w) = pipe().map_err(|error| ExtError::Spawn(error.to_string()))?;
+        // child→host: stdout（写端给子进程，读端留父进程）
+        let (host_r, child_w) = pipe().map_err(|error| ExtError::Spawn(error.to_string()))?;
+
+        // fd 表恰好 0/1/2：除两个管道端与 0/1/2 外全标 CLOEXEC（EX-71 同机制）。
+        mark_cloexec_except(&[0, 1, 2, child_r, child_w]);
+
+        let mut command = Command::new(&spec.program);
+        command
+            .args(&spec.args)
+            .env_clear()
+            .stdin(unsafe { Stdio::from_raw_fd(child_r) })
+            .stdout(unsafe { Stdio::from_raw_fd(child_w) })
+            .stderr(Stdio::inherit());
+        for (key, value) in &spec.env_allow {
+            command.env(key, value);
+        }
+
+        let parent_pid = std::process::id() as libc::pid_t;
+        unsafe {
+            command.pre_exec(move || {
+                // dup 出来的 0/1 不许带 CLOEXEC，否则 exec 之后管道就没了。
+                libc::fcntl(0, libc::F_SETFD, 0);
+                libc::fcntl(1, libc::F_SETFD, 0);
+                // 父进程死了，内核发 SIGTERM；spawn 到 pre_exec 之间父进程可能已死，
+                // 看 ppid，变了就自己退。
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "parent exited during spawn",
+                    ));
+                }
+                Ok(())
+            });
+        }
+
+        let child = command
+            .spawn()
+            .map_err(|error| ExtError::Spawn(format!("{}: {error}", spec.program.display())))?;
+        let pid = child.id();
+
+        let writer = unsafe { std::fs::File::from_raw_fd(host_w) };
+        let mut reader = unsafe { std::fs::File::from_raw_fd(host_r) };
+
+        let (control_tx, control_rx) = mpsc::channel();
+        let flags = Arc::new(ProcFlags::default());
+        {
+            let control_tx = control_tx.clone();
+            let flags = flags.clone();
+            std::thread::spawn(move || loop {
+                match read_frame(&mut reader) {
+                    Ok(frame) => {
+                        if control_tx.send(Ok(frame)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(error) => {
+                        flags.crashed.store(true, Ordering::SeqCst);
+                        if matches!(error, FrameError::Oversized { .. }) {
+                            flags.oversize.store(true, Ordering::SeqCst);
+                        }
+                        let _ = control_tx.send(Err(error.to_string()));
+                        return;
+                    }
+                }
+            });
+        }
+
+        // RSS 监控：撞硬顶就杀（与 ProcExt 同一条）。
+        if spec.rss_limit > 0 {
+            let limit = spec.rss_limit;
+            let flags = flags.clone();
+            std::thread::spawn(move || loop {
+                let rss = read_rss(pid).unwrap_or(0);
+                flags.rss_seen.fetch_max(rss, Ordering::SeqCst);
+                if rss >= limit {
+                    flags.rss_killed.store(true, Ordering::SeqCst);
+                    flags.crashed.store(true, Ordering::SeqCst);
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    }
+                    return;
+                }
+                if flags.crashed.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            });
+        }
+
+        Ok(Self {
+            pid,
+            flags,
+            writer: Mutex::new(writer),
+            control_rx: Mutex::new(control_rx),
+            child: Mutex::new(child),
+        })
+    }
+
+    /// 写一帧。
+    pub fn send(&self, frame: &Value) -> ExtResult<()> {
+        let mut writer = self.writer.lock().expect("writer");
+        write_frame(&mut *writer, frame).map_err(|error| {
+            self.flags.crashed.store(true, Ordering::SeqCst);
+            ExtError::Spawn(format!("write frame: {error}"))
+        })
+    }
+
+    /// 读一帧（带超时）。管道断开 / 超时都是 `Err` —— 调用方决定重试还是结算。
+    pub fn recv(&self, timeout: Duration) -> ExtResult<Value> {
+        let receiver = self.control_rx.lock().expect("control");
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(frame)) => Ok(frame),
+            Ok(Err(message)) => {
+                self.flags.crashed.store(true, Ordering::SeqCst);
+                Err(ExtError::Spawn(format!("frame channel: {message}")))
+            }
+            Err(RecvTimeoutError::Timeout) => Err(ExtError::Spawn("frame timeout".into())),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.flags.crashed.store(true, Ordering::SeqCst);
+                Err(ExtError::Spawn("frame channel closed".into()))
+            }
+        }
+    }
+
+    /// 杀进程（幂等）。
+    pub fn kill(&self) {
+        self.flags.crashed.store(true, Ordering::SeqCst);
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// 进程退了吗？
+    pub fn reap(&self) -> Option<i32> {
+        if let Ok(mut child) = self.child.lock() {
+            if let Ok(Some(status)) = child.try_wait() {
+                let code = status.code().unwrap_or(-1);
+                if let Ok(mut slot) = self.flags.exit_code.lock() {
+                    *slot = Some(code);
+                }
+                self.flags.crashed.store(true, Ordering::SeqCst);
+                return Some(code);
+            }
+        }
+        if let Ok(slot) = self.flags.exit_code.lock() {
+            return *slot;
+        }
+        None
+    }
+
+    /// 还活着吗（没观测到死亡）。
+    pub fn is_alive(&self) -> bool {
+        !self.flags.crashed.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FrameProc {
+    fn drop(&mut self) {
+        // 只杀还活着的；已经死的子进程由 reap/kill 收过。
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// 把除 `keep` 之外的 fd 全部标成 CLOEXEC（对当前进程生效，只影响未来的 exec）。
 fn mark_cloexec_except(keep: &[RawFd]) {
     let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {

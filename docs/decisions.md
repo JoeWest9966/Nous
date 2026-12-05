@@ -4893,3 +4893,40 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **反悔点**：① 若阶段 2 发现一问一答的串行帧不够（并发 nested 完成乱序交付），
    先在协议加 req 配对语义而不是开第二条通道；② 预算默认值以
    `tests/security.mjs` 的恶意脚本矩阵为准校准，别照抄宣传数字。
+---
+
+## 2026-12-05 · #161 阶段 2a：Code Mode 接进生产主链（原子准入 / 交付 / 终态的落法）
+
+1. **驱动放 `Nous/Sessions/src/codemode/`，不新建 crate**：`CodeModeBackend` 是
+   `ToolBackend` 的包装（`codemode` 进状态机，其余原样转 `SessionToolBackend`），
+   所以工具轮、gate/park、`NestedCallDoc`、`pi.live.nestedTools`、replay 策略都还是
+   #160 A–G 那一套 —— Code Mode 不复制工具管道，也不直接调工具实现。
+2. **宿主进程每次 invocation 现起现死**：park 期间没有活宿主（`NodeHostSpawner` 用
+   `library_extend::spawn::FrameProc`，与扩展进程同一创建点/隔离）。因此「宿主死亡
+   不是脚本结局」是**结构性**保证：恢复只可能来自已提交的 `pi.codemode.run`，Node
+   内存里的 run 永远不是证据（票 §10.3 ⑤）。宿主死亡/帧超时按 `HOST_ATTEMPTS`
+   从最后提交点重试；只有 abort/deadline/divergence 才结算失败。
+3. **原子边界靠 `ToolTx::commit_batch`**（新增内核接缝）：`run` + `journal` + 新
+   nested 子任务 + `NestedCallDoc` 成员 + `pi.live` 槽在**同一个 storage transaction**
+   提交；子任务 id 在同批 `mint`，映射/成员/槽用 `writes_of` 拿到 id 后才拼。绝不允许
+   「先提交 snapshot 再非原子建 nested」或「先跑工具后补身份」（票 §6.1）。终态用
+   `ToolRun::ResultWithWrites` 把 outcome/journal 与 `pi.tool-result`、任务终态放进
+   同一次提交（票 §6.3；`ToolFinishPlan::extra`）。
+4. **settle 顺序按 VM call id 升序**：djs 的 promise 位置不依赖 settle 顺序（阶段 1
+   promise-all 判据），固定顺序让 deliveries 台账与重试稳定；`n` 不是连续序号
+   （`text` 也占号），映射只信 run 文档的 open-call 表。
+5. **`pi.codemode.store` 本阶段只做占位**：文档在窗口 0 与 run/journal 同批建
+   （`history:"rewindable"` / `fork:"asOf"`），`values` 快照进 run 文档的 `store`
+   字段；`storeWrites` 缓冲随窗口持久化，但只有成功终态才应用（失败不写）。脚本的
+   `store()` / `load()` sync 函数、rewind 与 fork-asOf 的可见性判据归阶段 3
+   （#161 §9 阶段 3），**不是** 2a 的完成声明。反悔点：若阶段 3 发现 store 写入要在
+   中间窗口就对外可见（而不是只随终态），必须先在 wire/协议里加提交语义，不能偷偷
+   把 2a 的「终态应用」改宽。
+6. **`exit()` 补进宿主**：sync 宿主函数抛 djs `RunExit`，state 帧以 `done +
+   exited:true` 收尾（脚本不可捕获），未 await 的 open call 进 `dropped`。它们从未被
+   准入成 nested 任务；已准入的在飞 nested 由任务机器结算时的 abort-mark 按 ownership
+   收掉（abort/dropped 的级联同一条路）。
+
+**2a 明确未做（阶段 3/4 接手）**：`// @options:`、`text/image` 完整输出格式、token
+截断与完整输出文件、`store/load` 脚本面、discovery（searchTools/describeTool）、
+`models.*`、namespaces、constrained sampling、上游差分、§10.2 全窗口 kill -9 矩阵。

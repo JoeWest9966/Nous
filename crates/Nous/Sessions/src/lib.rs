@@ -8,6 +8,7 @@
 //! 留在 `server` 里会让「会话是谁的」这个问题没有答案。
 
 pub mod coalesce;
+pub mod codemode;
 pub mod commands;
 pub mod error;
 pub mod ext_store;
