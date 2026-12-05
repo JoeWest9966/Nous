@@ -24,6 +24,8 @@
   ],
   "entries": [
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 12,
       "kind": "pi.reset",
       "model": [
@@ -37,6 +39,8 @@
       "text": "handoff: continue from here"
     },
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 10,
       "kind": "pi.user",
       "model": [

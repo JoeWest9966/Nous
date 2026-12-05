@@ -20,6 +20,8 @@
   ],
   "entries": [
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 11,
       "kind": "pi.assistant",
       "model": [
@@ -38,6 +40,8 @@
       "text": "done, hooks still running"
     },
     {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
       "id": 10,
       "kind": "pi.user",
       "model": [
