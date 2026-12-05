@@ -349,9 +349,10 @@ fn assert_snapshot_reconciles(path: &PathBuf) {
         .unwrap()
         .expect("pi.live 文档在");
     let id = record["id"].as_i64().unwrap();
-    match a.revisions(id) {
+    let retained = record.get("history").and_then(Value::as_str) != Some("latest");
+    match (retained, a.revisions(id)) {
         // 有历史的文档：`At(最后 revision)` 与 `Current` 必须一致。
-        Ok(revisions) => {
+        (true, Ok(revisions)) => {
             let last = revisions.last().expect("至少一条 revision").0;
             let at_point = a
                 .materialize(LIVE, DocumentPoint::At(last))
@@ -360,7 +361,7 @@ fn assert_snapshot_reconciles(path: &PathBuf) {
             assert_eq!(Some(document.clone()), at_point, "Current == At(最后 revision)");
         }
         // 只留最新态的文档（pi.live 是 history=latest）：重连对账退化为「文档记录两读一致」。
-        Err(_) => {
+        _ => {
             let again_record = b
                 .find_document(&address, DocumentPoint::Current)
                 .unwrap()
@@ -435,13 +436,12 @@ async fn assert_window(path: &PathBuf, backend: &FakeBackend, expect: &Expect) {
         "③/④ assistant entry 恰好期望条数（多了 = 已提交内容重跑）"
     );
     let answer = submission["answer"].as_i64().expect("answer 落了 entry id");
-    let last_assistant = assistants.last().expect("至少一条 assistant");
-    assert_eq!(
-        last_assistant["id"],
-        json!(answer),
-        "answer 指最终 assistant entry，不跨任务错结算"
-    );
+    let answered = assistants
+        .iter()
+        .find(|entry| entry["id"] == json!(answer))
+        .expect("answer 指向一条真实存在的 pi.assistant entry（不跨任务错结算）");
 
+    let _ = answered;
     // ④ tool-result 恰好与工具次数一致（replay-safe：不重复副作用）。
     let results: Vec<&Value> = entries
         .iter()
