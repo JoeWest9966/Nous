@@ -131,5 +131,41 @@
       "waiting",
       "provider-error"
     ]
+  },
+  {
+    "name": "errors",
+    "ok": true,
+    "checks": [
+      "throw",
+      "syntax",
+      "stalled",
+      "rejected-promise",
+      "catchable-tool-error"
+    ]
+  },
+  {
+    "name": "old-snapshot",
+    "ok": true,
+    "checks": [
+      "djs-0.3.0-window0-accepted",
+      "djs-0.3.0-window1-accepted",
+      "identity-preserved",
+      "fuel-carried-over",
+      "output-not-duplicated",
+      "result-equals-baseline"
+    ]
+  },
+  {
+    "name": "fallback",
+    "ok": true,
+    "checks": [
+      "truncated-rejected",
+      "missing-host-rejected",
+      "zero-new-side-effects",
+      "same-idle-point",
+      "result-equals-baseline",
+      "output-not-duplicated",
+      "divergence-visible"
+    ]
   }
 ]
