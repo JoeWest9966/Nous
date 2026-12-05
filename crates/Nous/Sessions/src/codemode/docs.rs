@@ -11,6 +11,10 @@
 //!   了谁）、该窗口的 deliveries（供 djs 升级拒快照后从头重放，票 §7.2）、虚拟时钟
 //!   （fuelUsed）、缓冲 output。嵌套工具结果的**权威内容**仍是 `NestedCallDoc`，
 //!   journal 只存关联与交付信息（票 §5：不搞两份会漂移的结果真相）。
+//! - `pi.codemode.store`（conversation scope，key 无）：`history:"rewindable"`、
+//!   `fork:"asOf"`。2a 是**占位**：启动时读它并把 `values` 快照进 run 文档；脚本的
+//!   `store`/`load` sync 函数与 rewind/fork 行为归阶段 3（见 [`apply_store_writes`]
+//!   的 TODO 与 `docs/decisions.md`）。
 
 use pi_durable::{DocumentContent, Id, StorageWrite};
 use serde_json::{json, Value};
@@ -21,6 +25,8 @@ pub const RUN_KIND: &str = "pi.codemode.run";
 pub const JOURNAL_KIND: &str = "pi.codemode.journal";
 pub const RUN_KEY: &str = "run";
 pub const JOURNAL_KEY: &str = "journal";
+/// store 文档的 kind（conversation scope；阶段 3 的脚本 store/load 面共用它）。
+pub const STORE_KIND: &str = "pi.codemode.store";
 
 /// 一个 open call 在 run 文档上的映射项：VM call id → 嵌套 `pi.tool` 任务。
 ///
@@ -58,6 +64,12 @@ pub struct RunDoc {
     /// 缓冲 output（text/console；随提交窗口走，票 §6.2）。
     pub output: Vec<Value>,
     pub open_calls: Vec<OpenCall>,
+    /// 启动时 `pi.codemode.store` 的 values 快照（票 §5：start.store；阶段 3 的
+    /// `load()` 看这一份，保证重跑看到同一 store）。
+    pub store: Value,
+    /// 尚未提交到 store 的缓冲写入（`{set:{}, delete:[]}`）；随每个提交窗口持久化，
+    /// 只有**成功的终态**才应用（失败执行无写入，票 §5）。
+    pub store_writes: Value,
     /// 最终 outcome（`null` = 还没终态；只写一次）。
     pub outcome: Value,
 }
@@ -100,6 +112,8 @@ pub fn run_value(
     snapshot: Option<&SnapshotRef>,
     output: &[Value],
     open_calls: &[OpenCall],
+    store: &Value,
+    store_writes: &Value,
     outcome: &Value,
 ) -> Value {
     json!({
@@ -117,6 +131,8 @@ pub fn run_value(
             "fuelUsed": s.fuel_used,
         })),
         "output": output,
+        "store": store,
+        "storeWrites": store_writes,
         "openCalls": open_calls.iter().map(|c| json!({
             "vm": c.vm,
             "fn": c.fn_name,
@@ -146,6 +162,75 @@ pub fn run_change(id: Id, version: i64, value: Value) -> StorageWrite {
             value,
         },
     }
+}
+
+/// 新建 `pi.codemode.store` 文档的写（conversation scope；初始 `values: {}`）。
+pub fn store_create(id: Id, conversation: Id) -> StorageWrite {
+    store_create_with(id, conversation, &json!({}))
+}
+
+/// 新建 store 文档并带一份 values（只有「首次 store 写入发生在本次 run」才会用到）。
+pub fn store_create_with(id: Id, conversation: Id, values: &Value) -> StorageWrite {
+    StorageWrite::DocumentCreate {
+        id,
+        record: json!({
+            "id": id,
+            "kind": STORE_KIND,
+            "scope": { "kind": "conversation", "conversationId": conversation },
+            "history": "rewindable",
+            "fork": "asOf",
+        }),
+        content: DocumentContent::Base {
+            version: 1,
+            value: json!({ "version": 1, "values": values }),
+        },
+    }
+}
+
+/// 空的 store 写入缓冲（`set` / `delete` 都有，避免两种缺省形状）。
+pub fn empty_store_writes() -> Value {
+    json!({ "set": {}, "delete": [] })
+}
+
+/// 把一次成功脚本的 store 写入应用到 values 上（票 §5：delete 先、set 后，逐 key）。
+///
+/// TODO(#161 阶段 3)：脚本 `store`/`load` sync 函数、rewind 与 fork-asOf 的可见性判据
+/// 仍在阶段 3；2a 只保证文档存在、start 快照进 run、且写入只在成功终态随结果同批提交。
+pub fn apply_store_writes(values: &Value, writes: &Value) -> Result<Value, String> {
+    let mut values = values
+        .as_object()
+        .cloned()
+        .ok_or_else(|| format!("pi.codemode.store values 不是对象: {values}"))?;
+    if let Some(deleted) = writes.get("delete").and_then(Value::as_array) {
+        for key in deleted {
+            let key = key
+                .as_str()
+                .ok_or_else(|| format!("pi.codemode.store delete 里有非字符串: {key}"))?;
+            values.remove(key);
+        }
+    }
+    if let Some(set) = writes.get("set") {
+        let set = set
+            .as_object()
+            .ok_or_else(|| format!("pi.codemode.store set 不是对象: {set}"))?;
+        for (key, value) in set {
+            values.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(Value::Object(values))
+}
+
+/// 这批 store 写入是否为空（空 = 不碰 store 文档）。
+pub fn store_writes_empty(writes: &Value) -> bool {
+    let no_set = writes
+        .get("set")
+        .and_then(Value::as_object)
+        .map_or(true, serde_json::Map::is_empty);
+    let no_delete = writes
+        .get("delete")
+        .and_then(Value::as_array)
+        .map_or(true, Vec::is_empty);
+    no_set && no_delete
 }
 
 /// 新建 journal 文档的写。
@@ -277,6 +362,11 @@ pub fn parse_run(doc: &pi_durable::StoredDocument) -> Result<RunDoc, String> {
             })
             .transpose()?
             .unwrap_or_default(),
+        store: value.get("store").cloned().unwrap_or_else(|| json!({})),
+        store_writes: value
+            .get("storeWrites")
+            .cloned()
+            .unwrap_or_else(empty_store_writes),
         outcome: value.get("outcome").cloned().unwrap_or(Value::Null),
     })
 }
@@ -309,4 +399,34 @@ pub fn all_deliveries(journal: &JournalDoc) -> Vec<Value> {
         .flatten()
         .cloned()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c161_store_writes_delete_before_set_and_keep_other_keys() {
+        let values = json!({ "keep": 1, "drop": 2 });
+        let writes = json!({ "delete": ["drop"], "set": { "keep": 3, "new": { "n": 4 } } });
+        assert_eq!(
+            apply_store_writes(&values, &writes).unwrap(),
+            json!({ "keep": 3, "new": { "n": 4 } })
+        );
+    }
+
+    #[test]
+    fn c161_empty_store_writes_do_not_touch_the_document() {
+        assert!(store_writes_empty(&empty_store_writes()));
+        assert!(store_writes_empty(&json!({})));
+        assert!(!store_writes_empty(&json!({ "set": { "k": null } })));
+        assert!(!store_writes_empty(&json!({ "delete": ["k"] })));
+    }
+
+    #[test]
+    fn c161_store_writes_reject_malformed_shapes() {
+        assert!(apply_store_writes(&json!({}), &json!({ "set": [] })).is_err());
+        assert!(apply_store_writes(&json!({}), &json!({ "delete": [1] })).is_err());
+        assert!(apply_store_writes(&json!([]), &json!({})).is_err());
+    }
 }

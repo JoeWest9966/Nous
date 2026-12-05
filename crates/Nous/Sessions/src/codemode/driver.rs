@@ -39,9 +39,7 @@ use pi_durable::tasks::tool::{
 use pi_durable::Id;
 use serde_json::{json, Value};
 
-use crate::codemode::docs::{
-    self, JournalDoc, OpenCall, RunDoc, SnapshotRef,
-};
+use crate::codemode::docs::{self, JournalDoc, OpenCall, RunDoc, SnapshotRef};
 use crate::codemode::host::{HostFailure, HostProcess, HostSpawner, CODEMODE_PROTOCOL};
 
 /// codemode 工具名（`ToolSet` 里的注册名；`callers:["model"]`、`replay:"safe"`）。
@@ -68,10 +66,6 @@ impl Attempt {
         Self::Fatal(message.into())
     }
 
-    fn gone(message: impl Into<String>) -> Self {
-        Self::Gone(message.into())
-    }
-
     /// 宿主帧失败 → Gone（协议错误也算：宿主已 kill，重试是全新进程）。
     fn from_host(failure: HostFailure) -> Self {
         Self::Gone(failure.message().to_string())
@@ -86,18 +80,23 @@ struct RunParams {
     seed: Value,
     deadline: i64,
     tool_face: Vec<String>,
+    /// 启动时 `pi.codemode.store.values` 快照（阶段 3 的 `load()` 看这一份）。
+    store: Value,
 }
 
 /// 宿主 `state` 帧的解析面。
 struct VmState {
     state: String,
     calls: Vec<VmCall>,
-    #[allow(dead_code)]
     fuel_used: i64,
     output: Vec<Value>,
     value: Option<Value>,
+    /// `done` 来自脚本 `exit()`（正常提前结束，不是 threw）。
+    exited: bool,
     error: Option<Value>,
     dropped: Vec<i64>,
+    /// 尚未落到 store 的缓冲写入（见 [`SnapshotData::store_writes`]）。
+    store_writes: Value,
 }
 
 /// 一个 open call（VM 侧）。
@@ -118,6 +117,9 @@ struct SnapshotData {
     open_calls: Vec<VmCall>,
     fuel_used: i64,
     output: Vec<Value>,
+    /// 尚未落到 store 的脚本写入缓冲（阶段 3 的 `store()`；2a 宿主没有这个 sync
+    /// 函数，帧里缺席 = 空）。随提交窗口持久化，成功终态才应用（票 §5）。
+    store_writes: Value,
 }
 
 /// `state` 帧或 `error` 帧（error 是脚本级结局：预算 / 引擎，不是宿主死亡）。
@@ -236,12 +238,27 @@ impl CodeModeBackend {
         let now = tx.now_ms();
         let deadline = now + DEADLINE_MS;
         // 确定性参数从 durable 任务身份派生（同一任务重试 = 同一参数），随窗口 0 持久化。
+        // store 是 conversation 文档：第一次 codemode 运行时建（与 run/journal 同一批），
+        // 之后每次 run 只读 `values` 快照进 run 文档（票 §5 的 start.store）。
+        let store_doc = tx
+            .conversation_document(docs::STORE_KIND)
+            .await
+            .map_err(Attempt::fatal)?;
+        let store_new_id = match &store_doc {
+            Some(_) => None,
+            None => Some(tx.mint_id().await.map_err(Attempt::fatal)?),
+        };
+        let store = store_doc
+            .as_ref()
+            .and_then(|doc| doc.value.get("values").cloned())
+            .unwrap_or_else(|| json!({}));
         let params = RunParams {
             code: code.to_string(),
             started_at: json!(now),
             seed: json!(derive_seed(tx.task_id()).to_string()),
             deadline,
             tool_face: self.tool_face(tx.conversation_id())?,
+            store,
         };
         let host = self.spawn_host()?;
         self.hello(tx, host.as_ref(), &params)?;
@@ -271,18 +288,27 @@ impl CodeModeBackend {
                 match vm.state.as_str() {
                     "idle" => {
                         let snap = self.snapshot(tx, host.as_ref(), &request, deadline)?;
-                        self.commit_window(tx, request, &params, None, &snap, 0, &[])
-                            .await
+                        self.commit_window(
+                            tx,
+                            request,
+                            &params,
+                            None,
+                            &snap,
+                            0,
+                            &[],
+                            store_new_id,
+                        )
+                        .await
                     }
                     "done" => self.finish(
-                        tx, &params, None, None,
-                        json!({ "status": "done", "value": vm.value.clone() }),
-                        done_result(&vm), &vm.output, &[], vm.fuel_used,
+                        tx, None, None,
+                        done_outcome(&vm),
+                        done_result(&vm), &vm.output, &[], vm.fuel_used, &vm.store_writes,
                     ).await,
                     "threw" => self.finish(
-                        tx, &params, None, None,
+                        tx, None, None,
                         json!({ "status": "threw", "error": vm.error.clone(), "dropped": vm.dropped.clone() }),
-                        threw_result(&vm), &vm.output, &[], vm.fuel_used,
+                        threw_result(&vm), &vm.output, &[], vm.fuel_used, &docs::empty_store_writes(),
                     ).await,
                     other => Err(Attempt::fatal(format!("codemode host reported state {other:?}"))),
                 }
@@ -319,16 +345,18 @@ impl CodeModeBackend {
             seed: run.seed.clone(),
             deadline: run.deadline,
             tool_face: run.tool_face.clone(),
+            store: run.store.clone(),
         };
 
         // 持久化 deadline：重启不让超时无限延长（§7.5）。
         if run.deadline <= tx.now_ms() {
             return self
                 .finish(
-                    tx, &params, Some(&run), Some(&journal),
+                    tx, Some(&run), Some(&journal),
                     json!({ "status": "deadline" }),
                     error_result("budget_deadline", "codemode run exceeded its deadline"),
                     &run.output, &[], run.snapshot.as_ref().map(|s| s.fuel_used).unwrap_or(0),
+                    &docs::empty_store_writes(),
                 )
                 .await;
         }
@@ -389,9 +417,10 @@ impl CodeModeBackend {
         match parse_state_frame(&frame)? {
             FrameOutcome::Error { code, message } => {
                 self.finish(
-                    tx, &params, Some(&run), Some(&journal),
+                    tx, Some(&run), Some(&journal),
                     json!({ "status": "error", "code": code, "message": message }),
                     error_result(&code, &message), &run.output, &settled, vm.fuel_used,
+                    &docs::empty_store_writes(),
                 )
                 .await
             }
@@ -408,18 +437,21 @@ impl CodeModeBackend {
                             tx, request, &params,
                             Some((&run, &journal)),
                             &snap, seq, &settled,
+                            None,
                         )
                         .await
                     }
                     "done" => self.finish(
-                        tx, &params, Some(&run), Some(&journal),
-                        json!({ "status": "done", "value": state.value.clone() }),
+                        tx, Some(&run), Some(&journal),
+                        done_outcome(&state),
                         done_result(&state), &state.output, &settled, state.fuel_used,
+                        &state.store_writes,
                     ).await,
                     "threw" => self.finish(
-                        tx, &params, Some(&run), Some(&journal),
+                        tx, Some(&run), Some(&journal),
                         json!({ "status": "threw", "error": state.error.clone(), "dropped": state.dropped.clone() }),
                         threw_result(&state), &state.output, &settled, state.fuel_used,
+                        &docs::empty_store_writes(),
                     ).await,
                     other => Err(Attempt::fatal(format!("codemode host reported state {other:?}"))),
                 }
@@ -580,6 +612,7 @@ impl CodeModeBackend {
         snap: &SnapshotData,
         window_seq: i64,
         settled: &[Value],
+        store_new_id: Option<Id>,
     ) -> Result<ToolRun, Attempt> {
         // divergence 防线：新窗口的 VM call id 必须都是新的（旧的已随 advance 消费）。
         if let Some((run, _)) = &existing {
@@ -650,9 +683,11 @@ impl CodeModeBackend {
                     window_seq,
                     &call_id,
                     task,
+                    conversation,
                     &live,
                     run_doc_id,
                     journal_doc_id,
+                    store_new_id,
                     existing.as_ref().map(|(r, j)| (r, j)),
                 )),
             )
@@ -674,7 +709,6 @@ impl CodeModeBackend {
     async fn finish(
         &self,
         tx: &Arc<dyn ToolTx>,
-        params: &RunParams,
         run: Option<&RunDoc>,
         journal: Option<&JournalDoc>,
         outcome: Value,
@@ -682,14 +716,18 @@ impl CodeModeBackend {
         output: &[Value],
         settled: &[Value],
         fuel_used: i64,
+        store_writes: &Value,
     ) -> Result<ToolRun, Attempt> {
-        let task = tx.task_id();
         let mut writes = Vec::new();
         match (run, journal) {
             (Some(run), Some(journal)) => {
                 let mut value = run.raw.clone();
-                value["outcome"] = outcome;
+                value["outcome"] = outcome.clone();
                 value["output"] = json!(output);
+                // 成功终态把缓冲写入应用掉；失败/abort 的写入随任务域文档退役丢弃。
+                if outcome.get("status").and_then(Value::as_str) == Some("done") {
+                    value["storeWrites"] = docs::empty_store_writes();
+                }
                 writes.push(docs::run_change(run.id, run.version, value));
                 let mut windows = journal.windows.clone();
                 windows.push(docs::journal_window(
@@ -712,6 +750,39 @@ impl CodeModeBackend {
                 ))
             }
         }
+        // store 写入与最终成功结果**同一次提交**（票 §5/§6.3）；失败执行不应用。
+        if outcome.get("status").and_then(Value::as_str) == Some("done")
+            && !docs::store_writes_empty(store_writes)
+        {
+            let existing = tx
+                .conversation_document(docs::STORE_KIND)
+                .await
+                .map_err(Attempt::fatal)?;
+            match existing {
+                Some(doc) => {
+                    let values = doc.value.get("values").cloned().unwrap_or_else(|| json!({}));
+                    let next = docs::apply_store_writes(&values, store_writes)
+                        .map_err(Attempt::fatal)?;
+                    writes.push(pi_durable::StorageWrite::DocumentChange {
+                        id: doc
+                            .record
+                            .get("id")
+                            .and_then(Value::as_i64)
+                            .ok_or_else(|| Attempt::fatal("pi.codemode.store has no id"))?,
+                        content: pi_durable::DocumentContent::Base {
+                            version: doc.version + 1,
+                            value: json!({ "version": 1, "values": next }),
+                        },
+                    });
+                }
+                None => {
+                    let id = tx.mint_id().await.map_err(Attempt::fatal)?;
+                    let next = docs::apply_store_writes(&json!({}), store_writes)
+                        .map_err(Attempt::fatal)?;
+                    writes.push(docs::store_create_with(id, tx.conversation_id(), &next));
+                }
+            }
+        }
         Ok(ToolRun::ResultWithWrites { result, writes })
     }
 }
@@ -730,9 +801,11 @@ fn window_writes(
     window_seq: i64,
     call_id: &str,
     task: Id,
+    conversation: Id,
     live: &pi_durable::StoredDocument,
     run_doc_id: Option<Id>,
     journal_doc_id: Option<Id>,
+    store_new_id: Option<Id>,
     existing: Option<(&RunDoc, &JournalDoc)>,
 ) -> Result<Vec<pi_durable::StorageWrite>, String> {
     let mut writes = Vec::new();
@@ -771,6 +844,7 @@ fn window_writes(
                 "fuelUsed": snapshot_ref.fuel_used,
             });
             value["output"] = json!(snap.output);
+            value["storeWrites"] = snap.store_writes.clone();
             value["openCalls"] = json!(open_calls.iter().map(|c| json!({
                 "vm": c.vm, "fn": c.fn_name, "args": c.args, "key": c.key, "task": c.task,
             })).collect::<Vec<_>>());
@@ -792,6 +866,8 @@ fn window_writes(
                     Some(&snapshot_ref),
                     &snap.output,
                     &open_calls,
+                    &params.store,
+                    &snap.store_writes,
                     &Value::Null,
                 ),
             ));
@@ -800,6 +876,11 @@ fn window_writes(
                 task,
                 vec![window],
             ));
+            // 第一次 codemode 运行时建 store 文档（conversation scope）——与 run/journal
+            // 同一个事务；values 是 start 快照（本窗口不应用任何写入）。
+            if let Some(id) = store_new_id {
+                writes.push(docs::store_create(id, conversation));
+            }
         }
     }
     // 成员文档 × N + 槽 × 一条（批量：同一份 live 快照出多条 delta 会撞版本接续）。
@@ -905,6 +986,20 @@ fn settle_value(result: &NestedToolExecutionResult) -> Value {
     }
 }
 
+/// done 的 outcome：`exit()` 的正常提前结束要留痕（不是 threw）；`dropped` 是脚本
+/// 结束时仍未 await 的 open call —— 它们从未被准入成 nested 任务，但要按 ownership
+/// 交代（任务机器在同一批结算里会 abort-mark 任何在世 descendant，票 §6.3）。
+fn done_outcome(vm: &VmState) -> Value {
+    let mut outcome = json!({ "status": "done", "value": vm.value.clone() });
+    if vm.exited {
+        outcome["exited"] = json!(true);
+    }
+    if !vm.dropped.is_empty() {
+        outcome["dropped"] = json!(vm.dropped);
+    }
+    outcome
+}
+
 /// done 的结果：缓冲 output + 返回值（模型只看见脚本输出，票 §4.8 的完整输出
 /// 格式是阶段 3；2a 是「output 行 + JSON 序列化的返回值」）。
 fn done_result(vm: &VmState) -> ToolExecutionResult {
@@ -980,12 +1075,17 @@ fn parse_state_frame(frame: &Value) -> Result<FrameOutcome, Attempt> {
                 .cloned()
                 .unwrap_or_default(),
             value: frame.get("value").cloned().filter(|v| !v.is_null()),
+            exited: frame.get("exited").and_then(Value::as_bool).unwrap_or(false),
             error: frame.get("error").cloned().filter(|v| !v.is_null()),
             dropped: frame
                 .get("dropped")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(Value::as_i64).collect())
                 .unwrap_or_default(),
+            store_writes: frame
+                .get("storeWrites")
+                .cloned()
+                .unwrap_or_else(docs::empty_store_writes),
         })),
         Some("error") => Ok(FrameOutcome::Error {
             code: frame
@@ -1057,6 +1157,10 @@ fn parse_snapshot(frame: &Value) -> Result<SnapshotData, Attempt> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default(),
+        store_writes: frame
+            .get("storeWrites")
+            .cloned()
+            .unwrap_or_else(docs::empty_store_writes),
     })
 }
 
