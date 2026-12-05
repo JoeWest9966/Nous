@@ -210,6 +210,15 @@ pub(crate) fn admit_locked(
     }
     // requestId 去重（会话内、任何写之前）。
     if let Some(request_id) = draft.request_id() {
+        // 反向唯一：context edit 的回执锚不在 submissions 表里，单独查一次。
+        // `wire.md` 的「与 POST /messages 共用同一个名字空间」要求两个方向都拒（#163 评审 P-2）。
+        if crate::session::commands::context_edit_receipt_for(storage, conversation, request_id)?
+            .is_some()
+        {
+            return Err(AdmissionError::BadRequest(format!(
+                "request {request_id} already identifies a submission of type context-edit"
+            )));
+        }
         if let Some(existing) = storage
             .submissions(conversation)?
             .into_iter()

@@ -746,3 +746,129 @@ async fn s159d_the_tool_gate_reasks_after_the_world_moves() {
         stored.state
     );
 }
+
+// ── #160 E 收尾：会话级决策区印章 ─────────────────────────────────────────────
+//
+// 全库世界印章在多会话并发时会让彼此无关的提交烧掉对方的重试预算（`s159a_32` 32 条并发
+// 首轮即复现：final 边界 5 次重试被别的会话的提交耗光，轮次硬失败）。会话级印章只追踪
+// 「这条会话被碰过没有」。三条判据：别人的会话动 ≠ 作废；自己的会话动 = 作废；
+// 摸不准碰谁的写（会话域文档）= 全作废。
+
+async fn s160e_stamp_outcome(
+    interference: StorageWrite,
+) -> String {
+    let path = temp_db("s160e-stamp");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let decision = Arc::new(Mutex::new(None));
+    let work = {
+        let entered = entered.clone();
+        let release = release.clone();
+        let decision = decision.clone();
+        phase(move |_task, rt| {
+            let entered = entered.clone();
+            let release = release.clone();
+            let decision = decision.clone();
+            Box::pin(async move {
+                // 会话级印章：读世界之前取。
+                let based_on = rt.conversation_world().await.map_err(|e| e.to_string())?;
+                entered.notify_one();
+                release.notified().await;
+                let next = NextState::Sleeping {
+                    checkpoint: json!({ "phase": "s160e" }),
+                    until: Some(9_999),
+                    signals: Vec::new(),
+                };
+                let outcome = match rt
+                    .commit_if_conversation_unchanged(based_on, Some(next), vec![])
+                    .await
+                {
+                    Ok(_) => "committed".to_string(),
+                    Err(error) => format!("{error:?}"),
+                };
+                *decision.lock().unwrap() = Some(outcome);
+                Ok(())
+            })
+        })
+    };
+    let registry = Arc::new(StaticRegistry::new(vec![spec(
+        "s160e.stamp",
+        vec![("work", work)],
+        abort(|_task, rt| {
+            Box::pin(async move {
+                rt.finish(json!({ "status": "aborted" }))
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })
+        }),
+    )]));
+    let (session, scheduler) = open(&path, registry).await;
+    conversation(&session, 1).await;
+    conversation(&session, 2).await;
+    let id = scheduler
+        .host()
+        .create(NewTask::new(1, "s160e.stamp", json!({ "phase": "work" })))
+        .await
+        .expect("建任务")
+        .id;
+
+    let run = scheduler.run_once();
+    tokio::pin!(run);
+    tokio::select! {
+        _ = entered.notified() => {}
+        finished = &mut run => panic!("run 在进入 handler 之前就结束了：{finished:?}"),
+    }
+    // handler 挂在慢审批上：此刻落一笔「干扰提交」。
+    session
+        .commit(vec![interference], CommitOptions::default())
+        .await
+        .expect("干扰提交");
+    release.notify_one();
+    let _ = (&mut run).await;
+    let outcome = decision.lock().unwrap().clone().expect("决策结果");
+    let _ = std::fs::remove_file(&path);
+    outcome
+}
+
+/// 判据 1：别的会话动（entry / task 落在会话 2）**不作废**会话 1 的决策 —— 印章提交成功。
+#[tokio::test]
+async fn s160e_conversation_stamp_ignores_other_conversations() {
+    let outcome = s160e_stamp_outcome(StorageWrite::Entry(json!({
+        "id": 900,
+        "conversationId": 2,
+        "kind": "pi.user",
+        "model": [{ "role": "user", "content": "别的会话", "timestamp": 1 }],
+    })))
+    .await;
+    assert_eq!(outcome, "committed", "跨会话的提交不作废会话级印章：{outcome}");
+}
+
+/// 判据 2：自己的会话动（entry 落在会话 1）作废决策 —— `Retry`，一个写不落。
+#[tokio::test]
+async fn s160e_conversation_stamp_retries_when_own_conversation_moves() {
+    let outcome = s160e_stamp_outcome(marker_entry(901)).await;
+    assert!(
+        outcome.contains("Retry"),
+        "本会话被碰必须作废印章：{outcome}"
+    );
+}
+
+/// 判据 3：摸不准碰谁的写（会话域文档）作废**全部**会话级印章 —— 保守退化回全库语义。
+#[tokio::test]
+async fn s160e_conversation_stamp_retries_on_session_scoped_write() {
+    let outcome = s160e_stamp_outcome(StorageWrite::DocumentCreate {
+        id: 902,
+        record: json!({
+            "id": 902,
+            "kind": "pi.agent",
+            "scope": { "kind": "session" },
+        }),
+        content: DocumentContent::Base { version: 0, value: json!({}) },
+    })
+    .await;
+    assert!(
+        outcome.contains("Retry"),
+        "会话域文档的写必须作废所有会话级印章：{outcome}"
+    );
+}

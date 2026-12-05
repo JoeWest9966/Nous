@@ -1133,3 +1133,133 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   结束），handler 下一次 runtime 操作就撞 `gate()` → `Ended`；`AbortMarked` 只在 mark 已落库、
   signal 还没到时出现。
 - 解：判据里「决策被丢弃」接受三种：`AbortMarked` / `Retry` / `Ended`（都不写）；不要只认一种。
+
+## 2026-12-22 · 同一次提交给一个 `pi.live` 两条 content 命令 → commit 拒绝
+
+- 症状：`d4_between_two_tools` 报 "Document 100 has more than one content command"。
+- 根因：spawn 提交里给两个槽各写一条 `taskId`（两次 `DocumentChange` 同文档）；工具终态提交里
+  槽收尾与嵌套槽删除也是两条。
+- 解：合批进一份 draft（`set_tool_slot_tasks` / `finish_tool_slot_with_nested`）。规矩：**一个
+  文档一次提交至多一条 content 命令**，多个字段改同一文档就先合成一份 draft。
+
+## 2026-12-22 · 工具轮任务化后「B running 时 A 还 pending」
+
+- 症状：一轮两个工具调用，第二个进 running 时第一个槽仍 pending。
+- 根因：一次 spawn 了全部调用的子任务，两个工具并行跑（旧就地路径是顺序的）。
+- 解：顺序轮（spec §8.5）——一次提交建**下一个**调用的任务并等它；并行要等 `executionMode`
+  声明面（别用「先并行再说」糊过去，d4 的顺序判据是票面行为）。
+
+## 2026-12-22 · 合成 abort 消息缺字段，下一轮请求全军覆没
+
+- 症状：`turn_real_provider::abort_settles` 稳定红 —— abort 赢了起跑后，driver 的每次请求都
+  失败重试，provider 的 `stream_simple` 一次都没被调。
+- 根因：`commands::terminal_body` 的兜底消息 `{role, content, stopReason:"aborted"}` 不是
+  完整 `AssistantMessage`（缺 `api`/`usage`/`timestamp`）；它进了转录，而生产侧
+  `stream_messages` 的消息解析一旦从「静默丢」改成「显式失败」，这条消息让所有后续请求
+  都当传输错误重试。
+- 解：兜底消息补全零值字段（`api:"pi-messages"`）；合成消息会进转录就必须是可解析形状。
+
+## 2026-12-23 · `pi.system` 判据扫到别处的 kind 字面量
+
+- 症状：`c5_only_one_pi_system_write_entry` 红 —— `tasks/generation.rs` 里多了一处
+  `SYSTEM.kind()`（只是判 kind，不造记录），被「唯一写入口」的扫法当成第二个写者。
+- 根因：判据按 `SYSTEM.kind()` / `"kind":"pi.system"` 扫全仓，分不清「造记录」与「认记录」。
+- 解：认 kind 走 `session::system::is_system_entry()`（字面量只留在 system.rs），不在
+  调用点再写一次 `SYSTEM.kind()`。
+
+## 2026-12-23 · `/v1/sessions/:id/entries` 是 id 降序，`.rev().find()` 拿到最旧的
+
+- 症状：`#160 D` 的 Server 判据第二次改 `instructions` 后读回的还是旧值。
+- 根因：该端点按 id 降序返回；`items.iter().rev().find(kind=="pi.system")` 取的是**最旧**的
+  那条，段补丁（`{instructions: null}`）也要按 id 最大那条重放才是生效值。
+- 解：判据里一律 `max_by_key(id)` 后走 `system::replay_sections()`，不看数组天然序。
+
+## 2026-12-24 · 续跑的答案 entry id 不能用调用方预铸的候选号
+
+- 症状：`onYield` 续跑之后下一段 `prepare` 以 `nothing_to_answer` 失败；转录里答案 entry 的 id
+  比续跑 `pi.user` entry 的**大**。
+- 根因：上下文按 entry id 排序。续跑那条 `pi.user` 的 id 在提交锁里才铸，调用方预铸的候选号
+  可能比它小也可能大（判据夹具里的 300 就比它大），顺序变成 user → 答案 → 最后一条是 assistant。
+- 解：续跑的答案 id 一律由提交点 `mint_id()` 先铸（再在提交里铸 `pi.user`）；successor 的
+  `input.entry_id` 用 `0` 哨兵，表示「自己答上时再铸」。
+
+## 2026-12-24 · 连发两条消息时第二条永远留在 `pi.inbox` 里没人放
+
+- 症状：`faux_scenarios` 的 `multi-message` 只出现一条 `message_end`，第二条 submission 停在
+  `queued`；两条 POST 之间隔 0.5 秒就绿。
+- 根因：final 边界「先读 `pi.inbox` + 活动范围，再提交」，准入是另一条提交，能在这两步之间插
+  进来；边界照旧按「inbox 空」提交，排队项再也没人放。
+- 解：边界改成决策区（读之前取 `WorldStamp`，`commit_if_unchanged` 不成立就重读重算）；
+  `postTools` 边界同样是这个形状，接 wire steer（#159）时必须一起改。
+
+## 2026-12-24 · 32 条并发首轮把彼此的边界重试预算烧光（全库印章的并发代价）
+
+- 症状：`s159a_32_concurrent_first_turns_all_complete` 失败，`final boundary kept racing … 5
+  times`；单会话场景全绿。
+- 根因：final 边界的决策区用**全库** `WorldStamp`——任何会话的任何提交都作废所有在飞决策的
+  印章。32 条轮次同时收尾时互相作废，5 次预算被无关提交耗光，轮次硬失败。
+- 解：印章细化到会话级（`ConversationStamp`：每会话 seq + 全作废 epoch，摸不准的写退化为
+  全作废）。判据见 `commit_with.rs` 的 `s160e_*` 三条。
+## 2026-12-22 · `is_display_only` 把带 `edits` 的 write 判成「非 display-only」→ 空闲也会排队
+
+- 症状：想把 `pi.context-edit` 那条写塞进 `SubmissionDraft::Write` + `admit`，结果空闲会话也会
+  被排进 `pi.inbox`（`#164` 要的是立刻落库 + `done`）。
+- 根因：`harness/inbox.rs::is_display_only` 要求 `model` / `head` / `edits` **全缺席**；带 `edits`
+  的 write 落到「忙或 inbox 非空 → 排队」分支。这个宽度还管着 inbox 的全部排队判定。
+- 解：context-edit 走 `set_pin` 形状的自有命令（一把锁里读全量 → 校验 → 一次提交），**不**改
+  `is_display_only`；#167 的忙时 409 也放进同一临界区判。
+
+## 2026-12-23 · 测试里给存储 entry 写 `head: "self"` 会被 `EntryRecord` 拒
+
+- 症状：`StorageWrite::Entry(json!({"kind":"pi.reset","head":"self"}))` 报
+  `stored entry record does not fit its type: invalid type: string "self", expected i64`。
+- 根因：`head` 在 `EntryRecord` 里是 `Option<Id>`；`"self"` 只在 **draft**（`build_entry` /
+  `admit`）里合法，落库前被换成 entry 自己的 id。
+- 解：测试直接种存储 entry 时写数字（`head: <该 entry 自己的 id>`），判语义仍走 `active_messages`。
+
+## 2026-12-23 · context-edit 的校验与提交必须同一把写锁
+
+- 症状：照 `set_pin` 的「读完 `drop(guard)`、再 `commit_and_publish_with_new_guard`」写，
+  窗口 / 工具组校验读到的状态与真正提交的状态之间能插进别的写者。
+- 根因：`drop` 写锁 = 放弃临界区；`mint_id` 与提交也会被拆成两段。
+- 解：读 → 校验 → `mint_id` → `commit_and_publish(session, &mut guard, writes)` 全程不放手
+  （#165 判据「并发状态变化不能绕过校验」）。
+
+## 2026-12-24 · entry 投影加字段：有效 edit 表必须由调用方算，别在 handler 里补
+
+- 症状：`/v1/entries` 有 `contextExcluded`，SSE 首帧的 `snapshot.entries` 没有（或两边对同一条给出
+  不同的 `contextExcludedBy`）。
+- 根因：`entry_item` 只吃单行，而排除集要**整条会话**的 edit 表；谁忘了先算表、谁在路由层补字段，
+  两条读法就漂成两种 JSON（分页版还多一个坑：只拿这一页的行折表）。
+- 解：`entry_item(id, record, &excluded)` 三个参数一个都不能省 —— 直查版 `exclusions_query`
+  （`json_extract(record,'$.edits')`）、导入版 `fold_edits`，同一条 latest-wins；#166 的判据钉着
+  三条读面（整段 / 分页 / 导出）逐字段相等。
+
+## 2026-12-24 · context-edit 走 `admit` 会「忙时排队」，与 409 契约相反
+
+- 症状：端点声明「忙时 409、不排队」，忙时却安静地排进 `pi.inbox`，这一轮结束后才生效。
+- 根因：`harness::inbox::is_display_only` 判的是「没有 `model` / `head` / `edits`」，
+  而 context-edit 的 write 只要有 `edits` 就不算 display-only，`admit_locked` 于是走排队分支。
+- 解：命令里在**同一把写锁内**显式判 `pi.live.run`（`conversation_is_busy`）→ `Conflict`；
+  别把 `is_display_only` 改宽（inbox 的所有排队判定都挂在它上面）。
+
+## 2026-12-24 · 幂等重放被「忙时 409」挡在门外
+
+- 症状：客户端重发同一个 `requestId`，明明第一次成功了，却收到 409；重试永远 409。
+- 根因：判忙写在幂等锚之前 —— 重放路径被当成新请求。
+- 解：顺序钉死「会话存在 → 锚命中回执 → 判忙 → 校验」；`ctx167_a_replay_is_answered_even_while_the_session_is_busy`
+  用负向哨兵守着（把判忙挪到锚之前，这条必红）。
+
+## 2026-12-25 · 拿 faux 场景证明「模型取材变了」是空转
+
+- 症状：`NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=…` 的判据全绿，但没人能说出 provider 到底
+  收到了什么；把 `active_messages` 的 `omit => continue` 删掉，场景判据照样绿。
+- 根因：faux provider 只有脚本队列，**不记录请求**；场景看的是 SSE / 快照，不是取材。
+- 解：取材取证只走 `FakeBackend::requests()`（`crates/Pi/Durable/tests/context_edit_generation.rs`）；
+  场景那层只声明它覆盖 SSE / 快照 / 能力门。
+
+## 2026-12-25 · `scan_entries` 新的在前，别把下标当时间顺序
+
+- 症状：想断言「exclude 在前、restore 在后」，按下标取到反的，判据红在 `action` 上。
+- 根因：`Storage::scan_entries` 的默认顺序是新的在前（`/v1/entries` 同一口径）。
+- 解：涉及「先后」时先按 `id` 升序排一次，再断言（而且顺序本来就该由 id 表达，不由数组位置）。

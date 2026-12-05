@@ -368,7 +368,10 @@ fn assemble_in(
                 )
                 .with_actor(driver_actor.clone())
                 .with_event_sink(sink)
-                .with_materials(materials.clone()),
+                .with_materials(materials.clone())
+                // #160 A：工具链上的 hook 帧（beforeTool gate fail-closed / afterTool）
+                // 与扩展工具执行（call_tool_resumed）都从同一个扩展运行时走。
+                .with_ext(ext.clone()),
             ) as Arc<dyn TurnDriver>
         }
     }) as Arc<dyn Fn(Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>) -> Arc<dyn TurnDriver> + Send + Sync>;
@@ -384,6 +387,22 @@ fn assemble_in(
         provider_kind: kind,
         completions: tokio::sync::broadcast::channel(64).0,
     })
+}
+
+/// #160 A：一次性装上扩展的工具面（tool hook 链 + 扩展工具执行）。
+trait WithExt {
+    fn with_ext(self, ext: Option<Arc<library_extend::Runtime>>) -> Self;
+}
+
+impl WithExt for HarnessTurnDriver {
+    fn with_ext(self, ext: Option<Arc<library_extend::Runtime>>) -> Self {
+        match ext {
+            Some(ext) => self
+                .with_tool_hooks(ext.tool_hooks())
+                .with_extension_tools(ext),
+            None => self,
+        }
+    }
 }
 
 /// 默认的每调用环境工厂：本地执行环境 + 内置工具，cwd 固定为装配时的 cwd。

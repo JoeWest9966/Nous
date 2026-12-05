@@ -328,13 +328,23 @@ impl nous_sessions::routes::Host for AppState {
 
     /// #139 B2：`/v1/tasks/:id/signal` 用的任务提交点。现造一个（包一层同一个 `Arc<Session>`
     /// 与生产钟），让 signal 投递与其它写入共用同一把存储锁。
+    ///
+    /// #160 C：把宿主的 signal 定义表一起接上，按名字调用的面（`signal_named` /
+    /// `read_signal_named`）也在生产路径上可用。
     fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>> {
         AppState::durable_session(self).map(|session| {
-            Arc::new(pi_durable::session::tasks::TaskHost::new(
-                session,
-                crate::clock::system_clock(),
-            ))
+            Arc::new(
+                pi_durable::session::tasks::TaskHost::new(session, crate::clock::system_clock())
+                    .with_signal_registry(
+                        AppState::signals(self).clone() as Arc<dyn pi_durable::tasks::signals::SignalRegistry>
+                    ),
+            )
         })
+    }
+
+    /// #160 C：signal 名字 / 版本 / schema / 归属的唯一解析来源。
+    fn signal_registry(&self) -> Option<Arc<dyn pi_durable::tasks::signals::SignalRegistry>> {
+        Some(AppState::signals(self).clone() as Arc<dyn pi_durable::tasks::signals::SignalRegistry>)
     }
 }
 

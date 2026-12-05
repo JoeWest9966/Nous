@@ -64,9 +64,14 @@ fn seeded_source() -> Arc<FakeSource> {
         json!({ "id": 51, "conversationId": 1, "type": "input", "status": "queued", "requestId": "r-1" }),
         json!({ "id": 52, "conversationId": 1, "type": "input", "status": "queued", "requestId": "r-2" }),
     ];
+    // `#160` F2：`pi.inbox` 的项是**真 `InboxItem`** `{mode, id, content, entry?, onAbort?}`，
+    // 数组顺序就是队列顺序（旧的 `{submissionId}` 形状已经不存在了）。
     let documents = vec![json!({
         "documentId": 90, "kind": "pi.inbox", "key": "",
-        "value": { "items": [{ "submissionId": 51 }, { "submissionId": 52 }] }
+        "value": { "items": [
+            { "mode": "steer", "id": 51, "content": "先答这个", "onAbort": "keep" },
+            { "mode": "followUp", "id": 52, "content": "之后再说" }
+        ] }
     })];
     Arc::new(FakeSource {
         sessions: vec![item(1, "contract")],
@@ -168,7 +173,8 @@ async fn the_first_frame_is_a_complete_baseline_at_one_cut() {
         json!("too big")
     );
 
-    // 队列顺序由 id 给出，不靠下标。
+    // 还在队列里的提交按 id 升序给出；**队列顺序**看 `pi.inbox.items[]` 的数组顺序（#160 F1），
+    // 不看这个数组的下标。
     let submissions = snapshot["submissions"].as_array().unwrap();
     assert_eq!(submissions.len(), 2);
     assert_eq!(submissions[0]["id"], json!(51));
@@ -188,7 +194,13 @@ async fn the_first_frame_is_a_complete_baseline_at_one_cut() {
 
     // 会话作用域文档（pi.inbox）与 context 边界。
     assert_eq!(snapshot["documents"][0]["kind"], json!("pi.inbox"));
-    assert_eq!(snapshot["documents"][0]["value"]["items"][0]["submissionId"], json!(51));
+    // 队列项的身份是 `id`，顺序是数组顺序（`#160` F1/F2）。
+    assert_eq!(snapshot["documents"][0]["value"]["items"][0]["mode"], json!("steer"));
+    assert_eq!(snapshot["documents"][0]["value"]["items"][0]["id"], json!(51));
+    assert_eq!(
+        snapshot["documents"][0]["value"]["items"][1]["mode"],
+        json!("followUp")
+    );
     assert_eq!(snapshot["context"]["startEntryId"], json!(30));
     assert_eq!(snapshot["context"]["boundary"]["kind"], json!("pi.reset"));
 }
@@ -263,6 +275,216 @@ async fn seq_gaps_are_not_frame_loss_and_a_replay_is_byte_identical() {
     state.publish_publication(&publication).expect("投影");
     let replay = (next_frame(&mut stream).await, next_frame(&mut stream).await);
     assert_eq!(replay, gap, "同 seq 同载荷 = 同一帧，重放不许拼出第二条气泡");
+}
+
+/// `#160` F6 负向一：重连拿到的 `snapshot` 是**替换基线**，不是叠在旧基线上的增量。
+///
+/// 用**真源**（`ImportedSource` 读同一份 `nous.db`）而不是假源：这里要证明的正是
+/// 「两次连接之间别人提交了东西，新快照仍然是完整历史」。若实现退化成「只发增量」，
+/// 第二次的 `entries` 就只剩新那条。
+#[tokio::test]
+async fn f160_a_reconnect_snapshot_replaces_the_baseline_instead_of_extending_it() {
+    fn user_entry(id: i64, text: &str, at: i64) -> Value {
+        json!({
+            "id": id,
+            "conversationId": 1,
+            "kind": "pi.user",
+            "model": [{ "role": "user", "content": text, "timestamp": at }],
+        })
+    }
+    fn entry_ids(snapshot: &Value) -> Vec<i64> {
+        snapshot["entries"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|entry| entry["id"].as_i64())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nous.db");
+    let session = pi_durable::session::Session::open(&path).unwrap();
+    session
+        .commit(
+            vec![
+                pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+                pi_durable::StorageWrite::Entry(user_entry(11, "one", 1_700_000_000_000)),
+            ],
+            pi_durable::session::CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    drop(session);
+
+    let source = nous_sessions::source::ImportedSource::open(&path).unwrap();
+    let app = router(AppState::with_source(source));
+
+    let mut stream = open(&app).await;
+    let first = next_frame(&mut stream).await;
+    assert_eq!(first["type"], json!("snapshot"));
+    assert_eq!(entry_ids(&first), vec![11]);
+    // 断掉：模拟桌面重连（不是继续读同一条流）。
+    drop(stream);
+
+    // 期间另一个写者往同一份库追加一条（真提交，不是假源的静态数组）。
+    let session = pi_durable::session::Session::open(&path).unwrap();
+    session
+        .commit(
+            vec![pi_durable::StorageWrite::Entry(user_entry(
+                12,
+                "two",
+                1_700_000_001_000,
+            ))],
+            pi_durable::session::CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    drop(session);
+
+    let mut again = open(&app).await;
+    let second = next_frame(&mut again).await;
+    assert_eq!(second["type"], json!("snapshot"));
+    assert!(
+        second["seq"].as_i64().unwrap() > first["seq"].as_i64().unwrap(),
+        "切点要前进：{} → {}",
+        first["seq"],
+        second["seq"]
+    );
+    assert_eq!(
+        entry_ids(&second),
+        vec![12, 11],
+        "替换基线 = 完整历史（新的在前）；只剩 [12] 说明实现把它当增量了"
+    );
+}
+
+/// `#160` F6 负向二：同一个 entry id 再写一次必须**被拒**（不许悄悄覆盖，也不许留两行）。
+///
+/// 客户端的去重是「按身份（seq + 对象 id）」；这条保证的是另一半：引擎不会给同一个身份
+/// 造出第二个版本的记录。
+#[tokio::test]
+async fn f160_a_duplicate_entry_id_is_refused_and_leaves_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nous.db");
+    let session = pi_durable::session::Session::open(&path).unwrap();
+    let entry = |text: &str| {
+        json!({
+            "id": 11,
+            "conversationId": 1,
+            "kind": "pi.user",
+            "model": [{ "role": "user", "content": text, "timestamp": 1 }],
+        })
+    };
+    session
+        .commit(
+            vec![
+                pi_durable::StorageWrite::Conversation(json!({ "id": 1 })),
+                pi_durable::StorageWrite::Entry(entry("one")),
+            ],
+            pi_durable::session::CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+    let refused = session
+        .commit(
+            vec![pi_durable::StorageWrite::Entry(entry("again"))],
+            pi_durable::session::CommitOptions::default(),
+        )
+        .await
+        .expect("拒绝不是 Err（`CommitOutcome::refused`），会话照常活着");
+    assert!(
+        refused.refused.is_some(),
+        "同一 entry id 再写一次必须被拒：{refused:?}"
+    );
+    assert_eq!(refused.stored, 0, "被拒的批一个字都不落");
+    drop(session);
+
+    let source = nous_sessions::source::ImportedSource::open(&path).unwrap();
+    let app = router(AppState::with_source(source));
+    let mut stream = open(&app).await;
+    let snapshot = next_frame(&mut stream).await;
+    let entries = snapshot["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "基线里不许留两行：{entries:?}");
+    assert_eq!(
+        entries[0]["model"][0]["content"],
+        json!("one"),
+        "被拒的写不许覆盖原文"
+    );
+}
+
+/// `#160` F6 负向三：一条提交可以产出**多帧**（同一 `seq`、单提交不带 `seqFrom`），也可以
+/// **一帧都没有**（客户端不许把 `seq + 1` 当成「下一帧」）。
+#[tokio::test]
+async fn f160_one_commit_may_emit_several_frames_and_a_quiet_commit_emits_none() {
+    let state = AppState::with_source(seeded_source());
+    let app = router(state.clone());
+    let mut stream = open(&app).await;
+    let _ = next_frame(&mut stream).await;
+
+    let entry = json!({
+        "id": 61, "conversationId": 1, "kind": "pi.user",
+        "model": [{ "role": "user", "content": "again", "timestamp": 0 }]
+    });
+    let submission = json!({
+        "id": 71, "conversationId": 1, "type": "input",
+        "status": "unanswered", "reason": "model_error", "detail": "boom"
+    });
+    state
+        .publish_publication(&pi_durable::session::publish::CommitPublication::new(
+            130,
+            vec![
+                pi_durable::session::publish::CommitChange::Entry(
+                    serde_json::from_value(entry).unwrap(),
+                ),
+                pi_durable::session::publish::CommitChange::Submission(
+                    serde_json::from_value(submission).unwrap(),
+                ),
+            ],
+        ))
+        .expect("投影");
+    let frames = [
+        next_frame(&mut stream).await,
+        next_frame(&mut stream).await,
+        next_frame(&mut stream).await,
+    ];
+    assert_eq!(frames[0]["type"], json!("message_start"));
+    assert_eq!(frames[1]["type"], json!("entry_appended"));
+    assert_eq!(frames[2]["type"], json!("submission"));
+    for frame in &frames {
+        assert_eq!(frame["seq"], json!(130), "多帧同属一条提交：{frame}");
+        assert!(
+            frame.get("seqFrom").is_none(),
+            "单提交帧不带 seqFrom：{frame}"
+        );
+    }
+
+    // 一帧都不产的提交（空 publication 是「0 帧」的极限情形）：后面的帧照常到达。
+    state
+        .publish_publication(&pi_durable::session::publish::CommitPublication::new(
+            131,
+            Vec::new(),
+        ))
+        .expect("投影");
+    let later = json!({
+        "id": 62, "conversationId": 1, "kind": "pi.user",
+        "model": [{ "role": "user", "content": "later", "timestamp": 0 }]
+    });
+    state
+        .publish_publication(&pi_durable::session::publish::CommitPublication::new(
+            132,
+            vec![pi_durable::session::publish::CommitChange::Entry(
+                serde_json::from_value(later).unwrap(),
+            )],
+        ))
+        .expect("投影");
+    let next = next_frame(&mut stream).await;
+    assert_eq!(
+        next["seq"],
+        json!(132),
+        "131 一帧都没有：客户端不许等 `130 + 1` / `131 + 1`"
+    );
 }
 
 /// 票面 §3 的负向哨兵：慢消费者**不得继续跳帧**。
@@ -403,6 +625,9 @@ async fn capabilities_declare_agent_granularity() {
     assert_eq!(agent["features"]["steer"], json!(false));
     assert_eq!(agent["features"]["compaction"]["configure"], json!(true));
     assert_eq!(agent["features"]["compaction"]["manual"], json!(false));
+    // #167：会话上下文排除（`POST /v1/sessions/:id/context/exclusions`）已落地。
+    // 老客户端不读这一格，行为不变；Desk 只凭它决定要不要显示排除/恢复入口。
+    assert_eq!(agent["features"]["contextExclusions"], json!(true));
     assert_eq!(agent["features"]["nestedTools"]["snapshot"], json!(true));
     assert_eq!(agent["features"]["nestedTools"]["events"], json!(false));
     assert_eq!(agent["features"]["backgroundTasks"]["signal"], json!(true));

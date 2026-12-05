@@ -1,0 +1,114 @@
+{
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "run": {
+          "afterRun": {
+            "tasks": [
+              701
+            ]
+          },
+          "inputs": [],
+          "taskId": 70,
+          "turns": 1
+        }
+      }
+    }
+  ],
+  "entries": [
+    {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
+      "id": 11,
+      "kind": "pi.assistant",
+      "model": [
+        {
+          "content": [
+            {
+              "text": "done, hooks still running",
+              "type": "text"
+            }
+          ],
+          "role": "assistant",
+          "timestamp": 1700000000001
+        }
+      ],
+      "parent": null,
+      "text": "done, hooks still running"
+    },
+    {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
+      "id": 10,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "run the checks",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "run the checks"
+    }
+  ],
+  "live": {
+    "run": {
+      "afterRun": {
+        "tasks": [
+          701
+        ]
+      },
+      "inputs": [],
+      "taskId": 70,
+      "turns": 1
+    }
+  },
+  "seq": 2,
+  "session": {
+    "archived": null,
+    "busy": "pending",
+    "id": 1,
+    "last": {
+      "id": 11,
+      "kind": "pi.assistant",
+      "text": "done, hooks still running"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000001
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": true,
+      "conversationId": 1,
+      "id": 701,
+      "input": {},
+      "kind": "pi.afterRun",
+      "restarts": 1,
+      "state": {
+        "checkpoint": {
+          "phase": "run"
+        },
+        "status": "pending"
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}

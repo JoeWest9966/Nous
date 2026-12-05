@@ -1005,7 +1005,7 @@ async fn c4_after_response_observes_every_terminal_message_before_classification
 // ── 判据 3：onYield 续跑 / 排队用户消息优先 / 任务决定回答 ────────────────
 
 #[tokio::test]
-async fn c4_on_yield_continuation_keeps_inputs_open_and_gives_a_fresh_stretch() {
+async fn c4_on_yield_continuation_keeps_inputs_open_and_answers_the_last_stretch() {
     let path = temp_db("continue");
     let session = Arc::new(Session::open(&path).unwrap());
     seed_base(&session).await;
@@ -1175,7 +1175,7 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
         json!("allSettled")
     );
 
-    // 跑评审任务 → 「太短，继续」；generation 续跑并给出第二个答案，再评一次（这次放行）。
+    // 跑评审任务 → 「太短，继续」；#160 E：旧任务收尾，run 交给 successor，它再问一次。
     let tasks_now = tasks(&path);
     let review_id = tasks_now
         .iter()
@@ -1187,8 +1187,18 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
         .await
         .unwrap();
     let record = pump_generation(&scheduler, &clock, task_id).await;
-    assert_eq!(status_of(&record), TaskStatus::Waiting);
-    assert_eq!(backend.stream_count(), 2, "评审说继续 → 同一 run 里再问一次");
+    assert_eq!(
+        status_of(&record),
+        TaskStatus::Terminal,
+        "续跑不只交出 run：旧 generation 自己也收尾（spec §8.3）"
+    );
+    let successor = generation::current_run_task(&session, 100)
+        .await
+        .expect("`pi.live.run` 指向 successor");
+    assert_ne!(successor, task_id, "续跑是另一条 generation 任务");
+    let record = pump_generation(&scheduler, &clock, successor).await;
+    assert_eq!(status_of(&record), TaskStatus::Waiting, "successor 停在 yield 等评审");
+    assert_eq!(backend.stream_count(), 2, "评审说继续 → 同一条 run 里再问一次");
     let review_id = tasks(&path)
         .iter()
         .filter(|task| task.kind == "app.review")
@@ -1199,7 +1209,7 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
         .run_task_now(review_id, InvocationMode::Run)
         .await
         .unwrap();
-    let record = pump_generation(&scheduler, &clock, task_id).await;
+    let record = pump_generation(&scheduler, &clock, successor).await;
     assert_eq!(status_of(&record), TaskStatus::Terminal);
     assert_eq!(record.state["outcome"]["status"], json!("completed"));
     assert!(
@@ -1228,6 +1238,266 @@ async fn c4_on_yield_task_decides_the_answer_while_inputs_stay_open() {
     // 评审任务读到的正是 `run.yield.answer` 指的那条。
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen, vec!["Yes.".to_string(), "Yes: the build passed and the tests are green.".to_string()]);
+    drop(scheduler);
+}
+
+// ── #160 E：`onYield` 续跑 = successor generation（spec §8.3）────────────
+
+/// 造一个「续跑刚交接完」的现场：只驱动旧 generation，不跟着 successor 往下跑。
+///
+/// 返 `(旧任务记录, successor 记录, 续跑那条 user entry)`。
+async fn handover_fixture(
+    path: &PathBuf,
+    script: Vec<Step>,
+    with_tool_round: bool,
+) -> (TaskRecord, TaskRecord, Value) {
+    let session = Arc::new(Session::open(path).unwrap());
+    seed_base(&session).await;
+    drop(session);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(script);
+    let hook = TestHook::new("reviewer", vec![HookName::OnYield])
+        .on_yield(vec![Some(YieldAnswer::Continue(json!("Look again.")))]);
+    let hooks = StaticGenerationHooks::new(vec![hook]);
+    let (session, scheduler) = open_scheduler(
+        path,
+        clock.clone(),
+        backend.clone() as Arc<dyn GenerationBackend>,
+        hooks,
+    )
+    .await;
+    let first = generation::start(&session, &scheduler, &input_at(300))
+        .await
+        .unwrap();
+    let record = pump_generation(&scheduler, &clock, first).await;
+    assert_eq!(
+        status_of(&record),
+        TaskStatus::Terminal,
+        "续跑之后旧任务自己收尾（§8.3「removes `generation`」）"
+    );
+    let all = tasks(path);
+    let generations: Vec<_> = all
+        .into_iter()
+        .filter(|task| task.kind == "pi.generation")
+        .collect();
+    assert_eq!(generations.len(), 2, "续跑起 successor generation");
+    let successor = generations
+        .into_iter()
+        .find(|task| task.id != first)
+        .expect("successor");
+    let continuation = entries(path)
+        .into_iter()
+        .find(|entry| entry["kind"] == json!("pi.user") && entry["id"] != json!(5))
+        .expect("续跑那条 pi.user entry");
+    drop(scheduler);
+    if with_tool_round {
+        // 工具轮把 `run.turns` 推到 1；续跑要把它归 0（每段一整份预算）。
+        assert_eq!(live(path)["run"]["turns"], json!(0));
+    }
+    (record, successor, continuation)
+}
+
+/// E-1：续跑**新建** successor generation 任务，旧任务收尾并交出 `pi.live.run`。
+#[tokio::test]
+async fn e160_on_yield_continuation_starts_a_successor_generation_and_hands_over_the_run() {
+    let path = temp_db("e160successor");
+    // 一轮工具（turns→1）之后答一个短回答，`onYield` 说继续。
+    let (record, successor, continuation) = handover_fixture(
+        &path,
+        vec![
+            Step::Tools(vec![("lookup".into(), json!({}))]),
+            Step::Text("short".into()),
+        ],
+        true,
+    )
+    .await;
+
+    // 旧任务：`completed` + 第一段答案的 entry id。
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    let answer = record.state["outcome"]["result"]["entryId"]
+        .as_i64()
+        .expect("旧任务答上的 entryId");
+    assert_eq!(assistant_text(
+        entries(&path)
+            .iter()
+            .find(|entry| entry["id"] == json!(answer))
+            .expect("旧任务的答案在转录里")
+    ), "short");
+
+    // successor：会话-owned、`pending` / `prepare` / `attempt: 1`、答案 id 留 0 哨兵。
+    assert_eq!(status_of(&successor), TaskStatus::Pending);
+    assert_eq!(successor.owner, None, "successor 归会话（不是旧任务的子任务）");
+    assert_eq!(successor.state["checkpoint"]["phase"], json!("prepare"));
+    assert_eq!(successor.state["checkpoint"]["attempt"], json!(1));
+    assert_eq!(successor.version, 3);
+    assert_eq!(
+        successor.input["entryId"],
+        json!(0),
+        "答案 id 由它自己那次提交铸（0 = 提交点 mint 的哨兵）"
+    );
+    assert_eq!(successor.input["submission"], json!(200));
+    assert_eq!(successor.input["inputs"], json!([200]), "run 的输入跟着走");
+
+    // run 交接：`taskId` 换、`turns` 归 0、`inputs` 原样、不再有 generation/tools。
+    let live_now = live(&path);
+    assert_eq!(live_now["run"]["taskId"], json!(successor.id));
+    assert_eq!(live_now["run"]["turns"], json!(0), "每段一整份 maxTurns 预算");
+    assert_eq!(live_now["run"]["inputs"], json!([200]));
+    assert!(
+        live_now.get("generation").is_none(),
+        "交接后不在跑：{live_now}"
+    );
+    assert!(live_now.get("tools").is_none());
+
+    // 转录：答案先、续跑 user 后（上下文最后一条必须是 user）。
+    assert_eq!(continuation["model"][0]["content"], json!("Look again."));
+    assert!(
+        continuation.get("submissionId").is_none(),
+        "续跑不是用户提交"
+    );
+    assert!(
+        continuation["id"].as_i64().unwrap() > answer,
+        "续跑 entry 必须排在答案之后"
+    );
+
+    // 输入还开着：结算落在最终 successor（spec §8.3 / §6）。
+    assert_eq!(submission(&path)["status"], json!("placed"), "旧任务不许结算别人的输入");
+}
+
+/// E-2：崩溃窗口 —— 交接落库后 kill -9，重开从 successor 链续跑，不重跑已 yield 的那一段。
+#[tokio::test]
+async fn e160_a_crash_after_the_handover_resumes_the_successor_without_redoing_the_stretch() {
+    let path = temp_db("e160crash");
+    let (first, successor, _) = handover_fixture(
+        &path,
+        vec![Step::Text("short".into())],
+        false,
+    )
+    .await;
+    let first_answer = first.state["outcome"]["result"]["entryId"]
+        .as_i64()
+        .unwrap();
+
+    // 「kill -9」= 丢掉全部内存态、同一份库重开；这一轮只有 successor 会发请求。
+    let clock = Arc::new(ManualClock::new(1_000));
+    let resumed = FakeBackend::new(vec![Step::Text("resumed answer".into())]);
+    let outcome = generation::run_generation_with(
+        Arc::new(Session::open(&path).unwrap()),
+        clock,
+        resumed.clone() as Arc<dyn GenerationBackend>,
+        StaticGenerationHooks::new(Vec::new()),
+        input_at(300),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        resumed.stream_count(),
+        1,
+        "只续跑 successor：已经 yield 的那一段不重发请求"
+    );
+    let request = resumed.requests().remove(0);
+    assert_eq!(
+        request.last().unwrap()["content"],
+        json!("Look again."),
+        "续跑的上下文接在续跑 entry 之后：{request:#?}"
+    );
+    let all = entries(&path);
+    let assistants: Vec<_> = all
+        .iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 2, "一共两段答案，没有重跑：{all:#?}");
+    assert_eq!(assistant_text(assistants[0]), "short");
+    assert_eq!(assistant_text(assistants[1]), "resumed answer");
+    assert_eq!(assistants[0]["id"], json!(first_answer), "第一段答案原地不动");
+
+    // 结算落在最终 successor 的答案上。
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    assert_eq!(submission(&path)["status"], json!("done"));
+    assert_eq!(submission(&path)["answer"], assistants[1]["id"]);
+    assert_eq!(outcome.entry_id, assistants[1]["id"].as_i64());
+    // 两条 generation 都终态；旧的 outcome 仍是第一段答案。
+    let generations: Vec<_> = tasks(&path)
+        .into_iter()
+        .filter(|task| task.kind == "pi.generation")
+        .collect();
+    assert_eq!(generations.len(), 2);
+    for task in &generations {
+        assert_eq!(status_of(task), TaskStatus::Terminal);
+    }
+    assert_eq!(generations[1].id, successor.id);
+    assert_eq!(
+        generations[0].state["outcome"]["result"]["entryId"],
+        json!(first_answer)
+    );
+    assert_eq!(
+        generations[1].state["outcome"]["result"]["entryId"],
+        assistants[1]["id"]
+    );
+    assert!(
+        live(&path).get("run").is_none(),
+        "最终 successor 的 final 边界把 run 收了"
+    );
+}
+
+/// E-3：abort 的范围 = successor 链上**活着**的那个（旧任务已终态，不被重开、不被再 abort）。
+#[tokio::test]
+async fn e160_abort_after_the_handover_reaches_only_the_live_successor() {
+    let path = temp_db("e160abort");
+    let (first, successor, _) = handover_fixture(&path, vec![Step::Text("short".into())], false)
+        .await;
+    let first_answer = first.state["outcome"]["result"]["entryId"]
+        .as_i64()
+        .unwrap();
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(vec![Step::Text("never arrives".into())]);
+    let (_, scheduler) = open_scheduler(
+        &path,
+        clock.clone(),
+        backend.clone() as Arc<dyn GenerationBackend>,
+        StaticGenerationHooks::new(Vec::new()),
+    )
+    .await;
+    // 范围：链上**活着**的只有 successor（旧任务已终态 —— abort 不再追进去）。
+    let live_ids: Vec<i64> = tasks(&path)
+        .into_iter()
+        .filter(|task| status_of(task) != TaskStatus::Terminal)
+        .map(|task| task.id)
+        .collect();
+    assert_eq!(live_ids, vec![successor.id], "abort 的范围只有 successor 链上活的那个");
+
+    // 生产 abort（spec §5.4 `Conversation.abort()`）：mark + 收尾。
+    scheduler.abort_conversation(2, false).await.unwrap();
+    generation::drive_to_end(&scheduler, successor.id, clock.clone())
+        .await
+        .unwrap();
+    let record = scheduler
+        .host()
+        .load(successor.id)
+        .await
+        .unwrap()
+        .expect("successor");
+    assert_eq!(status_of(&record), TaskStatus::Terminal);
+    assert_eq!(record.state["outcome"]["status"], json!("aborted"));
+    let after = tasks(&path);
+    let old = after.iter().find(|task| task.id == first.id).unwrap();
+    assert!(!old.abort_requested, "旧任务已终态：abort 不再追进去");
+    assert_eq!(backend.stream_count(), 0, "abort 之后不许再发请求");
+    assert_eq!(submission(&path)["status"], json!("unanswered"));
+    assert_eq!(submission(&path)["reason"], json!("aborted"));
+    let assistants: Vec<_> = entries(&path)
+        .into_iter()
+        .filter(|entry| entry["kind"] == json!("pi.assistant"))
+        .collect();
+    assert_eq!(assistants.len(), 1, "abort 不用伪造一条假答案");
+    assert_eq!(assistants[0]["id"], json!(first_answer));
+    assert!(
+        live(&path).get("run").is_none(),
+        "abort 收敛之后 run 要收掉：{}",
+        live(&path)
+    );
     drop(scheduler);
 }
 

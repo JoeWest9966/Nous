@@ -21,6 +21,8 @@
 //! 会拒绝。同种 signal 的第二次等待用新 key（`ci-1` / `ci-2`）。webhook 重试打同一个 key 得
 //! `duplicate`，不重复唤醒。
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -62,15 +64,66 @@ impl std::fmt::Display for SignalError {
 
 impl std::error::Error for SignalError {}
 
-/// `defineSignal({name, version, schema})` 的产物。上游 `SignalToken<T>`。
+/// 旧版本值的迁移回调（上游 `migrate: (value, fromVersion) => Static<S>`，#160 C）。
 ///
-/// `T`（值的静态类型）在 Rust 里由调用点自己的类型承担，不塞进这个 token；token 只持
-/// 名字 / 版本 / schema，这三样是投递与读取时真正用得着的。
-#[derive(Clone, Debug, PartialEq)]
+/// 把 `from_version` 存下的值迁到 token 当前版本的形状。`Err` = 上游的 throw
+/// （spec §5.7 Reading：a missing or throwing `migrate` … throws）。
+pub trait SignalMigrator: Send + Sync {
+    fn migrate(&self, value: &Value, from_version: i64) -> Result<Value, String>;
+}
+
+/// 函数形态的 [`SignalMigrator`]（判据与扩展侧用）。
+pub fn signal_migrator(
+    f: impl Fn(&Value, i64) -> Result<Value, String> + Send + Sync + 'static,
+) -> Arc<dyn SignalMigrator> {
+    type MigrateFn = dyn Fn(&Value, i64) -> Result<Value, String> + Send + Sync;
+    // 闭包装箱：包一层捕获环境的适配器（`Box<dyn Fn>` 没法直接当 trait 对象用）。
+    struct Boxed(std::sync::Mutex<Box<MigrateFn>>);
+    impl SignalMigrator for Boxed {
+        fn migrate(&self, value: &Value, from_version: i64) -> Result<Value, String> {
+            (self.0.lock().expect("migrator poisoned"))(value, from_version)
+        }
+    }
+    Arc::new(Boxed(std::sync::Mutex::new(Box::new(f))))
+}
+
+/// `defineSignal({name, version, schema, migrate})` 的产物。上游 `SignalToken<T>`。
+///
+/// `T`（值的静态类型）在 Rust 里由调用点自己的类型承担，不塞进这个 token；token 持
+/// 名字 / 版本 / schema / 可选 `migrate` —— 投递、读取（含迁移）真正用得着的四样。
+///
+/// 相等性只比名字 / 版本 / schema：两个同形但换了 migrator 的 token 视为相等
+/// （migrator 是行为，不是身份；上游对象相等在这里没有对应物）。
+#[derive(Clone)]
 pub struct SignalToken {
     name: String,
     version: i64,
     schema: Value,
+    migrate: Option<Arc<dyn SignalMigrator>>,
+    /// 装出这个定义的扩展名（内置 / 直接 `define_signal` 是 `None`）。
+    owner: Option<String>,
+    /// 归属扩展的进程当前可达吗。不可达时**迁移跑不了**（migrate 是扩展代码），
+    /// 但同版本的值照旧可读 —— 见 [#160 C]「扩展进程不可达」那一格。
+    owner_available: bool,
+}
+
+impl std::fmt::Debug for SignalToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignalToken")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("schema", &self.schema)
+            .field("migrate", &self.migrate.is_some())
+            .field("owner", &self.owner)
+            .field("owner_available", &self.owner_available)
+            .finish()
+    }
+}
+
+impl PartialEq for SignalToken {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.version == other.version && self.schema == other.schema
+    }
 }
 
 impl SignalToken {
@@ -101,6 +154,48 @@ impl SignalToken {
     pub fn memo_name(&self, key: &str) -> String {
         memo_name(&self.name, key)
     }
+
+    /// 读取时能不能迁移旧版本的值。
+    ///
+    /// 归属扩展不可达时**不能**：`migrate` 是扩展代码，进程不在就没法跑。同版本的值不受影响。
+    pub fn has_migrator(&self) -> bool {
+        self.migrate.is_some() && self.owner_available
+    }
+
+    /// 装出它的扩展名（内置 / 直接 `define_signal` 是 `None`）。
+    pub fn owner(&self) -> Option<&str> {
+        self.owner.as_deref()
+    }
+
+    /// 归属扩展的进程当前可达吗。没有归属恒 `true`（内置 signal 不依赖扩展进程）。
+    pub fn owner_available(&self) -> bool {
+        self.owner_available
+    }
+
+    /// 装上迁移回调（上游 `defineSignal({..., migrate})` 的可选项）。
+    pub fn with_migrator(mut self, migrator: Arc<dyn SignalMigrator>) -> Self {
+        self.migrate = Some(migrator);
+        self
+    }
+
+    /// 从注册表定义构造（名字 / 版本 / schema / migrate / 归属一次到位）。
+    ///
+    /// 归属扩展**不可达**时把 `migrate` 摘掉：留着一个永远跑不了的回调只会把
+    /// 「进程不在」误报成「迁移失败」。
+    pub fn from_definition(definition: &SignalDefinition, owner_available: bool) -> Self {
+        Self {
+            name: definition.name.clone(),
+            version: definition.version,
+            schema: definition.schema.clone(),
+            migrate: if owner_available {
+                definition.migrate.clone()
+            } else {
+                None
+            },
+            owner: definition.extension.clone(),
+            owner_available,
+        }
+    }
 }
 
 /// 构造一个 `SignalToken`。上游 `defineSignal()`。
@@ -129,6 +224,9 @@ pub fn define_signal(
         name,
         version,
         schema,
+        migrate: None,
+        owner: None,
+        owner_available: true,
     })
 }
 
@@ -441,4 +539,413 @@ fn matches_schema(schema: &Value, value: &Value) -> bool {
 /// 公开给 `read_signal` 的 schema 校验口（与投递同一个校验器）。
 pub fn value_matches_schema(token: &SignalToken, value: &Value) -> bool {
     matches_schema(&token.schema, value)
+}
+
+// ── 旧版本值的读取与迁移（#160 C，spec §5.7 Reading） ─────────────────────────────
+
+/// `readSignal()` / 按名字解析 signal 的失败（#160 C）。
+///
+/// 逐字对齐上游「a missing or throwing `migrate`, an invalid result, or a stored version
+/// newer than the token's throws」的四种情况 + 同版本不合 schema；另加两个**解析期**的
+/// 情况（名字没注册、归属扩展不可达），它们也不许混成 `missing_task` —— 那是「任务记录
+/// 不存在」的意思，与 signal 定义无关。
+///
+/// 错误落在哪由调用方决定（spec：任务 phase fault / `execute()` 的 `tool_error` /
+/// `beforeTool` 拒）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignalAccessError {
+    /// 名字没有注册的定义（上游里就是「token 不存在」）。
+    NoDefinition {
+        signal: String,
+    },
+    /// 定义在，但装出它的扩展进程不可达：旧版本的值迁不动（`migrate` 是扩展代码）。
+    OwnerUnavailable {
+        signal: String,
+        extension: String,
+    },
+    /// 存的版本比 token 新。
+    NewerStored {
+        signal: String,
+        stored: i64,
+        token: i64,
+    },
+    /// 旧版本的值，但定义没带 `migrate`。
+    NoMigrator {
+        signal: String,
+        stored: i64,
+        token: i64,
+    },
+    /// `migrate` 回调抛了。
+    MigrationFailed {
+        signal: String,
+        from: i64,
+        message: String,
+    },
+    /// 迁移结果不合当前版本的 schema。
+    MigratedInvalid {
+        signal: String,
+        from: i64,
+    },
+    /// 同版本的值不合 schema。
+    SchemaMismatch {
+        signal: String,
+    },
+    /// 存的 memo 形状坏（没 `version` 之类）。不是迁移失败，是存储形状错。
+    MalformedMemo {
+        signal: String,
+        detail: String,
+    },
+}
+
+impl SignalAccessError {
+    /// 稳定短码（判据与日志用）：与变体一一对应。
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoDefinition { .. } => "no_definition",
+            Self::OwnerUnavailable { .. } => "owner_unavailable",
+            Self::NewerStored { .. } => "newer_stored",
+            Self::NoMigrator { .. } => "no_migrator",
+            Self::MigrationFailed { .. } => "migration_failed",
+            Self::MigratedInvalid { .. } => "migrated_invalid",
+            Self::SchemaMismatch { .. } => "schema_mismatch",
+            Self::MalformedMemo { .. } => "malformed_memo",
+        }
+    }
+}
+
+impl std::fmt::Display for SignalAccessError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoDefinition { signal } => {
+                write!(f, "no_definition: signal {signal} is not registered")
+            }
+            Self::OwnerUnavailable { signal, extension } => write!(
+                f,
+                "owner_unavailable: signal {signal} is owned by extension {extension}, whose process is not reachable"
+            ),
+            Self::NewerStored { signal, stored, token } => write!(
+                f,
+                "newer_stored: signal {signal} is stored at version {stored}, newer than token version {token}"
+            ),
+            Self::NoMigrator { signal, stored, token } => write!(
+                f,
+                "no_migrator: signal {signal} is stored at version {stored}; token is version {token} and defines no migrator"
+            ),
+            Self::MigrationFailed { signal, from, message } => {
+                write!(f, "migration_failed: signal {signal} migration from version {from} failed: {message}")
+            }
+            Self::MigratedInvalid { signal, from } => write!(
+                f,
+                "migrated_invalid: signal {signal} migrated from version {from} does not match the current schema"
+            ),
+            Self::SchemaMismatch { signal } => {
+                write!(f, "schema_mismatch: signal {signal} value does not match its schema")
+            }
+            Self::MalformedMemo { signal, detail } => {
+                write!(f, "malformed_memo: signal {signal} memo is malformed: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SignalAccessError {}
+
+/// `readSignal()` 的纯判定（spec §5.7 Reading）：读一个 key 已提交的状态，不等。
+///
+/// - 没东西来 → `None`；`expired` → [`SignalState::Expired`]；
+/// - 版本相同：schema 过 → [`SignalState::Value`]，不过 → [`SignalAccessError::SchemaMismatch`]；
+/// - 版本更旧（`stored < token`）：定义带 `migrate` 才迁；迁移是**读时行为**，不回写
+///   memo（spec：值读到任务结束为止都在；重开 / 重放每次读都按当前 token 版本恢复，
+///   不重复投递也不重复唤醒 —— 投递 / 唤醒只看「key 上有没有值」）；
+/// - 版本更新（`stored > token`）： [`SignalAccessError::NewerStored`]。
+///
+/// 存的 memo 形状坏 → [`TaskError::Shape`]。
+pub fn read_state(
+    record: &TaskRecord,
+    token: &SignalToken,
+    key: &str,
+) -> Result<Option<SignalState>, SignalAccessError> {
+    let entry = state::memo(record, &token.memo_name(key)).cloned();
+    read_entry(entry, token)
+}
+
+/// [`read_state`] 的入口：把 memo 值解出来。定义缺失（名字没注册）由调用方在拿 token
+/// 时先拒绝，不足读错误。
+fn read_entry(
+    entry: Option<Value>,
+    token: &SignalToken,
+) -> Result<Option<SignalState>, SignalAccessError> {
+    let Some(entry) = entry else {
+        return Ok(None);
+    };
+    if entry.get("expired").and_then(Value::as_bool) == Some(true) {
+        return Ok(Some(SignalState::Expired));
+    }
+    let Some(value) = entry.get("value").cloned() else {
+        return Ok(None);
+    };
+    let version = match entry.get("version").and_then(Value::as_i64) {
+        Some(version) => version,
+        None => {
+            return Err(SignalAccessError::MalformedMemo {
+                signal: token.name().to_string(),
+                detail: format!("no version: {entry}"),
+            })
+        }
+    };
+    let check = |value: &Value| {
+        if matches_schema(&token.schema, value) {
+            Ok(SignalState::Value(value.clone()))
+        } else {
+            Err(SignalAccessError::SchemaMismatch {
+                signal: token.name().to_string(),
+            })
+        }
+    };
+    if version == token.version() {
+        return check(&value).map(Some);
+    }
+    if version > token.version() {
+        return Err(SignalAccessError::NewerStored {
+            signal: token.name().to_string(),
+            stored: version,
+            token: token.version(),
+        });
+    }
+    // 旧版本：迁移。归属扩展不可达时迁移跑不了 —— 与「定义没带 migrate」分开报，
+    // 前者是宿主事实（进程不在），后者是代码事实（没写迁移）。
+    if !token.owner_available() {
+        if let Some(extension) = token.owner() {
+            return Err(SignalAccessError::OwnerUnavailable {
+                signal: token.name().to_string(),
+                extension: extension.to_string(),
+            });
+        }
+    }
+    let Some(migrator) = token.migrate.as_ref() else {
+        return Err(SignalAccessError::NoMigrator {
+            signal: token.name().to_string(),
+            stored: version,
+            token: token.version(),
+        });
+    };
+    let migrated = migrator
+        .migrate(&value, version)
+        .map_err(|message| SignalAccessError::MigrationFailed {
+            signal: token.name().to_string(),
+            from: version,
+            message,
+        })?;
+    if !matches_schema(&token.schema, &migrated) {
+        return Err(SignalAccessError::MigratedInvalid {
+            signal: token.name().to_string(),
+            from: version,
+        });
+    }
+    Ok(Some(SignalState::Value(migrated)))
+}
+
+// ── Signal 注册表（#160 C §5.7：名字 / 版本 / schema / 归属的唯一解析来源） ──────────
+
+/// 一个 signal 的注册定义：`defineSignal` 的四样（migrate 可选）+ 归属它的扩展名。
+#[derive(Clone)]
+pub struct SignalDefinition {
+    pub name: String,
+    pub version: i64,
+    pub schema: Value,
+    pub migrate: Option<Arc<dyn SignalMigrator>>,
+    /// 装出这个定义的扩展名（内置 signal 是 `None`，如 `pi.submission-settled`）。
+    pub extension: Option<String>,
+}
+
+impl SignalDefinition {
+    pub fn new(name: impl Into<String>, version: i64, schema: Value) -> Self {
+        Self {
+            name: name.into(),
+            version,
+            schema,
+            migrate: None,
+            extension: None,
+        }
+    }
+
+    pub fn with_migrator(mut self, migrator: Arc<dyn SignalMigrator>) -> Self {
+        self.migrate = Some(migrator);
+        self
+    }
+
+    pub fn from_extension(mut self, extension: impl Into<String>) -> Self {
+        self.extension = Some(extension.into());
+        self
+    }
+}
+
+/// 注册表装载期校验的失败（`StaticSignalRegistry::publish` 抛的）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegistryError {
+    /// 定义本身不合法（名字 / 版本 / schema，复用 [`define_signal`] 的判据）。
+    BadDefinition(SignalError),
+    /// 同名重复注册（名字是唯一解析键，不允许多义）。
+    Duplicate(String),
+    /// 归属字段不合法（空名）。
+    BadExtension(String),
+    /// 这个注册表不可重发（只读实现）。
+    ReadOnly,
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadDefinition(error) => write!(f, "invalid signal definition: {error}"),
+            Self::Duplicate(name) => write!(f, "signal {name} is already registered"),
+            Self::BadExtension(name) => write!(f, "signal owner extension must be a non-empty name: {name:?}"),
+            Self::ReadOnly => f.write_str("this signal registry is read-only"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// 按 name 解析 signal 定义（与 `TaskRegistry` 同构）：投递 / 读取用的 token 从这里出。
+///
+/// **唯一解析来源**：名字 / 版本 / schema / `migrate` / 归属扩展全从这张表来；宿主与
+/// 传输层（wire 的 `POST /v1/tasks/:id/signal`）不自己另立一份。
+pub trait SignalRegistry: Send + Sync {
+    fn resolve(&self, name: &str) -> Option<Arc<SignalDefinition>>;
+
+    /// 装出这个 signal 的扩展名（报告归属；内置是 `None`）。
+    fn extension_of(&self, name: &str) -> Option<String> {
+        self.resolve(name).and_then(|def| def.extension.clone())
+    }
+
+    /// 归属扩展的进程当前可达吗？没有归属（内置 / 直接 `define_signal`）恒 `true`。
+    ///
+    /// 缺省实现对「有归属」也回 `true`：只读注册表不追踪进程，就不该假装它不可达。
+    fn owner_available(&self, _name: &str) -> bool {
+        true
+    }
+
+    /// 解析成可投递 / 可读的 token。定义缺失（名字没注册）时 `None` —— 上游里这就是
+    /// “token 不存在”，调用方不得把它当任务错误（更不是 `missing_task`）。
+    fn token(&self, name: &str) -> Option<SignalToken> {
+        self.resolve(name)
+            .map(|def| SignalToken::from_definition(&def, self.owner_available(name)))
+    }
+
+    /// [`token`](Self::token) 的报错版：名字没注册 → [`SignalAccessError::NoDefinition`]。
+    fn token_or_error(&self, name: &str) -> Result<SignalToken, SignalAccessError> {
+        self.token(name).ok_or_else(|| SignalAccessError::NoDefinition {
+            signal: name.to_string(),
+        })
+    }
+
+    /// 装一批定义（扩展重载的单位是它自己的一束定义）。只读实现回 [`RegistryError::ReadOnly`]。
+    fn publish(&self, _definitions: Vec<SignalDefinition>) -> Result<(), RegistryError> {
+        Err(RegistryError::ReadOnly)
+    }
+}
+
+/// 一批固定 / 可重发的 signal 注册表（与 `StaticRegistry` 同构的装载期校验）。
+///
+/// **装载期校验**（`publish` 一进来就做，不合法整批拒、什么都不发布）：
+/// 名字 / 版本 / schema 走 [`define_signal`] 的判据；同名只许一份；归属名非空。
+pub struct StaticSignalRegistry {
+    definitions: std::sync::Mutex<std::collections::BTreeMap<String, Arc<SignalDefinition>>>,
+    /// 进程当前不可达的扩展名（扩展进程外置的宿主事实，不是定义的一部分）。
+    unavailable: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+
+impl StaticSignalRegistry {
+    /// 空注册表（宿主还没装任何 signal 定义）。
+    pub fn empty() -> Self {
+        Self {
+            definitions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            unavailable: std::sync::Mutex::new(std::collections::BTreeSet::new()),
+        }
+    }
+
+    pub fn new(
+        definitions: impl IntoIterator<Item = SignalDefinition>,
+    ) -> Result<Self, RegistryError> {
+        let registry = Self::empty();
+        registry.publish(definitions)?;
+        Ok(registry)
+    }
+
+    /// 记「这个扩展的进程现在（不）可达」。扩展 worker 起落时由宿主调用；与定义发布分开，
+    /// 因为**进程生死不是定义变化**（重装同名扩展不改定义身份，见 `DefinitionIdentity`）。
+    pub fn set_extension_available(&self, extension: &str, available: bool) {
+        let mut unavailable = self.unavailable.lock().expect("signal registry poisoned");
+        if available {
+            unavailable.remove(extension);
+        } else {
+            unavailable.insert(extension.to_string());
+        }
+    }
+
+    /// 当前记着的不可达扩展名（诊断 / 判据）。
+    pub fn unavailable_extensions(&self) -> Vec<String> {
+        self.unavailable
+            .lock()
+            .expect("signal registry poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// 装一批定义：逐个校验，同名重复即拒（整批不落地）。
+    pub fn publish(
+        &self,
+        definitions: impl IntoIterator<Item = SignalDefinition>,
+    ) -> Result<(), RegistryError> {
+        let definitions: Vec<SignalDefinition> = definitions.into_iter().collect();
+        let mut staged: std::collections::BTreeMap<String, Arc<SignalDefinition>> =
+            std::collections::BTreeMap::new();
+        for definition in definitions {
+            if let Some(extension) = &definition.extension {
+                if extension.is_empty() {
+                    return Err(RegistryError::BadExtension(definition.name.clone()));
+                }
+            }
+            // define_signal 的三样判据：名字 / 版本 / schema。
+            define_signal(definition.name.clone(), definition.version, definition.schema.clone())
+                .map_err(RegistryError::BadDefinition)?;
+            if staged.contains_key(&definition.name) {
+                return Err(RegistryError::Duplicate(definition.name.clone()));
+            }
+            staged.insert(definition.name.clone(), Arc::new(definition));
+        }
+        let mut live = self.definitions.lock().expect("signal registry poisoned");
+        // 同名重发 = 替换（扩展重载的单位是它自己的一束定义）。
+        for (name, definition) in staged {
+            live.insert(name, definition);
+        }
+        Ok(())
+    }
+}
+
+impl SignalRegistry for StaticSignalRegistry {
+    fn resolve(&self, name: &str) -> Option<Arc<SignalDefinition>> {
+        self.definitions
+            .lock()
+            .expect("signal registry poisoned")
+            .get(name)
+            .cloned()
+    }
+
+    fn owner_available(&self, name: &str) -> bool {
+        let extension = self.extension_of(name);
+        let Some(extension) = extension else {
+            return true;
+        };
+        !self
+            .unavailable
+            .lock()
+            .expect("signal registry poisoned")
+            .contains(&extension)
+    }
+
+    fn publish(&self, definitions: Vec<SignalDefinition>) -> Result<(), RegistryError> {
+        StaticSignalRegistry::publish(self, definitions)
+    }
 }

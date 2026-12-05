@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use crate::harness::clock::Clock;
 use crate::harness::submissions::{self, AdmissionOutcome, RuntimeAdmissionError};
 use crate::session::commands::{commit_and_publish, CommandError};
-use crate::session::{Session, SessionError, WorldStamp};
+use crate::session::{ConversationStamp, Session, SessionError, StampCheck, WorldStamp};
 use crate::storage::commit::ConversationQuery;
 use crate::storage::documents::DocumentPoint;
 use crate::storage::scans::{DocumentQuery, TaskQuery};
@@ -34,7 +34,7 @@ use crate::tasks::runtime::{Committed, EntryDraft};
 use crate::tasks::effect::{self, Recovery, Replay, ToolResultEntry};
 use crate::tasks::limit::{self, RestartLimit};
 use crate::tasks::machine;
-use crate::tasks::signals::{self, SignalKey, SignalResult, SignalState, SignalToken};
+use crate::tasks::signals::{self, SignalKey, SignalRegistry, SignalResult, SignalState, SignalToken};
 use crate::tasks::ownership::OwnershipIndex;
 use crate::tasks::sleep::{self, Wake};
 use crate::tasks::state::{
@@ -150,6 +150,14 @@ impl From<TaskError> for TaskHostError {
     }
 }
 
+impl From<signals::SignalAccessError> for TaskHostError {
+    fn from(error: signals::SignalAccessError) -> Self {
+        // 短码留在文案里（`no_definition:` / `owner_unavailable:` …），判据与日志都按它读；
+        // 它绝不是 `missing_task` —— 那是「任务记录不存在」。
+        Self::Task(TaskError::Shape(error.to_string()))
+    }
+}
+
 impl From<effect::EffectError> for TaskHostError {
     fn from(error: effect::EffectError) -> Self {
         Self::Task(TaskError::Shape(error.0))
@@ -221,6 +229,23 @@ pub struct ToolFinishPlan {
     /// 与终态**同一次提交**的额外写（嵌套调用的结果文档 + `pi.live.nestedTools` 槽）。
     /// 放进这一批而不是写两次：崩溃后不会出现「任务终态了、结果没落文档」。
     pub extra: Vec<StorageWrite>,
+    /// 控制面（#160 A，spec §7.3 `ToolTaskResult.control`）：只在 completed 时落进回执，
+    /// 供 generation 的工具轮谈 terminate / handoff。
+    pub control: Option<Value>,
+    /// 模型发起的调用的**槽收尾**（#160 A，spec §8.4「结果提交 marks the slot done」）：
+    /// entry id 由提交点铸出来之后才填得进槽，所以放在这里而不是 `extra`。
+    pub slot: Option<ToolSlotFinish>,
+}
+
+/// 一次模型调用的槽收尾素材：`pi.live` 的文档 id、槽的 callId、提交前读到的快照、
+/// 它名下嵌套槽的父任务（一并删，同一份 draft）。
+#[derive(Clone, Debug)]
+pub struct ToolSlotFinish {
+    pub live: Id,
+    pub call_id: String,
+    pub snapshot: crate::StoredDocument,
+    /// 结果提交同时删掉这个任务名下的嵌套槽呈现（None = 只收槽）。
+    pub nested_parent: Option<Id>,
 }
 
 impl ToolFinishPlan {
@@ -232,6 +257,8 @@ impl ToolFinishPlan {
             submission: None,
             receipt: ToolReceipt::Model,
             extra: Vec::new(),
+            control: None,
+            slot: None,
         }
     }
 
@@ -252,6 +279,8 @@ impl ToolFinishPlan {
                 key: key.into(),
             },
             extra,
+            control: None,
+            slot: None,
         }
     }
 
@@ -270,6 +299,20 @@ impl ToolFinishPlan {
     /// 把「由它 settle 的 submission」带进同一批写。
     pub fn settling(mut self, submission: Value) -> Self {
         self.submission = Some(submission);
+        self
+    }
+
+    /// 带控制面（只对 completed 的模型调用生效）。
+    #[must_use]
+    pub fn with_control(mut self, control: Option<Value>) -> Self {
+        self.control = control;
+        self
+    }
+
+    /// 带模型调用的槽收尾（`done` + `entry` 与结果 entry 同一提交，#160 A）。
+    #[must_use]
+    pub fn with_slot(mut self, slot: ToolSlotFinish) -> Self {
+        self.slot = Some(slot);
         self
     }
 }
@@ -328,6 +371,9 @@ pub struct TaskHost {
     session: Arc<Session>,
     clock: Arc<dyn Clock>,
     limit: RestartLimit,
+    /// signal 定义表（#160 C）：名字 / 版本 / schema / `migrate` / 归属的唯一解析来源。
+    /// `None` = 这个装配没接注册表，按 token 调的旧面照旧可用。
+    signals: Option<Arc<dyn SignalRegistry>>,
 }
 
 impl TaskHost {
@@ -338,12 +384,45 @@ impl TaskHost {
             session,
             clock,
             limit: RestartLimit::default(),
+            signals: None,
         }
     }
 
     pub fn with_restart_limit(mut self, limit: RestartLimit) -> Self {
         self.limit = limit;
         self
+    }
+
+    /// 接上 signal 注册表（宿主装配一次；判据里注入带 `migrate` 的定义）。
+    pub fn with_signal_registry(mut self, registry: Arc<dyn SignalRegistry>) -> Self {
+        self.signals = Some(registry);
+        self
+    }
+
+    /// 当前接的 signal 注册表（`None` = 没接）。
+    pub fn signal_registry(&self) -> Option<Arc<dyn SignalRegistry>> {
+        self.signals.clone()
+    }
+
+    /// 装一批 signal 定义到注册表。没接注册表 → [`RegistryError::ReadOnly`]（诚实报，不假装装上了）。
+    pub fn publish_signals(
+        &self,
+        definitions: impl IntoIterator<Item = signals::SignalDefinition>,
+    ) -> Result<(), signals::RegistryError> {
+        let Some(registry) = &self.signals else {
+            return Err(signals::RegistryError::ReadOnly);
+        };
+        registry.publish(definitions.into_iter().collect())
+    }
+
+    /// 按名字解析出投递 / 读取用的 token（注册表是唯一来源）。
+    pub fn resolve_signal(&self, name: &str) -> Result<SignalToken, signals::SignalAccessError> {
+        match &self.signals {
+            Some(registry) => registry.token_or_error(name),
+            None => Err(signals::SignalAccessError::NoDefinition {
+                signal: name.to_string(),
+            }),
+        }
     }
 
     pub fn restart_limit(&self) -> RestartLimit {
@@ -565,6 +644,20 @@ impl TaskHost {
         Ok(delivery.result)
     }
 
+    /// **按名字投递**（#160 C）：token 从注册表解析，宿主 / 传输层不再自带一份版本与 schema。
+    ///
+    /// 名字没注册 → [`SignalAccessError::NoDefinition`]（不是 `not_found`：那是任务记录不存在）。
+    pub async fn signal_named(
+        &self,
+        id: Id,
+        name: &str,
+        key: &str,
+        value: Value,
+    ) -> Result<SignalResult, TaskHostError> {
+        let token = self.resolve_signal(name)?;
+        self.signal(id, &token, key, value).await
+    }
+
     /// **`tx.signal()`**：在自己的 commit 里算好投递，**只构造不提交**，把任务记录写交回给调用点
     /// —— 调用点把它放在该 commit 的**第一个表写**之前（与上游「`tx.signal()` comes before the
     /// commit's first table write」一致；之后再做读会抛 `ReadAfterWrite`）。没有改变（
@@ -602,8 +695,12 @@ impl TaskHost {
     }
 
     /// **`readSignal()`**（spec §5.7 Reading）：读一个 key 已提交的状态，不等。没东西来时
-    /// `None`；过期是 [`SignalState::Expired`]；有值且版本相同、合 schema 是
-    /// [`SignalState::Value`]。版本不一致（没有 migrator 这一票）或不合 schema 报错。
+    /// `None`；过期是 [`SignalState::Expired`]；有值时版本相同 → schema 校验，版本更旧 →
+    /// token 的 `migrate` 迁到当前形状再校验（迁移是读时行为，不回写 memo、不重复投递 /
+    /// 唤醒），版本更新 → 报错。缺 `migrate`、迁移抛、迁移结果不合 schema、版本更新各自
+    /// 是**不同的错误**（[`crate::tasks::SignalAccessError`]），不与 `missing_task` 混：
+    /// 它们落在调用方（phase fault / `tool_error` / gate 拒），`missing_task` 只属于
+    /// 任务记录不存在那一种。
     pub async fn read_signal(
         &self,
         id: Id,
@@ -611,33 +708,20 @@ impl TaskHost {
         key: &str,
     ) -> Result<Option<SignalState>, TaskHostError> {
         let record = self.load(id).await?.ok_or(TaskError::MissingTask(id))?;
-        let name = token.memo_name(key);
-        let Some(entry) = state::memo(&record, &name).cloned() else {
-            return Ok(None);
-        };
-        if entry.get("expired").and_then(Value::as_bool) == Some(true) {
-            return Ok(Some(SignalState::Expired));
-        }
-        let Some(value) = entry.get("value").cloned() else {
-            return Ok(None);
-        };
-        let version = entry.get("version").and_then(Value::as_i64).unwrap_or(0);
-        if version != token.version() {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} is version {version}; token is version {} (no migrator in this ticket)",
-                token.name(),
-                token.version()
-            ))
-            .into());
-        }
-        if !signals::value_matches_schema(token, &value) {
-            return Err(TaskError::Shape(format!(
-                "signal {} at {name} does not match its schema",
-                token.name()
-            ))
-            .into());
-        }
-        Ok(Some(SignalState::Value(value)))
+        signals::read_state(&record, token, key)
+            .map_err(|error| TaskError::Shape(error.to_string()).into())
+    }
+
+    /// **按名字 `readSignal()`**（#160 C）：token 从注册表解析（版本 / schema / `migrate` / 归属），
+    /// 其余同 [`read_signal`](Self::read_signal)。名字没注册 → `no_definition`。
+    pub async fn read_signal_named(
+        &self,
+        id: Id,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<SignalState>, TaskHostError> {
+        let token = self.resolve_signal(name)?;
+        self.read_signal(id, &token, key).await
     }
 
     /// 这条会话现在的宿主唤醒点（上游 `Harness.wake()` 的记录面版本，B1 子集）。
@@ -720,7 +804,7 @@ impl TaskHost {
     }
 
     /// 同 [`runtime_commit`](Self::runtime_commit)，但带**决策区印章**：`based_on` 之后世界又落了库
-    /// 就整条作废（[`CommitError::Retry`]，一个写都不落）。
+    /// （印章覆盖的范围内）就整条作废（[`CommitError::Retry`]，一个写都不落）。
     ///
     /// 记录面的硬 gate（终态 / abort 标记）先判：abort 赢了就拿到 [`CommitError::AbortMarked`]
     /// 而不是 `Retry` —— 否则调用方会一直重决策一条已经被掐断的任务。
@@ -730,7 +814,7 @@ impl TaskHost {
         next: Option<NextState>,
         extra: Vec<StorageWrite>,
         abort_mark_rejects: bool,
-        based_on: Option<WorldStamp>,
+        based_on: Option<StampCheck>,
     ) -> Result<TaskRecord, CommitError> {
         let mut guard = self.session.storage.lock().await;
         let current = load_locked(&mut guard, id).map_err(host_commit)?;
@@ -743,12 +827,18 @@ impl TaskHost {
         }
         if let Some(based_on) = based_on {
             let storage = storage_mut(&mut guard).map_err(host_commit)?;
-            let current_world = WorldStamp::of(storage);
-            if current_world != based_on {
-                return Err(CommitError::Retry {
-                    based_on: based_on.0,
-                    current: current_world.0,
-                });
+            let (based_on, current) = match based_on {
+                StampCheck::World(stamp) => (stamp.0, WorldStamp::of(storage).0),
+                StampCheck::Conversation(stamp) => {
+                    let current = ConversationStamp::of(storage, stamp.conversation);
+                    (
+                        stamp.seq.max(stamp.epoch),
+                        current.seq.max(current.epoch),
+                    )
+                }
+            };
+            if current != based_on {
+                return Err(CommitError::Retry { based_on, current });
             }
         }
         let mut writes = Vec::new();
@@ -1481,6 +1571,8 @@ impl TaskHost {
                         submission: None,
                         receipt: ToolReceipt::Model,
                         extra: Vec::new(),
+                        control: None,
+                        slot: None,
                     },
                 )
                 .await
@@ -1517,6 +1609,8 @@ impl TaskHost {
                 submission: None,
                 receipt: ToolReceipt::Model,
                 extra: Vec::new(),
+                control: None,
+                slot: None,
             },
             Err(message) => ToolFinishPlan {
                 result: ToolResultEntry::error(spec.tool_call_id, spec.tool_name, message),
@@ -1524,6 +1618,8 @@ impl TaskHost {
                 submission: None,
                 receipt: ToolReceipt::Model,
                 extra: Vec::new(),
+                control: None,
+                slot: None,
             },
         };
         self.finish_tool(id, plan).await
@@ -1564,9 +1660,10 @@ impl TaskHost {
                 )),
             ),
             (ToolReceipt::Nested { .. }, ToolOutcome::Aborted) => effect::nested_outcome("aborted", None),
-            (ToolReceipt::Model, ToolOutcome::Completed) => {
-                effect::completed_outcome(entry_id.expect("model calls mint an entry"))
-            }
+            (ToolReceipt::Model, ToolOutcome::Completed) => effect::completed_outcome_with_control(
+                entry_id.expect("model calls mint an entry"),
+                plan.control.as_ref(),
+            ),
             (ToolReceipt::Model, ToolOutcome::Failed) => effect::failed_outcome(
                 entry_id.expect("model calls mint an entry"),
                 format!("Tool {} failed", plan.result.tool_name),
@@ -1623,6 +1720,22 @@ impl TaskHost {
                 record.conversation_id,
                 &contributions,
             )?);
+        }
+        // #160 A（spec §8.4）：模型调用的结果提交 marks the slot done —— `done` + `entry`
+        // 与结果 entry **同一批**。快照是提交前读的那份（工具已返回、进度发布器已停，
+        // 这期间没有别的写手）；entry id 在这里刚铸出来，所以没法提前拼进 `extra`。
+        if let (Some(entry_id), Some(slot)) = (entry_id, &plan.slot) {
+            if let Some(write) = crate::harness::live::finish_tool_slot_with_nested(
+                slot.live,
+                &slot.snapshot,
+                &slot.call_id,
+                Some(entry_id),
+                slot.nested_parent,
+            )
+            .map_err(|error| TaskError::Shape(format!("tool slot finish: {error}")))?
+            {
+                writes.push(write);
+            }
         }
         Ok((next_record, held, writes))
     }

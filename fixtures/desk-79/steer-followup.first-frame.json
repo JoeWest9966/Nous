@@ -1,0 +1,141 @@
+{
+  "documents": [
+    {
+      "documentId": 100,
+      "key": "\"\"",
+      "kind": "pi.live",
+      "value": {
+        "generation": {
+          "attempt": 1,
+          "startedAt": 1700000000000
+        },
+        "run": {
+          "first": 11,
+          "inputs": [
+            12
+          ],
+          "taskId": 70,
+          "turns": 1
+        }
+      }
+    },
+    {
+      "documentId": 102,
+      "key": "\"\"",
+      "kind": "pi.inbox",
+      "value": {
+        "items": [
+          {
+            "content": "wait, answer this instead",
+            "id": 101,
+            "mode": "steer",
+            "onAbort": "keep"
+          },
+          {
+            "content": "then summarise the diff",
+            "id": 103,
+            "mode": "followUp"
+          }
+        ]
+      }
+    }
+  ],
+  "entries": [
+    {
+      "contextExcluded": false,
+      "contextExcludedBy": null,
+      "id": 11,
+      "kind": "pi.user",
+      "model": [
+        {
+          "content": "first",
+          "role": "user",
+          "timestamp": 1700000000000
+        }
+      ],
+      "parent": null,
+      "text": "first"
+    }
+  ],
+  "live": {
+    "generation": {
+      "attempt": 1,
+      "startedAt": 1700000000000
+    },
+    "run": {
+      "first": 11,
+      "inputs": [
+        12
+      ],
+      "taskId": 70,
+      "turns": 1
+    }
+  },
+  "seq": 4,
+  "session": {
+    "archived": null,
+    "busy": "pending",
+    "id": 1,
+    "last": {
+      "id": 11,
+      "kind": "pi.user",
+      "text": "first"
+    },
+    "model": null,
+    "name": "",
+    "owner": null,
+    "parent": null,
+    "pinned": false,
+    "readOnly": false,
+    "skills": [],
+    "template": null,
+    "thinkingLevel": null,
+    "thinkingLevels": [],
+    "updatedAt": 1700000000000
+  },
+  "sessionId": 1,
+  "signals": [],
+  "submissions": [
+    {
+      "conversationId": 1,
+      "entry": 11,
+      "id": 12,
+      "requestId": "req-first",
+      "status": "placed",
+      "type": "input"
+    },
+    {
+      "conversationId": 1,
+      "id": 101,
+      "requestId": "req-steer",
+      "status": "queued",
+      "type": "input"
+    },
+    {
+      "conversationId": 1,
+      "id": 103,
+      "requestId": "req-follow",
+      "status": "queued",
+      "type": "input"
+    }
+  ],
+  "tasks": [
+    {
+      "abortRequested": false,
+      "background": false,
+      "conversationId": 1,
+      "id": 70,
+      "input": {},
+      "kind": "pi.generation",
+      "restarts": 1,
+      "state": {
+        "checkpoint": {
+          "phase": "request"
+        },
+        "status": "pending"
+      },
+      "version": 1
+    }
+  ],
+  "type": "snapshot"
+}

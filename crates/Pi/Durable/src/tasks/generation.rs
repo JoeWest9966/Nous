@@ -48,7 +48,8 @@ use crate::tasks::defs::{FnPhase, PhaseHandler, StaticRegistry, TaskRegistry, Ta
 use crate::tasks::generation_hooks::{
     after_tools_terminate, HookAsk, HookTask, GenerationHook, GenerationHookRegistry, YieldAnswer,
 };
-use crate::tasks::hooks::{hook_snapshot, HookApi, HookError};
+use crate::tasks::hooks::{hook_snapshot, HookApi, HookError, ToolHookRegistry};
+use crate::tasks::tool::{ToolBackend, ToolCallSpec, TOOL_TASK, TOOL_TASK_VERSION, tool_spec};
 use crate::tasks::signals;
 use crate::tasks::limit;
 use crate::tasks::runtime::{EntryDraft, TaskRuntime};
@@ -215,6 +216,15 @@ pub trait GenerationBackend: Send + Sync {
 
     /// 跑一次工具调用。
     async fn execute_tool(&self, name: &str, arguments: Value) -> ToolExecution;
+
+    /// 工具轮里每个调用是否「这次请求没提供它」（spec §8.2 `unoffered`）。
+    ///
+    /// #160 A：装了 [`ToolMachinery`] 的生产路径用它把 unoffered 标进 `pi.tool` 任务的
+    /// input（任务机器据此 settle `tool_unavailable`、不解析名字）。缺省全 false：
+    /// 库层假 backend 不设这层门。
+    async fn unoffered_tool_calls(&self, calls: &[Value]) -> Result<Vec<bool>, String> {
+        Ok(vec![false; calls.len()])
+    }
 
     /// 一轮工具开始时（#158：生产路径把 `pi.live.tools` 的入场写在这里）。
     ///
@@ -650,20 +660,96 @@ async fn settle_boundary(
     Ok(writes)
 }
 
+/// final 边界最多重来几次：见 [`apply_final_boundary`] 的决策区说明。
+const BOUNDARY_ATTEMPTS: u32 = 5;
+
+/// 一次边界尝试的结果：写完 / 世界变了重来 / 真错。
+enum BoundaryAttempt {
+    Done,
+    Retry,
+    Failed(String),
+}
+
 /// **final 边界**（spec §6）：答案 entry + 结算本轮输入 + 放下排队项 +
 /// （有选中 user 时）**同一提交**里起后继 generation。
 ///
 /// `answer_entry` 为 `None` 表示答案 entry **已经**落过（`yield` 相位里它先落、任务再决定它是否
 /// 成立），这一次只放边界。后继任务的 `pi.live.run` 指向它、`inputs` 是选中的 user submission；
 /// `run_generation` 会继续驱动它。没有选中 user 时删掉 `run`，会话回到 idle。
+///
+/// ## 为什么是**决策区**（先取会话级印章、写时比对、不等就重来）
+///
+/// 边界要读三样东西（`pi.inbox`、活动范围 head、`pi.live`）—— 都是**本会话**的，再把
+/// 「放哪些项 + 结算哪些输入 + 起不起后继」写成**一次**提交。准入（`harness::submissions::admit`，
+/// `POST /messages` 走它）是**另一条提交**：它能在「边界读完 inbox」与「边界落库」之间插进来
+/// 一条排队的用户输入。那时边界照旧提交「inbox 空的结论」，排队项就永远留在 `pi.inbox` 里
+/// 没人放 —— 用户的话丢了（`#160` F：`faux_scenarios` 的 `multi-message` 连发两条即复现）。
+///
+/// 上游用事务解决（读与写同一个 `tx`）；本库的提交是一批写，所以用同一条纪律：读之前取
+/// **会话级** `ConversationStamp`（`#160` E 收尾），提交时比对 —— 本会话被碰（或全作废水位
+/// 前进）才作废重来。印章是会话级的：多会话并发时（32 条轮次同时收尾），全库印章会让
+/// 彼此无关的提交烧掉对方的重试预算，把能完成的轮次判死。
+///
+/// 重试会烧掉几个 entry / 任务 id（`mint_id` 只推进内存分配器，不落盘），没有别的副作用。
 async fn apply_final_boundary(
+    rt: &TaskRuntime,
+    input: &GenerationInput,
+    model: &Value,
+    answer_entry: Option<Value>,
+    answer_id: Id,
+    last: Option<Id>,
+) -> Result<(), String> {
+    for attempt in 0..BOUNDARY_ATTEMPTS {
+        // 印章必须先于任何读：它不是「读过之后再看一眼」，而是「这些读属于哪一版世界」。
+        let stamp = rt.conversation_world().await.map_err(|error| error.to_string())?;
+        match final_boundary_once(rt, stamp, input, model, &answer_entry, answer_id, last).await {
+            BoundaryAttempt::Done => return Ok(()),
+            BoundaryAttempt::Retry if attempt + 1 < BOUNDARY_ATTEMPTS => continue,
+            BoundaryAttempt::Retry => {
+                return Err(format!(
+                    "final boundary kept racing with a concurrent write to conversation {} {} times",
+                    input.conversation, BOUNDARY_ATTEMPTS
+                ))
+            }
+            BoundaryAttempt::Failed(message) => return Err(message),
+        }
+    }
+    Err("final boundary made no attempt".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn final_boundary_once(
+    rt: &TaskRuntime,
+    stamp: crate::session::ConversationStamp,
+    input: &GenerationInput,
+    model: &Value,
+    answer_entry: &Option<Value>,
+    answer_id: Id,
+    last: Option<Id>,
+) -> BoundaryAttempt {
+    match build_final_boundary(rt, input, model, answer_entry.clone(), answer_id, last).await {
+        Err(message) => BoundaryAttempt::Failed(message),
+        Ok((writes, outcome)) => match rt
+            .commit_if_conversation_unchanged(stamp, Some(NextState::Terminal { outcome }), writes)
+            .await
+        {
+            Ok(_) => BoundaryAttempt::Done,
+            Err(crate::tasks::state::CommitError::Retry { .. }) => BoundaryAttempt::Retry,
+            Err(error) => BoundaryAttempt::Failed(error.to_string()),
+        },
+    }
+}
+
+/// 算一次边界的全部写 + outcome（`final_boundary_once` 的纯前半，不提交）。
+#[allow(clippy::too_many_arguments)]
+async fn build_final_boundary(
     rt: &TaskRuntime,
     input: &GenerationInput,
     model: &Value,
     answer_entry: Option<Value>,
     mut answer_id: Id,
     last: Option<Id>,
-) -> Result<(), String> {
+) -> Result<(Vec<StorageWrite>, Value), String> {
     let now = rt.now_ms().max(0) as u64;
     let task_id = rt.task_id();
     let inbox = rt
@@ -784,10 +870,7 @@ async fn apply_final_boundary(
         result["last"] = json!(last);
     }
     let outcome = json!({ "status": "completed", "result": result });
-    rt.commit_with(Some(NextState::Terminal { outcome }), Vec::new(), writes)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(())
+    Ok((writes, outcome))
 }
 
 /// 把 run 以「没答上」结束（失败/终态）：删 run/generation，写 runFailure。
@@ -1089,8 +1172,10 @@ impl LiveDoc {
 
 /// 这次答案 entry 用哪个 id。
 ///
-/// 第一段（`stretch == 0`）沿用调用方铸的 `input.entry_id`（A3 判据钉住）；`onYield` 续跑之后
-/// 的第二段起由提交点 mint —— 一次提交里把新 id 写进 `outcome` / `pi.live.run.yield`。
+/// `input.entry_id != 0` 时沿用调用方（`start()` / final 边界）铸的那个（A3 判据钉住）；
+/// `0` 是哨兵 —— `onYield` 续跑起的 successor generation 在**建任务的那次提交里**还不知道
+/// 自己的答案 entry id（它必须排在那次提交追加的 `pi.user` 续跑 entry 之后），于是在自己
+/// 答上的那次提交里铸（见 [`hand_over_to_successor`]）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AnswerEntry {
     Fixed(Id),
@@ -1099,23 +1184,19 @@ enum AnswerEntry {
 
 impl AnswerEntry {
     fn of(task: &TaskRecord, input: &GenerationInput) -> Self {
-        let stretch = checkpoint(task)
+        // 兼容 2026-12-15 那条旧决定（续跑用同一条任务 + `stretch`）：那时续跑段把段号写进
+        // checkpoint，且 `input.entry_id` 已被第一段用掉 —— 那种记录只可能由提交点铸。
+        // 2026-12-20 起新记录不再写 `stretch`（见 `docs/decisions.md`）。
+        let legacy_stretch = checkpoint(task)
             .and_then(|checkpoint| checkpoint.get("stretch"))
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        if stretch == 0 && input.entry_id != 0 {
+        if legacy_stretch == 0 && input.entry_id != 0 {
             Self::Fixed(input.entry_id)
         } else {
             Self::Mint
         }
     }
-}
-
-fn answer_stretch(task: &TaskRecord) -> u64 {
-    checkpoint(task)
-        .and_then(|checkpoint| checkpoint.get("stretch"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
 }
 
 /// 把 hook 请求的任务逐个校验成 [`NewTask`]（spec §8.3）：
@@ -1243,31 +1324,28 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
     Ok(active_messages(&entries))
 }
 
-/// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息。
+/// 把一条会话的 entry（升序）折成**当前活动上下文**里的 model 消息（spec §2.1 步骤 1–10）。
 ///
-/// 三步（spec §2.1 / `context.ts` 的最小面）：
-///
-/// 1. **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
-///    压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
-///    （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
-///    规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
-///    上下文的第一条。
-/// 2. **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
-///    messages 替换（`ContextEdit`）。
-/// 3. **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组。
-///
-/// 这是 A4 从「全量拼接」改成的真实语义：工具 handoff 写一条 head=`self` 的 `pi.reset` 之后，
-/// 下一次请求就只看见交接文本 + 之后的 entry。
+/// - **head 标记**：最新一条带 `head` 的 entry 是一段区间的真实下界 —— reset 的 head 指向它自己，
+///   压缩的 head 指向保留下来的第一条。区间从 `head.head` 起算，之前的 entry **模型不再看见**
+///   （但它们仍在库里，rewind / fork 照旧）。**标记本身排在活动上下文的第一位**（spec §2.1
+///   规则 7/8）—— 压缩的摘要 entry 虽然 id 最大，但它界定的区间从 `head` 起，所以它就是那段
+///   上下文的第一条。
+/// - **edits**：同一 target 取最新一条 edit；`omit` 跳过那条 entry 的 model，`replace` 用它给的
+///   messages 替换（`ContextEdit`）。
+/// - **拼 flat messages**：按上面那个顺序展开每条的 `model` 数组（位置即语义：system 消息留在
+///   转录里的位置，第 10 步才允许把**第一条**提到最前）。
+/// - **排除不该进请求的 assistant 消息**：`aborted` / `error` / `deferred` 的 stop reason
+///   （spec §2.1 步骤 9）。
+/// - **工具结果归位**：每条 assistant 的结果按 call 顺序紧跟它，缺的补一条 error 结果
+///   （`missing_result`），没有前驱调用的结果丢掉（spec §2.1 步骤 7/8；provider 协议要求
+///   结果紧跟调用）。
+/// - **第一条 system 消息提到最前**：只在「它前面全是 user」或「它就是 baseline」时；其它
+///   位置上的 system 消息原地不动（挪了会改变它对模型的意义，spec §2.1 步骤 10）。
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
     let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
-    let start = marker.and_then(|entry| match entry.get("head") {
-        Some(Value::String(text)) if text == "self" => {
-            entry.get("id").and_then(Value::as_i64)
-        }
-        Some(value) => value.as_i64(),
-        None => None,
-    });
+    let start = marker.and_then(|entry| crate::harness::edits::head_start(entry));
     let marker_id = marker.and_then(|entry| entry.get("id").and_then(Value::as_i64));
     // 活动 entry 的顺序：标记在前，然后是非标记且 id >= 起点的 entry（升序）。
     let mut active: Vec<&Value> = Vec::new();
@@ -1285,25 +1363,26 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
         active.push(entry);
     }
     // edits：同一 target 最新一条赢（按 entry 顺序覆盖）。
-    let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
-    for entry in entries {
-        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
-            for edit in list {
-                if let Some(target) = edit.get("target").and_then(Value::as_i64) {
-                    edits.insert(target, edit.clone());
-                }
-            }
-        }
-    }
+    let edits = crate::harness::edits::effective_edits(entries.iter().map(|entry| {
+        (
+            entry.get("id").and_then(Value::as_i64).unwrap_or(0),
+            entry,
+        )
+    }));
     let mut messages = Vec::new();
-    for entry in active {
+    for entry in &active {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-        if let Some(edit) = edits.get(&id) {
+        if let Some((_, edit)) = edits.get(&id) {
             match edit.get("action").and_then(Value::as_str) {
                 Some("omit") => continue,
                 Some("replace") => {
                     if let Some(replacement) = edit.get("messages").and_then(Value::as_array) {
-                        messages.extend(replacement.iter().cloned());
+                        messages.extend(
+                            replacement
+                                .iter()
+                                .filter(|message| !excluded_assistant(message))
+                                .cloned(),
+                        );
                     }
                     continue;
                 }
@@ -1311,10 +1390,180 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
             }
         }
         if let Some(model) = entry.get("model").and_then(Value::as_array) {
-            messages.extend(model.iter().cloned());
+            messages.extend(
+                model
+                    .iter()
+                    .filter(|message| !excluded_assistant(message))
+                    .cloned(),
+            );
         }
     }
-    messages
+    let messages = order_tool_results(&messages);
+    let baseline = baseline_of(marker_id, entries, &edits);
+    lead_with_system(messages, &baseline)
+}
+
+/// 这些 stop reason 的 assistant 消息**不进未来的请求**（spec §2.1 步骤 9）。
+const EXCLUDED_STOP_REASONS: [&str; 3] = ["aborted", "error", "deferred"];
+
+fn role_of(message: &Value) -> &str {
+    message.get("role").and_then(Value::as_str).unwrap_or("")
+}
+
+fn excluded_assistant(message: &Value) -> bool {
+    role_of(message) == "assistant"
+        && message
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .is_some_and(|reason| EXCLUDED_STOP_REASONS.contains(&reason))
+}
+
+/// `baseline` 是「generation 写的那条**完整** system 消息」在活动上下文里的身份（spec §2.1
+/// 步骤 10 / §7.4）。没有 head 标记时它只在那条 `pi.system` 之前**没有任何 entry 带过 system
+/// 消息**时成立；有 head 标记时区间里的第一条 `pi.system` 就是 baseline。
+///
+/// 三态与上游 `findBaseline()` 一致：[`Baseline::Message`]（它）/ [`Baseline::None`]（这个区间
+/// 不可能有 baseline）/ [`Baseline::Pending`]（后面的 entry 才可能是，此刻不认任何消息）。
+#[derive(Clone, Debug, PartialEq)]
+enum Baseline {
+    Message(Value),
+    None,
+    Pending,
+}
+
+/// 一条 entry 自己（`model`）或它的 `replace` edit 是否带 system 消息（上游 `carriesSystemMessage`）。
+fn carries_system_message(entry: &Value, edits: &crate::harness::edits::EffectiveEdits<'_>) -> bool {
+    let is_system = |message: &Value| role_of(message) == "system";
+    let own = entry
+        .get("model")
+        .and_then(Value::as_array)
+        .is_some_and(|model| model.iter().any(is_system));
+    if own {
+        return true;
+    }
+    let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+    edits.get(&id).is_some_and(|(_, edit)| {
+        edit.get("action").and_then(Value::as_str) == Some("replace")
+            && edit
+                .get("messages")
+                .and_then(Value::as_array)
+                .is_some_and(|messages| messages.iter().any(is_system))
+    })
+}
+
+fn baseline_of(
+    marker_id: Option<i64>,
+    entries: &[Value],
+    edits: &crate::harness::edits::EffectiveEdits<'_>,
+) -> Baseline {
+    for entry in entries {
+        let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
+        if marker_id.is_some_and(|marker| id <= marker) {
+            continue;
+        }
+        if crate::session::system::is_system_entry(entry) {
+            // 这条 entry 被 edit 改写（omit / replace）时，贡献出来的就不是它自己那条消息了：
+            // 上游拿对象身份比，必然不相等 → 与「不再是 baseline」同一条路。
+            if edits.contains_key(&id) {
+                return Baseline::None;
+            }
+            let first = entry
+                .get("model")
+                .and_then(Value::as_array)
+                .and_then(|model| model.iter().find(|message| role_of(message) == "system"))
+                .cloned();
+            return match first {
+                Some(message) => Baseline::Message(message),
+                None => Baseline::None,
+            };
+        }
+        if marker_id.is_none() && carries_system_message(entry, edits) {
+            return Baseline::None;
+        }
+    }
+    Baseline::Pending
+}
+
+/// spec §2.1 步骤 10：把**第一条** system 消息提到最前，只在它前面全是 user、或它就是
+/// baseline 时。别的 system 消息（assistant 之前那条等）原地不动。
+fn lead_with_system(messages: Vec<Value>, baseline: &Baseline) -> Vec<Value> {
+    let Some(index) = messages.iter().position(|message| role_of(message) == "system") else {
+        return messages;
+    };
+    if index == 0 {
+        return messages;
+    }
+    let is_baseline = matches!(baseline, Baseline::Message(message) if *message == messages[index]);
+    if !is_baseline && messages[..index].iter().any(|message| role_of(message) != "user") {
+        return messages;
+    }
+    let mut lead = Vec::with_capacity(messages.len());
+    lead.push(messages[index].clone());
+    lead.extend(messages[..index].iter().cloned());
+    lead.extend(messages[index + 1..].iter().cloned());
+    lead
+}
+
+/// 结果缺口的替身文案（上游 `MISSING_RESULT_TEXT`，逐字）。
+const MISSING_RESULT_TEXT: &str =
+    "Tool result unavailable: history ends before this call completed.";
+
+/// spec §2.1 步骤 7/8：assistant 的工具结果按 **call 顺序**紧跟它；缺的补 error 结果；
+/// 没有前驱调用的结果丢掉。
+fn order_tool_results(messages: &[Value]) -> Vec<Value> {
+    let mut ordered: Vec<Value> = Vec::with_capacity(messages.len());
+    for (index, message) in messages.iter().enumerate() {
+        if role_of(message) == "toolResult" {
+            continue;
+        }
+        ordered.push(message.clone());
+        if role_of(message) != "assistant" {
+            continue;
+        }
+        let Some(content) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let calls: Vec<&Value> = content
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+            .collect();
+        if calls.is_empty() {
+            continue;
+        }
+        // 结果只从「这条 assistant 之后、下一条 assistant 之前」里取，同名 call 的第一条赢。
+        let mut results: BTreeMap<&str, &Value> = BTreeMap::new();
+        for candidate in &messages[index + 1..] {
+            if role_of(candidate) == "assistant" {
+                break;
+            }
+            if role_of(candidate) != "toolResult" {
+                continue;
+            }
+            if let Some(call_id) = candidate.get("toolCallId").and_then(Value::as_str) {
+                results.entry(call_id).or_insert(candidate);
+            }
+        }
+        for call in calls {
+            match call.get("id").and_then(Value::as_str).and_then(|id| results.get(id)) {
+                Some(result) => ordered.push((*result).clone()),
+                None => ordered.push(missing_result(call, message)),
+            }
+        }
+    }
+    ordered
+}
+
+/// 一条没有结果落库的调用的替身（spec §2.1 步骤 8；`isError` + `missing_result`）。
+fn missing_result(call: &Value, assistant: &Value) -> Value {
+    json!({
+        "role": "toolResult",
+        "toolCallId": call.get("id").cloned().unwrap_or(Value::Null),
+        "toolName": call.get("name").cloned().unwrap_or(Value::Null),
+        "content": [{ "type": "text", "text": MISSING_RESULT_TEXT }],
+        "isError": true,
+        "details": { "reason": "missing_result" },
+        "timestamp": assistant.get("timestamp").cloned().unwrap_or(json!(0)),
+    })
 }
 
 fn last_non_system_role(messages: &[Value]) -> Option<&str> {
@@ -1624,7 +1873,6 @@ async fn phase_prepare(
         "phase": PHASE_REQUEST,
         "attempt": attempt,
         "model": input.model,
-        "stretch": answer_stretch(task),
     });
     if let Some(prefix) = &prefix {
         checkpoint["prefix"] = json!(prefix);
@@ -1782,7 +2030,6 @@ async fn interrupted(
             "phase": PHASE_RETRY,
             "attempt": attempt,
             "until": until,
-            "stretch": answer_stretch(task),
         }),
         until: Some(until),
         signals: Vec::new(),
@@ -1984,7 +2231,6 @@ async fn classify(
                     "model": model,
                     "handle": handle,
                     "pollAt": next_poll,
-                    "stretch": answer_stretch(task),
                 });
                 if let Some(compacted) = compacted {
                     checkpoint["compacted"] = json!(compacted);
@@ -2011,7 +2257,7 @@ async fn classify(
 
     // toolUse：追加 assistant（工具调用）entry，开工具轮。
     if stop == "toolUse" && !tool_calls(&message).is_empty() {
-        return start_tool_round(rt, input, attempt, model, answer_stretch(task), message).await;
+        return start_tool_round(rt, input, attempt, model, message).await;
     }
 
     // stop / length（以及没有调用的 toolUse）：一个最终回答。先问 `onYield`，再四选一。
@@ -2087,7 +2333,6 @@ async fn classify(
                     "phase": PHASE_RETRY,
                     "attempt": attempt,
                     "until": until,
-                    "stretch": answer_stretch(task),
                 });
                 if let Some(compacted) = compacted {
                     checkpoint["compacted"] = json!(compacted);
@@ -2130,8 +2375,9 @@ async fn classify(
 ///
 /// - `{ tasks }` 且至少一个任务通过校验：回答 entry 落下、`run` 保留（输入**保持打开**）、
 ///   `run.yield` 记下答案与任务、`generation` 删掉，建子任务并 `waiting` 在 `yield` 相位。
-/// - `{ continue }` 且 inbox 里没有排队的 steer / follow-up / reset：回答落下，再追加一条
-///   `pi.user` 续跑，run 继续（`turns` 从 0 重数，`stretch` 加一，换一个新的答案 entry id）。
+/// - `{ continue }` 且 inbox 里没有排队的 steer / follow-up / reset：回答落下，再追加
+///   一条 `pi.user` 续跑 entry，同一次提交交出 run、起一条 successor generation 任务
+///   （`run.turns` 归 0）。旧任务按 `completed` + 答案收尾（spec §8.3）。
 /// - 否则：回答成立 —— 选中了 `afterRun` hook 就进 `finish`，没有就当场结束。
 #[allow(clippy::too_many_arguments)]
 async fn finish_answer(
@@ -2163,7 +2409,7 @@ async fn finish_answer(
             );
             if children.is_empty() {
                 // 一个合法任务都没有：坏请求已经记过，回答照常成立。
-                return end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message)
+                return end_stop_answer(rt, input, attempt, model, &hooks, identity, &message)
                     .await;
             }
             // 答案先落（id 走调用方铸的那个 / 提交点铸），`run.yield` 记下它，子任务同批建。
@@ -2172,7 +2418,6 @@ async fn finish_answer(
             entry["id"] = json!(answer_id);
             let live = LiveDoc::read(rt, input.live).await?;
             let current = live.value();
-            let stretch = answer_stretch(task);
             // §8.6：这条答案 entry 的模型花费与它同一个提交。
             let mut answer_writes = record_message_usage(rt, &message).await?;
             answer_writes.push(StorageWrite::Entry(entry));
@@ -2190,7 +2435,6 @@ async fn finish_answer(
                             "tasks": ids.children,
                             "attempt": attempt,
                             "model": model,
-                            "stretch": stretch,
                         }),
                     })
                 },
@@ -2238,13 +2482,20 @@ async fn finish_answer(
         Some((_, YieldAnswer::Continue(continuation))) => {
             if plan_defers_continuation(rt, input).await {
                 // 排队的用户消息胜出：续跑丢掉，回答成立。
-                return end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message)
+                return end_stop_answer(rt, input, attempt, model, &hooks, identity, &message)
                     .await;
             }
-            continue_after_answer(rt, task, input, identity, &message, continuation).await
+            // 续跑 = 交出 run、起 successor（spec §8.3）。回答 entry 与 `pi.user` 续跑 entry
+            // 同一次提交。答案的 id 由提交点铸：上下文按 entry id 排序，它必须排在那条
+            // `pi.user` **之前**，而那条的 id 只能在提交锁里定（调用方预铸的候选号做不到）。
+            let answer_id = rt.mint_id().await.map_err(|error| error.to_string())?;
+            let mut entry = answer_entry(input, &message);
+            entry["id"] = json!(answer_id);
+            let usage = record_message_usage(rt, &message).await?;
+            hand_over_to_successor(rt, input, answer_id, Some(entry), usage, continuation).await
         }
         None => {
-            end_stop_answer(task, rt, input, attempt, model, &hooks, identity, &message).await
+            end_stop_answer(rt, input, attempt, model, &hooks, identity, &message).await
         }
     }
 }
@@ -2252,7 +2503,6 @@ async fn finish_answer(
 /// 回答成立之后的去向：选中了 `afterRun` → `finish`；否则走 **final 边界**（spec §6 / §8.3）。
 #[allow(clippy::too_many_arguments)]
 async fn end_stop_answer(
-    task: &TaskRecord,
     rt: &TaskRuntime,
     input: &GenerationInput,
     attempt: u64,
@@ -2271,7 +2521,6 @@ async fn end_stop_answer(
     // 会话保持忙，`generation` 删掉，进 `finish` 问 `afterRun`。
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
-    let stretch = answer_stretch(task);
     let mut writes =
         settle_run_inputs(rt, input.live, rt.task_id(), Some(answer_id), None).await?;
     writes.extend(record_message_usage(rt, message).await?);
@@ -2299,7 +2548,6 @@ async fn end_stop_answer(
             "answer": answer_id,
             "attempt": attempt,
             "model": model,
-            "stretch": stretch,
             "run": run_summary("answer", &current, answer_id, None),
         }),
     };
@@ -2309,26 +2557,72 @@ async fn end_stop_answer(
     Ok(())
 }
 
-/// `onYield` 的续跑：回答落下 + 一条 `pi.user` 续跑 entry，run 继续（`turns` 从 0 重数）。
-async fn continue_after_answer(
+/// `onYield` 的续跑（spec §8.3 末段）：**交出 run，起一条 successor generation 任务**。
+///
+/// 同一次提交里（顺序按 entry id 递增）：
+///
+/// 1. 这一段回答的 entry（`answer_entry` 有值时才在这里落；`yield` 相位里它已经落过）；
+/// 2. 一条 `pi.user` 续跑 entry（不是用户提交：没有 `submissionId`）；
+/// 3. successor `pi.generation` 任务（`pending` / `prepare` / `attempt: 1`，owner = 会话）；
+/// 4. `pi.live.run` 交给它（`taskId` 换、`inputs` 原样带走、`turns` 归 0），删 `generation` / `tools`。
+///
+/// 旧任务在这同一次提交里 `completed`（`{entryId: 答案}`）—— 它认为自己这一轮答完了；
+/// 续跑是**下一条** generation 的事。于是：
+///
+/// - **ownership**：`run.inputs` 跟着 `pi.live.run` 走，到最后一个 successor 的 final 边界才结算；
+/// - **abort 范围**：旧任务已终态，`live_task_ids` 只找得到链上活着的那个；
+/// - **turns**：每段一整份 `maxTurns` 预算（§8.3「bounding `onYield` loops is the extension's job」）；
+/// - **崩溃窗口**：交接是原子的 —— 崩在它前面就是「没交接」（续跑没生效），
+///   崩在它后面 `pi.live.run.taskId` 已指向 successor，重开只续没答完的那一段。
+async fn hand_over_to_successor(
     rt: &TaskRuntime,
-    task: &TaskRecord,
     input: &GenerationInput,
-    _identity: AnswerEntry,
-    message: &Value,
+    answer_id: Id,
+    answer_entry: Option<Value>,
+    usage_writes: Vec<StorageWrite>,
     continuation: Value,
 ) -> Result<(), String> {
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
     let now = rt.now_ms();
-    // 续跑段**总是**铸造新的答案 entry id：第一段的 `input.entry_id` 是提交时铸的（很大），
-    // 而续跑的 `pi.user` entry 要在它**之后**（上下文最后一条是 user）。先铸答案、后铸续跑
-    // entry，ids 天然递增（见 `docs/pitfalls.md` 2026-12-15）。
-    let answer_id = rt.mint_id().await.map_err(|error| error.to_string())?;
-    let mut entry = answer_entry(input, message);
-    entry["id"] = json!(answer_id);
-    let stretch = answer_stretch(task) + 1;
-    let mut writes = record_message_usage(rt, message).await?;
+    // successor 的 `input.entry_id` 是 0 哨兵：它的答案必须排在这一批下去的那条 `pi.user`
+    // 续跑 entry **之后**，而这条 entry 的 id 只能在提交锁里铸（`AnswerEntry::Mint`）。
+    let run_inputs: Vec<Id> = current
+        .get("run")
+        .and_then(|run| run.get("inputs"))
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_else(|| input.inputs.clone());
+    let successor_input = GenerationInput {
+        conversation: input.conversation,
+        live: input.live,
+        submission: input.submission,
+        inputs: run_inputs,
+        entry_id: 0,
+        model: input.model.clone(),
+        attempt: 1,
+        prefill: None,
+        actor: input.actor.clone(),
+    };
+    let successor = rt.mint_id().await.map_err(|error| error.to_string())?;
+    let record = TaskRecord {
+        id: successor,
+        conversation_id: input.conversation,
+        kind: "pi.generation".to_string(),
+        version: 3,
+        input: serde_json::to_value(&successor_input).map_err(|error| error.to_string())?,
+        owner: None,
+        background: false,
+        abort_requested: false,
+        abort_reason: None,
+        abandon_on_restart: None,
+        started_at: None,
+        ended_at: None,
+        restarts: None,
+        state: json!({ "status": "pending", "checkpoint": { "phase": PHASE_PREPARE, "attempt": 1 } }),
+        memos: None,
+    };
+    let mut writes = usage_writes;
     writes.extend(live.write(
         input.conversation,
         &[
@@ -2338,20 +2632,24 @@ async fn continue_after_answer(
                 "run",
                 Some(run_fields(
                     &current,
-                    &[("turns", Some(json!(0))), ("yield", None)],
+                    &[
+                        ("taskId", Some(json!(successor))),
+                        ("turns", Some(json!(0))),
+                        ("yield", None),
+                    ],
                 )),
             ),
         ],
     )?);
-    writes.push(StorageWrite::Entry(entry));
+    if let Some(entry) = answer_entry {
+        writes.push(StorageWrite::Entry(entry));
+    }
+    writes.push(StorageWrite::Task(
+        serde_json::to_value(&record).map_err(|error| error.to_string())?,
+    ));
+    let outcome = json!({ "status": "completed", "result": { "entryId": answer_id } });
     rt.commit_with(
-        Some(NextState::Running {
-            checkpoint: json!({
-                "phase": PHASE_PREPARE,
-                "attempt": 1,
-                "stretch": stretch,
-            }),
-        }),
+        Some(NextState::Terminal { outcome }),
         vec![user_entry(&continuation, now, input.actor.as_ref())],
         writes,
     )
@@ -2375,7 +2673,7 @@ fn answer_entry(input: &GenerationInput, message: &Value) -> Value {
     )
 }
 
-/// 这次答案 entry 用哪个 id：第一段沿用 `input.entry_id`，续跑段由提交点铸。
+/// 这次答案 entry 用哪个 id：调用方预铸的 `input.entry_id`，或由提交点铸（successor）。
 async fn mint_answer_id(rt: &TaskRuntime, identity: AnswerEntry) -> Result<Id, String> {
     match identity {
         AnswerEntry::Fixed(id) => Ok(id),
@@ -2419,7 +2717,6 @@ async fn start_tool_round(
     input: &GenerationInput,
     attempt: u64,
     model: &Value,
-    stretch: u64,
     message: Value,
 ) -> Result<(), String> {
     let calls = tool_calls(&message);
@@ -2452,7 +2749,6 @@ async fn start_tool_round(
                     "turns": turns,
                     "attempt": attempt,
                     "model": model,
-                    "stretch": stretch,
                 }),
             })
         },
@@ -2505,7 +2801,6 @@ fn tools_checkpoint(
         "attempt": cp.get("attempt").cloned().unwrap_or_else(|| json!(1)),
         "model": cp.get("model").cloned().unwrap_or(Value::Null),
         "turns": cp.get("turns").cloned().unwrap_or_else(|| json!(1)),
-        "stretch": cp.get("stretch").cloned().unwrap_or_else(|| json!(0)),
     });
     if phase == PHASE_TOOLS {
         if controls.iter().any(Option::is_some) {
@@ -2518,9 +2813,24 @@ fn tools_checkpoint(
     checkpoint
 }
 
+/// 生产工具机器（#160 A，spec §8.5）：装了它，`pi.generation` 的 `tools` 相位不再直执行
+/// 工具，而是**每个调用建一条 `pi.tool` 子任务**（owner = generation）并等它们终态；
+/// gate 链 / park / 嵌套 / 恢复全部由任务机器（`tasks::tool`）承担。
+///
+/// 没装它（库层判据 / 假 backend）保持旧的就地执行路径（`execute_tool_with`）。
+/// 生产路径（Sessions 的 `HarnessTurnDriver`）永远装它 —— 负向哨兵在
+/// `nous-sessions/tests/a160_pi_tool_tasks.rs`：生产调工具而没有 `pi.tool` TaskRecord = 红。
+#[derive(Clone)]
+pub struct ToolMachinery {
+    /// 工具执行面：解析 / 校验 / execute / cancel / callable（生产在 Sessions 层实现）。
+    pub backend: Arc<dyn ToolBackend>,
+    /// `beforeTool` / `afterTool` 链（#159① 的进程外 hook 帧路由；fail-closed 在链里）。
+    pub hooks: Arc<dyn ToolHookRegistry>,
+}
+
 /// 一次 `pi.tool-result` 与它槽上的 `entry` **同一批**写：`commit_then` 的 `next_of` 把铸出来
 /// 的 id 填进 checkpoint，`extra_of` 用同一个 id 收尾槽。
-async fn phase_tools(
+async fn phase_tools_direct(
     backend: Arc<dyn GenerationBackend>,
     registry: Arc<dyn GenerationHookRegistry>,
     task: &TaskRecord,
@@ -2759,6 +3069,402 @@ async fn phase_tools(
     Ok(())
 }
 
+// ── tools（任务机器路径，#160 A） ─────────────────────────────────────
+
+/// `pi.tool-result` 按调用 id 找（合成结果的回放锚：崩溃后不重复合成）。
+fn tool_result_by_call(entries: &[Value], call_id: &str) -> Option<Id> {
+    for entry in entries {
+        if entry.get("kind").and_then(Value::as_str) != Some("pi.tool-result") {
+            continue;
+        }
+        let matches = entry
+            .get("model")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.first())
+            .and_then(|message| message.get("toolCallId"))
+            .and_then(Value::as_str)
+            == Some(call_id);
+        if matches {
+            return entry.get("id").and_then(Value::as_i64);
+        }
+    }
+    None
+}
+
+/// 读已终态工具子任务的回执（#160 A）：`entryId` / `control` 进 `result_ids` / `controls`；
+/// faulted / orphaned（没有结果 entry）按上下文错误**合成**一条 `pi.tool-result`（A5：
+/// 不伪造普通成功结果），回放锚按调用 id 认，崩溃后不重复合成。
+#[allow(clippy::too_many_arguments)]
+async fn read_tool_outcomes(
+    rt: &TaskRuntime,
+    tasks: &[Option<Id>],
+    calls: &[Value],
+    entries: &[Value],
+    result_ids: &mut Vec<Option<Id>>,
+    controls: &mut Vec<Option<ToolControl>>,
+    input: &GenerationInput,
+    now: i64,
+    cp: &Value,
+) -> Result<(), String> {
+    let ids: Vec<Id> = tasks.iter().flatten().copied().collect();
+    let outcomes = rt
+        .outcomes(&ids)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut by_id = std::collections::BTreeMap::new();
+    for (id, outcome) in ids.iter().zip(outcomes.iter()) {
+        by_id.insert(*id, outcome.clone());
+    }
+    let mut synth: Vec<(usize, EntryDraft)> = Vec::new();
+    for (index, task_id) in tasks.iter().enumerate() {
+        if result_ids.get(index).copied().flatten().is_some() {
+            continue;
+        }
+        let Some(task_id) = *task_id else { continue };
+        let call = calls.get(index).cloned().unwrap_or(Value::Null);
+        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(outcome) = by_id.get(&task_id) else { continue };
+        let entry_id = outcome.pointer("/result/entryId").and_then(Value::as_i64);
+        match entry_id {
+            Some(entry_id) if stored_tool_result(entries, entry_id, &call_id).is_some() => {
+                result_ids[index] = Some(entry_id);
+                controls[index] = outcome
+                    .pointer("/result/control")
+                    .cloned()
+                    .and_then(|control| serde_json::from_value(control).ok());
+            }
+            _ => {
+                let state = outcome
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("faulted");
+                let message = outcome
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(|text| text.to_string())
+                    .unwrap_or_else(|| format!("Tool {name} ended without a result ({state})"));
+                let message = json!({
+                    "role": "toolResult",
+                    "toolCallId": call_id,
+                    "toolName": name,
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true,
+                    "timestamp": now,
+                });
+                synth.push((
+                    index,
+                    EntryDraft::new("pi.tool-result", with_actor(json!({ "model": [message] }), input)),
+                ));
+            }
+        }
+    }
+    if !synth.is_empty() {
+        let indexes: Vec<usize> = synth.iter().map(|(index, _)| *index).collect();
+        let indexes_after = indexes.clone();
+        let drafts: Vec<EntryDraft> = synth.into_iter().map(|(_, draft)| draft).collect();
+        let base_results = result_ids.clone();
+        let next_controls = controls.clone();
+        let base_cp = cp.clone();
+        let committed = rt
+            .commit_then(
+                drafts,
+                Vec::new(),
+                move |ids| {
+                    let mut results = base_results.clone();
+                    for (offset, index) in indexes.iter().enumerate() {
+                        results[*index] = ids.entries.get(offset).copied();
+                    }
+                    let mut checkpoint = tools_checkpoint(
+                        &base_cp,
+                        PHASE_TOOLS,
+                        &results,
+                        &next_controls,
+                        false,
+                        false,
+                    );
+                    // toolTasks 原样带过去：合成结果也算这一格结算了。
+                    if let Some(tasks) = base_cp.get("toolTasks") {
+                        checkpoint["toolTasks"] = tasks.clone();
+                    }
+                    Some(NextState::Running { checkpoint })
+                },
+                |_| Ok(Vec::new()),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        for (offset, index) in indexes_after.iter().enumerate() {
+            result_ids[*index] = committed.entry_ids.get(offset).copied();
+        }
+    }
+    Ok(())
+}
+
+/// `tools` 相位（生产路径，#160 A / spec §8.5）：每个未结算的调用建一条 `pi.tool` 子任务
+/// （owner = generation，unoffered 标进 input），一次提交进 `waiting`（AllSettled）；等它们
+/// 全部终态后被唤醒，从子任务回执读 `entryId` / `control`，然后走与就地路径同一条轮尾
+/// （terminate / handoff / `afterTools` checkpoint / 删槽）。
+///
+/// 回放锚（#159 第 3 条 + 本票）：checkpoint 的 `results`、槽上的 `entry`、以及**按调用 id
+/// 已在转录里的结果**（合成的错误结果）三层都能把「已结算」认回来，不重跑、不重复合成。
+async fn phase_tools_task(
+    backend: Arc<dyn GenerationBackend>,
+    tools: &ToolMachinery,
+    task: &TaskRecord,
+    rt: &TaskRuntime,
+) -> Result<(), String> {
+    let _ = tools;
+    let input = input_of(task)?;
+    let cp = checkpoint(task).cloned().unwrap_or(Value::Null);
+    let calls: Vec<Value> = cp
+        .get("calls")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let now = rt.now_ms();
+    // D4 #153：入场一次提交（整轮槽 `pending`，含 unoffered 标记）。
+    backend
+        .begin_tool_round(&calls)
+        .await
+        .map_err(|error| format!("tool round begin: {error}"))?;
+
+    // 恢复 checkpoint 的 results / controls（旧 checkpoint 没有就全 None）。
+    let mut result_ids: Vec<Option<Id>> = vec![None; calls.len()];
+    if let Some(committed) = cp.get("results").and_then(Value::as_array) {
+        for (index, id) in committed.iter().filter_map(Value::as_i64).enumerate() {
+            if let Some(slot) = result_ids.get_mut(index) {
+                *slot = Some(id);
+            }
+        }
+    }
+    let mut controls: Vec<Option<ToolControl>> = vec![None; calls.len()];
+    if let Some(committed) = cp.get("controls").and_then(Value::as_array) {
+        for (index, control) in committed.iter().enumerate() {
+            if let Some(slot) = controls.get_mut(index) {
+                *slot = serde_json::from_value(control.clone()).ok();
+            }
+        }
+    }
+
+    let replay_live = LiveDoc::read(rt, input.live).await?;
+    let replay_live_value = replay_live.value();
+    let entries = rt
+        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
+        .await
+        .map_err(|error| error.to_string())?;
+    for (index, call) in calls.iter().enumerate() {
+        let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+        // checkpoint 说结算过、entry 不在库（或身份对不上）→ 当没结算，重跑一次。
+        if let Some(entry_id) = result_ids[index] {
+            if stored_tool_result(&entries, entry_id, call_id).is_none() {
+                result_ids[index] = None;
+            }
+        }
+        // 槽上的 `entry` 指向一条已提交的 `pi.tool-result` 就复用它（#159 第 3 条）。
+        if result_ids[index].is_none() {
+            if let Some(entry_id) = slot_entry(&replay_live_value, call_id) {
+                if stored_tool_result(&entries, entry_id, call_id).is_some() {
+                    result_ids[index] = Some(entry_id);
+                }
+            }
+        }
+        // 合成结果的回放锚：转录里已经有这条调用的结果（上一趟合成的）就复用。
+        if result_ids[index].is_none() {
+            result_ids[index] = tool_result_by_call(&entries, call_id);
+        }
+    }
+
+    // 已建过的工具任务：读它们的回执（`waiting` 的门保证全部终态才回到这一相位）。
+    let spawned: Vec<Option<Id>> = cp
+        .get("toolTasks")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().map(|id| id.as_i64()).collect())
+        .unwrap_or_default();
+    if let Some(tasks) = cp
+        .get("toolTasks")
+        .and_then(Value::as_array)
+        .cloned()
+        .map(|ids| ids.iter().map(|id| id.as_i64()).collect::<Vec<Option<Id>>>())
+    {
+        if tasks.iter().any(Option::is_some) {
+            read_tool_outcomes(
+                rt,
+                &tasks,
+                &calls,
+                &entries,
+                &mut result_ids,
+                &mut controls,
+                &input,
+                now,
+                &cp,
+            )
+            .await?;
+        }
+    }
+    // 还有没结算的调用 → 建**下一个**的 `pi.tool` 子任务（一次提交）并 `waiting` 等它终态。
+    // 顺序轮（spec §8.5：一次提交建下一个调用的任务并等它；并行轮是 executionMode 声明面，
+    // 后续票接，这里不预支）。
+    {
+        let unsettled: Vec<usize> = (0..calls.len())
+            .filter(|index| result_ids[*index].is_none())
+            .take(1)
+            .collect();
+        if !unsettled.is_empty() {
+            let unoffered = backend.unoffered_tool_calls(&calls).await?;
+            let children: Vec<NewTask> = unsettled
+                .iter()
+                .map(|&index| {
+                    let call = &calls[index];
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let arguments = call.get("arguments").cloned().unwrap_or(Value::Null);
+                    let call_id = call.get("id").and_then(Value::as_str).unwrap_or("");
+                    let spec = ToolCallSpec {
+                        tool: name.to_string(),
+                        arguments,
+                        call_id: call_id.to_string(),
+                        nested: None,
+                        unoffered: unoffered.get(index).copied().unwrap_or(false),
+                    };
+                    NewTask {
+                        conversation_id: input.conversation,
+                        kind: TOOL_TASK.to_string(),
+                        version: TOOL_TASK_VERSION,
+                        input: spec.to_input(),
+                        owner: Some(task.id),
+                        background: false,
+                        abandon_on_restart: false,
+                        checkpoint: json!({ "phase": crate::tasks::tool::PHASE_CALL }),
+                    }
+                })
+                .collect();
+            // 槽 → 任务的指针（同一次提交）：`pi.live.tools[i].taskId`。
+            let live = LiveDoc::read(rt, input.live).await?;
+            let live_snapshot = live.snapshot.clone();
+            let slot_calls: Vec<String> = unsettled
+                .iter()
+                .map(|&index| {
+                    calls[index]
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect();
+            let total = calls.len();
+            let base_results = result_ids.clone();
+            let next_controls = controls.clone();
+            let base_cp = cp.clone();
+            let spawned_for_next = spawned.clone();
+            rt.spawn_children(
+                children,
+                Vec::new(),
+                Vec::new(),
+                move |ids| {
+                    // 累积：已结算/已建的 id 保留，新子任务写进它那一格。
+                    let mut tool_tasks: Vec<Value> = spawned_for_next.iter().map(|id| match id {
+                        Some(id) => json!(id),
+                        None => Value::Null,
+                    }).collect();
+                    tool_tasks.resize(total, Value::Null);
+                    for (offset, child) in ids.children.iter().enumerate() {
+                        if let Some(index) = unsettled.get(offset) {
+                            tool_tasks[*index] = json!(child);
+                        }
+                    }
+                    let mut checkpoint = tools_checkpoint(
+                        &base_cp,
+                        PHASE_TOOLS,
+                        &base_results,
+                        &next_controls,
+                        false,
+                        false,
+                    );
+                    checkpoint["toolTasks"] = Value::Array(tool_tasks);
+                    Some(NextState::Waiting {
+                        on: ids.children.clone(),
+                        policy: JoinPolicy::AllSettled,
+                        checkpoint,
+                    })
+                },
+                move |ids| {
+                    let Some(snapshot) = live_snapshot.as_ref() else {
+                        return Ok(Vec::new());
+                    };
+                    let entries: Vec<(String, Id)> = slot_calls
+                        .iter()
+                        .zip(ids.children.iter())
+                        .map(|(call_id, child)| (call_id.clone(), *child))
+                        .collect();
+                    Ok(
+                        crate::harness::live::set_tool_slot_tasks(
+                            input.live,
+                            snapshot,
+                            &entries,
+                        )
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .collect(),
+                    )
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+    }
+
+    // 轮尾：与就地路径同一条（terminate / handoff / `afterTools` checkpoint / 删槽）。
+    let terminate = !calls.is_empty()
+        && controls
+            .iter()
+            .all(|control| control.as_ref().and_then(|c| c.terminate) == Some(true));
+    let handoff = controls
+        .iter()
+        .rev()
+        .find_map(|control| control.as_ref().and_then(|c| c.handoff.clone()));
+    let mut drafts = Vec::new();
+    if let Some(text) = &handoff {
+        let mut fields = serde_json::Map::new();
+        fields.insert("head".to_string(), json!("self"));
+        fields.insert(
+            "model".to_string(),
+            json!([{ "role": "user", "content": text, "timestamp": now }]),
+        );
+        if let Some(actor) = &input.actor {
+            if let Ok(actor) = serde_json::to_value(actor) {
+                fields.insert("actor".to_string(), actor);
+            }
+        }
+        drafts.push(EntryDraft::new("pi.reset", Value::Object(fields)));
+    }
+    let final_cp = tools_checkpoint(
+        &cp,
+        PHASE_AFTER_TOOLS,
+        &result_ids,
+        &controls,
+        terminate,
+        handoff.is_some(),
+    );
+    rt.commit_then(
+        drafts,
+        Vec::new(),
+        move |_| {
+            Some(NextState::Running {
+                checkpoint: final_cp.clone(),
+            })
+        },
+        |_| Ok(Vec::new()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    // 轮结束：整键删 `tools`（生成回 request 的那次提交，上游同一条）。
+    backend
+        .end_tool_round()
+        .await
+        .map_err(|error| format!("tool round end: {error}"))?;
+    Ok(())
+}
+
 // ── afterTools ───────────────────────────────────────────────────────
 
 /// 一轮所有工具终态之后（spec §8.3 `afterTools`）：
@@ -2808,7 +3514,6 @@ async fn phase_after_tools(
             ));
         }
         if !children.is_empty() {
-            let stretch = cp.get("stretch").cloned().unwrap_or(json!(0));
             let live = LiveDoc::read(rt, input.live).await?;
             let current = live.value();
             rt.spawn_children(
@@ -2830,7 +3535,6 @@ async fn phase_after_tools(
                             "turns": turns,
                             "terminate": terminate,
                             "handoff": handoff,
-                            "stretch": stretch,
                         }),
                     })
                 },
@@ -3028,7 +3732,6 @@ async fn end_round(
                     "answer": answer,
                     "attempt": attempt,
                     "model": model,
-                    "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
                     "run": run_summary("terminate", &current, answer, last),
                 }),
             };
@@ -3048,7 +3751,6 @@ async fn end_round(
             "phase": PHASE_REQUEST,
             "attempt": attempt,
             "model": model,
-            "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
         }),
     };
     rt.commit_with(Some(next), Vec::new(), extra)
@@ -3118,7 +3820,6 @@ async fn end_at_queued_reset(
             "turns": turns,
             "terminate": cp.get("terminate").and_then(Value::as_bool).unwrap_or(false),
             "handoff": cp.get("handoff").and_then(Value::as_bool).unwrap_or(false),
-            "stretch": cp.get("stretch").cloned().unwrap_or(json!(0)),
         }),
     };
     let committed = rt
@@ -3244,7 +3945,6 @@ async fn phase_retry(
             let mut next_checkpoint = json!({
                 "phase": PHASE_PREPARE,
                 "attempt": attempt + 1,
-                "stretch": answer_stretch(task),
             });
             // 溢出的那次压缩重试跨过 retry 睡眠：`compacted` 带着走，否则重试后又能再压一次。
             if let Some(compacted) = checkpoint(task)
@@ -3548,35 +4248,12 @@ async fn phase_yield(
 
     let live = LiveDoc::read(rt, input.live).await?;
     let current = live.value();
-    let stretch = answer_stretch(task);
 
     if let Some(YieldAnswer::Continue(continuation)) = continuation {
         if !plan_defers_continuation(rt, &input).await {
-            let now = rt.now_ms();
-            let writes = live.write(
-                input.conversation,
-                &[
-                    ("generation", None),
-                    (
-                        "run",
-                        Some(run_fields(
-                            &current,
-                            &[("turns", Some(json!(0))), ("yield", None)],
-                        )),
-                    ),
-                ],
-            )?;
-            let next = NextState::Running {
-                checkpoint: json!({
-                    "phase": PHASE_PREPARE,
-                    "attempt": 1,
-                    "stretch": stretch + 1,
-                }),
-            };
-            rt.commit_with(Some(next), vec![user_entry(&continuation, now, input.actor.as_ref())], writes)
-                .await
-                .map_err(|error| error.to_string())?;
-            return Ok(());
+            // 答案已经在进 `yield` 的那次提交里落过了（`answer_entry: None`）：这一步只交接。
+            return hand_over_to_successor(rt, &input, answer, None, Vec::new(), continuation)
+                .await;
         }
     }
 
@@ -3599,7 +4276,6 @@ async fn phase_yield(
                 "answer": answer,
                 "attempt": cp.get("attempt").cloned().unwrap_or(json!(1)),
                 "model": model,
-                "stretch": stretch,
                 "run": run_summary("answer", &current, answer, None),
             }),
         };
@@ -3681,6 +4357,15 @@ pub fn generation_spec_with_hooks(
     backend: Arc<dyn GenerationBackend>,
     hooks: Arc<dyn GenerationHookRegistry>,
 ) -> Arc<TaskSpec> {
+    generation_spec_full(backend, hooks, None)
+}
+
+/// 同上，但装上生产工具机器（#160 A）：`tools` 相位走 `pi.tool` 任务而不是就地执行。
+pub fn generation_spec_full(
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: Option<ToolMachinery>,
+) -> Arc<TaskSpec> {
     /// 一个相位的纯入口（backend + hook 注册表 + 任务 + 运行时）。
     type PhaseEntry = fn(
         Arc<dyn GenerationBackend>,
@@ -3727,9 +4412,27 @@ pub fn generation_spec_with_hooks(
         ),
         (
             PHASE_TOOLS.to_string(),
-            of(backend.clone(), hooks.clone(), |b, h, task, rt| {
-                Box::pin(async move { phase_tools(b, h, &task, &rt).await })
-            }),
+            {
+                // #160 A：装了工具机器走任务路径（每个调用一条 `pi.tool` 子任务），
+                // 没装保持就地执行（库层判据 / 假 backend）。
+                let backend = backend.clone();
+                let machinery = tools.clone();
+                Arc::new(FnPhase(move |task: TaskRecord, rt: TaskRuntime| {
+                    let backend = backend.clone();
+                    let machinery = machinery.clone();
+                    Box::pin(async move {
+                        match machinery {
+                            Some(tools) => phase_tools_task(backend, &tools, &task, &rt).await,
+                            None => {
+                                let hooks = Arc::new(
+                                    crate::tasks::generation_hooks::NoGenerationHooks,
+                                );
+                                phase_tools_direct(backend, hooks, &task, &rt).await
+                            }
+                        }
+                    }) as crate::tasks::defs::HandlerFut
+                }))
+            },
         ),
         (
             PHASE_AFTER_TOOLS.to_string(),
@@ -3840,13 +4543,15 @@ async fn drive_task(
             }
             TaskStatus::Sleeping => {
                 // 睡着的任务**不进「现在可跑」集合**（评审 fixspec ②）：只由 signal 投递
-                // （B2 `ready_signal`）或 deadline 到期唤醒。没到点也没值 → 这一轮**不推进**
-                // 它：不空转（旧代码立刻 `run_task_now` → 相位再睡，热自旋），也不拿
-                // `clock.wait_until` 阻塞整轮（那绕过 §5.6 的 onWake / 轮询契约）。
+                // （B2 `ready_signal`）、deadline 到期，或 abort mark 唤醒。没到点、没值、
+                // 没人取消 → 这一轮**不推进**它：不空转（旧代码立刻 `run_task_now` → 相位再睡，
+                // 热自旋），也不拿 `clock.wait_until` 阻塞整轮（那绕过 §5.6 的 onWake / 轮询契约）。
+                // abort mark（#160 B3：poll 期间取消）：spec §5.4「abort mark 让 pending 工作
+                // 到达它的 abort handler」—— 睡着也一样要收敛，不能等到 pollAt。
                 let due = sleep_deadline(&record)
                     .map(|until| until <= clock.now_ms())
                     .unwrap_or(false);
-                if due || signals::ready_signal(&record).is_some() {
+                if due || signals::ready_signal(&record).is_some() || record.abort_requested {
                     scheduler
                         .run_task_now(task_id, mode)
                         .await
@@ -3974,7 +4679,40 @@ pub async fn run_generation_with(
     hooks: Arc<dyn GenerationHookRegistry>,
     input: GenerationInput,
 ) -> Result<GenerationOutcome, String> {
-    let registry = generation_registry_with_hooks(backend, hooks);
+    run_with_registry(
+        session,
+        clock,
+        generation_registry_with_hooks(backend, hooks),
+        input,
+    )
+    .await
+}
+
+/// #160 A：生产路径入口 —— 装上工具机器，`pi.tool` 进调度器注册表，工具轮走任务语义。
+pub async fn run_generation_with_tools(
+    session: Arc<Session>,
+    clock: Arc<dyn Clock>,
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: ToolMachinery,
+    input: GenerationInput,
+) -> Result<GenerationOutcome, String> {
+    run_with_registry(
+        session,
+        clock,
+        generation_registry_full(backend, hooks, Some(tools)),
+        input,
+    )
+    .await
+}
+
+/// 公共驱动体：开 scoped 调度器 → 接管或新建 generation → 驱动到终态 / 稳定睡眠。
+async fn run_with_registry(
+    session: Arc<Session>,
+    clock: Arc<dyn Clock>,
+    registry: Arc<dyn TaskRegistry>,
+    input: GenerationInput,
+) -> Result<GenerationOutcome, String> {
     let scheduler = Scheduler::open_scoped(
         session.clone(),
         clock.clone(),
@@ -4034,10 +4772,23 @@ pub fn generation_registry_with_hooks(
     backend: Arc<dyn GenerationBackend>,
     hooks: Arc<dyn GenerationHookRegistry>,
 ) -> Arc<dyn TaskRegistry> {
+    generation_registry_full(backend, hooks, None)
+}
+
+/// #160 A：带工具机器的注册表 —— `pi.tool` 的定义也进调度器，否则工具轮建的子任务
+/// 没有定义可解析。
+pub fn generation_registry_full(
+    backend: Arc<dyn GenerationBackend>,
+    hooks: Arc<dyn GenerationHookRegistry>,
+    tools: Option<ToolMachinery>,
+) -> Arc<dyn TaskRegistry> {
     let mut specs = vec![
-        generation_spec_with_hooks(backend.clone(), hooks.clone()),
+        generation_spec_full(backend.clone(), hooks.clone(), tools.clone()),
         crate::tasks::compaction::compaction_spec(backend, Some(hooks.clone())),
     ];
+    if let Some(tools) = tools {
+        specs.push(tool_spec(tools.backend, tools.hooks));
+    }
     specs.extend(hooks.task_specs());
     Arc::new(StaticRegistry::new(specs))
 }

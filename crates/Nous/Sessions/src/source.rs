@@ -41,7 +41,10 @@ pub struct SnapshotView {
     pub entries: Vec<Value>,
     /// 活的 `tasks` 记录（`status != "terminal"`），id 升序。
     pub tasks: Vec<Value>,
-    /// 还没收场的提交（`queued` / `placed` / `unanswered`），id 升序 = 队列顺序。
+    /// 还没收场的提交（`queued` / `placed` / `unanswered`），按 id 升序。
+    ///
+    /// **队列顺序的唯一真相是 `pi.inbox.items[]` 的数组顺序**（`#160` F1）：这个数组只是
+    /// 稳定顺序，客户端按 `id` 与队列项关联，不从这里的先后推「下一条会答谁」。
     pub submissions: Vec<Value>,
     /// 会话作用域文档的当前值：`[{documentId, kind, key, value}]`。
     pub documents: Vec<Value>,

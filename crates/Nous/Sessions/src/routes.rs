@@ -1,9 +1,9 @@
-//! `sessions` 模块自己的端点：`/v1/sessions*` 那 17 条（#22 / #70 / #61 / #85）。
+//! `sessions` 模块自己的端点：`/v1/sessions*` 那 18 条（#22 / #70 / #61 / #85 / #167）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
 //!
-//! 这 17 条分四种接缝，全部落在本 crate 已经拥有（或已下沉）的三层上：
+//! 这 18 条分四种接缝，全部落在本 crate 已经拥有（或已下沉）的三层上：
 //!
 //! - **读投影**（`sessions` / `unread` / `selection` / `search` / `origins` / `entries`）：
 //!   走 [`Host::source`]；`entries` 的游标编解码在 `pi-durable`，这里只做参数校验。
@@ -50,10 +50,10 @@ use crate::source::SessionSource;
 
 /// 模块名（规则 12 的全名是小写 `sessions`）。
 ///
-/// **17 条端点里 16 条在这里，`POST /v1/sessions/{id}/messages` 留在 `server`** ——
+/// **18 条端点里 17 条在这里，`POST /v1/sessions/{id}/messages` 留在 `server`** ——
 /// 它要的是宿主组装根（`AssembledRuntime` 的 driver / completions）与提示词注入
 /// （`nous-prompts` / skills 库），都是 app 层的装配物，不是会话语义。它注册时仍报
-/// `MODULE`，所以 `/v1/capabilities` 上 sessions 还是 17 条。
+/// `MODULE`，所以 `/v1/capabilities` 上 sessions 还是 18 条。
 pub const MODULE: &str = "Sessions";
 
 /// 宿主能力：这个插件只认识四件事。
@@ -87,6 +87,13 @@ pub trait Host {
     /// 任务提交点（signal 投递走它，`#139 B2`）。`None` = 只读 / 未装配存储。
     /// 宿主每次现造一个（`TaskHost::new` 只是包一层 `Arc<Session>` + 钟，很轻）。
     fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>>;
+
+    /// signal 定义表（`#160 C`，spec §5.7）：名字 / 版本 / schema / `migrate` / 归属的**唯一
+    /// 解析来源**。`None` = 这个装配没接注册表，`POST /v1/tasks/:id/signal` 退回请求体自带的
+    /// version / schema（wire 里写明的扩展外置形态）。
+    fn signal_registry(&self) -> Option<Arc<dyn pi_durable::tasks::signals::SignalRegistry>> {
+        None
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -118,6 +125,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn task_host(&self) -> Option<Arc<pi_durable::session::tasks::TaskHost>> {
         (**self).task_host()
     }
+    fn signal_registry(&self) -> Option<Arc<dyn pi_durable::tasks::signals::SignalRegistry>> {
+        (**self).signal_registry()
+    }
 }
 
 async fn sessions<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
@@ -145,8 +155,8 @@ struct SignalBody {
     version: i64,
     key: String,
     value: Value,
-    /// 可选 JSON Schema。本票没有进程内 signal 注册表，schema 由已鉴权的宿主随请求给出
-    /// （`wire.md` 写明）；给了就按它校验 `value`。
+    /// 可选 JSON Schema / 版本：**只在宿主没有这个名字的注册定义时**兜底（扩展外置形态）。
+    /// 注册表里有的名字以注册表为准（`#160 C`，wire 里写明）。
     #[serde(default)]
     schema: Option<Value>,
 }
@@ -184,12 +194,20 @@ async fn deliver_signal<H: Host>(
     let task_id = raw_id.parse::<i64>().map_err(|_| {
         SessionError::BadRequest(format!("task id is not a number: {raw_id:?}"))
     })?;
-    let token = pi_durable::tasks::signals::define_signal(
-        body.signal,
-        body.version,
-        body.schema.unwrap_or_else(|| json!({})),
-    )
-    .map_err(|error| SessionError::BadRequest(error.to_string()))?;
+    // #160 C：注册表里有的名字，**版本 / schema / migrate / 归属都只看它**；请求体自带的
+    // version / schema 只在「宿主还没装载这个名字」时兜底（扩展进程外置、宿主没有定义）。
+    let registered = host
+        .signal_registry()
+        .and_then(|registry| registry.token(&body.signal));
+    let token = match registered {
+        Some(token) => token,
+        None => pi_durable::tasks::signals::define_signal(
+            body.signal,
+            body.version,
+            body.schema.unwrap_or_else(|| json!({})),
+        )
+        .map_err(|error| SessionError::BadRequest(error.to_string()))?,
+    };
     let task_host = host.task_host().ok_or_else(|| {
         SessionError::ServiceUnavailable("signals need a durable session".to_string())
     })?;
@@ -290,9 +308,54 @@ async fn pin<H: Host>(
     })?))
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextExclusionsBody {
+    /// `exclude` / `restore`（封闭两值，durable 的 `ContextEditAction` 就是 wire 形状）。
+    action: pi_durable::session::commands::ContextEditAction,
+    /// 目标 entry id；乱序 / 重复都收，命令按升序去重。
+    entry_ids: Vec<i64>,
+    request_id: Option<String>,
+}
 
-/// `GET /v1/device`：进程/宿主配置，About 面板读它。
+/// `POST /v1/sessions/:id/context/exclusions`（#167）：让模型看不见 / 重新看见若干 entry。
+///
+/// 回执 `{requestId, status:"done", entryId, entryIds}`；同 `requestId` 重放**原样**回第一次
+/// 的回执（幂等锚在 durable 的会话作用域文档里），不新增 entry。
+///
+/// 状态码：200 / 400（body 不合法、目标不在活动窗口、工具组不闭合 —— 后者另带 `gaps`）/
+/// 404（会话不存在）/ 409（会话正忙：**不排队**，等这轮跑完再发）。
+async fn context_exclusions<H: Host>(
+    State(host): State<H>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>> {
+    let id = parse_session(&id)?;
+    // 空 body 与 `{}` 不同：`action` / `entryIds` 都是必填，空 body 直接 400（`Json<T>` 会
+    // 把空 body 也当 400，但文案是框架的口味 —— 这里自己给一句人话）。
+    let body: ContextExclusionsBody = if body.is_empty() {
+        return Err(SessionError::BadRequest(
+            "action, entryIds and requestId are required".to_string(),
+        ));
+    } else {
+        serde_json::from_slice(&body).map_err(|error| {
+            SessionError::BadRequest(format!("context exclusions body: {error}"))
+        })?
+    };
+    let request_id = body
+        .request_id
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| SessionError::BadRequest("requestId is required".to_string()))?;
+    let result = host
+        .commands()
+        .context_exclusions(id, body.action, body.entry_ids, request_id)
+        .await?;
+    Ok(Json(serde_json::to_value(result).map_err(|error| {
+        SessionError::Internal(format!("serialize context exclusions receipt: {error}"))
+    })?))
+}
 
+/// `GET /v1/selection`：当前选中的会话 id（`null` = 没选）。
 async fn selection<H: Host>(State(host): State<H>) -> Result<Json<Value>> {
     let result = host.commands().selection().await?;
     Ok(Json(json!({ "id": result.id })))
@@ -875,6 +938,11 @@ where
         nous_routes::Route::new("POST", "/v1/sessions/{id}/fork", MODULE, || post(fork::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/rename", MODULE, || post(rename::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/pin", MODULE, || post(pin::<H>)),
+        // #167：上下文排除 / 恢复（`pi.context-edit`）。声明在这里，`_routes` / capabilities /
+        // openapi 三处自动跟上 —— 别在任何一处手写这条路径。
+        nous_routes::Route::new("POST", "/v1/sessions/{id}/context/exclusions", MODULE, || {
+            post(context_exclusions::<H>)
+        }),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/config", MODULE, || post(config::<H>)),
         // #139 B2：signal 投递。任务 id 全局唯一，所以不带会话段。
         nous_routes::Route::new("POST", "/v1/tasks/{id}/signal", MODULE, || post(post_signal::<H>)),

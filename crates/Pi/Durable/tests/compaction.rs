@@ -2,6 +2,13 @@
 //!
 //! 时间走 `ManualClock`，provider 用假 backend（聊天与摘要分开计数）。判据名带 `d2_` 前缀。
 //! 驱动走 `Scheduler::run_once`（会顺带驱动阻塞压缩子任务），睡觉用推进虚拟钟。
+//!
+//! ## 负向哨兵（#163 评审 P-1 补的 `ctx168_*` 两条）
+//!
+//! - 删掉 `harness/compaction.rs::contribution` 的 `Some("omit") => return Vec::new()`
+//!   → `ctx168_compaction_summary_omits_excluded_content` 红（被排除的正文重新进摘要请求）。
+//! - 把 `replace` 分支接成忽略 / 退化成 `omit`，或把 latest-wins 改成先来者赢
+//!   → `ctx168_compaction_summary_uses_restored_content` 红（摘要里拿到旧正文而不是恢复内容）。
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -61,6 +68,7 @@ struct FakeBackend {
     summary: Mutex<VecDeque<SummaryStep>>,
     decisions: Mutex<VecDeque<CompactionDecision>>,
     hooks: Mutex<Vec<CompactionRange>>,
+    summary_inputs: Mutex<Vec<Vec<Value>>>,
     streams: AtomicU64,
     summaries: AtomicU64,
     window: Mutex<(u64, u64)>,
@@ -75,6 +83,7 @@ impl FakeBackend {
             summary: Mutex::new(summary.into_iter().collect()),
             decisions: Mutex::new(VecDeque::new()),
             hooks: Mutex::new(Vec::new()),
+            summary_inputs: Mutex::new(Vec::new()),
             streams: AtomicU64::new(0),
             summaries: AtomicU64::new(0),
             window: Mutex::new((1_000_000, 10_000)),
@@ -114,6 +123,11 @@ impl FakeBackend {
     }
     fn summary_count(&self) -> u64 {
         self.summaries.load(Ordering::SeqCst)
+    }
+
+    /// 每次 `summarize` 收到的完整消息数组（证明摘要取材，不只是计数）。
+    fn summary_inputs(&self) -> Vec<Vec<Value>> {
+        self.summary_inputs.lock().unwrap().clone()
     }
 }
 
@@ -173,10 +187,11 @@ impl GenerationBackend for FakeBackend {
     async fn summarize(
         &self,
         _model: &Value,
-        _messages: Vec<Value>,
+        messages: Vec<Value>,
         _max_tokens: u64,
     ) -> Result<Value, String> {
         self.summaries.fetch_add(1, Ordering::SeqCst);
+        self.summary_inputs.lock().unwrap().push(messages);
         Ok(match self.summary.lock().unwrap().pop_front() {
             Some(SummaryStep::Ok { text, usage }) => {
                 let mut message = json!({
@@ -564,6 +579,123 @@ async fn d2_manual_compaction_when_idle_places_immediately() {
     assert!(entries.iter().any(|e| e["kind"] == json!("pi.compaction")));
     // 状态已清。
     assert!(live_state(&path).await.compactions.is_none());
+    drop(session);
+}
+
+// ── 判据：#163 总验收「compaction 摘要不含 excluded 内容」 ──────────
+
+/// 摘要有没拿到某段正文：把 `summarize` 收到的整批消息序列化后查子串。
+fn summary_text(backend: &FakeBackend) -> String {
+    serde_json::to_string(&backend.summary_inputs()).unwrap()
+}
+
+fn context_edit_entry(id: i64, edits: Value) -> Value {
+    json!({
+        "id": id,
+        "conversationId": CONVERSATION,
+        "kind": "pi.context-edit",
+        "edits": edits,
+    })
+}
+
+#[tokio::test]
+async fn ctx168_compaction_summary_omits_excluded_content() {
+    let path = temp_db("ctx168-omit");
+    seed(
+        &path,
+        vec![
+            user_entry(5, "SECRET-EXCLUDED"),
+            assistant_entry(6, "visible answer"),
+            user_entry(7, "next"),
+            // 真实写命令会追加一条无 `model` 的审计 entry；这里只造它的 `edits` 形状。
+            context_edit_entry(8, json!([{ "action": "omit", "target": 5 }])),
+        ],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![],
+        vec![SummaryStep::Ok { text: "summary".into(), usage: None }],
+    )
+    .settings(small_keep_recent());
+    let (session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let id = compaction::compact(
+        &scheduler,
+        CONVERSATION,
+        LIVE,
+        json!({ "provider": "fake", "modelId": "m" }),
+        None,
+    )
+    .await
+    .unwrap();
+    let record = pump(&scheduler, &clock, id).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    assert_eq!(backend.summary_count(), 1, "摘要确实被请求了");
+
+    let text = summary_text(&backend);
+    assert!(
+        !text.contains("SECRET-EXCLUDED"),
+        "被 exclude 的正文不许进摘要请求：{text}"
+    );
+    assert!(
+        text.contains("visible answer"),
+        "未被排除的内容仍要在摘要源里（否则判据只是空转）：{text}"
+    );
+    drop(session);
+}
+
+#[tokio::test]
+async fn ctx168_compaction_summary_uses_restored_content() {
+    let path = temp_db("ctx168-restore");
+    seed(
+        &path,
+        vec![
+            user_entry(5, "ORIGINAL-EXCLUDED"),
+            assistant_entry(6, "visible answer"),
+            user_entry(7, "next"),
+            context_edit_entry(8, json!([{ "action": "omit", "target": 5 }])),
+            // restore 写的是 `replace`（内容由引擎从原始 model 读）；跨 entry latest-wins。
+            context_edit_entry(
+                9,
+                json!([{
+                    "action": "replace",
+                    "target": 5,
+                    "messages": [{ "role": "user", "content": "RESTORED-CONTENT", "timestamp": 0 }],
+                }]),
+            ),
+        ],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![],
+        vec![SummaryStep::Ok { text: "summary".into(), usage: None }],
+    )
+    .settings(small_keep_recent());
+    let (session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let id = compaction::compact(
+        &scheduler,
+        CONVERSATION,
+        LIVE,
+        json!({ "provider": "fake", "modelId": "m" }),
+        None,
+    )
+    .await
+    .unwrap();
+    let record = pump(&scheduler, &clock, id).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+
+    let text = summary_text(&backend);
+    assert!(
+        text.contains("RESTORED-CONTENT"),
+        "restore 后摘要源要用 replace 的内容：{text}"
+    );
+    assert!(
+        !text.contains("ORIGINAL-EXCLUDED"),
+        "latest-wins：后写的一条 replace 覆盖先前的 omit：{text}"
+    );
     drop(session);
 }
 
@@ -1389,5 +1521,72 @@ async fn d2_example_24_long_chat_background_then_overflow() {
     }
     // 按 entry id 界的读取在压缩前后不变：旧 entry 一条没删。
     assert!(entries.len() > stored_before, "压缩不删 entry，只追加");
+    drop(session);
+}
+
+// ── #160 G：kill -9 全矩阵格 —— summarize 相位 × 引擎 kill -9 ──────────
+
+/// 六条断言的窗口：`summarize` 相位崩溃（丢内存态）→ 重开 → 恰好一次摘要、恰好一条
+/// `pi.compaction` entry、submission 不丢、live 无半状态、快照对账。
+#[tokio::test]
+async fn g160_kill9_at_summarize_places_exactly_one_summary_and_keeps_the_submission() {
+    let path = temp_db("g160-summarize");
+    seed(
+        &path,
+        vec![
+            user_entry(5, "u5"),
+            assistant_entry(6, "a6"),
+            user_entry(7, "u7"),
+            assistant_entry(8, "a8"),
+        ],
+        7,
+    )
+    .await;
+    // 崩溃前：压缩任务已进 `summarize` 相位（checkpoint 已提交），然后丢掉全部内存态。
+    let id = seed_summarizing_task(&path, 5, 7).await;
+
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![],
+        vec![SummaryStep::Ok { text: "g160 summary".into(), usage: None }],
+    )
+    .settings(small_keep_recent());
+    let (session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let record = pump(&scheduler, &clock, id).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+
+    // ① 续跑：恢复后恰好一次摘要请求（崩溃前那次未提交，不重复计费）。
+    assert_eq!(backend.summary_count(), 1, "①/④ 摘要恰好请求一次");
+    // ④ 副作用恰好一条 `pi.compaction` entry，head 是 5。
+    let entries = read_entries(&path).await;
+    let compactions: Vec<&Value> = entries
+        .iter()
+        .filter(|e| e["kind"] == json!("pi.compaction"))
+        .collect();
+    assert_eq!(compactions.len(), 1, "④ 恰好一条压缩 entry");
+    assert_eq!(compactions[0]["head"], json!(5));
+    // ③ submission 不丢不重：仍是 placed（压缩不结算用户输入）。
+    assert_eq!(submission(&path, 200)["status"], json!("placed"));
+    // ⑤ live 无半状态：compactions 槽已清，任务终态。
+    assert!(live_state(&path).await.compactions.is_none(), "⑤ compactions 槽已清");
+    // ⑥ 快照对账：两条独立只读连接 + At(最后 revision) 三方一致。
+    let a = read_storage(&path);
+    let b = read_storage(&path);
+    let current = a
+        .materialize(LIVE, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .map(|document| document.value);
+    let again = b
+        .materialize(LIVE, pi_durable::DocumentPoint::Current)
+        .unwrap()
+        .map(|document| document.value);
+    assert_eq!(current, again, "⑥ 两条只读连接读同一份 pi.live");
+    // ② 已终态不重跑：再驱动一轮，计数与 entry 不动。
+    drop(session);
+    let (session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let _ = scheduler.run_once().await;
+    assert_eq!(backend.summary_count(), 1, "② 终态后不再请求摘要");
+    let entries_after = read_entries(&path).await;
+    assert_eq!(entries_after.len(), entries.len(), "② entry 不再涨");
     drop(session);
 }

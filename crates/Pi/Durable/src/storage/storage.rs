@@ -20,6 +20,8 @@
 //! 一旦某个 id 进了 `record_ids`（哪怕记录后来被删），它**永远不会**再被分配：`next_id` 只会
 //! 往前推，而且和 `record_ids` 的插入在同一个事务里。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -37,8 +39,15 @@ use super::sqlite::schema::SqliteSchema;
 use super::writes::{DocumentContent, Refusal, Seq, StorageWrite};
 use super::SqliteStore;
 
-/// 提交事务的产出：新 seq 序列、第一处拒绝、候选 next_id、成批写入。
-type CommitTxn = (Vec<Seq>, Option<Refusal>, i64, Vec<StoredBatch>);
+/// 提交事务的产出：新 seq 序列、第一处拒绝、候选 next_id、成批写入、会话级印章的推进
+///（见 [`ConversationWorlds`]：哪一批写碰了哪条会话，摸不准就全作废）。
+type CommitTxn = (
+    Vec<Seq>,
+    Option<Refusal>,
+    i64,
+    Vec<StoredBatch>,
+    Vec<(super::commit::ConversationBump, Seq)>,
+);
 use crate::error::{Result, StorageError};
 use crate::Id;
 
@@ -74,6 +83,27 @@ pub struct Storage {
     ///
     /// 只在 `commit` 真写了批（`seqs` 非空）之后推进：被拒的批 / 空批不改变世界。
     world: Seq,
+    /// **会话级世界印章**：[`WorldStamp`] 的会话范围版（`#160` E 收尾）。
+    ///
+    /// `world` 是全库的：**任何**提交都会作废所有在飞决策的印章。多会话并发时（32 条轮次同
+    /// 时收尾），彼此无关的提交会把对方的重试预算烧光，把本来能完成的轮次判死。这张表只记
+    /// 「哪条会话被哪一批碰过」：决策区（final 边界 / 工具 gate）拿会话级印章，跨会话的提交
+    /// 不再作废它。碰不到单条会话的写（会话域 / 任务域文档、解析不出的记录）作废**全部**
+    /// 会话级印章（epoch 前进）—— 保守退化回全库语义，不丢失任何一致性。
+    ///
+    /// 与 `world` 一样只在内存里（进程内乐观并发的前置条件，不是持久事实）：印章只活在
+    /// 一个进程的决策窗口内，重开进程后没有在飞决策，空表就是对的。
+    conversation_worlds: RefCell<ConversationWorlds>,
+}
+
+/// [`Storage::world`] 的会话范围版：每条会话最后被碰的 seq + 一个「全作废」的 epoch。
+///
+/// epoch 只前进（取作废那一批的 seq）：任何拿过旧 epoch 印章的决策，提交时都会失配，
+/// 与「这条会话被碰过」同一张表就能表达两种作废。
+#[derive(Debug, Default)]
+struct ConversationWorlds {
+    epoch: Seq,
+    seqs: HashMap<Id, Seq>,
 }
 
 impl Storage {
@@ -92,6 +122,7 @@ impl Storage {
             commit_latency: None,
             // `next_seq` 是「下一个要分配」的，所以「已提交的最后一个」是它减一。
             world: next_seq.saturating_sub(1),
+            conversation_worlds: RefCell::new(ConversationWorlds::default()),
         })
     }
 
@@ -109,6 +140,7 @@ impl Storage {
             closed: false,
             commit_latency: None,
             world: next_seq.saturating_sub(1),
+            conversation_worlds: RefCell::new(ConversationWorlds::default()),
         })
     }
 
@@ -272,6 +304,14 @@ impl Storage {
         self.world
     }
 
+    /// 会话级世界印章（`#160` E 收尾）：返回 `(epoch, seq)`。`epoch` 一前进，所有旧印章全部
+    /// 失配；`seq` 是这条会话最后被碰的那一批。没被碰过的会话是 `(0, 0)` —— 与拿印章时一样，
+    /// 不会误杀。
+    pub fn conversation_world(&self, conversation: Id) -> (Seq, Seq) {
+        let worlds = self.conversation_worlds.borrow();
+        (worlds.epoch, worlds.seqs.get(&conversation).copied().unwrap_or(0))
+    }
+
     /// 取一**块**连续 id，返回首个（块是 `first .. first + count`）。
     ///
     /// 与 [`mint_id`](Self::mint_id) 同一条序列、同样**不落盘**：下一次 [`commit`](Self::commit)
@@ -348,7 +388,8 @@ impl Storage {
         let schema = self.store.schema().clone();
         let base_next_id = self.next_id;
 
-        let (seqs, refused, candidate_next_id, batches) = self.store.db_mut().transaction(
+        let (seqs, refused, candidate_next_id, batches, conversation_bumps) =
+            self.store.db_mut().transaction(
             |tx| -> Result<CommitTxn> {
                 let (stored_next_id, mut next_seq) = read_metadata(tx, &schema)?;
                 let floor = seq_floor(tx, &schema)?;
@@ -361,6 +402,7 @@ impl Storage {
                 let mut seqs: Vec<Seq> = Vec::new();
                 let mut stored: Vec<StoredBatch> = Vec::new();
                 let mut refused: Option<Refusal> = None;
+                let mut conversation_bumps: Vec<(super::commit::ConversationBump, Seq)> = Vec::new();
                 let mut candidate_next_id = base_next_id.max(stored_next_id);
                 for writes in batches {
                     let actions = match super::commit::prepare(writes)? {
@@ -385,6 +427,9 @@ impl Storage {
                     }
                     let seq = next_seq;
                     next_seq += 1;
+                    // 会话级印章的推进必须看**落库前**的文档行（DocumentChange / Retire 只有
+                    // id，会话要从行里的 scope 解；行马上就被本批写掉）。
+                    let bump = super::commit::conversation_bump(tx, &schema, writes)?;
                     state.apply(writes, &actions, seq)?;
                     pending.add(writes, &actions, seq, &state)?;
                     // 这批要碰的文档：把缓存对着库校准（写锁在手上，校准与使用之间没人能插进来），
@@ -398,12 +443,13 @@ impl Storage {
                     seqs.push(seq);
                     stored.push(stored_batch(tx, &schema, writes, &actions, seq, &state, &values)?);
                     candidate_next_id = candidate_next_id.max(candidate_next_id_of(writes, base_next_id)?);
+                    conversation_bumps.push((bump, seq));
                 }
                 pending.flush(tx, &schema)?;
                 if !seqs.is_empty() {
                     write_metadata(tx, &schema, candidate_next_id.max(stored_next_id), next_seq)?;
                 }
-                Ok((seqs, refused, candidate_next_id, stored))
+                Ok((seqs, refused, candidate_next_id, stored, conversation_bumps))
             },
         )?;
 
@@ -411,6 +457,19 @@ impl Storage {
         self.next_id = self.next_id.max(candidate_next_id);
         if let Some(last) = seqs.last() {
             self.world = self.world.max(*last);
+        }
+        // 会话级印章只在真落库之后推进（与世界印章同一条纪律：被拒的批 / 空批不改变世界）。
+        {
+            let mut worlds = self.conversation_worlds.borrow_mut();
+            for (bump, seq) in conversation_bumps {
+                match bump {
+                    super::commit::ConversationBump::One(conversation) => {
+                        let slot = worlds.seqs.entry(conversation).or_insert(0);
+                        *slot = (*slot).max(seq);
+                    }
+                    super::commit::ConversationBump::All => worlds.epoch = worlds.epoch.max(seq),
+                }
+            }
         }
         // `COMMIT` 已经返回：现在叫回执，落盘的东西才是「已落盘」。
         for (index, seq) in seqs.iter().enumerate() {

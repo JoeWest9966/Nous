@@ -3969,7 +3969,7 @@ hook 任务放不了输入。本票把这两条接缝收口（只做 #158 的 (a
 同一个任务），不再造第二个身份。
 
 **决定 2：首帧快照在同一个读事务里取全量，`seq` 是切点。**
-`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 = 队列顺序）、
+`live`（完整 `pi.live`）、`tasks`（只含活任务）、`submissions`（`!= done`，id 升序 —— **不是**队列顺序，见 #160 F1 的追改）、
 `documents`（会话作用域当前值）、`signals`（等待键 + early signal）、`context`（reset/handoff/
 compaction 边界）全部内嵌。不内嵌任何要靠第二个 GET 去对账的东西。终态任务不进快照：线上调度器
 心跳有十几万行，按库龄增长的首帧不是一个客户端基线。
@@ -4407,3 +4407,421 @@ join、世界变了重决策、悬挂 invocation 重启收敛、两条驱动线�
 内联 + 表是**语义等价**的，换的时候 `InFlight` 的 signal/finished 就是那个接口。
 ③ 若某天要做「决策期间读到未发布写就等它发布」，那是存储层 group commit 的事（`docs/bench-commit.md`），
 不要在 `commit_with` 上再叠一层。
+
+## 2026-12-22 · #160 A：生产工具调用统一切到 `pi.tool` 任务机器
+
+1. **装了 `ToolMachinery` 的 `pi.generation` 工具轮不再直执行**：每个未结算的调用建一条
+   `pi.tool` 子任务（owner = generation），`waiting(AllSettled)` 等它终态，唤醒后从子任务回执
+   读 `entryId` / `control`。`ProviderBackend::execute_tool_with` 的直执行旁路**关闭**（返回
+   显式错误）；负向哨兵 = `nous-sessions/tests/a160_pi_tool_tasks.rs` 第一条（生产调工具而库里
+   没有 `pi.tool` TaskRecord = 红，用真 `read` 工具的真读盘副作用证明，不是 grep 方法名）。
+2. **顺序轮**（spec §8.5）：一次提交建**下一个**调用的任务并等它 —— 与旧就地路径的顺序行为
+   逐字一致（d4 判据「A done 才 B running」保持绿）。并行轮（`executionMode` 声明面）是后续票，
+   这里不预支。回放锚三层：checkpoint `results`、槽上的 `entry`、转录里按调用 id 已在的结果
+   （合成错误结果不重复合成）。
+3. **结果提交的形状**（spec §8.4）：`pi.tool-result` entry、槽 `done` + `entry`、名下嵌套槽
+   删除、`pi.usage.tools` 记账 —— 全在工具任务的**终态提交**里一批落（`ToolFinishPlan.slot`，
+   entry id 铸出来之后由提交点拼写；`finish_tool_slot_with_nested` 合成一份 draft，因为一个
+   live 文档一次只收一条 content 命令）。`control`（terminate / handoff）进回执
+   `outcome.result.control`，只 completed 落。
+4. **工具后端叶子**：生产是 `SessionToolBackend`（内置工具走 `AgentTool` + `ToolSlotPublisher`
+   节流；扩展工具走 `call_tool_resumed`，`park` 映射 `ToolRun::Park`）。`HarnessTurnDriver::
+   with_tool_backend` 是判据注入缝 —— 换叶子不换机器（嵌套 / 崩溃恢复判据用它走**同一条**
+   生产驱动线）。
+
+**判据**：`crates/Nou/Sessions/tests/a160_pi_tool_tasks.rs`（TaskRecord + entry + 回执对得上 /
+gate block fail-closed / 嵌套两槽父子 identity 不追加顶层 entry / execute 中途 kill-9 重开
+副作用=1 / unoffered → tool_unavailable）+ 既有 d4 / s159 / turn_end_to_end 全绿。
+
+**反悔点**：① 若要并行工具轮，先在 `ToolDecl` 加 `executionMode` 声明面（上游 spec §7.3），
+   spawn 处把 `take(1)` 换成按声明分组；② 若扩展工具要进模型工具表，得先定「扩展工具名 →
+   模型可见声明」的装载投影（现在生产 ToolSet 只有内置工具，扩展经 `with_extension_tools`
+   只在解析 / 执行面接进任务语义）；③ `with_tool_backend` 若被生产误用会绕开
+   `SessionToolBackend` —— 它只该出现在判据里（文档钉死）。
+
+## 2026-12-22 · #160 B：真 provider deferred polling 与请求链接进生产
+
+1. **`ProviderBackend::fetch_deferred` / `cancel_deferred` 接线**：durable 面的 handle JSON
+   还原成 `pi_ai::DeferredHandle`，走 `Provider::deferred()` 的 `stream_deferred`（与请求同一
+   条事件流 / 同一个 abort token），再经 `generation::stream_response` 收敛 —— partial 节拍、
+   终态纪律与请求相位完全同一条。`cancel_deferred` 在 abort handler 收敛时调（失败只记不改
+   结局，上游同语义）。pi-ai 的 `DeferredProvider` 面已存在（faux 也有 long-poll 脚本面），
+   本票没加 provider trait 扩展，只加了 faux 的 `pending_deferred_polls()` 观测口。
+2. **错误分类落生产**：`isRetryableAssistantError`（上游 `packages/ai/src/utils/retry.ts` 的
+   移植，`nous-ai-types/src/utils/retry.rs`，lookbehind 用边界字符类改写）在
+   `assistant_value` 里把 `stopReason:"error"` 的消息补上 `errorMessage` + `retryable`。
+   不补这层，生产路径的瞬态 provider 错误（overloaded / 限流 / 传输断）永远进不了
+   `pi.generation` 的重试。同时请求消息解析从「静默丢」改为「显式失败（按可重试处置）」。
+3. **睡着的 abort 也要收敛**：`drive_task` 的唤醒条件加 `abort_requested` —— spec §5.4
+   「abort mark 让 pending 工作到达它的 abort handler」，睡在 deferred pollAt 上的任务被取消
+   时不能等睡醒。判据：`b160_abort_during_deferred_poll_stops_polling`（轮询停、任务
+   `aborted`、submission `unanswered`/`reason:"aborted"`）。
+4. **合成 abort 消息补全形状**：`commands::terminal_body` 没有 partial 可搬时的兜底消息
+   从 `{role, content, stopReason}` 补成完整 `AssistantMessage`（api/provider/model/usage/
+   timestamp 零值）—— 它会进转录、被下一轮请求解析，缺字段在 2 的严格解析下会让取消后的
+   每次重试都失败。
+5. **`HarnessTurnDriver::with_max_turns`**：判据注入缝（生产 maxTurns 由 `pi.agent` 设置决定，
+   当前生产装配不设上限）。
+
+**判据**：`crates/Nou/Sessions/tests/b160_deferred.rs` 八条（poll 成功 / still-deferred 再睡 /
+retry 后成功 / 耗尽 4 次封顶 / turn_limit / kill-9 重开续跑不重发 / abort 停轮询 /
+beforeProviderRequest 替换 body 真到 provider）+ retry 分类器单测（`nous-ai-types` lib）。
+
+**反悔点**：① `is_retryable_assistant_error` 的模式串是**判据级**移植（覆盖上游两大类主
+   干，非逐条 100% 对齐；新增措辞随上游 retry.ts 演进再补）；② classify 的 retry 分支目前
+   **不落** error entry（库层 #136 既有行为，spec §8.3 说「append the error entry and sleep」）
+   —— 归 durable 层后续票，不在 B 的生产接缝里顺手改；③ `with_max_turns` 同
+   `with_tool_backend`，只该出现在判据里。
+
+## 2026-12-23 · #160 C/D：signal 注册表与 `instructions` / 请求上下文余量
+
+1. **signal 定义表是唯一解析来源**（§5.7）：`SignalRegistry` / `StaticSignalRegistry` 持名字 /
+   版本 / schema / `migrate` / 归属扩展，`TaskHost` / `Harness` 加 `signal_named` /
+   `read_signal_named` / `resolve_signal`，`POST /v1/tasks/:id/signal` 注册表优先、未注册才
+   退回请求体（wire.md 同步）。「归属扩展进程不可达」与「定义缺失」是注册表的事实，不是读
+   错误：进程不在时 `migrate` 直接摘掉，旧版本值读报 `owner_unavailable`，同版本值照读
+   （迁移是扩展代码，读同一版本不需要它）。两种都不混成 `missing_task` —— 那是「任务记录
+   不存在」。
+2. **迁移是读时行为，不回写 memo**：`readSignal` 每次按当前 token 版本迁，投递 / 唤醒只看
+   「key 上有没有值」，所以重开 / 重放不重复投递、不重复唤醒。反悔点：若将来要缓存迁移结果，
+   必须先证明「memo 版本前进」不会让一个仍在等旧版本的读者拿到 `newer_stored`。
+3. **`instructions` 是 agent 独占的段**（§7.1 / §7.4）：`system::desired_sections` 是段表顺序
+   的唯一实现 —— 扩展段（同名就地替换）→ 模板/技能 `prompts` → `instructions` 最后，带 tag，
+   扩展段 wrapper 不适用。`pi.agent.instructions` 经 `POST /config` 落库（`null` 删除）。
+   没有另立「模板/技能就是 instructions」的第二套规则：`prompts` 留在原 key（wire 既有契约），
+   agent 的 `instructions` 与它是两段。
+4. **§2.1 步骤 6–10 在 `generation::active_messages` 里落地**：工具结果按 call 顺序紧跟调用、
+   缺结果补 `missing_result` error 结果、无前驱的结果丢弃、`aborted`/`error`/`deferred`
+   assistant 不进请求、baseline 的第一条 system 消息提到最前（其它 system 原地不动）。
+   baseline 的身份用**值相等**近似上游的对象身份；被 edit 改写的 `pi.system` 不算 baseline
+   （与上游「贡献出来的不是那条消息」同一条路）。
+5. **没做的另一半（留给后续票，别读成已对齐）**：head rebaseline 的 `ContextEdit` 批量
+   omit；`toolsAdded` / `toolsRemoved` 的请求工具表 diff（本仓 `pi.system` 只有 sections）；
+   扩展进程起落时 `set_extension_available` 的生产调用点（今天只有判据与宿主装配会调）。
+
+**反悔点**：① `owner_available` 的缺省实现是「有归属也回可达」，只读注册表不追踪进程就不
+该假装不可达；接真扩展 worker 时在起落处调 `StaticSignalRegistry::set_extension_available`；
+② `instructions` 的 `Some("")` 按上游照常出现（`<instructions>\n\n</instructions>`），若产品
+觉得空段是噪音，改 `desired_sections` 一处即可；③ baseline 「值相等」在
+「replace 成逐字相同消息」的极端情形会与上游对象身份判断分叉，判据钉的是常见路径。
+
+## 2026-12-24 · #160 E：`onYield` 续跑 = successor generation（推翻 2026-12-15 第 5 条）
+
+**背景**：#147 的 2026-12-15 决定让续跑留在**同一条** generation 任务里（checkpoint 加
+`stretch`、回到 `prepare`）。上游 §8.3 写的是「creates a successor generation」，于是那条成了
+「唯一结构性偏离只有扩展进程外置」之外的第二项语义分歧，且没经用户批准。#160 E 要求默认按
+上游改回来（保留同任务实现必须由用户明确批准为第二项分歧 —— 没有批准，所以改）。
+
+**决定**：续跑（`onYield` 的 `{continue}`，以及 `yield` 相位里任务给出的续跑）**新建 successor
+generation 任务**，语义逐条对齐 spec §8.3：
+
+1. **一次提交四件事**：这一段的答案 entry → 一条 `pi.user` 续跑 entry（不是用户提交，没有
+   `submissionId`）→ successor `pi.generation` 任务（`pending` / `prepare` / `attempt: 1`，
+   owner = 会话，不是旧任务的子任务）→ `pi.live.run` 交给它（`taskId` 换、`inputs` 原样带走、
+   `turns` 归 0，删 `generation` / `tools`）。旧任务在**同一次提交**里 `completed`，`outcome`
+   是 `{entryId: 这一段的答案}`。
+2. **回答 / 续跑输入**：续跑内容只进那条 `pi.user` entry（`{role:"user", content}`），**不**进
+   `run.inputs`、不造 submission —— 上游 `handOver` 只搬 `run.taskId`，输入列表不动。
+3. **ownership**：`pi.live.run.inputs` 跟着 `pi.live.run` 走，只有最后一个 successor 的 final
+   边界才把它们结算 `done`；`settle_run_inputs` 本来就按 `run.taskId == 自己` 守卫，所以旧任务
+   交接之后再也结算不到别人的输入。
+4. **abort 范围**：旧任务已终态 → 会话 abort（`live_task_ids` / `Conversation.abort()`）只找得到
+   链上活着的那个。`finish` / `drain` / `yield` 的「已答」abort handler 不变（它们本来就在
+   答完之后）。
+5. **turns 重置**：每段一整份 `maxTurns` 预算（上游同一句：bounding `onYield` loops is the
+   extension's job，扩展读 `pi.live.run.turns` 与 `pi.agent.maxTurns` 自己收敛）。
+6. **submission 结算落在最终 successor**：`run_generation_with` 的驱动循环本来就跟着
+   `pi.live.run.taskId` 换任务（final 边界起后继那条路径早就用它），现在续跑也走同一条。
+7. **答案 entry id 由提交点铸**（`TaskRuntime::mint_id`）：上下文按 entry id 排序，答案必须排在
+   那条 `pi.user` **之前**，而那条的 id 只能在提交锁里定。successor 的 `input.entry_id` 用 `0`
+   哨兵表示「自己答上时再铸」。非续跑的普通轮次仍沿用调用方预铸的候选号（A3 判据不动）。
+8. **`stretch` 退役**：新记录不再写 `stretch`。旧记录（升级瞬间正卡在续跑段里的那一条）仍按
+   「有 `stretch` → 由提交点铸答案 id」兼容读，见 `AnswerEntry::of`。
+
+**判据**：`crates/Pi/Durable/tests/generation_hooks.rs`
+`e160_on_yield_continuation_starts_a_successor_generation_and_hands_over_the_run`（结构 / 交接 /
+turns / 输入仍打开）、`e160_a_crash_after_the_handover_resumes_the_successor_without_redoing_the_stretch`
+（kill -9 窗口，只重发 successor 那一次请求）、`e160_abort_after_the_handover_reaches_only_the_live_successor`
+（abort 范围与收敛）、`c4_on_yield_continuation_keeps_inputs_open_and_answers_the_last_stretch`
+（用户可见结果不变：两段答案、输入结算到最后一段）。
+
+**反悔点**：① 想再回到同任务续跑，必须由用户明确批准，并把上面第 3–6 条的可观察差异写清；
+② successor 任务在库里是**只增**的：长 `onYield` 循环会按段数留下 `pi.generation` 记录
+（旧实现只有一条）—— 客户端的任务列表要能接受这一点；
+③ `pi.live.run.first` 沿用第一段的值（上游同样只搬 `taskId`）。
+
+## 2026-12-24 · #160 F：队列顺序的唯一真相是 `pi.inbox.items[]`，final 边界进决策区
+
+1. **队列顺序不来自 `submissions` 的数组**（推翻 #156 的写法）。`snapshot.submissions[]` 按
+   `id` 升序，只是稳定顺序；客户端按 `id` 与 `pi.inbox.items[]`（= submission id）**关联**，
+   顺序一律读那份文档的**数组顺序**。`wire.md` 首帧一节补了 `InboxItem` 的字段表
+   （`{mode, id, content, entry?, onAbort?}`）与「没有增量帧、重连拿替换基线」。
+2. **faux 场景 7 的 inbox 由真准入写**：种子只放「会话正在跑」的布景（`pi.live.run` + 一条活
+   `pi.generation`），排队项走 `harness::submissions::admit`（与 `POST /messages` 同一条路）；
+   验收侧再真发一条（忙 → 排队）与一次 `POST /abort`（`onAbort: "keep"` 留着、其余撤成
+   `unanswered`/`aborted`）。旧的 `{kind, submissionId, requestId}` 手写形状删除 —— 那不是
+   `InboxItem`，客户端照它写会与真引擎分叉。
+3. **每条场景标注「真行为驱动 / 静态状态布景」**（`scenarios::Evidence` + `docs/faux-scenarios.md`
+   的表，两边逐字对照有判据守着）。布景不是功能本体 / 恢复语义的证据。
+4. **final 边界进决策区**（顺带修掉一个输入可能丢失的竞态）：边界原先「先读 `pi.inbox` 与活动
+   范围、再提交」，而准入是**另一条提交** —— 它能在两者之间插进来一条排队输入，于是边界照旧
+   按「inbox 空」提交，那条输入永远留在 `pi.inbox` 里没人放。现在先取 `WorldStamp`、写时
+   `commit_if_unchanged`，世界变了就重读重算（最多 5 次，重试只烧 id 不落写）。
+   **可观察差异**：`faux_scenarios` 的 `multi-message` 连发两条不再是「第二条丢在 inbox 里」
+   （修前必现，修后两条各一条 `message_end`）。
+
+**反悔点**：① `submissions[]` 的 id 升序仍是契约（稳定顺序不能改成任意序）；② 边界重试用尽
+会让 run faulted（带 `final boundary kept racing …` 文本）—— 真出现说明有第三个写者在同一会话
+上高频率提交，先查那条线；③ **`postTools` 边界（steer 的落点）同一个形状的竞态还在**：
+HTTP 今天没有 steer 入口（`#159` 拥有 wire steer），接上之前它不可达，接的人必须把它也搬进
+决策区。
+
+## 2026-12-24 · #160 E 收尾：决策区印章细化到**会话级**（`ConversationStamp`）
+
+**背景**：F 那条把 final 边界搬进决策区时用的是**全库** `WorldStamp`（「任何提交都作废所有
+在飞决策」）。32 条并发首轮（`s159a_32`）复现了它的代价：每条轮次的边界都在烧别人的重试
+预算，5 次用尽后**本来能完成的轮次被判死**（`final boundary kept racing … 5 times`）。这不是
+判据过敏——生产里多会话并发收尾就是同一个形状。
+
+**决定**：`Storage` 增**会话级世界印章**（每会话一个 seq + 一个「全作废」epoch），提交时从
+写里解「这批碰了哪条会话」：`entry` / `task` / `submission` / `conversation` 记录自带
+`conversationId`；文档从 `record.scope`（Create/Copy）或库里的文档行（Change/Retire）解；
+摸不准（会话域 / 任务域文档、解析不出）→ epoch 前进，**全部**会话级印章作废——保守退化回
+全库语义，不丢一致性。final 边界与工具 gate 两处决策区切到 `ConversationStamp`；
+跨会话扫的决策（`Session::commit_with`）仍用全库印章。
+
+**可观察差异**：跨会话的提交不再触发彼此的边界/gate 重试；同一会话的准入/abort/信号照旧
+作废（`multi-message` 判据不变绿不红）。判据：`s160e_conversation_stamp_ignores_other_
+conversations` / `…retries_when_own_conversation_moves` / `…retries_on_session_scoped_write`；
+`s159a_32_concurrent_first_turns_all_complete` 五连跑绿。
+
+**反悔点**：① 会话级印章是**进程内**的（与全库印章同一性质）：跨 `Storage` 句柄的并发写两边
+都看不见，那条本来就是既有边界；② 「摸不准就全作废」意味着会话域文档（signal 定义）写一次
+就作废所有会话的「有第三个写者在高频率提交」的信号。
+
+## 2026-12-22 · #164：`pi.context-edit` 的写命令与 requestId 幂等锚
+
+**背景**：#163 的 ①。`EntryRecord.edits`（`omit` / `replace`）早已被 `active_messages` 与
+compaction 的 `context_view` 消费，但生产写侧没有入口；#164 补写命令、`pi.context-edit` kind
+与 requestId 幂等。#165 / #166 / #167 / #168 分别做窗口校验、读面投影、HTTP、SSE 对接。
+
+**决定**：
+
+1. **第七个 kind，不新增表、不改 schema**：`pi.context-edit` 进 `session/entries.rs` 的 `ALL`
+   （长度 6 → 7）；记录只有 `{id, conversationId, kind, edits}`，**没有 `model`、没有 `head`**
+   —— 它不是一轮对话，也不是上下文边界（`context.startEntryId` 仍只表达 reset / compaction）。
+2. **restore 的内容只由引擎给**：命令读目标 entry 的原始 `model` 数组，逐字段塞进
+   `replace.messages`，客户端不回传内容（#163 三条已确认约束之一）。没有 `model` 的展示 /
+   控制 entry（纯 `pi.reset`、`pi.context-edit` 自己…）不是内容来源 → 400。
+3. **一次请求只追加一条 entry**：不删历史、不记 usage、不碰 `pi.usage` 文档。
+4. **幂等锚住会话作用域单例文档 `qrd3wh.context-edits` 的 `requests` 键**（与
+   `qrd3wh.unread` 同形状、同一条写者线；不重写 `qrd3wh.sessions` 的 `names` / `pins`）。
+   `requests` 按**会话 id** 分桶，幂等键与会话级 submissions 的 `requestId` 同作用域
+   （两个会话各用 `r1` 互不相干）。
+   理由：回执是四字段 `{requestId, status, entryId, entryIds}`，而 submissions 行的
+   `SubmissionFields` 没有放 `entryIds` 的地方；本命令也不产生 submission（它不是一个
+   `input` / `write` / `continue` 的生命周期），硬塞一条会让 reset 之类的 `write` 重放错回执。
+   锚与新 entry **同一批提交**（同一事务 / 同一 publication），重放不写任何东西。
+5. **跨 submission type 冲突照抄 `admit_locked` 的判定与文案**：同一 `requestId` 已在
+   submissions 里属于别的 type → 400 `request {id} already identifies a submission of type {t}`。
+   方向是「别的提交先占了这个锚」→ 命令拒；命令自己的锚不写进 submissions（反向唯一性见反悔点）。
+6. **规范顺序 = 去重后升序**：回执的 `entryIds` 与 `edits[].target` 共用同一份，重放才可能
+   逐字段相等；批量请求因此与请求顺序无关。
+7. **本票只校验「目标在本会话存在」**（不存在 / 跨会话 → 400；会话不存在 → 404）。
+   活动窗口（最新 head ∩ 最新 1000 条 ∩ fork 可见链）、批量原子与工具组闭合是 #165 的判据，
+   读面投影是 #166，HTTP 是 #167 —— 本票完成后功能**不算对外开放**。
+
+**判据**：`crates/Pi/Durable/tests/context_edit.rs`（`ctx164_` 前缀：单条 / 批量 / 规范顺序 /
+restore 逐字段复原 / latest-wins / 重放与重启后重放 / 跨 type 400 / 空数组 / 空 requestId /
+跨会话与不存在目标 / 缺 model 的 restore 源 / usage 与 entry 数不变的负向哨兵）；
+`tests/publication.rs` 的 kind 名单同步到七个。
+
+**反悔点**：① 若 #167 要求「`input` / `write` 提交也拒用 context-edit 已占的 requestId」
+（双向唯一），先把锚并进 submissions（新增 type 或一张 `request_ids` 表），再让
+`admit_locked` 查同一处；**不要**在两处各写一份查重。② 若锚文档随请求数膨胀到不可接受，
+按 `entryId` 淘汰旧回执，并把「重放保证的保留窗口」写进 `wire.md`（现在不设上限，契约是
+「重放原样回第一次回执」）。③ 若首版「忙时也不拒」在实践中破坏 provider 配对的假设，
+把忙判定挪进本命令的读锁（`pi.live.run` 存在 → 409），与 #165 的窗口校验同一临界区。
+
+## 2026-12-23 · #165：context-edit 的活动窗口、批量原子与工具组闭合
+
+承接 #164 的写命令。本票只改 durable 命令面：活动窗口 = **最新 head ∩ 最新 1000 条 ∩ fork
+可见链**（与 `generation::active_messages` 同源的 `scan_entries` + 降序截断，不用 `/v1/entries`
+的 `WHERE conversation_id` 读面）；全部目标先校验、再在同一把写锁里一次提交。读面投影仍是
+#166，HTTP / 忙时 409 仍是 #167。
+
+**决定**：
+
+1. **窗口在写锁里现算**：`active_window` 用 `scan_entries(Descending, TRANSCRIPT_ENTRY_LIMIT)` +
+   `head` 过滤 + `edits` latest-wins；工具组从同一批 entry 的 `content[].toolCall.id` 与
+   `pi.tool-result` 的 `model[].toolCallId` 建。校验读完不 `drop` 写锁，直接
+   `commit_and_publish(session, &mut guard, …)`。
+2. **活动窗口外一律 400（会话不存在仍 404）**，文案分三种：fork 不可见 / 超出最新 1000 条 /
+   早于最新 head。边界 entry（`pi.reset` / `pi.compaction`）与无 `model`（含空数组）的展示 /
+   控制 entry 不作为目标。
+3. **工具组整组同态**：只检查这一批碰到的组（两半都在活动窗口里）。结果集里 assistant 与
+   `pi.tool-result` 一边 omit 一边可见 → `CommandError::IncompleteToolGroup { gaps }`；
+   `gaps` 是结构化的 `{callId, selectedEntryId, missingEntryId}`，**不静默扩大选择**。
+   #167 把 `gaps` 搬进 400 回包体（当前先降成 `SessionError::BadRequest` 文案）。
+4. **restore 只针对当前被 omit 的活动 entry**（否则 400）；**重复 exclude 已排除目标不写冗余
+   edit**：这一批没有状态变化时不铸 `pi.context-edit` entry，只写幂等锚，回执
+   `{entryId: 0, entryIds: <请求规范顺序>}`。回执的 `entryIds` 回请求全集，`edits` 只覆盖真正
+   改变状态的子集 —— 这是对 #164「回执与 edits 共用同一份」的收窄：**有变化时**仍同一份。
+5. **批量原子**：全部校验通过后才 `mint_id` / 造写；一个请求 = 一个提交（一条 entry + 幂等锚），
+   失败时 entry 数、submission 数、锚状态都不变。
+
+**判据**：`crates/Pi/Durable/tests/context_edit_window.rs`（`ctx165_` 前缀：pre-head / 超 1000 /
+fork 不可见 / reset 与 compaction 边界 / 无 model / 工具组半选与整组 / restore 前置 / 重复
+exclude 不追加 / 失败三不变 / 一次提交 / 并发），#164 的 `tests/context_edit.rs` 继续绿。
+
+**反悔点**：① 若 #166 的读面口径与本命令的 `active_window` 出现分歧，把窗口抽成公共函数，
+**不要**让读面另算一份。② 若 #167 要求 restore 非 omit 目标返回 200 + 稳定回执（而不是 400），
+把第 4 条改成 no-op 回执；工具组仍必须整组校验。③ 忙时 409 仍归 #167，但判定必须放进本命令
+这把写锁（不要放在 handler 里先查后写）。
+
+## 2026-12-24 · #166：entry 投影的 `contextExcluded` / `contextExcludedBy`（读面一份真相）
+
+承接 #165。本票只改读面投影（`crates/Pi/Durable/src/storage/sessions.rs::entry_item`），HTTP 端点
+仍归 #167。
+
+**决定**：
+
+1. **投影吃整条会话的有效 edit 表，不是这一页**：`entry_item(id, record, excluded)` 的第三个参数
+   由 `render_entries_query` / `render_entries_page_query` / `entry_items` 先算好再传
+   （`exclusions_query` / `fold_edits` / `exclusions`）。`render_entries_page_query` 因此多一次
+   会话级扫描（`json_extract(record,'$.edits') IS NOT NULL`，命中 `entries_by_conversation` 索引，
+   只回带 `edits` 的行）。判据：一页只装被排除的那条时，投影仍然说得出它被谁排除。
+2. **只看字段不看 kind**：有效 edit 表的条件是「这条 entry 有 `edits`」，不是
+   `kind = 'pi.context-edit'`。引擎的 latest-wins（`active_messages` / `context_view`）也不看 kind，
+   投影要是更窄，两边对「模型看见什么」会说两套话。代价是 SQL 不能靠 kind 少扫（仍然是索引内的
+   这条会话的行）。
+3. **latest-wins 的规则照抄 `active_messages`**：按 entry id 升序折，后来的覆盖先来的；只有 `omit`
+   进排除集，`replace`（restore 的写法）让目标回到 `false` / `null` —— 不是「谁取消过」。
+4. **两个键总是出现**（`false` / `null`），不搞「键缺席 = 没排除」：Desk 只消费引擎投影，不本地推导。
+5. **读面口径仍是 `WHERE conversation_id = ?`**（fork 祖先不在这条读面里），排除表也只算这条会话
+   的行。子会话的 edit 不回写父会话的投影；父会话的 edit 也不会伪装成子会话的行（那些行本来就不在
+   `items` 里）。fork 的「继承」由 durable 的 `active_messages` 证明，「不泄漏」由两边投影各说各的。
+
+**判据**：`crates/Pi/Durable/tests/context_projection.rs`（`ctx166_`：omit / restore / 同 target 最新
+赢 / 三条读面逐字段相同 / 单条页也带投影 / 重连 / fork 继承与不泄漏 / 带 `edits` 的非
+context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真源：`snapshot.entries` ==
+`/v1/entries` 那一页，重连后仍同形，且 `context.startEntryId` 不冒出第二个边界）。
+
+**反悔点**：① 若会话级 edit 扫描成为瓶颈（会话里有大量带 `edits` 的行），在 entries 表加
+`has_edits` 拆列并与 `conversation_id` 同索引；**别**在读面里缓存一份排除表。② 若 Desk 需要「谁取消
+的」审计灰态，再讨论让 restore 也带 `contextExcludedBy`（当前契约写死 `null`）。③ 若 fork 子会话
+开始展示父会话的行，排除表必须跟着扩到 fork 链 —— 那是契约改动，先改 `wire.md`。
+
+## 2026-12-24 · #167：context-edit 首版「忙时 409、不排队」
+
+承接 #166。本票把 #164–#166 的库面接上 HTTP：`POST /v1/sessions/:id/context/exclusions`、
+`agent.features.contextExclusions`、wire 与判据。
+
+**决定**：
+
+1. **忙就拒，不排队**。判定口径是 `pi.live.run` 非 null（与 `submissions::admit_locked` 同一句），
+   **不是** fork 那种「有非 terminal task」。理由：排除动作改变的是**下一轮**的取材；轮到一半
+   排进队里，等这一轮结束再无声生效，用户看到的是「我刚点了排除，这一轮的答案却还是旧上下文」——
+   比明确拒绝更糟。反悔信号：若 Desk 的真实需求是「这一轮结束后自动应用」，再讨论排进
+   `pi.inbox`（那要连带 `whenBusy` 三态与 `display-only` 判定一起改，见下一条）。
+2. **判忙在命令的写锁里**（`set_context_exclusions` → `conversation_is_busy`），**不在 handler**
+   （先查后写会留缝隙）。这同时是不走 `admit` 的原因：`admit` 对带 `edits` 的 write 判成
+   「非 display-only」，忙时必然排队 —— 那正是第 1 条要避免的。
+3. **重放先于判忙**。同 `requestId` 的重放是「这件事已经做完了」的证明；先判忙会把一次成功的写
+   换成 409，客户端只能无限重试。顺序：会话存在 → 幂等锚命中（直接回执）→ 判忙 → 跨 type 冲突 →
+   窗口 / 工具组校验 → 铸 id → 一次提交。
+4. **`gaps` 进 400 回包体**（`SessionError::IncompleteToolGroup`）。`ServerError` 没有对应的结构化
+   格子，所以这个变体只在本 crate 的 `IntoResponse` 里成形；`Server` 那层过渡 `From` 把它降成文案
+   （那条路上没有 handler 会产出它）。**不许**把 id 拼进中文 `error` 串里 —— Desk 与判据都解析
+   `gaps`。
+5. **端点、能力、文档同源**：`routes()` 一行 → `_routes` / capabilities / openapi 三处自动跟上；
+   `agent.features.contextExclusions` 与 `wire.md` 的 `<!-- agent-capabilities -->` 段逐字段相等
+   （`client_contract.rs` 守着）。
+
+**反悔点**：① 若「不排队」被用户否掉，改法只有一条：让 context-edit 也走 `admit`，并给它一个
+显式的「忙时 409」开关 —— **不要**顺手把 `is_display_only` 改宽（它现在说「有空 `edits` 就带上下文
+语义」，改它会波及 inbox 的所有排队判定）。② 若 400 的 `gaps` 上要加「建议一起选」的 id 全集，
+先改 `wire.md` 与 `ToolGroupGap`，再让 Desk 跟。③ 若读面要「谁排除的」（审计人），那是
+`pi.context-edit` entry 的 `actor`，不是新字段。
+
+## 2026-12-25 · #168：context-edit 的 SSE 面「零新增事件族」、一帧算灰态、取材取证走 FakeBackend
+
+承接 #164–#167。本票只做**验证面**（内核半边）：SSE 帧、重连快照、能力门、faux 场景，
+以及「排除后模型取材真的变了」的端到端判据。
+
+**决定**：
+
+1. **`pi.context-edit` 复用现有 `entry_appended`，不新增事件族**。`project::entry_events` 的
+   `_ =>` 分支本来就把「其余 kind」投影成单条 `entry_appended`，载荷是**库里的原始 record**
+   （所以 `edits` 一定完整：`omit` 只有 `target`，`replace` 连 `messages` 一起）。
+   新增一族事件等于让每个客户端都要多一条 fixture、多一次兼容分支，而它承载的语义
+   （「history 里多了一条定稿 entry」）跟别的 entry 完全一样。判据：
+   `crates/Nous/Server/tests/context_edit_sse.rs::ctx168_the_exclusion_rides_the_existing_entry_appended_frame`
+   （断言这一批**恰一帧**、类型封闭、`edits` 逐字节）。
+2. **一帧足够画灰态；`snapshot` 只负责重连 / resync**。客户端拿 `entry_appended.entry.edits`
+   的 `omit` target 集合就能算出与重连快照相同的 `contextExcluded` 集（latest-wins 在客户端
+   同样是「后到覆盖先到」）。**不允许**为了画灰态再发一次 `GET /v1/entries` —— 那会让
+   「帧到了但状态没到」变成常态。判据：`ctx168_one_frame_paints_the_same_gray_state_as_a_reconnect`
+   把「帧算出的集」与「重连快照的集」逐 id 比较。
+3. **合帧纪律不动**：`entry_appended` 不是增量帧，`coalesce` 只合 `message_update`，
+   遇到状态转换帧先冲刷缓冲。这一条不新写实现，只靠「一次 POST 恰一帧」的断言 +
+   既有 `sse_backpressure` / `client_contract` 判据不回归。
+4. **「取材变了」只在 `FakeBackend` 层取证**，不在 faux 场景里。`NOUS_PROVIDER=faux` 的假 provider
+   不记录请求（只有脚本队列），拿它证明「模型没看见那条 message」是空转。所以
+   `crates/Pi/Durable/tests/context_edit_generation.rs` 用真 `generation` 任务 +
+   `FakeBackend::requests()`（每次请求的 `messages` 全量留档）断言 exclude 后正文缺席、
+   restore 后逐字回来；faux 场景（`context-edit`）只覆盖客户端可见的 SSE / 快照 / 能力门。
+5. **faux 场景追加一条 `context-edit`（`covers: 0`）**，不挤进 #156 §6 的 11 条编号：
+   那张表是那张票的验收清单，追加场景显式标 `0` 并在单元测试里列名，防止「悄悄多一条」。
+
+**反悔点**：① 若客户端真实需要「帧里直接带 `contextExcluded`」（省掉本地 edit 表），那是
+`entry_appended` 载荷换投影面的契约变更 —— 先改 `wire.md` 与 Desk 夹具，别在 Server 里
+给这一帧补字段。② 若将来要让服务端在帧上「合并多次 exclude」，必须先证明客户端能接受
+一条帧里出现多个 `edits` 段（现在一帧一 entry，`edits` 属于那个 entry）。③ 若 faux 场景
+需要演「忙时 409」，得先在场景夹具里造 `pi.live.run`，再走 `park` 那条路；本票不伪造。
+
+## 2026-12-26 · #163 评审修复：compaction 判据、requestId 双向唯一、latest-wins 抽公共实现
+
+承接 `integration/issue-163-context-edit` 的 code-review（`/opt/_notes/issue-163/review-kernel.md`）。
+本票只改评审指出的缺口，不扩功能面。
+
+**决定**：
+
+1. **compaction 摘要的 exclude 判据落到端到端**（评审 P-1）：`tests/compaction.rs` 的
+   `ctx168_compaction_summary_omits_excluded_content` / `…_uses_restored_content` 不给
+   `context_view` 打桩，而是真起 `pi.compaction` 任务、用 `FakeBackend::summary_inputs()` 留档
+   `summarize` 收到的整批消息，断言被 omit 的正文缺席、未排除正文仍在；restore 用跨 entry 的
+   `omit` → `replace` 证明 latest-wins 与 replace 分支。删掉 `contribution` 的 omit / replace
+   分支会直接变红（文件头已写入负向哨兵）。
+2. **`requestId` 名字空间改成双向唯一**（评审 P-2）：`wire.md` 说的是「与 `/messages` 共用同一个
+   名字空间」，所以 `admit_locked`（以及同为公开命令面的 `submit_message`）在查 submissions
+   之前补一次 `qrd3wh.context-edits` 锚读
+   （`session::commands::context_edit_receipt_for`）。先 context edit 再用同一个 `requestId`
+   发 `/messages` 现在也是 400；没有新增表，也没有第二份写通道。反方向判据
+   `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request`。
+3. **纯 schema 校验先于判忙**（评审 P-3）：`entryIds` 空在抢写锁后、判忙前返回 400，避免
+   忙时把 body 错误说成 409。目标校验仍在判忙之后，`wire.md` 的错误表补了这条优先级。
+4. **窗口上限多取一条判溢出**（评审 P-4）：`active_window` 用 `TRANSCRIPT_ENTRY_LIMIT + 1`
+   扫描再截断，`capped` 不再把「恰好 1000 条」当成超窗。
+5. **不写假的临界区判据**（评审 P-5）：并发测试改名为
+   `ctx165_concurrent_half_group_batches_leave_no_half_product`，它证明的是「两条半组批量并发
+   也不留半成品」，不是「校验与提交同一把锁」——后者没有确定性接缝可插，硬写只会得到一个
+   必然绿的假判据。
+6. **latest-wins 抽成唯一实现**（评审 S-5）：新增 `harness::edits`（`effective_edits` +
+   `head_start`），模型取材 / 压缩取材 / 读面投影 / 写面窗口四处调用同一份。四份各写一遍时
+   改一处忘三处不会有任何判据变红；这与 #166 反悔点 ①「若两边出现分歧，把窗口抽成公共函数」
+   同向，提前结掉。投影仍保留自己的 `fold_edits` 包装（只为了那一段的文档与调用点局部性）。
+7. **`entryId: 0` 保留为唯一非真实 id 哨兵**（评审 P-7）：`wire.md` 已写明「0 = 没有状态变化」，
+   这里再补一句「其余情况一定是真实 entry id」，不改形状。
+8. **能力门 `false` 归 Desk 夹具**（评审 P-8）：内核造不出「老引擎缺这一格」的现场
+   （`wire.md` 已写缺省即关），`#168` 的 `true` 判据留在内核，`false` 由 Desk 端夹具覆盖。
+9. **Device 版本补涨**（评审 S-1）：`0.15.1 = #167 capabilities 加法键 contextExclusions`
+   （加法键 → patch，K9 判例）；`plugin-versions.json` 由 `--write-json` 重生成。
+
+**判据**：`cargo test --workspace`（远端编译机）；新增 `ctx164_a_request_id_owned_by_a_context_edit_is_a_bad_request`、
+`ctx168_compaction_summary_omits_excluded_content`、`ctx168_compaction_summary_uses_restored_content`，
+`ctx165_concurrent_half_group_batches_leave_no_half_product` 为改名不删判据。
+
+**反悔点**：① 若 `admit_locked` 的这次反向文档读成为提交热点，把锚并进 submissions（新增 type
+或 `request_ids` 表）——**不要**在两个方向各缓存一份。② 若将来给锚加保留窗口，先改 `wire.md`
+（那里现在明确写「不淘汰」），再加淘汰实现。

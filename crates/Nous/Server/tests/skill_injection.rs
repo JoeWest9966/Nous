@@ -53,7 +53,12 @@ async fn fixture(tag: &str, skills: &[&str]) -> (axum::Router, std::path::PathBu
 
     let session = Arc::new(Session::open(&db).unwrap());
     let provider = pi_ai::providers::faux::FauxProvider::new(
-        pi_ai::providers::faux::FauxScript::new().with_text("ok"),
+        // 一条会话可能起多轮（#160 D1 的判据起三轮）：脚本排队多条，多余的不会被消费。
+        pi_ai::providers::faux::FauxScript::new()
+            .with_text("ok")
+            .with_text("ok")
+            .with_text("ok")
+            .with_text("ok"),
     );
     let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> = Arc::new(BTreeMap::new());
     let runtime = nous_server::runtime::assemble_with_provider(provider, tools, session.clone());
@@ -146,4 +151,131 @@ async fn no_selected_skills_leaves_no_skill_block_in_the_system_prompt() {
     let prompts = turn_prompts(&app, id, "r4").await;
     assert!(!prompts.contains(BODY_A) && !prompts.contains(BODY_B), "判据 4：未选技能不该残留技能块：{prompts}");
     assert!(!prompts.contains("skill:"), "判据 4：未选技能也不该有技能诊断：{prompts}");
+}
+
+/// 起一轮，返回最后一条 `pi.system` entry 的 `sections`（有顺序，`preserve_order`）。
+async fn turn_sections(app: &axum::Router, id: i64, request_id: &str) -> Value {
+    // 等**这一轮**的 assistant（上一轮的 assistant 不算），否则会读到上一轮的 pi.system。
+    let assistants = |body: &Value| {
+        body["items"]
+            .as_array()
+            .map(|items| items.iter().filter(|item| item["kind"] == json!("pi.assistant")).count())
+            .unwrap_or(0)
+    };
+    let (_, before) = call(app, "GET", &format!("/v1/sessions/{id}/entries?system=1"), None).await;
+    let before = assistants(&before);
+    // 上一轮还没落空闲时提交会被排进 inbox（那条路不再注入段表）：等会话空闲再发。
+    for _ in 0..200 {
+        let (_, listing) = call(app, "GET", "/v1/sessions", None).await;
+        let busy = listing["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+            .and_then(|item| item["busy"].as_bool())
+            .unwrap_or(false);
+        if !busy {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (status, submitted) = call(app, "POST", &format!("/v1/sessions/{id}/messages"), Some(json!({"content": "hi", "requestId": request_id}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{submitted}");
+    for _ in 0..100 {
+        let (status, body) = call(app, "GET", &format!("/v1/sessions/{id}/entries?system=1"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if assistants(&body) > before {
+            // 生效段表 = 全部已提交 `pi.system` 的重放（不是最后一条的补丁）：`null` 补丁
+            // 意味着「删掉这一段」，只看最后一条会把删除误读成「值是一个 null」。
+            let items = body["items"].as_array().cloned().unwrap_or_default();
+            let shown = pi_durable::session::system::replay_sections(&items);
+            let mut map = serde_json::Map::new();
+            for (key, text) in shown {
+                map.insert(key, json!(text));
+            }
+            return Value::Object(map);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("轮次没落库");
+}
+
+/// #160 D1：agent `instructions`（`pi.agent.instructions`）的最终位置与优先级按上游 §7.4：
+/// 扩展段 / 模板技能段之后，**最后**一段，带 `<instructions>` tag，换值只影响它自己。
+#[tokio::test]
+async fn d160_agent_instructions_is_the_last_tagged_section() {
+    let (app, _root, id) = fixture("instructions", &["alpha"]).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{id}/config"),
+        Some(json!({ "instructions": "Be terse." })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["instructions"], json!("Be terse."), "生效值回包：{body}");
+
+    // 类型错整份拒（400），且不改已生效的值。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{id}/config"),
+        Some(json!({ "instructions": 3 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let sections = turn_sections(&app, id, "d1").await;
+    let keys: Vec<&String> = sections.as_object().expect("sections 是对象").keys().collect();
+    assert_eq!(
+        keys.last().map(|key| key.as_str()),
+        Some("instructions"),
+        "instructions 必须是最后一段：{sections}"
+    );
+    assert_eq!(
+        sections["instructions"],
+        json!("<instructions>\nBe terse.\n</instructions>"),
+        "带 tag（`section()` 的默认）：{sections}"
+    );
+    // 模板 / 技能段在它前面，逐字还在（两段规则互不吞并）。
+    let prompts = sections["prompts"].as_str().expect("技能段仍在");
+    assert!(prompts.contains(BODY_A), "技能正文不被 instructions 吃掉：{sections}");
+
+    // 改 instructions：只动这一段，且仍在最后。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{id}/config"),
+        Some(json!({ "instructions": "Be brief." })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sections = turn_sections(&app, id, "d1b").await;
+    assert_eq!(
+        sections["instructions"],
+        json!("<instructions>\nBe brief.\n</instructions>")
+    );
+    assert_eq!(
+        sections.as_object().unwrap().keys().next_back().map(String::as_str),
+        Some("instructions")
+    );
+    // 删掉 instructions（null）：段消失，扩展段照旧。
+    let (status, body) = call(
+        &app,
+        "POST",
+        &format!("/v1/sessions/{id}/config"),
+        Some(json!({ "instructions": null })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let sections = turn_sections(&app, id, "d1c").await;
+    assert!(
+        sections.get("instructions").is_none(),
+        "null 之后段表里没有 instructions：{sections}"
+    );
+    assert!(sections["prompts"].as_str().is_some_and(|text| text.contains(BODY_A)));
+
+    // `?system=1` 的 system 文本也一样带上 tag（同一份重放）。
+    let (status, body) = call(&app, "GET", &format!("/v1/sessions/{id}/entries?system=1"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let replay = body["system"].as_str().unwrap_or_default();
+    assert!(replay.contains(BODY_A), "system 里仍有技能正文：{replay}");
+    assert!(!replay.contains("<instructions>"), "删掉后不该还在：{replay}");
 }
