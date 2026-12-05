@@ -178,7 +178,10 @@
 
 ## §7.6 codemode / tool-search
 
-| 层 | 状态 | 证据 |
+**codemode 已由 #161 正式反转（官方 `@earendil-works/djs` 0.3.1，不 fork）**。总状态与阶段表只认
+`docs/spec-from-pi-durable.md` §1.1；口径/升级策略见 `docs/codemode.md`。
+
+| 层 | 状态 | 证据 / 缺口 |
 |---|---|---|
 | codemode 2a 主链 | ◐ | **核心纵切已落（#161 2a）**：`Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs`（端到端 / 原子准入 / 宿主死亡 / 重放 / abort / exit / store 占位）；阶段 3 的完整功能面与 §10.2 全窗口矩阵仍待做 |
 | tool-search / images | ✅ 不采纳 | `not-ported.md`（决定 #132，带反悔点） |
