@@ -162,6 +162,15 @@ impl GenerationBackend for FakeBackend {
         None
     }
 
+    async fn fetch_deferred(
+        &self,
+        _model: &Value,
+        _handle: Value,
+    ) -> Result<Value, String> {
+        // g160 窗口里的 poll 崩溃走 retry 重发请求（不重发 fetch）；这里不需要真实现。
+        Err("faux deferred not used by g160 windows".to_string())
+    }
+
     fn retry_policy(&self) -> RetryPolicy {
         RetryPolicy { enabled: true, max_retries: 3, delay_ms: 1_000 }
     }
@@ -410,7 +419,7 @@ async fn assert_window(path: &PathBuf, backend: &FakeBackend, expect: &Expect) {
     );
 
     // ④ tool-result 恰好与工具次数一致（replay-safe：不重复副作用）。
-    let results: Vec<&&Value> = entries
+    let results: Vec<&Value> = entries
         .iter()
         .filter(|entry| entry["kind"] == json!("pi.tool-result"))
         .collect();
@@ -469,7 +478,7 @@ async fn assert_no_rerun(
     path: &PathBuf,
     scheduler: &Arc<Scheduler>,
     clock: &Arc<ManualClock>,
-    backend: &FakeBackend,
+    _backend: &FakeBackend,
 ) {
     let snapshot: Vec<(i64, Value, TaskStatus)> = tasks_of(path)
         .into_iter()

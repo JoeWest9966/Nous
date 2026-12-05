@@ -18,8 +18,11 @@ use pi_durable::harness::clock::{Clock, ManualClock};
 use pi_durable::session::tasks::NewTask;
 use pi_durable::session::Session;
 use pi_durable::tasks::defs::{FnAbort, FnPhase, HandlerFut, PhaseHandler};
-use pi_durable::tasks::registry::StaticRegistry;
-use pi_durable::tasks::{status, JoinPolicy, NextState, Scheduler, TaskRegistry, TaskRecord, TaskRuntime, TaskSpec, TaskStatus};
+use pi_durable::tasks::{
+    status, JoinPolicy, NextState, Scheduler, StaticRegistry, TaskRegistry, TaskRuntime,
+    TaskSpec, TaskStatus,
+};
+use pi_durable::types::TaskRecord;
 use serde_json::{json, Value};
 
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
@@ -43,7 +46,7 @@ where
     Arc::new(FnPhase(f))
 }
 
-fn abort<F>(f: F) -> Arc<dyn pi_durable::tasks::defs::AbortHandler>
+fn abort<F>(f: F) -> Arc<dyn pi_durable::tasks::AbortHandler>
 where
     F: Fn(TaskRecord, TaskRuntime) -> HandlerFut + Send + Sync + 'static,
 {
@@ -53,7 +56,7 @@ where
 fn spec(
     name: &str,
     phases: Vec<(&str, Arc<dyn PhaseHandler>)>,
-    abort_handler: Arc<dyn pi_durable::tasks::defs::AbortHandler>,
+    abort_handler: Arc<dyn pi_durable::tasks::AbortHandler>,
 ) -> Arc<TaskSpec> {
     Arc::new(TaskSpec::new(
         name,
