@@ -20,7 +20,7 @@
 //! 6. 递归防线：脚本不能递归启动 codemode（工具面不含它，也没有第二个 run 文档）；
 //! 7. 快照拒载：`snapshot_rejected` → begin+deliveries 重放分支。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,19 +30,15 @@ use async_trait::async_trait;
 use pi_ai::providers::faux::{FauxProvider, FauxScript};
 use pi_ai::Context;
 use pi_durable::actor::Actor;
-use pi_durable::harness::clock::{Clock, ManualClock};
+use pi_durable::harness::clock::ManualClock;
 use pi_durable::harness::registry::{Callers, ToolDecl};
 use pi_durable::session::commands::{
     agent_state, resolve_live_document, submit_message, SubmitRequest,
 };
-use pi_durable::session::tasks::TaskHost;
 use pi_durable::session::{CommitOptions, Session};
 use pi_durable::tasks::effect::Replay;
 use pi_durable::tasks::hooks::{Decision, HookClass, StaticToolHooks, ToolHook};
-use pi_durable::tasks::tool::{
-    self, drive_to_stable, start, ToolBackend, ToolCallSpec, ToolExecutionResult, ToolRun,
-    ToolRunRequest,
-};
+use pi_durable::tasks::tool::{self, drive_to_stable, start, ToolBackend, ToolCallSpec};
 use pi_durable::tasks::{Scheduler, TaskStatus};
 use pi_durable::{DocumentPoint, Storage, StorageWrite, TaskQuery};
 use nous_sessions::codemode::{
@@ -264,6 +260,22 @@ fn journal_id_alive(storage: &Storage, task: i64) -> Option<i64> {
         )
         .unwrap()
         .and_then(|record| record["id"].as_i64())
+}
+
+/// `pi.codemode.store` 的在世记录与值（conversation scope；阶段 3 的 store/load 面）。
+fn store_doc(storage: &Storage, conversation: i64) -> Option<(Value, Value)> {
+    let record = storage
+        .find_document(
+            &json!({
+                "kind": "pi.codemode.store",
+                "scope": { "kind": "conversation", "conversationId": conversation },
+            }),
+            DocumentPoint::Current,
+        )
+        .unwrap()?;
+    let id = record["id"].as_i64()?;
+    let doc = storage.materialize(id, DocumentPoint::Current).unwrap()?;
+    Some((record, doc.value))
 }
 
 // ── 判据 1：端到端（真引擎 + 真 Node 宿主 + 真 read 工具） ─────────────────────
@@ -1053,6 +1065,219 @@ async fn c161_snapshot_rejection_falls_back_to_deliveries_replay() {
         .filter(|t| t["input"]["kind"] == json!("nested"))
         .collect();
     assert_eq!(nested.len(), 1, "重放不重复准入");
+}
+
+// ── 判据 8：三件文档（store 占位：rewindable / asOf / start 快照 / 失败不写） ──
+
+#[tokio::test]
+async fn c161_store_doc_is_rewindable_as_of_snapshotted_and_not_written_by_failures() {
+    let rig = open_rig("store", spawner()).await;
+    let scheduler = rig.scheduler().await;
+
+    // 第一次 run 只负责把 store 文档建出来（与 run/journal 同一批提交）。
+    let first = rig.start_codemode(&scheduler, SIMPLE_SCRIPT).await;
+    let terminal = drive_to_terminal(&scheduler, first).await;
+    assert_eq!(terminal["state"]["outcome"]["status"], json!("completed"));
+
+    let (store_id, store_version) = {
+        let storage = Storage::open_read_only(&rig.path).unwrap();
+        let (record, value) = store_doc(&storage, 2).expect("2a 的 store 占位文档必须在世");
+        assert_eq!(record["history"], json!("rewindable"), "票 §5：store 必须 rewindable");
+        assert_eq!(record["fork"], json!("asOf"), "票 §5：store 必须 asOf 分叉");
+        assert_eq!(value["values"], json!({}), "初始 values 为空");
+        let id = record["id"].as_i64().unwrap();
+        let doc = storage
+            .materialize(id, DocumentPoint::Current)
+            .unwrap()
+            .expect("store 可物化");
+        (id, doc.version)
+    };
+
+    // 预置一份 store 值（阶段 3 的脚本 store() 会走同一条文档；2a 直接写库造夹具）。
+    rig.session
+        .commit(
+            vec![StorageWrite::DocumentChange {
+                id: store_id,
+                content: pi_durable::DocumentContent::Base {
+                    version: store_version + 1,
+                    value: json!({ "version": 1, "values": { "seeded": 1 } }),
+                },
+            }],
+            CommitOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    // 第二次 run：脚本先等一个工具、再 throw。窗口 0 把 store 快照进 run 文档；
+    // 失败终态不应用任何 store 写入（票 §5「失败执行无写入」）。
+    let second = rig
+        .start_codemode(
+            &scheduler,
+            "await tools.echo({ v: 1 });\nthrow new Error(\"boom\");",
+        )
+        .await;
+    let parked = drive_to_stable(&scheduler, second, Arc::new(ManualClock::new(1_000)))
+        .await
+        .unwrap();
+    assert_eq!(
+        pi_durable::tasks::status(&parked).unwrap(),
+        TaskStatus::Waiting
+    );
+    {
+        let storage = Storage::open_read_only(&rig.path).unwrap();
+        let run = run_doc_value(&storage, second);
+        assert_eq!(
+            run["store"], json!({ "seeded": 1 }),
+            "run 文档必须带启动时的 store 快照（票 §5 start.store）：{run}"
+        );
+        assert_eq!(run["storeWrites"], json!({ "set": {}, "delete": [] }));
+    }
+    let terminal = drive_to_terminal(&scheduler, second).await;
+    assert_eq!(terminal["state"]["outcome"]["status"], json!("completed"));
+    drop(scheduler);
+    drop(rig.session);
+    let storage = Storage::open_read_only(&rig.path).unwrap();
+    let (_, value) = store_doc(&storage, 2).expect("store 随任务终态保留（conversation scope）");
+    assert_eq!(
+        value["values"], json!({ "seeded": 1 }),
+        "失败脚本不写 store：{value}"
+    );
+}
+
+// ── 判据 9：exit() 是正常提前结束 + dropped 只记录、不释放新调用 ──────────────
+
+#[tokio::test]
+async fn c161_exit_is_a_normal_early_end_and_unawaited_calls_stay_dropped() {
+    let script = r#"
+        const a = await tools.echo({ v: 1 });
+        const pending = tools.echo({ v: 2 });
+        exit("early:" + a);
+        return "not reached";
+    "#;
+    let rig = open_rig("exit", spawner()).await;
+    let scheduler = rig.scheduler().await;
+    let id = rig.start_codemode(&scheduler, script).await;
+    let terminal = drive_to_terminal(&scheduler, id).await;
+    assert_eq!(
+        terminal["state"]["outcome"]["status"], json!("completed"),
+        "exit() 不是 threw：{terminal:?}"
+    );
+    assert_eq!(rig.echo_calls.load(Ordering::SeqCst), 1, "只执行了被 await 的那个调用");
+    drop(scheduler);
+    drop(rig.session);
+    let storage = Storage::open_read_only(&rig.path).unwrap();
+    let tasks = scan_pi_tool(&storage, 2);
+    let nested: Vec<&Value> = tasks
+        .iter()
+        .filter(|t| t["input"]["kind"] == json!("nested"))
+        .collect();
+    assert_eq!(
+        nested.len(),
+        1,
+        "exit() 时未 await 的调用只进 dropped，不提前准入成 nested：{tasks:?}"
+    );
+    let entry_id = terminal["state"]["outcome"]["result"]["entryId"].as_i64().unwrap();
+    let entries = storage
+        .scan_entries(
+            &pi_durable::EntryQuery {
+                conversation_id: 2,
+                min_entry_id: None,
+                max_entry_id: None,
+                order: None,
+            },
+            100,
+            None,
+        )
+        .unwrap()
+        .unwrap()
+        .items;
+    let entry = entries
+        .iter()
+        .find(|e| e["id"].as_i64() == Some(entry_id))
+        .expect("codemode 结果 entry 在转录里");
+    let text = entry["model"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("early:echo-1"),
+        "exit 的值就是 run 的值，实测 {text:?}"
+    );
+    assert!(!text.contains("not reached"), "exit 之后的脚本不跑：{text:?}");
+}
+
+// ── 判据 10：kill -9 在 begin/snapshot 之后、初始提交之前 ────────────────────
+
+/// 包装宿主：第一次 `snapshot` 就杀真宿主、报 Gone（窗口 0 提交前丢句柄）。
+struct KillOnFirstSnapshot {
+    inner: Box<dyn HostProcess>,
+}
+
+impl HostProcess for KillOnFirstSnapshot {
+    fn request(&self, frame: Value, timeout: Duration) -> Result<Value, HostFailure> {
+        if frame.get("type").and_then(Value::as_str) == Some("snapshot") {
+            self.inner.kill();
+            return Err(HostFailure::Gone(
+                "c161: host killed before the window-0 commit (simulated kill -9)".to_string(),
+            ));
+        }
+        self.inner.request(frame, timeout)
+    }
+
+    fn kill(&self) {
+        self.inner.kill();
+    }
+}
+
+struct KillSnapshotSpawner {
+    inner: Mutex<Option<Arc<dyn HostSpawner>>>,
+    armed: AtomicU64,
+}
+
+impl KillSnapshotSpawner {
+    fn wrap(real: Arc<dyn HostSpawner>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(Some(real)),
+            armed: AtomicU64::new(0),
+        })
+    }
+}
+
+impl HostSpawner for KillSnapshotSpawner {
+    fn spawn(&self) -> Result<Box<dyn HostProcess>, String> {
+        let real = self
+            .inner
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("c161: real spawner armed");
+        let process = real.spawn()?;
+        if self.armed.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Box::new(KillOnFirstSnapshot { inner: process }))
+        } else {
+            Ok(process)
+        }
+    }
+}
+
+#[tokio::test]
+async fn c161_kill_before_the_initial_commit_admits_nothing_and_recovers() {
+    let rig = open_rig("kill-snapshot", KillSnapshotSpawner::wrap(spawner())).await;
+    let scheduler = rig.scheduler().await;
+    let id = rig.start_codemode(&scheduler, SIMPLE_SCRIPT).await;
+    let terminal = drive_to_terminal(&scheduler, id).await;
+    assert_eq!(
+        terminal["state"]["outcome"]["status"], json!("completed"),
+        "窗口 0 提交前宿主死亡不是脚本结局：{terminal:?}"
+    );
+    assert_eq!(rig.echo_calls.load(Ordering::SeqCst), 1, "重试不重发已完成副作用");
+    drop(scheduler);
+    drop(rig.session);
+    let storage = Storage::open_read_only(&rig.path).unwrap();
+    let tasks = scan_pi_tool(&storage, 2);
+    let nested: Vec<&Value> = tasks
+        .iter()
+        .filter(|t| t["input"]["kind"] == json!("nested"))
+        .collect();
+    assert_eq!(nested.len(), 1, "窗口提交前丢句柄不留半建嵌套：{tasks:?}");
+    assert!(doc_id_alive(&storage, id).is_none(), "run 文档随终态退役");
 }
 
 // ── 会话开洞（判据 1 用） ──────────────────────────────────────────────────
