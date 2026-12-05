@@ -1,0 +1,10 @@
+{
+  "name": "nous-codemode-proto",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Issue #161 阶段 0：djs host-driven 纵向原型（非生产）",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node run-tests.mjs" },
+  "dependencies": { "@earendil-works/djs": "0.3.1" }
+}
