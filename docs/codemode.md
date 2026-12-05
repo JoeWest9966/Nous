@@ -15,8 +15,8 @@ Nous 要完整 Code Mode，**VM 用官方 `@earendil-works/djs`（精确锁 0.3.
 | 0 纵向原型 | ✅ | `prototype/codemode/`（`npm test`） |
 | 1 宿主与协议 | ✅ | `prototype/codemode/host/` + `PROTOCOL.md`（`npm test`） |
 | 2 durable 主链 | ✅（2a） | `Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs` 已合 main；§10.2 全窗口 kill -9 矩阵仍归阶段 4 |
-| 3 上游完整功能面 | ◐ 宿主侧已落 | `prototype/codemode/host/`（`node run-tests.mjs` 12 组）+ 本文件 §4；durable 侧的 store 可见性矩阵 / 声明段渲染 / `ToolDecl` 描述面未做 |
-| 4 发布与恢复验收 | ◐ 文档在写 | 本文件 + `spec-from-pi-durable.md` §1.1；测试矩阵 ⏳ |
+| 3 上游完整功能面 | ◐ 宿主侧已落 | `prototype/codemode/host/`（`node run-tests.mjs` 15 组）+ 本文件 §4；durable 侧的 store 可见性矩阵 / 声明段渲染 / `ToolDecl` 描述面未做 |
+| 4 发布与恢复验收 | ◐ 矩阵已落、升级夹具已签入 | 本文件 §8.1 的覆盖表：§10.2 全窗口（`c161_codemode_chaos.rs`）+ §10.1 差分（宿主 15 组）+ 旧版 djs 真实 snapshot fixture（`prototype/codemode/host/fixtures/`）；剩余「待阶段」项在覆盖表里点名 |
 
 **阶段 0/1 的绿色只证明宿主 + djs 语义可用，不证明生产可用**；阶段 2 分支上的判据也不会
 因为「跑绿了」就变成 ✅——未合 main、未过 `scripts/verify.sh` 之前按 ◐/⏳ 记。
@@ -60,6 +60,11 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
   deliveries fallback、kill -9 子矩阵、性能/内存基准。
 - **旧 snapshot fixture 必测**：不能只测「新版本写的新快照能被新版本读」。每个 djs bump
   都要拿上一版签入的 fixture 真加载；fixture 与「Nous 发布版本 → djs 版本」映射一起入库。
+  现行夹具：`prototype/codemode/host/fixtures/snapshot-djs-0.3.0-window{0,1}.json`（上一版
+  官方包跑本仓宿主导出的真实 payload，`fixtures/make.mjs` 可重造），读者：
+  `tests/old-snapshot.mjs`（接受路径）、`tests/fallback.mjs`（两类真实拒绝 + 重放）、
+  `crates/Nous/Sessions/tests/c161_codemode_chaos.rs` 的 `c161_w9b_*`（durable 主链上的
+  升级续跑）。
 
 ### 3.2 加载失败时的顺序
 
@@ -186,13 +191,54 @@ host-driven run 下 djs 本就不调用它们。工具结果只能从 `settle` �
 
 ## 8. 证据怎么跑
 
+### 8.1 阶段 4 覆盖表（§10.1 差分项 / §10.2 窗口 → 判据）
+
+`✅` = 有判据且绿；`◐` = 宿主侧有、durable 侧待阶段；`⏳` = 待阶段（原因写在行内）。
+
+| 项 | 判据 | 状态 |
+|---|---|---|
+| 单调用 | `host/tests/sequential.mjs`；`c161_w1_*` | ✅ |
+| 顺序多调用 | `host/tests/sequential.mjs`；`c161_w5_*` | ✅ |
+| Promise.all | `host/tests/promise-all.mjs`；`c161_promise_all_*` | ✅ |
+| 嵌套工具错误（reject 可捕获） | `host/tests/structured-output.mjs`、`errors.mjs` | ✅ |
+| bash 非零带 `structuredOutput` | `host/tests/structured-output.mjs` | ✅ |
+| `text`/`image`/`console`/`return`/`exit` | `host/tests/output.mjs`、`exit.mjs`；`c161_exit_is_a_normal_early_end_*` | ◐ durable 侧结果排版只接 `text` |
+| 脚本 `throw` / syntax / stalled | `host/tests/errors.mjs`（`threw` / `engine_syntax` / `engine_stalled`） | ✅ |
+| `// @options:` 解析一族 | `host/tests/options.mjs` | ◐ `timeout_ms` 未并进 run 文档 deadline |
+| 输出截断 + 完整输出临时文件 | `host/tests/output.mjs` | ✅ |
+| store 成功/失败/rewind/fork | `host/tests/store.mjs`；`c161_store_doc_is_rewindable_*`、`c161_w8b_*`、`c161_w9c_*` | ◐ 存储层跨 fork/rewind 读值矩阵待阶段 |
+| 工具发现 / deferred 排除 / namespace / 非法工具名 | `host/tests/discovery.mjs` | ✅（宿主侧） |
+| `models.*` | `host/tests/models.mjs` | ◐ `pi.codemode.models.*` 未在工具表注册 |
+| TS 声明段渲染 / inline token 预算 | — | ⏳ 阶段 4 未排（`ToolDecl` 描述面一起做） |
+| 语言差异台账 | 本文件 §5 | ◐ 三条已登记，其余待差分补齐 |
+
+| # | §10.2 窗口 | 判据 |
+|---|---|---|
+| 1 | begin 后、初始提交前 | `c161_w1_kill_after_begin_before_the_initial_commit`、`c161_w1_kill_at_snapshot_before_the_initial_commit` |
+| 2 | snapshot+calls 已提交、nested 未执行 | `c161_w2_*` |
+| 3 | nested execute 中途 | `c161_w3_*`、`c161_w3b_*`（第二波） |
+| 4 | nested 结果已提交、未交付 VM | `c161_w4_*` |
+| 5 | settle/advance 后、新 snapshot 未提交 | `c161_w5_*` |
+| 6 | 新 snapshot+calls 已提交、下一批未执行 | `c161_w6_*` |
+| 7 | parked / 慢工具 / 人工审批 | `c161_w7_*`（时间门）、`c161_w7b_*`（signal 审批门） |
+| 8 | 最终 outcome 已提交、终态边界前后 | `c161_w8_*`（边界前）、`c161_w8b_*`（边界后 + store 只应用一次） |
+| 9 | 升级拒载 / deliveries 重放 / divergence | `c161_w9_*`、`c161_w9b_*`（真实旧 fixture）、`c161_w9c_*`（后一窗口拒载） |
+| 10 | abort / dropped / trap / deadline | `c161_w10_*`（4 条；窗口 8 的 deadline-before-release `#[ignore]` 归发布车道） |
+
+每个窗口的六条断言（不丢 / 不重复 / 身份不变 / 无双重 store-output / 无重复结果 /
+无泄漏槽且只结算一次）在 `c161_codemode_chaos.rs` 的 `assert_window_invariants` 里统一收口。
+
+### 8.2 跑法
+
+
 ```bash
 cd prototype/codemode && npm install && npm test          # 阶段 0
 cd prototype/codemode/host && npm install && npm test     # 阶段 1
 ```
 
 生产侧判据（阶段 2+）走 `scripts/c161-check.sh`（代码车道分支上新增，**未合 main**）与
-`env -u CARGO_TARGET_DIR ./scripts/verify.sh`；SKIP 不算通过。
+`env -u CARGO_TARGET_DIR ./scripts/verify.sh`；SKIP 不算通过。完整矩阵：
+`cargo test -p nous-sessions --test c161_codemode_chaos`（§10.2，20 条 + 1 `#[ignore]`）。
 
 ## 9. 相关文档
 
