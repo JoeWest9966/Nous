@@ -1,6 +1,6 @@
 {
  "release": "0.1.50",
- "generatedAt": "2026-12-04T18:11:45Z",
+ "generatedAt": "2026-12-05T04:43:23Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -130,17 +130,17 @@
   {
    "name": "Wire",
    "crate": "nous-wire",
-   "version": "0.3.0"
+   "version": "0.3.2"
   },
   {
    "name": "ai",
    "crate": "pi-ai",
-   "version": "0.3.0"
+   "version": "0.2.3"
   },
   {
    "name": "ai-types",
    "crate": "nous-ai-types",
-   "version": "0.2.1"
+   "version": "0.2.3"
   },
   {
    "name": "chord",
@@ -165,7 +165,7 @@
   {
    "name": "env-ssh",
    "crate": "nous-env-ssh",
-   "version": "0.2.0"
+   "version": "0.2.2"
   }
  ]
 }
