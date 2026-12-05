@@ -309,6 +309,14 @@ pub struct ResolvedTool {
 pub enum ToolRun {
     /// 终态结果。
     Result(ToolExecutionResult),
+    /// 终态结果 + 与结果**同一次提交**落库的额外写（#161 2a：Code Mode 的 run/journal
+    /// 终态要随工具结果的终态原子边界一次提交，票 §6.3「最终 outcome/store/工具结果
+    /// 一次原子提交」）。写走 [`crate::session::tasks::ToolFinishPlan::extra`]，与
+    /// `pi.tool-result` entry / 终态 record 同一个 storage transaction。
+    ResultWithWrites {
+        result: ToolExecutionResult,
+        writes: Vec<crate::StorageWrite>,
+    },
     /// 挂起。`details` / `diagnostics` 是**这一趟**报的（park 前的缓冲），随 parked checkpoint 落库，
     /// 下一趟继续累积。
     Park {
@@ -515,6 +523,9 @@ pub struct ToolRunRequest {
     pub call_id: String,
     /// `api.executeTool()`（spec §7.3）。`None` = 这个后端 / 这次调用不接受嵌套调用。
     pub nested: Option<Arc<dyn NestedCalls>>,
+    /// #161 2a 的事务接缝：要把「子任务 + 文档 + 槽」拼进**同一个 storage transaction**
+    /// 的后端（Code Mode）用它。`None` = 判据假后端（没装接缝的旧实现）。
+    pub tx: Option<Arc<dyn ToolTx>>,
 }
 
 impl std::fmt::Debug for ToolRunRequest {
@@ -529,6 +540,7 @@ impl std::fmt::Debug for ToolRunRequest {
             .field("diagnostics", &self.diagnostics)
             .field("call_id", &self.call_id)
             .field("nested", &self.nested.is_some())
+            .field("tx", &self.tx.is_some())
             .finish()
     }
 }
@@ -587,6 +599,127 @@ pub trait ToolBackend: Send + Sync {
     /// 一次调用（spec §7.3）。
     fn callable(&self, _conversation: Id) -> Option<Vec<crate::harness::registry::ToolDecl>> {
         None
+    }
+}
+
+// ── 事务接缝（#161 2a） ─────────────────────────────────────────────────────
+
+/// `ToolRunRequest::tx`：后端在 `execute` 里需要的**任务域读面 + 事务性写面**（#161 2a）。
+///
+/// 为什么要有它：`NestedCallHost::execute_tool` 的准入是「立即单独 commit」；Code Mode
+/// 需要「run 文档 + snapshot + open-call→nested 子任务 + 槽」**同一个 storage
+/// transaction**（票 #161 §6.1：提交成功后 scheduler 才能执行 nested tasks）。宿主把
+/// [`TaskRuntime`] 包成这个窄面交给后端 —— 不是整个 runtime：后端不能改任务状态、不能
+/// 结算结果（那些仍归任务机器）。
+#[async_trait]
+pub trait ToolTx: Send + Sync {
+    /// 这条工具任务自己（任务域文档的 scope）。
+    fn task_id(&self) -> Id;
+    /// 它所在的会话。
+    fn conversation_id(&self) -> Id;
+    /// 注入钟现在几毫秒（deadline / 预算都读它，不读墙钟）。
+    fn now_ms(&self) -> i64;
+    /// 这次 invocation 是否已被控断（abort / 结束）：宿主进程死了也别再提交。
+    fn is_ended(&self) -> bool;
+    /// 任务域文档（`NestedCallDoc` / Code Mode 的 `pi.codemode.run` / `pi.codemode.journal`）。
+    async fn task_document(
+        &self,
+        task: Id,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<crate::StoredDocument>, String>;
+    /// 会话域文档（`pi.live`）。
+    async fn conversation_document(&self, kind: &str)
+        -> Result<Option<crate::StoredDocument>, String>;
+    /// 铸一个新 id（随下一批提交落库；见 [`TaskRuntime::mint_id`]）。
+    async fn mint_id(&self) -> Result<Id, String>;
+    /// **一次 storage transaction**：建 `children`（id 由提交点在锁内铸）+ `writes` +
+    /// `writes_of`（拿到铸好的 id 之后才构造依赖它们的写：成员文档 / 槽 / run 文档的
+    /// open-call→nested 映射）。返回子任务 id（按入参顺序）。abort mark / invocation
+    /// 结束会拒绝整批（一个写都不落）。
+    async fn commit_batch(
+        &self,
+        children: Vec<NewTask>,
+        writes: Vec<crate::StorageWrite>,
+        writes_of: Box<
+            dyn for<'a> FnOnce(&'a crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>
+                + Send,
+        >,
+    ) -> Result<Vec<Id>, String>;
+}
+
+/// [`ToolTx`] 的生产实现：包一层 [`TaskRuntime`]（克隆廉价，持 `Arc`）。
+pub struct RuntimeToolTx {
+    rt: TaskRuntime,
+}
+
+impl RuntimeToolTx {
+    pub fn new(rt: TaskRuntime) -> Self {
+        Self { rt }
+    }
+}
+
+#[async_trait]
+impl ToolTx for RuntimeToolTx {
+    fn task_id(&self) -> Id {
+        self.rt.task_id()
+    }
+
+    fn conversation_id(&self) -> Id {
+        self.rt.conversation_id()
+    }
+
+    fn now_ms(&self) -> i64 {
+        self.rt.now_ms()
+    }
+
+    fn is_ended(&self) -> bool {
+        self.rt.is_ended()
+    }
+
+    async fn task_document(
+        &self,
+        task: Id,
+        kind: &str,
+        key: &str,
+    ) -> Result<Option<crate::StoredDocument>, String> {
+        self.rt
+            .task_document(task, kind, key)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn conversation_document(
+        &self,
+        kind: &str,
+    ) -> Result<Option<crate::StoredDocument>, String> {
+        self.rt
+            .conversation_document(kind)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn mint_id(&self) -> Result<Id, String> {
+        self.rt.mint_id().await.map_err(|error| error.to_string())
+    }
+
+    async fn commit_batch(
+        &self,
+        children: Vec<NewTask>,
+        writes: Vec<crate::StorageWrite>,
+        writes_of: Box<
+            dyn for<'a> FnOnce(&'a crate::session::tasks::MintedIds) -> Result<Vec<crate::StorageWrite>, String>
+                + Send,
+        >,
+    ) -> Result<Vec<Id>, String> {
+        let (_, ids) = self
+            .rt
+            .spawn_children(children, Vec::new(), writes, |_| None, move |ids| {
+                writes_of(ids)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(ids.children)
     }
 }
 
@@ -705,6 +838,100 @@ fn document_id(document: &crate::StoredDocument) -> Result<Id, String> {
         .get("id")
         .and_then(Value::as_i64)
         .ok_or_else(|| format!("stored document has no id: {}", document.record))
+}
+
+/// 一次嵌套调用的子任务（`pi.tool`，owner = 调用方）—— `executeTool()` 与 Code Mode 的
+/// 原子准入（#161 2a）共用这一份构造，别两处漂移。
+/// 嵌套身份是 `<父 callId>/<key>`（spec §7.3）：**不得**用 pid / 进程内计数 / 到达顺序
+/// 当 durable identity。
+pub fn nested_child_task(
+    conversation: Id,
+    parent: Id,
+    parent_call_id: &str,
+    caller_replay: Replay,
+    name: &str,
+    arguments: Value,
+    key: &str,
+    progress: bool,
+) -> NewTask {
+    let call_id = format!("{parent_call_id}/{key}");
+    let spec = ToolCallSpec {
+        tool: name.to_string(),
+        arguments,
+        call_id,
+        nested: Some(NestedIdentity {
+            parent,
+            parent_call_id: parent_call_id.to_string(),
+            key: key.to_string(),
+            progress,
+        }),
+        unoffered: false,
+    };
+    NewTask {
+        conversation_id: conversation,
+        kind: TOOL_TASK.to_string(),
+        version: TOOL_TASK_VERSION,
+        input: spec.to_input(),
+        owner: Some(parent),
+        background: false,
+        // 调用方不是 replay-safe 时，嵌套调用跟着 abandonOnRestart（spec §5.4）。
+        abandon_on_restart: !caller_replay.is_safe(),
+        checkpoint: json!({ "phase": PHASE_CALL }),
+    }
+}
+
+/// 一次嵌套调用的「成员文档（`NestedCallDoc`）+ `pi.live.nestedTools` 槽」写。
+/// `member_document_id` 由调用方先 mint；`child` 是**同批**铸出的子任务 id —— 所以这两条写
+/// 只能出现在 [`ToolTx::commit_batch`] 的 `writes_of` 里（依赖子任务 id，且必须与子任务
+/// 同一个 storage transaction，#161 2a）。
+pub fn nested_member_writes(
+    member_document_id: Id,
+    live: &crate::StoredDocument,
+    parent: Id,
+    parent_call_id: &str,
+    child: Id,
+    key: &str,
+    name: &str,
+    arguments: &Value,
+) -> Result<Vec<crate::StorageWrite>, String> {
+    let live_id = document_id(live)?;
+    let call_id = format!("{parent_call_id}/{key}");
+    let mut writes = vec![StorageWrite::DocumentCreate {
+        id: member_document_id,
+        record: json!({
+            "id": member_document_id,
+            "kind": NESTED_CALL_DOC_KIND,
+            "key": key,
+            "scope": { "kind": "task", "taskId": parent },
+        }),
+        content: crate::DocumentContent::Base {
+            version: 1,
+            value: json!({ "kind": "nested", "taskId": child }),
+        },
+    }];
+    let slot = NestedToolSlot {
+        progress: SlotProgress {
+            call_id,
+            name: name.to_string(),
+            status: ToolStatus::Pending,
+            output: None,
+            dropped_bytes: None,
+            dropped_lines: None,
+            details: None,
+            diagnostics: None,
+        },
+        parent_call_id: parent_call_id.to_string(),
+        parent_task_id: parent,
+        task_id: child,
+        arguments: arguments.as_object().cloned().unwrap_or_default(),
+        summary: None,
+    };
+    match admit_nested_slot(live_id, live, &slot) {
+        Ok(Some(write)) => writes.push(write),
+        Ok(None) => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(writes)
 }
 
 /// 某条调用名下（含更深层）的嵌套调用任务 id，按创建序（父先于子）。
@@ -941,47 +1168,22 @@ impl NestedCalls for NestedCallHost {
             .ok_or_else(|| {
                 "nested calls need the conversation's pi.live: start the run first".to_string()
             })?;
-        let live_id = document_id(&live)?;
         let member_document_id = self.rt.mint_id().await.map_err(|error| error.to_string())?;
-        let spec = ToolCallSpec {
-            tool: name.to_string(),
-            arguments: arguments.clone(),
-            call_id: call_id.clone(),
-            nested: Some(NestedIdentity {
-                parent: self.task.id,
-                parent_call_id: self.parent_call_id.clone(),
-                key: key.clone(),
-                progress: options.progress,
-            }),
-            unoffered: false,
-        };
-        let child = NewTask {
-            conversation_id: self.task.conversation_id,
-            kind: TOOL_TASK.to_string(),
-            version: TOOL_TASK_VERSION,
-            input: spec.to_input(),
-            owner: Some(self.task.id),
-            background: false,
-            abandon_on_restart: !self.caller_replay.is_safe(),
-            checkpoint: json!({ "phase": PHASE_CALL }),
-        };
+        let child = nested_child_task(
+            self.task.conversation_id,
+            self.task.id,
+            &self.parent_call_id,
+            self.caller_replay,
+            name,
+            arguments.clone(),
+            &key,
+            options.progress,
+        );
         let parent = self.task.id;
         let parent_call_id = self.parent_call_id.clone();
-        let slot_progress = SlotProgress {
-            call_id: call_id.clone(),
-            name: name.to_string(),
-            status: ToolStatus::Pending,
-            output: None,
-            dropped_bytes: None,
-            dropped_lines: None,
-            details: None,
-            diagnostics: None,
-        };
-        let slot_arguments = arguments
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
         let member_key = key.clone();
+        let member_name = name.to_string();
+        let member_arguments = arguments.clone();
         let (_, ids) = self
             .rt
             .spawn_children(
@@ -994,33 +1196,16 @@ impl NestedCalls for NestedCallHost {
                         .children
                         .first()
                         .ok_or_else(|| "nested call commit minted no task".to_string())?;
-                    let mut writes = vec![StorageWrite::DocumentCreate {
-                        id: member_document_id,
-                        record: json!({
-                            "id": member_document_id,
-                            "kind": NESTED_CALL_DOC_KIND,
-                            "key": member_key,
-                            "scope": { "kind": "task", "taskId": parent },
-                        }),
-                        content: crate::DocumentContent::Base {
-                            version: 1,
-                            value: json!({ "kind": "nested", "taskId": child }),
-                        },
-                    }];
-                    let slot = NestedToolSlot {
-                        progress: slot_progress,
-                        parent_call_id,
-                        parent_task_id: parent,
-                        task_id: child,
-                        arguments: slot_arguments,
-                        summary: None,
-                    };
-                    match admit_nested_slot(live_id, &live, &slot) {
-                        Ok(Some(write)) => writes.push(write),
-                        Ok(None) => {}
-                        Err(error) => return Err(error.to_string()),
-                    }
-                    Ok(writes)
+                    nested_member_writes(
+                        member_document_id,
+                        &live,
+                        parent,
+                        &parent_call_id,
+                        child,
+                        &member_key,
+                        &member_name,
+                        &member_arguments,
+                    )
                 },
             )
             .await
@@ -1643,6 +1828,8 @@ async fn run_and_finish(
         diagnostics: resumed.diagnostics.clone(),
         call_id: call.call_id.clone(),
         nested,
+        // #161 2a：事务接缝（子任务 + 文档 + 槽同一个 storage transaction）。
+        tx: Some(Arc::new(RuntimeToolTx::new(rt.clone()))),
     };
     let returned = match backend.execute(request).await {
         Ok(returned) => returned,
@@ -1656,6 +1843,14 @@ async fn run_and_finish(
         ToolRun::Result(result) => {
             let result = merge_carried(result, &resumed);
             settle(rt, backend, hooks, task, call, snapshot, api, result, ToolOutcome::Completed).await
+        }
+        ToolRun::ResultWithWrites { result, writes } => {
+            // #161 2a：额外写随终态结果的**同一个提交**落库（票 §6.3 的最终原子边界）。
+            let result = merge_carried(result, &resumed);
+            settle_with_writes(
+                rt, backend, hooks, task, call, snapshot, api, result, ToolOutcome::Completed, writes,
+            )
+            .await
         }
         ToolRun::Park {
             park,
@@ -1780,6 +1975,28 @@ async fn settle(
     result: ToolExecutionResult,
     outcome: ToolOutcome,
 ) -> Result<(), String> {
+    settle_with_writes(
+        rt, backend, hooks, task, call, snapshot, api, result, outcome, Vec::new(),
+    )
+    .await
+}
+
+/// [`settle`] + 随这次终态**同一批提交**的额外写（#161 2a：Code Mode 的 run/journal 终态、
+/// 将来的 store 写）。写进 [`ToolFinishPlan::extra`]，与结果 entry / 终态 record 同一个
+/// storage transaction。
+#[allow(clippy::too_many_arguments)]
+async fn settle_with_writes(
+    rt: &TaskRuntime,
+    backend: &Arc<dyn ToolBackend>,
+    hooks: &[Arc<dyn ToolHook>],
+    task: &TaskRecord,
+    call: &ToolCall,
+    snapshot: &Value,
+    api: &dyn HookApi,
+    result: ToolExecutionResult,
+    outcome: ToolOutcome,
+    extra_writes: Vec<StorageWrite>,
+) -> Result<(), String> {
     // B3 的 afterTool 观察缝。
     let result = backend.after_tool(&call.name, result).await;
     let mut entry = ToolResultEntry {
@@ -1826,7 +2043,9 @@ async fn settle(
     let Some(nested) = parsed.nested.clone() else {
         // 模型发起的调用：追加结果 entry；同一批里把它名下的嵌套槽删掉（结果文档随任务域退役），
         // 槽的 `done` + `entry` 也进同一批（#160 A：spec §8.4 结果提交 marks the slot done）。
-        let extra = abort_marks;
+        let mut extra = abort_marks;
+        // #161 2a：后端随结果同批提交的额外写（run/journal 终态）在这里进同一批。
+        extra.extend(extra_writes);
         // #160 A：快照在提交前读一份 —— 槽收尾（done + entry + 名下嵌套槽删除，同一份
         // draft）由提交点在铸出 entry id 之后拼进这一批。
         let live = rt
@@ -1879,6 +2098,7 @@ async fn settle(
         })?;
     let member_id = document_id(&member)?;
     let mut extra = abort_marks;
+    extra.extend(extra_writes);
     extra.push(StorageWrite::DocumentChange {
         id: member_id,
         content: crate::DocumentContent::Base {
