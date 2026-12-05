@@ -1344,3 +1344,11 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   宿主缓冲从空开始，下一次 `snapshotData.output` 就是空的。
 - 解：重放 `begin` 帧带 `output`（与 `loadSnapshot` 同字段），宿主回灌、桩只防重复记；
   判据 `tests/reject-replay.mjs` 断言 `done.output == snap.output`。#161 3
+
+## 2026-12-05 · 行数上限很小时截断算出负的行预算
+
+- 症状：`outputLimits.maxLines` 很小（如 10）时 `(maxLines - 100) / 2` 是负数，`slice(0, -34)`
+  从尾部切，截断后的首段诡异甚至为空。
+- 根因：行预算拿固定 margin 100 拍脑袋，没跟真实上限绑定。
+- 解：首/尾行数直接由 `maxLines` 分半（各至少 1 行），`lines > maxLines` 才按行截断；
+  判据 `tests/truncation.mjs` 的 `line-boundary`（10 行不截、11 行截）。#161 4

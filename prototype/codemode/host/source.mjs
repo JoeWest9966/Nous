@@ -5,6 +5,28 @@
 // 未知字段报错而不是静默忽略、空脚本报错、options 行不在首行报错。
 // 不装 quickjs：这段是薄适配，语义在本仓自己的判据里（tests/options.mjs）。
 export const CODEMODE_OPTIONS_PREFIX = "// @options:";
+
+/**
+ * 脚本源码的 Lark grammar（上游 `pi-codemode/src/source.ts` 的 `CODEMODE_SOURCE_GRAMMAR`）。
+ * 它只固定**选项行的形状**；options JSON 与代码本身仍由 `parseCodemodeSource` 校验。
+ * 宿主把它作为 `constrainedSampling` 声明露给驱动方（上游 `createCodemodeTool` 同形），
+ * provider 支持时由 pi-ai 那一层应用 —— 宿主不假装自己是 provider。
+ */
+export const CODEMODE_SOURCE_GRAMMAR = String.raw`
+start: options_source | plain_source
+options_source: OPTIONS_LINE NEWLINE SOURCE
+plain_source: SOURCE
+
+OPTIONS_LINE: /[ \t]*\/\/ @options:[^\r\n]*/
+NEWLINE: /\r?\n/
+SOURCE: /[\s\S]+/
+`;
+
+/** 工具的 `constrainedSampling` 声明（`{type:"grammar", variants:{openai_lark: …}}`）。 */
+export function constrainedSamplingDeclaration() {
+  return { type: "grammar", variants: { openai_lark: CODEMODE_SOURCE_GRAMMAR } };
+}
+
 const SUPPORTED_FIELDS = ["max_output_tokens", "timeout_ms"];
 const SUPPORTED_FIELDS_TEXT = "`max_output_tokens` and `timeout_ms`";
 /** `setTimeout` 支持的最大延迟，同样是 `timeout_ms` 的上界。 */

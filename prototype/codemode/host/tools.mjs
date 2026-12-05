@@ -41,16 +41,24 @@ function isIdentifier(name) {
 function toEntry(item) {
   if (typeof item === "string") {
     const name = item.startsWith("tools.") ? item.slice("tools.".length) : item;
-    return { name, description: "" };
+    // 阶段 1/2 形状没有 schema：输入 unknown、非 structured 的返回是文本（上游 `Promise<string>`）
+    return { name, description: "", outputSchema: { type: "string" } };
   }
   if (item === null || typeof item !== "object" || typeof item.name !== "string") {
     throw new Error("tool face entries must be strings or { name, ... } objects");
   }
   const name = item.name.startsWith("tools.") ? item.name.slice("tools.".length) : item.name;
+  const structured = item.structured === true;
+  // 声明段的输入/输出 schema：完整形状给 `inputSchema`/`outputSchema`（或上游的
+  // `parameters`/`structuredOutputSchema`）；只有 `structured:true` 没 schema 时输出类型
+  // 老实给 `unknown`（`null` 是显式“声明了 schema 但宿主没读到”的标记）。
+  const outputSchema = item.outputSchema ?? item.structuredOutputSchema;
   return {
     name,
     description: typeof item.description === "string" ? item.description : "",
-    structured: item.structured === true,
+    inputSchema: item.inputSchema ?? item.parameters,
+    outputSchema: outputSchema !== undefined ? outputSchema : structured ? null : { type: "string" },
+    structured,
     deferred: item.deferred === true,
     hidden: item.hidden === true,
     namespace: typeof item.namespace === "string" && item.namespace !== "" ? item.namespace : null,
@@ -99,8 +107,8 @@ export function allTools(face) {
 
 /**
  * 声明段（`codemode` system section）会列出的工具：非 hidden 且**非 deferred**。
- * token 预算里的 TypeScript declarations 渲染是阶段 4 的差分项（见 PROTOCOL「未做」）；
- * 这里先把「谁该被列出」的集合做死，deferred 排除是判据。
+ * TypeScript 声明段的渲染与 inline token 预算在 `declarations.mjs`（判据
+ * `tests/declarations.mjs`）：这里只定“谁该被列出”的集合。
  */
 export function declaredTools(face) {
   return face.registerable.filter((tool) => !tool.deferred);
