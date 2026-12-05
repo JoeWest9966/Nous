@@ -343,21 +343,31 @@ fn assert_snapshot_reconciles(path: &PathBuf) {
         .map(|document| document.value);
     assert_eq!(first, second, "两条只读连接读同一份 pi.live 必须一致");
     let Some(document) = first else { return };
+    let address = json!({ "kind": "pi.live", "scope": { "kind": "conversation", "conversationId": CONVERSATION } });
     let record = a
-        .find_document(
-            &json!({ "kind": "pi.live", "scope": { "kind": "conversation", "conversationId": CONVERSATION } }),
-            DocumentPoint::Current,
-        )
+        .find_document(&address, DocumentPoint::Current)
         .unwrap()
         .expect("pi.live 文档在");
     let id = record["id"].as_i64().unwrap();
-    let revisions = a.revisions(id).unwrap();
-    let last = revisions.last().expect("至少一条 revision").0;
-    let at_point = a
-        .materialize(LIVE, DocumentPoint::At(last))
-        .unwrap()
-        .map(|document| document.value);
-    assert_eq!(Some(document.clone()), at_point, "Current == At(最后 revision)：重连 snapshot 与补丁流的共同真相");
+    match a.revisions(id) {
+        // 有历史的文档：`At(最后 revision)` 与 `Current` 必须一致。
+        Ok(revisions) => {
+            let last = revisions.last().expect("至少一条 revision").0;
+            let at_point = a
+                .materialize(LIVE, DocumentPoint::At(last))
+                .unwrap()
+                .map(|document| document.value);
+            assert_eq!(Some(document.clone()), at_point, "Current == At(最后 revision)");
+        }
+        // 只留最新态的文档（pi.live 是 history=latest）：重连对账退化为「文档记录两读一致」。
+        Err(_) => {
+            let again_record = b
+                .find_document(&address, DocumentPoint::Current)
+                .unwrap()
+                .expect("pi.live 文档在");
+            assert_eq!(record, again_record, "⑥ current-only 文档两读一致");
+        }
+    }
 }
 
 // ── 六条断言的公共窗口 ────────────────────────────────────────────────
@@ -992,6 +1002,12 @@ async fn g160_kill9_at_aftertools_full_window() {
     settle(&session, &record).await;
     drop(session);
 
+    for entry in entries_of(&path) {
+        eprintln!("[g160-aftertools] entry {} kind {}", entry["id"], entry["kind"]);
+    }
+    for task in tasks_of(&path) {
+        eprintln!("[g160-aftertools] task {} {} {:?}", task.id, task.kind, task.state.get("outcome"));
+    }
     assert_eq!(&*review_log.lock().unwrap(), &["review".to_string()], "② hook 子任务只跑一次");
     assert_window(
         &path,
