@@ -39,11 +39,11 @@ payload 之前**就退出（退出码 1）。管道断开即进程死亡，无�
 | 方向 | type | 载荷 | 回应 |
 |---|---|---|---|
 | →宿主 | `hello` | （握手，可带任意透传字段） | `ready`：`hostV`、`djs`（包版本）、`node`、`maxFrameBytes`、`defaultBudgets`、`tools`（工具面名字） |
-| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?（覆盖默认预算） | `state` 或 `error` |
+| →宿主 | `begin` | `code`、`params`?、`deliveries`?（拒绝快照后的重放）、`startedAt`?、`seed`?、`filename`?、`budgets`?（覆盖默认预算）、`tools`?（#161 2a：工具面名字，生产由 Rust 适配层下发 `agent.callable`；缺席 = 阶段 1 默认面） | `state` 或 `error` |
 | →宿主 | `settle` | `callId`（数字）、`ok`、`value` | `ack`（`settled:true/false`；对未知/重复 id 是 no-op 但审计留痕） |
 | →宿主 | `advance` | — | `state` 或 `error` |
 | →宿主 | `snapshot` | — | `snapshotData` |
-| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`output`?（恢复输出缓冲） | `state` 或 `error` |
+| →宿主 | `loadSnapshot` | `payloadB64`、`sha256`、`bytes`、`output`?（恢复输出缓冲）、`startedAt`?、`seed`?（#161 2a：**原**确定性参数，恢复的沙箱不得换种子）、`budgets`? | `state` 或 `error` |
 | →宿主 | `abort` | — | `ack`（`aborted:true`） |
 | →宿主 | `end` | — | `bye`，宿主退出 0 |
 | ←宿主 | `state` | `state`（`ready`/`idle`/`done`/`threw`）、`calls`（open call：`id`/`fn`/`args`）、`fuelUsed`、`heapBytes`、`output`（缓冲）、`outputBytes`、`value`?（done）、`error`?/`dropped`?（threw）、`budget`?（预算违规码） | |

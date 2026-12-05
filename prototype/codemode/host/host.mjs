@@ -32,7 +32,7 @@ const readFrame = makeFrameReader(process.stdin);
 const KNOWN_KEYS = new Set([
   "v", "type", "req", "run",
   "hello", "begin", "settle", "advance", "snapshot", "loadSnapshot", "abort", "end",
-  "code", "params", "deliveries", "startedAt", "seed", "filename", "budgets",
+  "code", "params", "deliveries", "startedAt", "seed", "filename", "budgets", "tools",
   "callId", "ok", "value",
   "payloadB64", "sha256", "bytes", "output",
 ]);
@@ -124,6 +124,7 @@ async function handle(request) {
           startedAt: request.startedAt,
           seed: request.seed,
           filename: request.filename,
+          tools: request.tools,
         });
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
@@ -182,7 +183,7 @@ async function handle(request) {
       const rh = new RunHost(request.run, resolveBudgets(request.budgets), audit);
       runs.set(request.run, rh);
       try {
-        const state = await rh.load(request.payloadB64, request.sha256, request.bytes, request.output);
+        const state = await rh.load(request.payloadB64, request.sha256, request.bytes, request.output, request.startedAt, request.seed);
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
         runs.delete(request.run);

@@ -88,9 +88,11 @@ export class RunHost {
   }
 
   // —— begin：新脚本（deliveries 非空 = 拒绝快照后的重放路径） ——
-  async begin({ code, params = {}, deliveries, startedAt, seed, filename }) {
+  async begin({ code, params = {}, deliveries, startedAt, seed, filename, tools }) {
     // 帧是 JSON，BigInt 走不进来：seed 允许 number/string，统一转 BigInt
     this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
+    // #161 2a：Rust 适配层下发工具面（生产 pi.tool 的 callable 名）；缺席 = 阶段 1 默认。
+    if (Array.isArray(tools)) this.toolFace = tools.filter((t) => typeof t === "string");
     this.deadlineAt = Date.now() + this.budgets.deadlineMs;
     this.sandbox = await Sandbox.create(this.#sandboxOptions());
     this.replaying = Array.isArray(deliveries) && deliveries.length > 0;
@@ -199,7 +201,12 @@ export class RunHost {
   }
 
   // —— loadSnapshot：先验完整性（sha256 + 字节数），再交给 djs；output 恢复驱动方持久化的缓冲 ——
-  async load(payloadB64, sha256, bytes, output) {
+  // #161 2a：startedAt/seed 也由驱动方从 run 文档回传 —— 恢复的沙箱必须用**原**确定性参数，
+  // 否则重放/恢复后的 Date.now()/随机序列与原 run 分岔。
+  async load(payloadB64, sha256, bytes, output, startedAt, seed) {
+    if (startedAt !== undefined || seed !== undefined) {
+      this.deterministic = { startedAt: startedAt ?? 1700000000000, seed: BigInt(seed ?? 161) };
+    }
     if (Array.isArray(output)) {
       const bytesSum = output.reduce((n, o) => n + Buffer.byteLength(String(o.text ?? ""), "utf8"), 0);
       if (bytesSum > this.budgets.maxOutputBytes) {
