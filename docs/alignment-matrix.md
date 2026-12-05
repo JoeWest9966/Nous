@@ -180,7 +180,7 @@
 
 | 层 | 状态 | 证据 |
 |---|---|---|
-| codemode 2a 主链 | ◐ | **核心纵切已落（#161 2a）**：`Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs`（端到端 / 原子准入 / 宿主死亡 / 重放 / abort / exit / store 占位）；阶段 3 的完整功能面与 §10.2 全窗口矩阵仍待做 |
+| codemode 2a 主链 | ◐ | **核心纵切已落（#161 2a）**：`Nous/Sessions/src/codemode/` + `c161_codemode_mainchain.rs`（端到端 / 原子准入 / 宿主死亡 / 重放 / abort / exit / store 占位）；§10.2 的 10 窗口 kill -9 矩阵已落（`c161_codemode_chaos.rs`，15 条 + 1 条 deadline 空隙 `#[ignore]`，待阶段 3）；阶段 3 的完整功能面仍待做 |
 | tool-search / images | ✅ 不采纳 | `not-ported.md`（决定 #132，带反悔点） |
 
 ## §8.2 `pi.live`（类型面 + 提交纪律 + 槽全生命周期）
@@ -291,4 +291,4 @@
 | signal `migrate` 经扩展 IPC 路由 | 后续票（扩展清单加 signal 声明时） |
 | head rebaseline 的 `ContextEdit` 批量 omit、`toolsAdded`/`toolsRemoved` 工具表 diff | #160 H 之后的票（spec §7.4 行已注） |
 | 工具 append 流中途的定点 kill -9 窗口 | chaos 矩阵「诚实的余量」段；纪律由 d4 / s159 覆盖 |
-| codemode 全套 | #161（2a 主链已落；阶段 3/4 的功能面与 kill -9 全矩阵待做） |
+| codemode 全套 | #161（2a 主链 + §10.2 窗口矩阵已落；阶段 3/4 的功能面待做） |

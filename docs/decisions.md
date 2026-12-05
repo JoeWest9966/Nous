@@ -4930,3 +4930,29 @@ context-edit entry）；`crates/Nous/Sessions/tests/context_projection.rs`（真
 **2a 明确未做（阶段 3/4 接手）**：`// @options:`、`text/image` 完整输出格式、token
 截断与完整输出文件、`store/load` 脚本面、discovery（searchTools/describeTool）、
 `models.*`、namespaces、constrained sampling、上游差分、§10.2 全窗口 kill -9 矩阵。
+
+---
+
+## 2026-12-05 · #161 阶段 2：§10.2 全窗口 kill -9 矩阵的落点与一条已知空隙
+
+1. **矩阵放新文件 `crates/Nous/Sessions/tests/c161_codemode_chaos.rs`**（15 条 + 1 条
+   `#[ignore]`），判据载体与主链同一条（真 Node 宿主 / 真 SQLite / 真调度器）。「kill -9」
+   一律是丢掉全部句柄（Session / Scheduler / backend / 宿主进程）后同库重开；宿主每次
+   invocation 现起现死，所以「杀 Node」与「二者同时杀」在存储上同一件事；窗口 1/2 的
+   「杀 nous-app」用杀点上的只读库事实证明（`run` 文档不在、nested 为 0），不是散文。
+2. **窗口 8（终态边界前）不引入生产钩子**：测试侧 `ToolBackend` 包装在
+   `ToolRun::ResultWithWrites` 返回后 `pending`，abort 掉驱动 future = 「终态结果已算、
+   提交没发生」；`dropped` 的断言读这份未提交写里的 run 文档 outcome。
+3. **已知空隙（待阶段 3）**：重开时 run 的持久 deadline 已过，但「已准入、没跑过」的
+   owned nested 会先被调度器放跑，之后 codemode 才在 resume 里看到 deadline 过期。
+   §7.5 严格读法应先是父的 deadline 判定、再决定是否 release 子任务；2a 没有
+   「release 前读 parent 的持久 deadline」这条接缝。按理想行为钉成
+   `c161_w10_deadline_expired_before_releasing_an_admitted_child` 的 `#[ignore]`。
+4. **余量**：`// @options:`、`store()/load` 脚本面、discovery / `models.*` / 人工审批
+   parked 归阶段 3；本矩阵的 parked 用 gate sleep（慢工具），不是人工审批。
+   `text/image` 完整输出格式与 token 截断同理。
+
+**反悔点**：① 阶段 3 在 release 前加 deadline 闸时，那条 `#[ignore]` 必须**翻绿**而不是
+删掉（它是这条语义的判据）；② `ArmedSpawner` / `HoldFinal` 只是判据载体，不许被生产
+拿去当 feature flag；③ 若在 2a 之后给 codemode 加「窗口提交前可观察」的新文档，窗口 1
+的「杀点无提交」断言要跟着改，不能靠注释放宽。

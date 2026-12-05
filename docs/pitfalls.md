@@ -1303,3 +1303,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：store 是 conversation scope，第一次 codemode run 之前根本不存在记录。
 - 解：窗口 0 先读它；缺失就在**同一批** `commit_batch` 里 `DocumentCreate`（与
   run/journal/nested 同事务），之后只读 `values` 快照进 run 文档。#161 2a。
+
+## 2026-12-05 · codemode 判据的宿主依赖安装被并行判据互相拆台
+
+- 症状：`npm install` 报 `ENOTEMPTY ... @earendil-works/djs/dist`，随后宿主起进程即
+  `ERR_MODULE_NOT_FOUND`；`c161_codemode_mainchain` 与 `c161_codemode_chaos` 并行跑时必现。
+- 根因：rsync 不带 `node_modules`，两个判据二进制（以及 chaos 内的并行用例）同时进
+  `ensure_host_deps` 互相删半成品；且「目录存在」不等于装完（`dist/index.js` 可能缺）。
+- 解：用宿主目录里的 `.npm-install.lock` 目录锁串行化安装，完成标记改成
+  `node_modules/@earendil-works/djs/dist/index.js`；装失败先删 `node_modules` 重来。
+  （#161 阶段 2 §10.2，两份判据同一份 helper）
