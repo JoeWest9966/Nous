@@ -1344,3 +1344,32 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   宿主缓冲从空开始，下一次 `snapshotData.output` 就是空的。
 - 解：重放 `begin` 帧带 `output`（与 `loadSnapshot` 同字段），宿主回灌、桩只防重复记；
   判据 `tests/reject-replay.mjs` 断言 `done.output == snap.output`。#161 3
+
+## 2026-12-05 · `timeout_ms` 被固定 30s 的 `budgets.deadlineMs` 削成 30s
+
+- 症状：脚本写 `// @options: {"timeout_ms": 120000}`，run 文档的 `deadline` 仍是 `startedAt + 30000`。
+- 根因：宿主 `deadline = startedAt + min(timeout_ms, budgets.deadlineMs)`（协议 §4），而驱动方把
+  30s 兜底当 `budgets.deadlineMs` 固定发下去 —— 上限把声明的 timeout 削掉了。
+- 解：驱动方先读首行 `timeout_ms` 再决定 `budgets.deadlineMs = max(30s, timeout_ms)`；持久值仍以
+  宿主帧报回的 `deadline` 为准。判据 `c161_p4a_real_host_reports_timeout_ms_in_the_run_deadline`。#161 4
+## 2026-12-05 · 行数上限很小时截断算出负的行预算
+
+- 症状：`outputLimits.maxLines` 很小（如 10）时 `(maxLines - 100) / 2` 是负数，`slice(0, -34)`
+  从尾部切，截断后的首段诡异甚至为空。
+- 根因：行预算拿固定 margin 100 拍脑袋，没跟真实上限绑定。
+- 解：首/尾行数直接由 `maxLines` 分半（各至少 1 行），`lines > maxLines` 才按行截断；
+  判据 `tests/truncation.mjs` 的 `line-boundary`（10 行不截、11 行截）。#161 4
+## 2026-12-05 · snapshot fixture 不钉虚拟时钟就「重造不可复现」
+
+- 症状：用同一版 djs 跑 `fixtures/make.mjs` 两次，payload 与 sha256 都不一样（差在快照里嵌
+  的 `clock` 值），签进仓的 fixture 看起来像「手改过的」。
+- 根因：`settle` 帧不带 `now` 时宿主用墙钟当虚拟时钟，djs 把它写进快照。
+- 解：造 fixture 时 `settle` 带 `now: startedAt`（确定性起点）；判据只读 fixture 自洽的
+  sha/bytes，不重算。#161 4
+
+## 2026-12-05 · run/journal 终态退役后 `task_doc(Current)` 找不到
+
+- 症状：判据在 `to_terminal` 之后再读 `pi.codemode.run` 的 `openCalls`，得到「文档不在库」。
+- 根因：任务终态按 task-scope 规则退役，`find_document(Current)` 只找在世的；这不是丢数据。
+- 解：终态后的断言改读结果 entry / 文档记录的 `retiredAt` / NestedCallDoc；要看窗口内容就在
+  终态前读。#161 4

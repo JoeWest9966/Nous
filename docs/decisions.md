@@ -5058,3 +5058,87 @@ open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nou
 删掉（它是这条语义的判据）；② `ArmedSpawner` / `HoldFinal` 只是判据载体，不许被生产
 拿去当 feature flag；③ 若在 2a 之后给 codemode 加「窗口提交前可观察」的新文档，窗口 1
 的「杀点无提交」断言要跟着改，不能靠注释放宽。
+
+## 2026-12-05 · #161 阶段 4（p4a）：Rust 侧的五个收口点与两条已知边界
+
+1. **工具面是结构化数据，不是字符串数组**：`ToolDecl` 补 `description` / `namespace` /
+   `structured` / `hidden` / `input_schema`；驱动方 `begin` / `loadSnapshot` 帧发对象
+   （PROTOCOL §6 的形状，宿主两种都收），并同时下发 `namespaces` 与
+   `declarations: {budgetTokens: 3000, charsPerToken: 4}`。TS 文本渲染归宿主车道（p4b），
+   Rust 只产出数据 —— 两边各自算一份声明成本才会漂移。
+   工具面**同时**是 run 文档的启动快照（`toolFace` / `namespaces` / `declarations` /
+   `capabilities`），恢复时原样读回；旧文档的字符串面由 `face::from_persisted` 升级，
+   不丢已有 run 的可恢复性。
+2. **`timeout_ms` 是持久 deadline**（票 §7.5）：`begin` 帧的 `budgets.deadlineMs` 是宿主
+   deadline 的**上限**（PROTOCOL §4 的 min），所以 Rust 侧先读首行 `// @options:` 的
+   `timeout_ms` 再决定给多少预算（否则固定 30s 会把 120s 削成 30s）；窗口 0 以宿主
+   `state`/`snapshotData` 帧报回的 `deadline` 落库，之后每次恢复只读这一个值。
+   解析只取 `timeout_ms` 一项，完整校验与错误文案仍归宿主 `parseCodemodeSource`。
+3. **release 闸门**（窗口 8）：`pi_durable::tasks::ReleaseGate` 挂在 `TaskRegistry` 上，
+   调度器在预留 **run** invocation 前问一次（`Allow` / `Defer` / `Refuse`）。
+   Code Mode 的实现（`CodemodeReleaseGate`）用已提交事实判两件事：父任务
+   `pi.codemode.run.deadline` 过期 → `Refuse`（子任务按通用 abort 收敛，父任务随后
+   结算 `budget_deadline`）；同一 owner 下 `running` 的模型调用到 4 条 → `Defer`
+   （保持 `pending`，不 abort、不丢）。`Refuse` 的原因写 `memos.releaseRefusal` 再打
+   abort 标记，不另造一条 terminal 捷径。反悔点：闸门只影响「放不放」，不许在里面写状态。
+4. **`models.*` 内部工具**：`pi.codemode.models.classify` / `…generateImages` 进生产
+   `ToolSet`（`callers:["tools"]` + hidden + structured），模型面看不见、codemode 工具面
+   带 `hidden:true` 交给宿主。**本仓没有按模型类型解析的 catalog / `Models` 面**
+   （`pi_ai::Provider` 只按 id 给 chat 模型），所以 `capabilities.models` 如实关掉、
+   执行返回真实错误 `unsupported_capability`，不伪造 `structuredOutput`、不落空任务。
+   接真 catalog 是「`pi_ai` 出 `Models` 面」之后的新票，不在本票里假装做到。
+5. **结构化工具不做文本折叠**：nested 结果原来对任何工具都把错误文本折成
+   `structuredOutput`；对声明了 `structuredOutputSchema` 的工具这是伪造值（上游 §7.6：
+   错误结果**不带值就没有** `structuredOutput`）。现在 `nested_result_of` 收 `structured`
+   标志，结构化工具只用真实 `structured_output`。schema-less 工具照旧折叠。
+
+**反悔点**：① `models` 的并发上限按上游是 4（不是 1）；宿主侧真串行后，Rust 闸门只做
+   上限兜底，别改成「一次只放一条」；② 声明数据里 `outputSchema` 只在 schema-less 时写
+   `{type:"string"}`，结构化工具的输出 schema 等 `pi_ai::Tool` 有字段再补，不许先编；
+   ③ 旧 run 文档的字符串面升级是单向兼容，删掉 `from_persisted` 就等于让阶段 2 的在飞
+   run 不可恢复。
+## 2026-12-05 · #161 阶段 4（宿主车道）：声明段薄适配、`models.*` 真排队、constrained grammar 只给能力位
+
+1. **声明段在宿主侧自渲染，不装 pi-codemode/quickjs**：`prototype/codemode/host/declarations.mjs`
+   按上游 `pi-codemode/src/declarations.ts` + `pi-durable/src/codemode/describe.ts` 的规则实现
+   （JSON Schema→TS、inline 预算轮流放、deferred/hidden 排除），差分判据用上游规则下写死的
+   期望文本逐字节比对。理由：票面禁止为复用 `declarations` 把 quickjs-wasi 装回生产依赖；
+   剩下的是纯字符串处理，搬进 Rust 只是重复实现。
+2. **`models.*` 付费调用改成宿主侧 4 槽 FIFO 真排队**：只有前 4 个进 `calls`（有 nested 任务
+   身份），其余进 `queuedCalls`；槽空后下一次 `advance` 放一个，越权 `settle` 是 no-op +
+   审计 `settle_unknown(reason:"queued")`。理由：阶段 3 只打 `waiting` 标记，把串行责任甩给
+   启动方；宿主不真扣住队列，nested 准入与费用上限就做不死（上游同数：同时最多 4 个）。
+   没有降到 1 串行的原因：上游语义是「最多四个」，减到 1 是不必要的行为差。
+3. **constrained sampling 只给声明与能力位**：宿主暴露
+   `{type:"grammar",variants:{openai_lark:…}}`（与上游逐字一致）+ 每 run 的
+   `capabilities.constrainedSampling`；只有驱动方声明 provider 支持才报 `applied:true`，
+   否则普通参数校验。理由：约束解码是 pi-ai/provider 层的事，宿主不能假装 provider 已支持。
+
+**反悔点**：① 若 durable 侧要自己渲染声明段（system 段缓存/差分），让宿主只回
+`declared` + schema 数据、`text` 变可选，别两边各渲染一份；② 若上游改并发上限，宿主
+`MAX_CONCURRENT_MODEL_CALLS` 跟着改，别让队列语义与上游漂移；③ 若 pi-ai 的 grammar
+variant 名不再是 `openai_lark`，先改 `tests/constrained-sampling.mjs` 的上游夹具，再改实现。
+## 2026-12-05 · #161 阶段 4：djs 0.3.0 的真实快照在 0.3.1 上**可加载**，拒载要用真拒绝
+
+1. **旧版 fixture 用「上一版官方包跑本仓宿主」造**：`prototype/codemode/host/fixtures/`
+   签入 `@earendil-works/djs@0.3.0` 导出的 window0 / window1 两份真实 payload（`make.mjs`
+   可逐字重造；宿主版本等于当前锁定时拒绝产出）。这样「升级验收」验的是 djs 的兼容性，
+   不是我们自己重写一遍 JSON。
+2. **实测：0.3.1 接受 0.3.0 的 snapshot**（格式未变）—— 从同一 idle 点续跑，open call
+   的 id/函数/实参逐字相同、`fuelUsed` 连续、续跑结果与同版本新跑一致。所以 §7.1 的
+   「优先 loadSnapshot」是**现行**路径，不是待验设计；§7.2 的拒载分支必须用**真的拒载**
+   验：截断 payload（完整性闸按截断后重算）与缺失 host 函数（工具面里没有 `tools.echo`）
+   都由 djs 以 `kind=misuse` 拒绝，两类在宿主层都映射 `snapshot_rejected`。
+3. **fallback 子矩阵落到两处**：宿主侧 `tests/fallback.mjs`（零新副作用 / 同一 idle 点 /
+   结果同基线 / output 不重复 / 丢 deliveries 时差异可见）；durable 侧 `c161_w9c_*`
+   把拒载挪到**第二个交付窗口之后**，验「后来窗口的 deliveries + 缓冲 output + 未提交
+   store 写入」一次性回灌仍然幂等，且 store 只应用一次。
+4. **§10.2 的剩余窗口补齐形态**：`w3b`（第二波 execute 中途）、`w7b`（人工审批 = gate
+   sleep 在 signal 上，重开后投递 durable signal 才放行）、`w8b`（终态边界**之后**：
+   不启动宿主、store 只应用一次）。三条都走统一的六条断言 `assert_window_invariants`。
+
+**反悔点**：① 下次 djs bump 时，若新版本**拒绝** 0.3.0 fixture，这是合法升级结果 —— 把
+fixture 留着（不许删）、把 `old-snapshot.mjs` 的期望改成「拒绝 → 重放 → 结果一致」，并在
+PR 正文写旧→新与 build 指纹；② `make.mjs` 拒绝用当前锁定版本造 fixture 的闸不许放宽；
+③ 内部工具（`pi.codemode.models.*`）与 TS 声明段仍未接生产工具表，别把宿主侧判据当
+durable 侧已完成。

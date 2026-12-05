@@ -1271,17 +1271,26 @@ fn nested_result_of(
     task_id: Id,
     entry: &ToolResultEntry,
     structured_output: Option<Value>,
+    structured: bool,
     usage: Option<Value>,
     duration_ms: u64,
 ) -> NestedToolExecutionResult {
     // 声明了 schema 的工具给校验过的 `structuredOutput`；schema-less 的给有界输出（collapsed）。
-    let structured_output = structured_output.or_else(|| {
-        if entry.is_error && entry.content.is_null() {
-            None
-        } else {
-            Some(collapse_output(&entry.content))
-        }
-    });
+    //
+    // #161 阶段 4（p4a）：**声明了 structured 的工具不做文本折叠**。上游 §7.6：结构化工具的
+    // 错误结果「带值时也 resolve」，**不带值时没有 structuredOutput**——把错误文本折成一个
+    // 字符串塞进 structuredOutput 是伪造值（`models.*` 能力缺席时正好走这条）。
+    let structured_output = if structured {
+        structured_output
+    } else {
+        structured_output.or_else(|| {
+            if entry.is_error && entry.content.is_null() {
+                None
+            } else {
+                Some(collapse_output(&entry.content))
+            }
+        })
+    };
     NestedToolExecutionResult {
         task_id,
         structured_output,
@@ -2095,10 +2104,17 @@ async fn settle_with_writes(
     // 槽在同一批里收尾（`done` + 状态行）。回执是 `{kind:"nested"}`。
     let started = task.started_at.unwrap_or_else(|| rt.now_ms());
     let duration_ms = (rt.now_ms() - started).max(0) as u64;
+    // 这条工具是不是声明了 `structuredOutputSchema`（声明面来自 `agent.callable`）。
+    let structured = backend
+        .callable(task.conversation_id)
+        .and_then(|decls| decls.into_iter().find(|decl| decl.name == call.name))
+        .map(|decl| decl.structured)
+        .unwrap_or(false);
     let nested_result = nested_result_of(
         task.id,
         &entry,
         result.structured_output.clone(),
+        structured,
         entry.usage.clone(),
         duration_ms,
     );
@@ -2384,6 +2400,15 @@ pub fn tool_registry(
     hooks: Arc<dyn ToolHookRegistry>,
 ) -> Arc<dyn TaskRegistry> {
     Arc::new(StaticRegistry::new(vec![tool_spec(backend, hooks)]))
+}
+
+/// 同 [`tool_registry`]，但装上释放闸门（#161 窗口 8：reserve 前先读 parent 的持久 deadline）。
+pub fn tool_registry_with_gate(
+    backend: Arc<dyn ToolBackend>,
+    hooks: Arc<dyn ToolHookRegistry>,
+    gate: Arc<dyn crate::tasks::ReleaseGate>,
+) -> Arc<dyn TaskRegistry> {
+    Arc::new(StaticRegistry::new(vec![tool_spec(backend, hooks)]).with_release_gate(gate))
 }
 
 // ── 驱动一条工具任务（B3 便利函数） ────────────────────────────────────────

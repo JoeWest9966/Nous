@@ -128,8 +128,109 @@
       "generateImages",
       "refusals",
       "no-catalog",
-      "waiting",
+      "model-queue",
       "provider-error"
     ]
+  },
+  {
+    "name": "declarations",
+    "ok": true,
+    "checks": [
+      "ts-section",
+      "upstream-render-diff",
+      "inline-budget",
+      "namespace-roundrobin",
+      "string-face-compat",
+      "structured-no-schema",
+      "empty-section",
+      "schema-to-type"
+    ]
+  },
+  {
+    "name": "constrained-sampling",
+    "ok": true,
+    "checks": [
+      "capability-bit",
+      "upstream-grammar-fixture",
+      "applied-when-supported",
+      "no-claim-when-unsupported",
+      "normal-validation-fallback",
+      "grammar-shape-only"
+    ]
+  },
+  {
+    "name": "model-serial",
+    "ok": true,
+    "checks": [
+      "queue-not-flag",
+      "queued-settle-noop",
+      "fifo-release",
+      "call-order",
+      "tools-not-queued",
+      "ended-while-queued-cancelled"
+    ]
+  },
+  {
+    "name": "truncation",
+    "ok": true,
+    "checks": [
+      "token-boundary-exact",
+      "line-boundary",
+      "byte-limit",
+      "zero-budget",
+      "full-file-layout",
+      "fixed-file-name",
+      "no-files-honest",
+      "bad-limits"
+    ]
+  },
+  {
+    "name": "language",
+    "ok": true,
+    "checks": [
+      "always-strict",
+      "indirect-eval",
+      "absent-host-surface",
+      "present-host-globals",
+      "newer-builtins",
+      "locale-independent",
+      "no-module-io",
+      "quickjs-error-shape"
+    ]
+  },
+  {
+    "name": "errors",
+    "ok": true,
+    "checks": [
+      "throw",
+      "syntax",
+      "stalled",
+      "rejected-promise",
+      "catchable-tool-error"
+    ]
+  },
+  {
+    "name": "old-snapshot",
+    "ok": true,
+    "checks": [
+      "djs-0.3.0-window0-accepted",
+      "djs-0.3.0-window1-accepted",
+      "identity-preserved",
+      "fuel-carried-over",
+      "output-not-duplicated",
+      "result-equals-baseline"
+    ]
+  },
+  {
+    "name": "fallback",
+    "ok": true,
+    "checks": [
+      "truncated-rejected",
+      "missing-host-rejected",
+      "zero-new-side-effects",
+      "same-idle-point",
+      "result-equals-baseline",
+      "output-not-duplicated",
+      "divergence-visible"    ]
   }
 ]

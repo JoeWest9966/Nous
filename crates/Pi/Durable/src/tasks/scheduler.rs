@@ -60,6 +60,9 @@ use super::runtime::{InvocationMode, InvocationSignal, TaskRuntime};
 /// 决策区重试上限：世界一直往前走时不无限自旋（`Applied::Retry` = 一个字都没写）。
 const DECISION_ATTEMPTS: usize = 8;
 
+/// #161 窗口 8：释放闸门拒了一条任务时，原因写进这个 memo（可观察；终态时随 memos 摘掉）。
+const RELEASE_REFUSAL_MEMO: &str = "releaseRefusal";
+
 /// 调度器的失败。全都是「这次调用没法继续」；存储失败会把会话关掉（`TaskHostError` 里那条）。
 #[derive(Debug)]
 pub enum SchedulerError {
@@ -1226,6 +1229,30 @@ impl Scheduler {
         mode: InvocationMode,
         signal: Arc<InvocationSignal>,
     ) -> Result<bool, SchedulerError> {
+        // #161 窗口 8：run invocation 预留前先问释放闸门（release admitted child 前读
+        // parent 的持久 deadline）。Abort invocation 不问 —— 那不是「释放」，是收敛。
+        if mode == InvocationMode::Run {
+            match self.release_verdict(id).await? {
+                crate::tasks::Release::Allow => {}
+                // 还不到释放的时候（并发上限等）：一个字都不写，下一次调度 pass 再看。
+                crate::tasks::Release::Defer => return Ok(false),
+                crate::tasks::Release::Refuse(reason) => {
+                    // 父级已经放弃这条任务（超时 / 取消）：记下原因（可观察），再按 abort
+                    // 收敛 —— 与 `abort_task` 同一条路，不另写一条 terminal 捷径。
+                    match self.host.load(id).await? {
+                        Some(current) if !status(&current)?.is_terminal() => {
+                            let _ = self
+                                .host
+                                .memo(id, RELEASE_REFUSAL_MEMO, json!({ "reason": reason }))
+                                .await;
+                            self.host.set_abort(id, None).await?;
+                            return Ok(true);
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+            }
+        }
         // 预留是一次**决策区**（读世界 → 算该写什么 → 锁内重验 + 落库）：扫描时还没 abort 标记、
         // 提交时已经有了，那次预留就整条作废（`Retry`），这一轮什么都不写。
         let Some(plan) = self.reserve_decision(id, mode).await? else {
@@ -1272,6 +1299,26 @@ impl Scheduler {
         };
         result?;
         Ok(true)
+    }
+
+    /// #161 窗口 8：问一次释放闸门。闸门拿到的 `Storage` 是当前锁内的已提交世界。
+    /// 没装闸门 / 任务已不在 = `Allow`（闸门不是定义，缺失不该改变调度语义）。
+    async fn release_verdict(&self, id: Id) -> Result<crate::tasks::Release, SchedulerError> {
+        let Some(gate) = self.registry.release_gate() else {
+            return Ok(crate::tasks::Release::Allow);
+        };
+        let now = self.now_ms();
+        let guard = self.session.storage.lock().await;
+        let storage = guard.as_ref().ok_or(SchedulerError::Closed)?;
+        let Some(value) = storage
+            .task(id)
+            .map_err(|error| SchedulerError::Message(error.to_string()))?
+        else {
+            return Ok(crate::tasks::Release::Allow);
+        };
+        let record: TaskRecord = serde_json::from_value(value)
+            .map_err(|error| SchedulerError::Message(format!("task {id} record shape: {error}")))?;
+        Ok(gate.release(storage, &record, now))
     }
 
     /// **预留的决策区**（spec §5.4）：锁外读世界（记录 + 定义派生），锁内重验印章 + 把预留下成一批。

@@ -1,0 +1,73 @@
+{
+  "djs": "0.3.0",
+  "hostV": 1,
+  "producedBy": "@earendil-works/djs@0.3.0（上一版）跑本仓 host.mjs 导出的真实快照",
+  "note": "真实快照 fixture：升级 djs 时必须能加载它并续跑到同一结果（票 #161 §7.1/§11）。重造方法见 fixtures/README.md。",
+  "phase": "window1-after-first-delivery",
+  "code": "text(\"wave-1\");\nconst a = await tools.echo({ v: 1 });\nconsole.log(\"got\", a);\nconst b = await tools.echo({ v: 2 });\nreturn { a, b };",
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Echo a value back (fixture tool)",
+      "structured": true
+    }
+  ],
+  "deterministic": {
+    "startedAt": 1700000000000,
+    "seed": "161"
+  },
+  "snapshot": {
+    "payloadB64": "REpTTkFQAgcGT2JqZWN0BwpleHRlbnNpYmxlDmxlbmd0aFJlYWRvbmx5B2J1aWx0aW4LYnVpbHRpbkN0b3IJaG9zdEFzeW5jCmxhenlMZW5ndGgIbGF6eU5hbWUGQmlnSW50AQhuZWdhdGl2ZQZTeW1ib2wDB3ByaXZhdGUNcHJpdmF0ZU1ldGhvZA9wcml2YXRlUmVhZG9ubHkNUHJvbWlzZVN0YXRlcwMHcGVuZGluZwlmdWxmaWxsZWQIcmVqZWN0ZWQMUHJvbWlzZUZsYWdzAgdoYW5kbGVkCHJlc29sdmVkD0dlbmVyYXRvclN0YXRlcwcFc3RhcnQOc3VzcGVuZGVkWWllbGQJZXhlY3V0aW5nCWNvbXBsZXRlZAhhd2FpdGluZw5hd2FpdGluZ1JldHVybgxzdXNwZW5kZWRSYXcOR2VuZXJhdG9yS2luZHMDCWdlbmVyYXRvcg1hc3luY0Z1bmN0aW9uDmFzeW5jR2VuZXJhdG9yCgJWbRcKbmV4dENhbGxJZAR1aW50BXN0YXRlBHVpbnQHb3V0Y29tZQR1aW50BnJlc3VsdAV2YWx1ZQV0aHJvdwV2YWx1ZQpyZWplY3Rpb25zA3JlZghyZXBvcnRlZAR1aW50CWhvc3RDYWxscwNyZWYFbmFtZWQGdmFsdWVzCGhvc3REYXRhBXZhbHVlBmdsb2JhbAV2YWx1ZQlnbG9iYWxMZXgFdmFsdWUOc3ltYm9sUmVnaXN0cnkFdmFsdWUGcmFuZG9tBnZhbHVlcwVjbG9jawV2YWx1ZQ50aW1lWm9uZU9mZnNldAV2YWx1ZQp0aW1lT3JpZ2luBXZhbHVlDmdsb2JhbExleEVwb2NoBXZhbHVlC2tlcHRPYmplY3RzBXZhbHVlCnJlZ2lzdHJpZXMFdmFsdWUHbW9kdWxlcwV2YWx1ZQ5mcm96ZW5CdWlsdGlucwR1aW50DndlYWtSZWZzU3Ryb25nBHVpbnQw6F4voZ78dgxQYXRjaC5HbG9iYWwFBXByb3RvA3JlZgZoZWFkZXIMZmxhZ3M6T2JqZWN0B2RlbGV0ZWQGdmFsdWVzBXByb3BzBXByb3BzCGVsZW1lbnRzBnZhbHVlc6VWcdqguCnQD1BhdGNoLkdsb2JhbExleAUFcHJvdG8DcmVmBmhlYWRlcgxmbGFnczpPYmplY3QHZGVsZXRlZAZ2YWx1ZXMFcHJvcHMFcHJvcHMIZWxlbWVudHMGdmFsdWVzoaeyDq9jXpkUUGF0Y2guU3ltYm9sUmVnaXN0cnkFBXByb3RvA3JlZgZoZWFkZXIMZmxhZ3M6T2JqZWN0B2RlbGV0ZWQGdmFsdWVzBXByb3BzBXByb3BzCGVsZW1lbnRzBnZhbHVlc3nGldFROn3+Dk9iamVjdC5Qcm9taXNlCAVwcm90bwNyZWYGaGVhZGVyDGZsYWdzOk9iamVjdAVwcm9wcwVwcm9wcwhlbGVtZW50cwZ2YWx1ZXMFc3RhdGUSZW51bTpQcm9taXNlU3RhdGVzBnJlc3VsdAV2YWx1ZQlyZWFjdGlvbnMFdmFsdWUFZmxhZ3MRYml0czpQcm9taXNlRmxhZ3NRoLaIbtBwiQpWYWx1ZUFycmF5AQZWQUxVRVMLdGFpbCh2YWx1ZSkQmJQUNfHuhAhIb3N0Q2FsbAYCSUQEdWludAJGTgZob3N0Zm4EQVJHUwNyZWYEVEhJUwV2YWx1ZQdQUk9NSVNFBXZhbHVlBUZMQUdTBHVpbnT9+Y6NkO0VTw9PYmplY3QuT3JkaW5hcnkEBXByb3RvA3JlZgZoZWFkZXIMZmxhZ3M6T2JqZWN0BXByb3BzBXByb3BzCGVsZW1lbnRzBnZhbHVlc2yrC+cAQyEYEE9iamVjdC5HZW5lcmF0b3ILBXByb3RvA3JlZgZoZWFkZXIMZmxhZ3M6T2JqZWN0BXByb3BzBXByb3BzCGVsZW1lbnRzBnZhbHVlcwVzdGF0ZRRlbnVtOkdlbmVyYXRvclN0YXRlcwVmcmFtZQV2YWx1ZQJwYwV2YWx1ZQJocAV2YWx1ZQdwcm9taXNlBXZhbHVlBGtpbmQTZW51bTpHZW5lcmF0b3JLaW5kcwVxdWV1ZQV2YWx1ZVm7xANwHUORD09iamVjdC5GdW5jdGlvbgUFcHJvdG8DcmVmBmhlYWRlcgxmbGFnczpPYmplY3QFcHJvcHMFcHJvcHMIdGVtcGxhdGUIZnVuY3Rpb24IY2FwdHVyZXMGdmFsdWVzMkfHmxvwHSQTZnsic3RhdGVzIjpbXSwiZnVlbFVzZWQiOjE0MjAsImNsb2NrIjoxNzAwMDAwMDAwMDAwfQ5jb25zb2xlCHRleHQKaW1hZ2UIZXhpdApzdG9yZQhsb2FkGGRlc2NyaWJlVG9vbCJkZXNjcmliZU5hbWVzcGFjZRZzZWFyY2hUb29scwp0b29scxJBTExfVE9PTFMUdG9vbHMuZWNobwJ2FmNvZGVtb2RlLmpzACBPYmplY3QucHJvdG90eXBlIlByb21pc2UucHJvdG90eXBlJEZ1bmN0aW9uLnByb3RvdHlwZQMQERIADAABAgICAwIEAgUCBgIHAggCCQAKAAsCDAEODwUAgwF0ZXh0KCJ3YXZlLTEiKTsKY29uc3QgYSA9IGF3YWl0IHRvb2xzLmVjaG8oeyB2OiAxIH0pOwpjb25zb2xlLmxvZygiZ290IiwgYSk7CmNvbnN0IGIgPSBhd2FpdCB0b29scy5lY2hvKHsgdjogMiB9KTsKcmV0dXJuIHsgYSwgYiB9OwEAAIMBAYYN8sXcH/tcAA4BCwABAAsIAgAPAAgAAA8BCAAADwIIAAAPAwgAAA8ECAAADwUIAAAPBggAAA8HCAAADwgIAAAPCQgAAA8KAAIBAQAAAAMBAQAAAAQLAQEAAAEAAAEFAAUBCQcGBAsJAA8JCQABBQEJAAQLAQEAAAEACQACBwsAAQEIDgcEBAAFAwAJAAkMCAEBAAAFCQAEsgEEBAkEAgAFCwkAAAQABAAEAAQABAoACQwEAgAJCwIBAA0AAAAFAQEJBAAJAAAJAAAIAAkBCQIJAwQEwgIEAATCAgQABQAAgFb+vHhCBAAFAACAVv68eEIEAAAABQAAAAAAAAAAAQE=",
+    "bytes": 2360,
+    "sha256": "73e9d6a9ba887d621d6d6be4d7374a9343bf9aecd16a0575ed13797b858a65f6"
+  },
+  "deliveries": [
+    {
+      "id": 2,
+      "fn": "tools.echo",
+      "args": [
+        {
+          "v": 1
+        }
+      ],
+      "ok": true,
+      "value": 1,
+      "now": 1700000000000
+    }
+  ],
+  "openCalls": [
+    {
+      "id": 4,
+      "fn": "tools.echo",
+      "name": "echo",
+      "target": "tool",
+      "args": [
+        {
+          "v": 2
+        }
+      ],
+      "structured": true
+    }
+  ],
+  "fuelUsed": 1420,
+  "output": [
+    {
+      "type": "text",
+      "text": "wave-1"
+    },
+    {
+      "type": "text",
+      "text": "got 1",
+      "console": true
+    }
+  ],
+  "storeWrites": {
+    "set": {},
+    "delete": []
+  },
+  "options": {
+    "maxOutputTokens": 10000,
+    "timeoutMs": null
+  },
+  "deadline": 1700000030000
+}

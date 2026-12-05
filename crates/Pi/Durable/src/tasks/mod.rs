@@ -61,7 +61,7 @@ pub use effect::{
 };
 pub use defs::{
     AbortHandler, DefinitionIdentity, EmptyRegistry, FnAbort, FnPhase, HandlerFut, PhaseHandler,
-    StaticRegistry, TaskRegistry, TaskSpec,
+    Release, ReleaseGate, StaticRegistry, TaskRegistry, TaskSpec,
 };
 pub use report::{
     NoReports, RecordingReports, ReportSink, ReportTask, TaskReport, TaskReportKind,

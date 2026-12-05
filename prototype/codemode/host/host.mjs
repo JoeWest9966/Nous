@@ -18,7 +18,9 @@ import { DEFAULT_BUDGETS, resolveBudgets } from "./budgets.mjs";
 import { Audit } from "./audit.mjs";
 import { RunHost, DJS_VERSION, TOOL_IDENTITIES } from "./engine.mjs";
 import { MAX_STORE_TOTAL_CHARS, MAX_STORE_VALUE_CHARS } from "./store.mjs";
-import { DEFAULT_MAX_OUTPUT_TOKENS } from "./output.mjs";
+import { DEFAULT_MAX_OUTPUT_TOKENS, OUTPUT_LIMITS } from "./output.mjs";
+import { DEFAULT_INLINE_BUDGET } from "./declarations.mjs";
+import { constrainedSamplingDeclaration } from "./source.mjs";
 import { SandboxError } from "@earendil-works/djs";
 
 const argv = process.argv.slice(2);
@@ -39,6 +41,7 @@ const KNOWN_KEYS = new Set([
   "hello", "begin", "settle", "advance", "snapshot", "loadSnapshot", "abort", "end",
   "code", "params", "deliveries", "startedAt", "seed", "filename", "budgets", "tools",
   "namespaces", "store", "storeWrites", "capabilities", "models", "outputDir",
+  "inlineBudget", "outputLimits",
   "callId", "ok", "value", "properties", "toolError", "now",
   "payloadB64", "sha256", "bytes", "output",
 ]);
@@ -106,9 +109,15 @@ async function handle(request) {
         maxFrameBytes: MAX_FRAME_BYTES,
         defaultBudgets: DEFAULT_BUDGETS,
         defaultMaxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS,
+        defaultInlineBudget: DEFAULT_INLINE_BUDGET,
         maxStoreValueChars: MAX_STORE_VALUE_CHARS,
         maxStoreTotalChars: MAX_STORE_TOTAL_CHARS,
         outputDir,
+        outputLimits: OUTPUT_LIMITS,
+        // 脚本源码的 Lark grammar（工具声明里的 constrainedSampling，与上游同形）。
+        // 宿主「能供」不等于 provider「已支持」：每帧 begin 的 capabilities.constrainedSampling
+        // 才决定 state 里报不报 applied（见 PROTOCOL §15）。
+        constrainedSampling: constrainedSamplingDeclaration(),
         tools: TOOL_IDENTITIES,
         // 阶段 3 的功能面（驱动方可据此决定发哪些帧字段；缺席 = 阶段 1/2 行为）
         features: [
@@ -120,6 +129,10 @@ async function handle(request) {
           "structured-output",
           "output-files",
           "models",
+          "declarations",
+          "constrained-sampling",
+          "model-serial",
+          "output-limits",
         ],
       }, request));
       return true;
@@ -153,6 +166,8 @@ async function handle(request) {
           models: request.models,
           output: request.output,
           outputDir: request.outputDir ?? outputDir,
+          inlineBudget: request.inlineBudget,
+          outputLimits: request.outputLimits,
         });
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {
@@ -233,6 +248,8 @@ async function handle(request) {
           capabilities: request.capabilities,
           models: request.models,
           outputDir: request.outputDir ?? outputDir,
+          inlineBudget: request.inlineBudget,
+          outputLimits: request.outputLimits,
         });
         await send(reply({ type: "state", ...state }, request));
       } catch (err) {

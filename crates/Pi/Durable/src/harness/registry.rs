@@ -221,9 +221,13 @@ impl Callers {
 }
 
 /// 一个工具声明。C0 只要名字（工具本体在进程里，名字来自握手）；B4 #141 加上应用元数据面：
-/// `callers`（谁能调）与 `deferred`（装载前不给模型）。**这两样都不进转录** —— 模型只看见
+/// `callers`（谁能调）与 `deferred`（装载前不给模型）。**这些都不进转录** —— 模型只看见
 /// pi-ai `Tool` 的字段（`toToolDeclaration`）。
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// #161 阶段 4（p4a）：Code Mode 的声明段与发现面需要**结构化**的工具面，于是补上
+/// `description` / `namespace` / `structured` / `hidden` / `input_schema`。它们同样只是
+/// 应用元数据：宿主拿它渲染 TypeScript declarations、分组与 hidden 排除；模型面不变。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolDecl {
     pub name: String,
     pub callers: Callers,
@@ -231,17 +235,70 @@ pub struct ToolDecl {
     /// 重放策略（#160 A，spec §7.3 `ToolRegistration.replay`）：`safe` = 崩溃后可重跑
     /// （副作用靠幂等键去重）；`unsafe` = 绝不重跑，恢复时记 `interrupted`。缺省 unsafe。
     pub replay: crate::tasks::effect::Replay,
+    /// 一句话描述（`Tool.description`；声明段与 `describeTool()` 的正文）。
+    pub description: Option<String>,
+    /// 工具自报的 namespace（同一个扩展/模块的一组工具；上游 `Extension.namespace`）。
+    pub namespace: Option<String>,
+    /// 声明了 `structuredOutputSchema`：脚本调用在错误结果带值时也拿到 `structuredOutput`
+    /// （票 §4.9 / PROTOCOL §9）。本仓的 `pi_ai::Tool` 还没有输出 schema 字段，这里先记布尔。
+    pub structured: bool,
+    /// 内部工具（`models.*` 这类由 Code Mode 自己发起的调用）：不进 `tools` / `ALL_TOOLS` /
+    /// 搜索面，也不在声明段里列出（票 §4.9「隐藏声明」）。
+    pub hidden: bool,
+    /// 参数 schema（`Tool.parameters` 的原样值；声明段渲染 TS 签名用）。
+    pub input_schema: Option<serde_json::Value>,
 }
 
 impl ToolDecl {
-    /// 缺省声明：两者都能调、不延后、replay=unsafe。
+    /// 缺省声明：两者都能调、不延后、replay=unsafe、无描述/namespace、非结构化、非隐藏。
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
             callers: Callers::both(),
             deferred: false,
             replay: crate::tasks::effect::Replay::Unsafe,
+            description: None,
+            namespace: None,
+            structured: false,
+            hidden: false,
+            input_schema: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        self.namespace = Some(namespace.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_structured(mut self, structured: bool) -> Self {
+        self.structured = structured;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hidden(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
+    }
+
+    #[must_use]
+    pub fn with_input_schema(mut self, schema: serde_json::Value) -> Self {
+        self.input_schema = Some(schema);
+        self
+    }
+
+    /// 声明段里的**脚本名**：非法标识符字符换成 `_`（PROTOCOL §6 的 `tools.<jsName>`）。
+    /// 单点在这里算，宿主与驱动方各自再算一份就会漂移。
+    pub fn js_name(&self) -> String {
+        to_script_identifier(&self.name)
     }
 
     /// 声明重放策略（`safe` 工具崩溃后由任务机器重跑，副作用自己用幂等键去重）。
@@ -272,6 +329,34 @@ impl ToolDecl {
     pub fn tools_callable(&self) -> bool {
         self.callers.allows(Caller::Tools)
     }
+}
+
+/// 工具名 → 脚本里的标识符（非法字符换成 `_`；空名给 `_`）。与宿主
+/// `prototype/codemode/host/tools.mjs` 的 `toCodemodeIdentifier` 同一个规则：
+/// `mcp__docs__search` 不变，`my-tool` → `my_tool`。
+///
+/// 为什么要在 Rust 侧也算：发下去的声明数据得自己带 `jsName`（宿主渲染 TS 签名用），
+/// 两边各自算一份迟早漂移（PROTOCOL §6：`fn` 始终是**原名**，`tools.<jsName>` 才是脚本名）。
+pub fn to_script_identifier(name: &str) -> String {
+    fn ident_start(c: char) -> bool {
+        c.is_ascii_alphabetic() || c == '_' || c == '$'
+    }
+    fn ident_char(c: char) -> bool {
+        ident_start(c) || c.is_ascii_digit()
+    }
+    let mut out = String::new();
+    for ch in name.chars() {
+        let valid = if out.is_empty() {
+            ident_start(ch)
+        } else {
+            ident_char(ch)
+        };
+        out.push(if valid { ch } else { '_' });
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
 }
 
 /// 一个提示词段声明。C0 只要 key（渲染在扩展进程里）。
@@ -1021,6 +1106,40 @@ mod tests {
 
     fn ext(name: &str) -> ExtensionSpec {
         ExtensionSpec::new(name)
+    }
+
+    // ---- #161 阶段 4：ToolDecl 的结构化声明面（codemode 的 TS 声明 / 发现面用） ----
+
+    #[test]
+    fn c161_p4a_tool_decl_defaults_are_plain_and_builders_pin_every_field() {
+        let plain = ToolDecl::new("read");
+        assert_eq!(plain.description, None);
+        assert_eq!(plain.namespace, None);
+        assert!(!plain.structured);
+        assert!(!plain.hidden);
+        assert_eq!(plain.input_schema, None);
+        assert_eq!(plain.js_name(), "read");
+
+        let rich = ToolDecl::new("my-tool")
+            .with_description("reads a file")
+            .with_namespace("fs")
+            .with_structured(true)
+            .with_hidden(true)
+            .with_input_schema(serde_json::json!({ "type": "object" }));
+        assert_eq!(rich.description.as_deref(), Some("reads a file"));
+        assert_eq!(rich.namespace.as_deref(), Some("fs"));
+        assert!(rich.structured);
+        assert!(rich.hidden);
+        assert_eq!(
+            rich.input_schema,
+            Some(serde_json::json!({ "type": "object" }))
+        );
+        // `fn` 上报原名，脚本名把非法标识符字符换成 `_`（与宿主 toCodemodeIdentifier 同规则）。
+        assert_eq!(rich.name, "my-tool");
+        assert_eq!(rich.js_name(), "my_tool");
+        assert_eq!(to_script_identifier("mcp__docs__search"), "mcp__docs__search");
+        assert_eq!(to_script_identifier("1st"), "_st");
+        assert_eq!(to_script_identifier(""), "_");
     }
 
     // ---- Rule 1：内置任务永远在场、不可卸载 / 替换；扩展可对它们注册 hook ----

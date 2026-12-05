@@ -27,11 +27,12 @@ use crate::types::TaskRecord;
 use crate::Id;
 
 /// 重放策略。spec §8.4 的 `replay: "safe" | "unsafe"`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Replay {
     /// 重跑安全：副作用可重复执行，结果唯一（靠幂等键）。
     Safe,
     /// 重跑不安全：重开时绝不重跑，记 `interrupted`。
+    #[default]
     Unsafe,
 }
 
