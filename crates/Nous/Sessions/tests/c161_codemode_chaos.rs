@@ -1,10 +1,10 @@
 //! 票 #161 阶段 2 的 **§10.2 全窗口 kill -9 矩阵**（Code Mode）。
 //!
-//! 载体与 `c161_codemode_mainchain.rs` 同一条：真 `SessionToolBackend` + `CodeModeBackend`
-//! + 真调度器 + 真 SQLite + **真 Node 宿主进程**（`prototype/codemode/host/host.mjs`）。
+//! 载体与 `c161_codemode_mainchain.rs` 同一条：真 `SessionToolBackend`、`CodeModeBackend`、
+//! 真调度器、真 SQLite、**真 Node 宿主进程**（`prototype/codemode/host/host.mjs`）。
 //! 「kill -9」= 丢掉全部内存态（Session / Scheduler / backend / 宿主进程），在同一份
 //! storage 上重开（协议 §3 认可的模拟；与 `tasks_sleep.rs` / `g160_chaos_tasks.rs` 同法）。
-//! 断言只看**落库事实**：TaskRecord / entry / `pi.codemode.run|journal` / `pi.live` /
+//! 断言只看**落库事实**：TaskRecord、entry、`pi.codemode.run|journal`、`pi.live`、
 //! `pi.tool.nested-call`。
 //!
 //! 窗口 ↔ 测试（票 §10.2 的十条）：
@@ -608,12 +608,14 @@ fn facts(path: &Path) -> Value {
 
 // ── 宿主包装（杀在指定帧 / 拒载 / 重放分歧 / trap） ────────────────────────
 
+type ProcessWrap = Box<dyn Fn(Box<dyn HostProcess>) -> Box<dyn HostProcess> + Send + Sync>;
+
 /// 只包住第 `arm` 次 `spawn()`（0 基）；其余进程原样放行。
 struct ArmedSpawner {
     inner: Arc<dyn HostSpawner>,
     arm: u64,
     spawns: AtomicU64,
-    wrap: Box<dyn Fn(Box<dyn HostProcess>) -> Box<dyn HostProcess> + Send + Sync>,
+    wrap: ProcessWrap,
 }
 
 impl HostSpawner for ArmedSpawner {
