@@ -7,13 +7,13 @@
   "modules": [
     {
       "name": "Sessions",
-      "version": "0.14.0",
+      "version": "0.15.0",
       "kind": "编译期",
       "layer": "app",
       "required": true,
       "crate": "`nous-sessions`",
       "vendor": "Nous",
-      "description": "**pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）+ **附件库**（#123：`/v1/resources*` 三条，落 `<data>/resources/`、元数据旁挂）；`/v1/sessions*` 十七条里 十六条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入）；另自带 `POST /v1/tasks/:id/signal`（signal 投递，#139 B2）",
+      "description": "**pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）+ **附件库**（#123：`/v1/resources*` 三条，落 `<data>/resources/`、元数据旁挂）；`/v1/sessions*` 十八条里 十七条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入）；`POST /v1/sessions/:id/context/exclusions`（上下文排除 / 恢复，#167）也在这里；另自带 `POST /v1/tasks/:id/signal`（signal 投递，#139 B2）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
@@ -26,6 +26,7 @@
         "POST /v1/sessions/:id/fork",
         "POST /v1/sessions/:id/rename",
         "POST /v1/sessions/:id/pin",
+        "POST /v1/sessions/:id/context/exclusions",
         "POST /v1/sessions/:id/config",
         "POST /v1/tasks/:id/signal",
         "POST /v1/sessions/:id/purge",
@@ -308,7 +309,7 @@
     },
     {
       "name": "Device",
-      "version": "0.15.0",
+      "version": "0.15.1",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -492,6 +493,7 @@
         "auto": false,
         "triggers": []
       },
+      "contextExclusions": true,
       "nestedTools": {
         "snapshot": true,
         "events": false

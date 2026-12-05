@@ -14,10 +14,10 @@ use async_trait::async_trait;
 use pi_durable::actor::Actor;
 use pi_durable::session::commands::{
     abort, configure_session, fork, mark_read, purge_session, read_selection, rename_session,
-    scan_orphans, set_pin, set_selection, submit_message, unread_map, CommandError, ScanOutcome,
-    TakeoverLimits, TakeoverPlan,
-    ConfigResult, ForkRequest, PinOutcome, PinRequest, PurgeResult, SelectionResult,
-    SubmitRequest,
+    scan_orphans, set_context_exclusions, set_pin, set_selection, submit_message, unread_map,
+    CommandError, ScanOutcome, TakeoverLimits, TakeoverPlan,
+    ConfigResult, ContextEditAction, ContextEditOutcome, ContextEditRequest, ForkRequest,
+    PinOutcome, PinRequest, PurgeResult, SelectionResult, SubmitRequest,
     archive_conversation, list_archives, restore_conversation, ArchiveResult, RestoreResult,
 };
 use pi_durable::storage::archive::Generation;
@@ -75,6 +75,11 @@ pub struct RenameResult {
 
 /// `POST /v1/sessions/:id/pin` 的回执。
 pub type PinResult = PinOutcome;
+
+/// `POST /v1/sessions/:id/context/exclusions` 的回执：durable 那一份就是 wire 形状
+/// （`{requestId, status, entryId, entryIds}`，camelCase），端点直接序列化它 ——
+/// 这里**不**再包一层，免得两份回执漂成两种 JSON。
+pub type ContextEditResult = ContextEditOutcome;
 
 /// `submit_input` 的结果：一条 input 的准入（fixspec ① —— server 不再手判忙闲）。
 ///
@@ -163,6 +168,21 @@ pub trait CommandSource: Send + Sync {
 
     /// 置顶/取消置顶：走 `Session` 写者并广播。
     async fn pin(&self, session: i64, pinned: bool, request_id: String) -> Result<PinResult>;
+
+    /// #167：上下文排除 / 恢复（`pi.context-edit`），走 `Session` 写者并广播。
+    ///
+    /// 校验（活动窗口 / 边界 entry / 工具组闭合）与**忙时 409** 都在 durable 的命令里、
+    /// 同一把写锁内完成；这里只转发。只读装配没有写者 → 409（不是 500）。
+    async fn context_exclusions(
+        &self,
+        session: i64,
+        action: ContextEditAction,
+        entry_ids: Vec<i64>,
+        request_id: String,
+    ) -> Result<ContextEditResult> {
+        let _ = (session, action, entry_ids, request_id);
+        Err(read_only())
+    }
 
     /// 当前选中的会话：读走同一个 durable 源，不存在则清掉死指针。
     async fn selection(&self) -> Result<SelectionResult>;
@@ -493,6 +513,26 @@ impl CommandSource for DurableCommands {
             PinRequest {
                 conversation: session,
                 pinned,
+                request_id,
+            },
+        )
+        .await
+        .map_err(command_error)
+    }
+
+    async fn context_exclusions(
+        &self,
+        session: i64,
+        action: ContextEditAction,
+        entry_ids: Vec<i64>,
+        request_id: String,
+    ) -> Result<ContextEditResult> {
+        set_context_exclusions(
+            &self.session,
+            ContextEditRequest {
+                conversation: session,
+                action,
+                entry_ids,
                 request_id,
             },
         )

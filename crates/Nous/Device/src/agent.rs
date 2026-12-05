@@ -73,6 +73,9 @@ pub fn declaration() -> Value {
             "handoff": false,
             // D2 #151：配置层可用；手动 / 自动压缩还没接到任何入口。
             "compaction": { "configure": true, "manual": false, "auto": false, "triggers": [] },
+            // #167：`POST /v1/sessions/:id/context/exclusions`（exclude / restore），
+            // 读面见 `/v1/entries` 的 `contextExcluded` / `contextExcludedBy`。
+            "contextExclusions": true,
             // B4 #141：`pi.live.nestedTools` 进快照；事件还没投影（顶层 `tools` 才有卡片）。
             "nestedTools": { "snapshot": true, "events": false },
             // 后台任务：快照看得见、signal 投得进；没有逐任务 abort 端点。
@@ -125,6 +128,8 @@ mod tests {
             );
         }
         assert_eq!(agent["events"]["slowConsumer"], json!("disconnect"));
+        // #167：上下文排除的端点落地了，这一格必须是 true（未实现的分支一律显式 false）。
+        assert_eq!(agent["features"]["contextExclusions"], json!(true));
         // `whenBusy` 的别名与不支持项是封闭的两个清单：静默换值会在这里红。
         assert_eq!(agent["whenBusy"]["aliases"]["followUp"], json!("queue"));
         assert_eq!(agent["whenBusy"]["unsupported"], json!(["steer", "reject"]));

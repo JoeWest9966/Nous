@@ -481,6 +481,7 @@ fn entry_kinds_match_the_upstream_literals() {
             "pi.tool-result",
             "pi.reset",
             "pi.compaction",
+            "pi.context-edit",
         ]
     );
     assert!(USER.is(&entry(9, 2, "pi.user")));

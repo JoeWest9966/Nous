@@ -1200,3 +1200,66 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   印章。32 条轮次同时收尾时互相作废，5 次预算被无关提交耗光，轮次硬失败。
 - 解：印章细化到会话级（`ConversationStamp`：每会话 seq + 全作废 epoch，摸不准的写退化为
   全作废）。判据见 `commit_with.rs` 的 `s160e_*` 三条。
+## 2026-12-22 · `is_display_only` 把带 `edits` 的 write 判成「非 display-only」→ 空闲也会排队
+
+- 症状：想把 `pi.context-edit` 那条写塞进 `SubmissionDraft::Write` + `admit`，结果空闲会话也会
+  被排进 `pi.inbox`（`#164` 要的是立刻落库 + `done`）。
+- 根因：`harness/inbox.rs::is_display_only` 要求 `model` / `head` / `edits` **全缺席**；带 `edits`
+  的 write 落到「忙或 inbox 非空 → 排队」分支。这个宽度还管着 inbox 的全部排队判定。
+- 解：context-edit 走 `set_pin` 形状的自有命令（一把锁里读全量 → 校验 → 一次提交），**不**改
+  `is_display_only`；#167 的忙时 409 也放进同一临界区判。
+
+## 2026-12-23 · 测试里给存储 entry 写 `head: "self"` 会被 `EntryRecord` 拒
+
+- 症状：`StorageWrite::Entry(json!({"kind":"pi.reset","head":"self"}))` 报
+  `stored entry record does not fit its type: invalid type: string "self", expected i64`。
+- 根因：`head` 在 `EntryRecord` 里是 `Option<Id>`；`"self"` 只在 **draft**（`build_entry` /
+  `admit`）里合法，落库前被换成 entry 自己的 id。
+- 解：测试直接种存储 entry 时写数字（`head: <该 entry 自己的 id>`），判语义仍走 `active_messages`。
+
+## 2026-12-23 · context-edit 的校验与提交必须同一把写锁
+
+- 症状：照 `set_pin` 的「读完 `drop(guard)`、再 `commit_and_publish_with_new_guard`」写，
+  窗口 / 工具组校验读到的状态与真正提交的状态之间能插进别的写者。
+- 根因：`drop` 写锁 = 放弃临界区；`mint_id` 与提交也会被拆成两段。
+- 解：读 → 校验 → `mint_id` → `commit_and_publish(session, &mut guard, writes)` 全程不放手
+  （#165 判据「并发状态变化不能绕过校验」）。
+
+## 2026-12-24 · entry 投影加字段：有效 edit 表必须由调用方算，别在 handler 里补
+
+- 症状：`/v1/entries` 有 `contextExcluded`，SSE 首帧的 `snapshot.entries` 没有（或两边对同一条给出
+  不同的 `contextExcludedBy`）。
+- 根因：`entry_item` 只吃单行，而排除集要**整条会话**的 edit 表；谁忘了先算表、谁在路由层补字段，
+  两条读法就漂成两种 JSON（分页版还多一个坑：只拿这一页的行折表）。
+- 解：`entry_item(id, record, &excluded)` 三个参数一个都不能省 —— 直查版 `exclusions_query`
+  （`json_extract(record,'$.edits')`）、导入版 `fold_edits`，同一条 latest-wins；#166 的判据钉着
+  三条读面（整段 / 分页 / 导出）逐字段相等。
+
+## 2026-12-24 · context-edit 走 `admit` 会「忙时排队」，与 409 契约相反
+
+- 症状：端点声明「忙时 409、不排队」，忙时却安静地排进 `pi.inbox`，这一轮结束后才生效。
+- 根因：`harness::inbox::is_display_only` 判的是「没有 `model` / `head` / `edits`」，
+  而 context-edit 的 write 只要有 `edits` 就不算 display-only，`admit_locked` 于是走排队分支。
+- 解：命令里在**同一把写锁内**显式判 `pi.live.run`（`conversation_is_busy`）→ `Conflict`；
+  别把 `is_display_only` 改宽（inbox 的所有排队判定都挂在它上面）。
+
+## 2026-12-24 · 幂等重放被「忙时 409」挡在门外
+
+- 症状：客户端重发同一个 `requestId`，明明第一次成功了，却收到 409；重试永远 409。
+- 根因：判忙写在幂等锚之前 —— 重放路径被当成新请求。
+- 解：顺序钉死「会话存在 → 锚命中回执 → 判忙 → 校验」；`ctx167_a_replay_is_answered_even_while_the_session_is_busy`
+  用负向哨兵守着（把判忙挪到锚之前，这条必红）。
+
+## 2026-12-25 · 拿 faux 场景证明「模型取材变了」是空转
+
+- 症状：`NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=…` 的判据全绿，但没人能说出 provider 到底
+  收到了什么；把 `active_messages` 的 `omit => continue` 删掉，场景判据照样绿。
+- 根因：faux provider 只有脚本队列，**不记录请求**；场景看的是 SSE / 快照，不是取材。
+- 解：取材取证只走 `FakeBackend::requests()`（`crates/Pi/Durable/tests/context_edit_generation.rs`）；
+  场景那层只声明它覆盖 SSE / 快照 / 能力门。
+
+## 2026-12-25 · `scan_entries` 新的在前，别把下标当时间顺序
+
+- 症状：想断言「exclude 在前、restore 在后」，按下标取到反的，判据红在 `action` 上。
+- 根因：`Storage::scan_entries` 的默认顺序是新的在前（`/v1/entries` 同一口径）。
+- 解：涉及「先后」时先按 `id` 升序排一次，再断言（而且顺序本来就该由 id 表达，不由数组位置）。

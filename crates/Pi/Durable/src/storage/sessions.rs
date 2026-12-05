@@ -211,11 +211,43 @@ pub fn render_entries_page(
 /// `wire.md` 的 `/v1/entries` 单条上限。超了**截断不报错**。
 pub const ENTRIES_MAX_LIMIT: usize = 1000;
 
+/// 一条会话里的**有效 edit 表**：`target entry id → (决定它的 entry id, edit 原文)`。
+///
+/// 折表本身是 `crate::harness::edits::effective_edits` 的**唯一实现**（与
+/// `active_messages` / `context_view` / 写面窗口同一份规则）：按 entry id 升序走，后出现的
+/// 覆盖先出现的；同一个 entry 的 `edits` 数组内部也按数组顺序覆盖。投影只是把这张表读成两个
+/// 字段，不另立一套规则。
+type EditTable<'a> = crate::harness::edits::EffectiveEdits<'a>;
+
+/// 把 `(entry id, record)` 折成有效 edit 表。
+///
+/// 条件只看「这条 entry 有没有 `edits`」，**不看 `kind`**：引擎的 latest-wins 也不看
+/// kind，投影要是只认 `pi.context-edit`，就会和模型实际收到的上下文说两套话。
+fn fold_edits<'a>(rows: impl IntoIterator<Item = (i64, &'a Value)>) -> EditTable<'a> {
+    crate::harness::edits::effective_edits(rows)
+}
+
+/// 投影用的排除集：`target → 那条 `omit` 的 entry id`。
+///
+/// `replace`（restore 的写法）意味「没有排除」，所以它不出现在这里 —— 投影给客户端的是
+/// `false` / `null`，而不是「谁取消过」。
+fn exclusions(table: &EditTable<'_>) -> BTreeMap<i64, i64> {
+    table
+        .iter()
+        .filter(|(_, (_, edit))| edit.get("action").and_then(Value::as_str) == Some("omit"))
+        .map(|(target, (by, _))| (*target, *by))
+        .collect()
+}
+
 /// 一条 entry 行 → `wire.md` 的形状（两条读法共用同一份投影）。
 ///
 /// 导出（[`entry_items`]）与按会话查询（[`render_entries_query`]）**必须**走同一个函数：
 /// 否则两条路会悄悄漂成两种 JSON，而这种漂移只有在客户端上才看得出来。
-fn entry_item(id: i64, record: &Value) -> Value {
+///
+/// `excluded` 是**整条会话**的有效排除集（[`fold_edits`] / [`exclusions`]），不是这一页的：
+/// 一页只装被排除的那条时，投影也必须说得出它被谁排除。调用者负责先算出来再传进来 ——
+/// **不许**在路由层补字段（`#166`）。
+fn entry_item(id: i64, record: &Value, excluded: &BTreeMap<i64, i64>) -> Value {
     let mut item = serde_json::Map::new();
     item.insert("id".into(), Value::from(id));
     item.insert(
@@ -227,10 +259,57 @@ fn entry_item(id: i64, record: &Value) -> Value {
         "parent".into(),
         record.get("head").cloned().unwrap_or(Value::Null),
     );
+    match excluded.get(&id) {
+        Some(by) => {
+            item.insert("contextExcluded".into(), Value::Bool(true));
+            item.insert("contextExcludedBy".into(), Value::from(*by));
+        }
+        None => {
+            item.insert("contextExcluded".into(), Value::Bool(false));
+            item.insert("contextExcludedBy".into(), Value::Null);
+        }
+    }
     if let Some(model) = record.get("model") {
         item.insert("model".into(), model.clone());
     }
     Value::Object(item)
+}
+
+/// 一条会话里**带 `edits` 的 entry**：`(id, record)`，按 id 升序。
+///
+/// `entries` 表没有 `kind` 列（`docs/storage.md` 只拆了查询用的那几列），所以只能
+/// `json_extract`；条件用「有 `edits`」而不是 `kind = 'pi.context-edit'`，理由见 [`fold_edits`]。
+/// 扫描限定在 `conversation_id`（`entries_by_conversation` 索引）—— 与两条 entry 读面
+/// **同一个可见范围**：fork 祖先不在这条读面里，投影也不替它编一份。
+fn edit_rows_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<Vec<(i64, Value)>> {
+    use pi_chord::sqlite::SqliteValue as Cell;
+    let rows = db.all(
+        &format!(
+            "SELECT id, record FROM {} WHERE conversation_id = ? \
+             AND json_extract(record, '$.edits') IS NOT NULL ORDER BY id",
+            schema.table("entries")
+        ),
+        &[Cell::Integer(conversation_id)],
+    )?;
+    rows.iter()
+        .map(|row| Ok((integer(row, "id")?, record_of(row)?)))
+        .collect()
+}
+
+/// 直查版的有效排除集。额外一次扫描（只回带 `edits` 的行），不把整条会话读进内存。
+fn exclusions_query(
+    db: &dyn pi_chord::sqlite::SqliteExecutor,
+    schema: &super::sqlite::schema::SqliteSchema,
+    conversation_id: i64,
+) -> Result<BTreeMap<i64, i64>> {
+    let rows = edit_rows_query(db, schema, conversation_id)?;
+    Ok(exclusions(&fold_edits(
+        rows.iter().map(|(id, record)| (*id, record)),
+    )))
 }
 
 /// 一份会话的**整段**历史，新的在前 —— 按 `conversation_id` 直查。
@@ -527,8 +606,9 @@ pub fn render_entries_query(
         ),
         &[pi_chord::sqlite::SqliteValue::Integer(conversation_id)],
     )?;
+    let excluded = exclusions_query(db, schema, conversation_id)?;
     rows.iter()
-        .map(|row| Ok(entry_item(integer(row, "id")?, &record_of(row)?)))
+        .map(|row| Ok(entry_item(integer(row, "id")?, &record_of(row)?, &excluded)))
         .collect()
 }
 
@@ -556,9 +636,10 @@ pub fn render_entries_page_query(
         ],
     )?;
     let mut items: Vec<(i64, Value)> = Vec::with_capacity(rows.len());
+    let excluded = exclusions_query(db, schema, conversation_id)?;
     for row in &rows {
         let id = integer(row, "id")?;
-        items.push((id, entry_item(id, &record_of(row)?)));
+        items.push((id, entry_item(id, &record_of(row)?, &excluded)));
     }
     let next = if items.len() > limit {
         items.truncate(limit);
@@ -591,14 +672,23 @@ pub fn conversation_exists(
 }
 
 fn entry_items(store: &ImportedStore, conversation_id: i64) -> Result<Vec<(i64, Value)>> {
-    let mut items: Vec<(i64, Value)> = Vec::new();
+    // 导入器手里是「全库已读进内存」的行：过滤与排序都在内存里做，但规则与直查版
+    // （[`edit_rows_query`]）**同一条**：只看 `conversation_id`，按 id 升序折 latest-wins。
+    let mut rows: Vec<(i64, Value)> = Vec::new();
     for row in &store.entries {
         if integer(row, "conversation_id")? != conversation_id {
             continue;
         }
-        let id = integer(row, "id")?;
-        items.push((id, entry_item(id, &record_of(row)?)));
+        rows.push((integer(row, "id")?, record_of(row)?));
     }
+    rows.sort_by_key(|(id, _)| *id);
+    let excluded = exclusions(&fold_edits(
+        rows.iter().map(|(id, record)| (*id, record)),
+    ));
+    let mut items: Vec<(i64, Value)> = rows
+        .iter()
+        .map(|(id, record)| (*id, entry_item(*id, record, &excluded)))
+        .collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.0));
     Ok(items)
 }

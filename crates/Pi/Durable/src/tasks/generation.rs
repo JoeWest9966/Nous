@@ -28,7 +28,6 @@
 //! #137），`maxTurns` 界一 run 的工具回合数，到限那轮工具照跑、run 以 `unanswered` + `turn_limit`
 //! 结束。
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -1345,13 +1344,7 @@ async fn context_messages(rt: &TaskRuntime, conversation: Id) -> Result<Vec<Valu
 pub fn active_messages(entries: &[Value]) -> Vec<Value> {
     // 最新 head 标记：升序遍历，最后一个带 `head` 的赢。
     let marker = entries.iter().rev().find(|entry| entry.get("head").is_some());
-    let start = marker.and_then(|entry| match entry.get("head") {
-        Some(Value::String(text)) if text == "self" => {
-            entry.get("id").and_then(Value::as_i64)
-        }
-        Some(value) => value.as_i64(),
-        None => None,
-    });
+    let start = marker.and_then(|entry| crate::harness::edits::head_start(entry));
     let marker_id = marker.and_then(|entry| entry.get("id").and_then(Value::as_i64));
     // 活动 entry 的顺序：标记在前，然后是非标记且 id >= 起点的 entry（升序）。
     let mut active: Vec<&Value> = Vec::new();
@@ -1369,20 +1362,16 @@ pub fn active_messages(entries: &[Value]) -> Vec<Value> {
         active.push(entry);
     }
     // edits：同一 target 最新一条赢（按 entry 顺序覆盖）。
-    let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
-    for entry in entries {
-        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
-            for edit in list {
-                if let Some(target) = edit.get("target").and_then(Value::as_i64) {
-                    edits.insert(target, edit.clone());
-                }
-            }
-        }
-    }
+    let edits = crate::harness::edits::effective_edits(entries.iter().map(|entry| {
+        (
+            entry.get("id").and_then(Value::as_i64).unwrap_or(0),
+            entry,
+        )
+    }));
     let mut messages = Vec::new();
     for entry in &active {
         let id = entry.get("id").and_then(Value::as_i64).unwrap_or(0);
-        if let Some(edit) = edits.get(&id) {
+        if let Some((_, edit)) = edits.get(&id) {
             match edit.get("action").and_then(Value::as_str) {
                 Some("omit") => continue,
                 Some("replace") => {

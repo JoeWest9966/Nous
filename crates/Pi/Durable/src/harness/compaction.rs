@@ -22,6 +22,8 @@ use serde_json::Value;
 
 use nous_ai_types::types::Usage;
 
+use super::edits::{effective_edits, head_start, EffectiveEdits};
+
 /// 自动压缩阈值（spec §8.7 `CompactionPolicy`）。手动压缩不看 `enabled`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompactionPolicy {
@@ -377,17 +379,9 @@ fn entry_id(entry: &Value) -> i64 {
     entry.get("id").and_then(Value::as_i64).unwrap_or(0)
 }
 
-fn head_start(head: &Value) -> Option<i64> {
-    match head.get("head") {
-        Some(Value::String(text)) if text == "self" => Some(entry_id(head)),
-        Some(value) => value.as_i64(),
-        None => None,
-    }
-}
-
-fn contribution(entry: &Value, edits: &BTreeMap<i64, Value>) -> Vec<Value> {
+fn contribution(entry: &Value, edits: &EffectiveEdits<'_>) -> Vec<Value> {
     let id = entry_id(entry);
-    if let Some(edit) = edits.get(&id) {
+    if let Some((_, edit)) = edits.get(&id) {
         match edit.get("action").and_then(Value::as_str) {
             Some("omit") => return Vec::new(),
             Some("replace") => {
@@ -409,16 +403,7 @@ fn contribution(entry: &Value, edits: &BTreeMap<i64, Value>) -> Vec<Value> {
 
 /// 从升序 entry 列表（JSON）建视图。`entries` 里 `head` 字段最新的那条是下界。
 pub fn context_view(entries: &[Value]) -> ContextView {
-    let mut edits: BTreeMap<i64, Value> = BTreeMap::new();
-    for entry in entries {
-        if let Some(list) = entry.get("edits").and_then(Value::as_array) {
-            for edit in list {
-                if let Some(target) = edit.get("target").and_then(Value::as_i64) {
-                    edits.insert(target, edit.clone());
-                }
-            }
-        }
-    }
+    let edits = effective_edits(entries.iter().map(|entry| (entry_id(entry), entry)));
     let head = entries
         .iter()
         .rev()

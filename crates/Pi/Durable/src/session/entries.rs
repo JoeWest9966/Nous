@@ -104,6 +104,19 @@ pub const RESET: EntryKind = EntryKind::new("pi.reset");
 /// 上游 `CompactionEntry`。
 pub const COMPACTION: EntryKind = EntryKind::new("pi.compaction");
 
+/// 上下文遮罩：`edits` 是 `[ContextEdit]`，`model` 恒缺席（它不是一轮对话）。上游没有这个
+/// kind（`#163` / `#164` 的加法），线上字面量 `pi.context-edit` 写进 `wire.md` 之前在
+/// `docs/decisions.md` 留痕。
+pub const CONTEXT_EDIT: EntryKind = EntryKind::new("pi.context-edit");
+
 /// 库里认得的全部 kind。新增 kind 时**加进这个数组**，否则 `docs/storage.md` 的统计与
 /// `tests/records_fixture.rs` 的分布断言会各说各话。
-pub const ALL: [EntryKind; 6] = [USER, ASSISTANT, SYSTEM, TOOL_RESULT, RESET, COMPACTION];
+pub const ALL: [EntryKind; 7] = [
+    USER,
+    ASSISTANT,
+    SYSTEM,
+    TOOL_RESULT,
+    RESET,
+    COMPACTION,
+    CONTEXT_EDIT,
+];
