@@ -97,7 +97,6 @@ pub const CATALOG: &[Scenario] = &[
     // `/context/exclusions`，看 `entry_appended` 与重连 `snapshot` 的灰态。
     Scenario { name: "context-edit", title: "上下文排除 / 恢复（exclude / restore）", covers: 0, source: Source::State, evidence: Evidence::Fixture },
 ];
-];
 
 /// `NOUS_FAUX_SCENARIO` 的读取口（空串 = 没设）。只给组装根用。
 pub fn from_env() -> Option<String> {
