@@ -580,8 +580,10 @@ export class RunHost {
   }
 
   #deadlineFrame() {
+    // 给驱动方持久化的 deadline：startedAt + **本次生效**的预算（timeout_ms 与
+    // budgets.deadlineMs 取较小者），不是原始 timeout_ms —— 否则持久化的值比实际宽。
     const startedAt = this.deterministic?.startedAt ?? 0;
-    return startedAt + (this.options?.timeoutMs ?? this.budgets.deadlineMs);
+    return startedAt + (this.effectiveDeadlineMs ?? this.budgets.deadlineMs);
   }
 
   /**

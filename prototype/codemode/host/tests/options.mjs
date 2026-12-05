@@ -10,19 +10,31 @@ export async function run(work, auditFile) {
   const client = new HostClient().start({ auditFile });
   await client.hello();
 
-  // 1. 合法：两个字段都进 state；deadline 用 startedAt + timeout_ms
+  // 1. 合法：两个字段都进 state；deadline = startedAt + 生效预算（timeout 与预算取小）
   {
-    const code = '// @options: {"max_output_tokens": 40, "timeout_ms": 60000}\nreturn "ok";';
+    const code = '// @options: {"max_output_tokens": 40, "timeout_ms": 5000}\nreturn "ok";';
     const state = await client.send({
       type: "begin", run: "r-opt-ok", code, startedAt: 1700000000000, seed: 7,
     });
     assert.equal(state.type, "state", JSON.stringify(state));
     assert.equal(state.state, "done");
-    assert.deepEqual(state.options, { maxOutputTokens: 40, timeoutMs: 60000 });
-    assert.equal(state.deadline, 1700000060000, "deadline = startedAt + timeout_ms（给驱动方持久化）");
+    assert.deepEqual(state.options, { maxOutputTokens: 40, timeoutMs: 5000 });
+    assert.equal(state.deadline, 1700000005000, "deadline = startedAt + 生效预算（给驱动方持久化）");
     assert.equal(state.value, "ok");
     // 截断预算也要生效：40 token 对短输出不截断
     assert.ok(!JSON.stringify(state.result).includes("truncated"));
+  }
+
+  // 1b. timeout_ms 比宿主兜底预算大：生效的是较小的 budgets.deadlineMs（30s）
+  {
+    const state = await client.send({
+      type: "begin",
+      run: "r-opt-min",
+      code: '// @options: {"timeout_ms": 60000}\nreturn 1;',
+      startedAt: 1700000000000,
+    });
+    assert.equal(state.options.timeoutMs, 60000);
+    assert.equal(state.deadline, 1700000030000, "deadline 不许比实际生效的预算宽");
   }
 
   // 2. 没有 options 行：默认值（不猜、不报错）
