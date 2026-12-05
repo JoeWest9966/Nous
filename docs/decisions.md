@@ -10,6 +10,27 @@
 
 ---
 
+## 2026-12-05 · 开源合规整改：根 LICENSE + README + 第三方声明
+
+**决定**：本仓补根 `LICENSE`（MIT，© 2025–2026 JoeWest9966）、`README.md`、`THIRD-PARTY.md`、
+`SECURITY.md`、`CONTRIBUTING.md`；上游 pi / pi-rust 的两份许可原文从根目录挪到
+`third-party/pi/LICENSE`、`third-party/pi-rust/LICENSE`；`node_modules` 悬空符号链接移出版本库；
+`package.yml` 的每个产物附一份 `<name>.licenses.tar.gz`（LICENSE + THIRD-PARTY + SOURCES + third-party）。
+
+**为什么**：此前 GitHub 侧栏显示的 MIT 是**从 `LICENSE.pi` 猜的**（那份 `Copyright` 写的是
+Mario Zechner），本仓自己没有声明；根目录也没有 README，对外第一屏等于空白。`vendor/pi-env-daemon/**`
+与 `crates/Pi/*` 里是逐字节提货的上游代码，MIT 要求「版权声明与许可声明随所有副本」，
+而 `SOURCES.md` 是提货台账、不是许可证声明，两者不能互相顶替。
+
+**不换 Apache-2.0**：本仓与依赖树（gpui-kit / gpui-pre = Apache-2.0）已双向兼容，换协议只换来
+历史 release 与新代码的协议分裂；专利条款的收益在这个项目上很低（真正的护城河在扩展市场与数据，
+不在许可）。
+
+**反悔点**：真要专利防护时，不改主协议 —— 另加 `PATENTS` 或 CLA；要改成 Apache-2.0 时，
+**只换内核仓**、桌面端继续 MIT，且必须同时改 `Cargo.toml` 的 `license`、本文件与 README。
+
+---
+
 ## 2026-12-10 · Agent 部分全面对齐上游 pi-durable（总票 #132，20 张票）
 
 **决定**：Nous 的 **agent 部分**（`pi-durable` / `nous-sessions` / `nous-extend` / `nous-ext-sdk`）
@@ -5097,3 +5118,27 @@ open-call→nested-call 映射与嵌套 `pi.tool` 的创建必须**同一次 Nou
 `declared` + schema 数据、`text` 变可选，别两边各渲染一份；② 若上游改并发上限，宿主
 `MAX_CONCURRENT_MODEL_CALLS` 跟着改，别让队列语义与上游漂移；③ 若 pi-ai 的 grammar
 variant 名不再是 `openai_lark`，先改 `tests/constrained-sampling.mjs` 的上游夹具，再改实现。
+## 2026-12-05 · #161 阶段 4：djs 0.3.0 的真实快照在 0.3.1 上**可加载**，拒载要用真拒绝
+
+1. **旧版 fixture 用「上一版官方包跑本仓宿主」造**：`prototype/codemode/host/fixtures/`
+   签入 `@earendil-works/djs@0.3.0` 导出的 window0 / window1 两份真实 payload（`make.mjs`
+   可逐字重造；宿主版本等于当前锁定时拒绝产出）。这样「升级验收」验的是 djs 的兼容性，
+   不是我们自己重写一遍 JSON。
+2. **实测：0.3.1 接受 0.3.0 的 snapshot**（格式未变）—— 从同一 idle 点续跑，open call
+   的 id/函数/实参逐字相同、`fuelUsed` 连续、续跑结果与同版本新跑一致。所以 §7.1 的
+   「优先 loadSnapshot」是**现行**路径，不是待验设计；§7.2 的拒载分支必须用**真的拒载**
+   验：截断 payload（完整性闸按截断后重算）与缺失 host 函数（工具面里没有 `tools.echo`）
+   都由 djs 以 `kind=misuse` 拒绝，两类在宿主层都映射 `snapshot_rejected`。
+3. **fallback 子矩阵落到两处**：宿主侧 `tests/fallback.mjs`（零新副作用 / 同一 idle 点 /
+   结果同基线 / output 不重复 / 丢 deliveries 时差异可见）；durable 侧 `c161_w9c_*`
+   把拒载挪到**第二个交付窗口之后**，验「后来窗口的 deliveries + 缓冲 output + 未提交
+   store 写入」一次性回灌仍然幂等，且 store 只应用一次。
+4. **§10.2 的剩余窗口补齐形态**：`w3b`（第二波 execute 中途）、`w7b`（人工审批 = gate
+   sleep 在 signal 上，重开后投递 durable signal 才放行）、`w8b`（终态边界**之后**：
+   不启动宿主、store 只应用一次）。三条都走统一的六条断言 `assert_window_invariants`。
+
+**反悔点**：① 下次 djs bump 时，若新版本**拒绝** 0.3.0 fixture，这是合法升级结果 —— 把
+fixture 留着（不许删）、把 `old-snapshot.mjs` 的期望改成「拒绝 → 重放 → 结果一致」，并在
+PR 正文写旧→新与 build 指纹；② `make.mjs` 拒绝用当前锁定版本造 fixture 的闸不许放宽；
+③ 内部工具（`pi.codemode.models.*`）与 TS 声明段仍未接生产工具表，别把宿主侧判据当
+durable 侧已完成。
