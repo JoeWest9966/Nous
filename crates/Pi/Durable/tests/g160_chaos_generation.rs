@@ -1002,12 +1002,6 @@ async fn g160_kill9_at_aftertools_full_window() {
     settle(&session, &record).await;
     drop(session);
 
-    for entry in entries_of(&path) {
-        eprintln!("[g160-aftertools] entry {} kind {}", entry["id"], entry["kind"]);
-    }
-    for task in tasks_of(&path) {
-        eprintln!("[g160-aftertools] task {} {} {:?}", task.id, task.kind, task.state.get("outcome"));
-    }
     assert_eq!(&*review_log.lock().unwrap(), &["review".to_string()], "② hook 子任务只跑一次");
     assert_window(
         &path,
