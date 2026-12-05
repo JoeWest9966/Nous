@@ -4,7 +4,7 @@
 // host-driven run 从不调用它们（djs 契约：call 只进 run.calls，等宿主 settle）；
 // 万一被调用（负向哨兵），立刻报 host_boundary_violation 并作废整个宿主。
 import { createHash } from "node:crypto";
-import { Sandbox, SandboxError } from "@earendil-works/djs";
+import { RunExit, Sandbox, SandboxError } from "@earendil-works/djs";
 
 export const DJS_VERSION = "0.3.1";
 
@@ -58,6 +58,11 @@ export class RunHost {
           const text = typeof value === "string" ? value : JSON.stringify(value);
           self.#addOutput("text", text);
           return undefined;
+        },
+        // #161 2a：`exit()` 是宿主函数（djs RunExit）——脚本不可捕获的正常提前结束。
+        // 正常结束保留已产生的 output；store 写入（阶段 3）也只能随成功结果提交。
+        exit: (value) => {
+          throw new RunExit(value);
         },
       },
       console: {
@@ -275,7 +280,13 @@ export class RunHost {
       output: this.output,
       calls: [...run.calls].map((c) => ({ id: c.id, fn: c.fn, args: c.args })),
     };
-    if (run.state === "done") s.value = run.value;
+    if (run.state === "done") {
+      s.value = run.value;
+      // `exit()` 结束的 run（djs Run.exited）：驱动方据此记「正常提前结束」，
+      // 不是脚本 threw。
+      s.exited = run.exited;
+      s.dropped = [...run.dropped].map((c) => c.id);
+    }
     if (run.state === "threw") {
       s.error = { kind: run.error.kind, message: run.error.message };
       // JS 堆顶的 InternalError（out of memory）也是堆闸命中，归一报 budget_heap

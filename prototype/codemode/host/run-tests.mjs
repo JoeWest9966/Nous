@@ -10,7 +10,7 @@ const here = new URL(".", import.meta.url).pathname;
 const work = mkdtempSync(join(tmpdir(), "codemode-host-"));
 const results = [];
 
-for (const name of ["sequential", "promise-all", "restore", "reject-replay", "security"]) {
+for (const name of ["sequential", "promise-all", "restore", "reject-replay", "exit", "security"]) {
   const auditFile = join(work, `${name}-audit.jsonl`);
   const t0 = performance.now();
   const mod = await import(`./tests/${name}.mjs`);
