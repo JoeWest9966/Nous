@@ -73,12 +73,33 @@ impl NodeHostSpawner {
             rss_limit: 512 * 1024 * 1024,
         }
     }
+
+    /// 帧子进程是 `env_clear()` 起来的（隔离要求，见 `FrameProc::spawn_frame_process`），
+    /// 所以 `"node"` 这种裸名字**必须在这里按父进程的 PATH 解析成绝对路径**：
+    /// 否则 execvp 在空环境里查不到 PATH，宿主根本起不来（症状是每条 codemode 判据
+    /// 都 `run 文档不在库` / `index out of bounds`，而 node 明明装了）。
+    ///
+    /// 带路径分隔符的值原样用（`NOUS_CODEMODE_NODE` 可以显式给绝对路径）；
+    /// 父进程 PATH 里也找不到就保留原值，让 spawn 报出可读的 `ENOENT`。
+    fn resolved_program(&self) -> PathBuf {
+        let is_bare_name = self.node.components().count() == 1;
+        if !is_bare_name {
+            return self.node.clone();
+        }
+        let Some(path) = std::env::var_os("PATH") else {
+            return self.node.clone();
+        };
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(&self.node))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| self.node.clone())
+    }
 }
 
 impl HostSpawner for NodeHostSpawner {
     fn spawn(&self) -> Result<Box<dyn HostProcess>, String> {
         let spec = FrameChildSpec {
-            program: self.node.clone(),
+            program: self.resolved_program(),
             args: vec![self.host.display().to_string()],
             env_allow: BTreeMap::new(),
             rss_limit: self.rss_limit,
@@ -122,5 +143,33 @@ impl HostProcess for NodeHost {
 
     fn kill(&self) {
         self.proc.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 帧子进程 `env_clear()`，裸名字在空环境里 execvp 不到 —— 必须解析成绝对路径。
+    /// 症状（2026-12-06）：node 明明装了，每条 codemode 判据都 `run 文档不在库`。
+    #[test]
+    fn bare_node_name_resolves_against_the_parent_path() {
+        let host = PathBuf::from("/nonexistent/host.mjs");
+        let resolved = NodeHostSpawner::new(PathBuf::from("sh"), host).resolved_program();
+        assert!(resolved.is_absolute(), "裸名字必须解析成绝对路径：{resolved:?}");
+        assert!(resolved.is_file(), "解析出来的必须是真实存在的可执行：{resolved:?}");
+
+        // 带分隔符的值原样用（`NOUS_CODEMODE_NODE=/usr/local/bin/node` 这条路）。
+        let explicit = PathBuf::from("/usr/local/bin/node");
+        let kept = NodeHostSpawner::new(explicit.clone(), PathBuf::from("/h.mjs")).resolved_program();
+        assert_eq!(kept, explicit, "带路径的值不许被改写");
+
+        // 父进程 PATH 里也没有：保留原值，让 spawn 报 ENOENT（不静默换成别的东西）。
+        let missing = NodeHostSpawner::new(
+            PathBuf::from("definitely-not-a-real-program-xyz"),
+            PathBuf::from("/h.mjs"),
+        )
+        .resolved_program();
+        assert_eq!(missing, PathBuf::from("definitely-not-a-real-program-xyz"));
     }
 }

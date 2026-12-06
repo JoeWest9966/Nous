@@ -1401,3 +1401,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   `rc=Some(127) stderr=setpriv: setresuid failed: Operation not permitted`，本地 root 跑却绿。
 - 根因：判据无条件 `setpriv --reuid=65534`，而 runner 没有 CAP_SETUID；降权失败 = 探针没跑。
 - 解：`geteuid() == 0` 才 setpriv，本来非 root 就直接跑 —— 两种身份验的都是「000 目录 → 403」。
+
+## 2026-12-06 · 帧子进程 `env_clear()`：裸 `node` 起不来，判据红成「文档不在库」
+
+- 症状：所有 codemode 判据红在 `run 文档不在库（task 901）` / `index out of bounds` /
+  `Terminal vs Waiting`，换台机器换个红法（编译机 `/usr/local/bin/node`、CI `/usr/bin/node`）。
+- 根因：`FrameProc::spawn_frame_process` 为隔离 `env_clear()`，`NodeHostSpawner` 传的是裸名字
+  `"node"`，execvp 在空环境里没有 PATH 可查 → 宿主进程压根没起来。
+- 解：`resolved_program()` 在**父进程**里按 PATH 解析成绝对路径再传给 `Command`；
+  带分隔符的值原样用，找不到就保留原值让 spawn 报 ENOENT。
