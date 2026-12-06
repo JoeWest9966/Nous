@@ -169,6 +169,9 @@ pub struct AssembledRuntime {
     /// #51：只影响 `/v1/models` 与 capabilities，不参与轮次语义。
     pub models: ModelsResponse,
     pub provider_kind: &'static str,
+    /// #171：这个进程**现在真的能发消息**（faux，或至少绑上了一个带模型的真供应商）。
+    /// 不是「这段代码存在」：没装配运行时 / 密钥全解不出来时是 `false`。
+    pub provider_configured: bool,
     /// #70：一轮结束时广播它的 submission id。waitMs 等的是这个信号，不是 sleep 轮询。
     pub completions: tokio::sync::broadcast::Sender<(i64, serde_json::Value)>,
 }
@@ -382,6 +385,10 @@ fn assemble_in(
             elements.join("groups"),
         )
     };
+    // #171：capabilities 的 `configured` 必须回答「现在能不能答」，不是「kind 是不是
+    // faux」。真装配下「有绑定的供应商 + 编目里至少一条可选模型」才叫能答；否则
+    // `/messages` 会在受理前 503（没有可用模型）。
+    let provider_configured = kind == "faux" || (real_provider.is_some() && !catalog.items.is_empty());
     // #54：actor 从组装根显式传进每一条 driver（包括带 SSE sink 的那条），
     // 不经全局/线程局部。#51 的 provider 工厂语义原样保留：factory 每次现造脚本，
     // 连发多条消息都是同一句固定回复，不是一次性队列。
@@ -431,6 +438,7 @@ fn assemble_in(
         tool_names,
         models: catalog,
         provider_kind: kind,
+        provider_configured,
         completions: tokio::sync::broadcast::channel(64).0,
     })
 }
@@ -516,6 +524,7 @@ pub fn assemble_with_provider(
         tool_names,
         models: faux_catalog(),
         provider_kind: "faux",
+        provider_configured: true,
         completions: tokio::sync::broadcast::channel(64).0,
     }
 }

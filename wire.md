@@ -754,6 +754,10 @@ cacheWrite / reasoning 分项和 cost。
 不是 `null`。`fetchedAt` 是最近一次成功刷新的时刻，`error` 是最近一次失败的原因；
 两者都可能为 `null`（缺席）。字段形状以 `crates/Nous/Server/tests/catalog_refresh.rs` 为准。
 
+#171：`catalog` / `model` / `available` 与 `GET /v1/models` **同源**（都读「当前编目」：
+注入 → 刷新 → 装配 → 元素组 → 文件）。真装配走元素组时 `source` 是 `elements`；不许因为
+静态文件来源是空表就报 `state:"missing"`。
+
 ### GET /v1/plugins/:name/readme
 
 `{ module, version, markdown, bytes }`。插件「人话 README」（`docs/plugins.md` 规则 7）的
@@ -891,6 +895,11 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
 一个发行版一张清单：`modules[]` 每个模块声明 `name` / `enabled` 与 `endpoints` 或 `reason`，
 顶层给 `contract` / `server` / `runtime` / `services`。字段形状以
 `crates/Nous/Server/tests/capabilities_shapes.rs::capabilities_declares_modules_and_reasons` 为准。
+
+- `runtime.provider`：`kind` 是装配种类（`faux` / `real`）；`configured` 的语义是
+  **这个进程现在能不能发消息** —— `faux` 恒 `true`，真装配下只有「至少一个供应商的凭证
+  解析成功并绑上、编目里至少有一条可选模型」才是 `true`。`kind:"real"` 本身不代表配好了；
+  密钥全解不出来时 `configured:false`，这时 `message` 才可以说「发消息会 503」。
 
 - #88：`modules[]` 每个模块（含未启用的）另带版本、类型、层、必需、来源 crate、说明六列，
   取自 `docs/plugins.md` 同一张表；判据 `capabilities_manifest.rs::manifest_metadata_matches_the_plugins_table_cell_by_cell`

@@ -441,6 +441,69 @@ async fn a_real_turn_answers_through_the_elements_provider() {
     assert!(request.contains("ping"), "用户消息没进请求体：{request}");
 }
 
+/// #171：真装配下 `/v1/capabilities` 的 `configured` 必须说「能答」；`/v1/device`
+/// 的 `catalog` 必须和 `/v1/models` 同源（元素组），不能因为静态编目为空就报 missing。
+#[tokio::test]
+async fn capabilities_and_device_report_a_bound_real_provider() {
+    let mock = MockProvider::new("不该被调用").await;
+    let elements = elements_repo_custom(
+        &mock.base_url(),
+        "e2e/e2e-model",
+        &[("e2e", "$E2E_KEY", json!([{ "id": "e2e-model", "name": "E2E" }]))],
+    );
+    let path = temp_db("capabilities-real");
+    seed_conversation(&path).await;
+    let values = BTreeMap::from([("E2E_KEY".to_string(), "e2e-key".to_string())]);
+    let session = Arc::new(Session::open(&path).unwrap());
+    let assembled = nous_server::runtime::assemble_with_elements(
+        std::env::temp_dir(),
+        &values,
+        session,
+        elements.path(),
+        None,
+    )
+    .expect("装配该成功");
+    assert_eq!(assembled.provider_kind, "real");
+    assert!(
+        assembled.provider_configured,
+        "有密钥的供应商绑上了、编目有模型，configured 必须是 true"
+    );
+    let state = nous_server::AppState::durable(&path)
+        .unwrap()
+        .with_runtime(Arc::new(assembled))
+        .with_repos_for_test("elements", elements.path());
+    let app = nous_server::router(state);
+
+    let (status, caps) = call(&app, "GET", "/v1/capabilities", None).await;
+    assert_eq!(status, StatusCode::OK, "{caps}");
+    assert_eq!(
+        caps["runtime"]["provider"]["configured"],
+        json!(true),
+        "能答却自报没配置就是 #171：{caps}"
+    );
+    assert_eq!(caps["runtime"]["provider"]["kind"], json!("real"));
+    assert!(
+        !caps["runtime"]["provider"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("503"),
+        "能答时不许预告 503：{caps}"
+    );
+
+    let (status, device) = call(&app, "GET", "/v1/device", None).await;
+    assert_eq!(status, StatusCode::OK, "{device}");
+    assert_eq!(device["catalog"]["state"], json!("ok"), "设备页要看当前编目：{device}");
+    assert_eq!(device["catalog"]["source"], json!("elements"), "{device}");
+    assert_eq!(device["model"], json!({ "provider": "e2e", "modelId": "e2e-model" }), "{device}");
+    assert!(
+        device["available"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("e2e/e2e-model")),
+        "available 要与 /v1/models 同源：{device}"
+    );
+}
+
 /// 元素组的 default 指向一个没有密钥的供应商：清单里看不见它，所以发消息**当场 503**
 /// （`#129` 之后 `/v1/models` 的 `default` 必须真的在 `items` 里，否则客户端会拿一个
 /// 点了就 503 的模型当默认模型）。#70 的规矩是「没有可用模型就 503，不静默」——
@@ -478,6 +541,17 @@ async fn a_turn_fails_loudly_when_the_provider_has_no_key() {
     // #70：503 之前不许写 submission / user entry。
     assert!(read_rows(&path, "submissions").is_empty(), "503 之前不许写 submission");
     assert_eq!(mock.hits.load(Ordering::SeqCst), 0, "一个请求都不该发出去");
+
+    // #171：真的一条供应商都没绑上时，`configured` 才可以是 false；message 这时才该提 503。
+    let (_, caps) = call(&app, "GET", "/v1/capabilities", None).await;
+    assert_eq!(caps["runtime"]["provider"]["configured"], json!(false), "{caps}");
+    assert!(
+        caps["runtime"]["provider"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("503"),
+        "没有可用 provider 时才可以说 503：{caps}"
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -401,6 +401,14 @@ impl AppState {
             .unwrap_or("real")
     }
 
+    /// #171：这个进程能不能真发消息（faux，或至少绑上了一个带模型的真供应商）。
+    /// 没装运行时（只读装配 / 测试 router）回 `false` —— 那种进程连轮次都起不了。
+    pub fn provider_configured(&self) -> bool {
+        self.runtime()
+            .map(|runtime| runtime.provider_configured)
+            .unwrap_or(false)
+    }
+
     /// 装配出来的编目（`#129`：真装配下是**已绑定供应商**的模型清单）。
     ///
     /// 没有装配（只读/测试 router）时是 `None` —— 那时编目走文件/内联/元素组投影，
