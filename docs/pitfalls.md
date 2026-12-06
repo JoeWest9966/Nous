@@ -1437,3 +1437,7 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：加 rust-cache（`workspaces: repo`）+ `concurrency.cancel-in-progress`（按 `github.ref` 分组）
   + `boundary` 只跑一次、摘要写 `$GITHUB_STEP_SUMMARY`。中间迭代别靠 CI：
   `cargo test -p <crate> --test <目标>` 十几秒。
+- **实测复盘（同日，run 47613648109）**：缓存 `full match: true` 真命中（375MB），但只省 68 秒
+  （编译段 254s → 186s）。rust-cache 会设 `CARGO_INCREMENTAL=0`，缓存 `.rlib` 不缓存增量产物；
+  链接 ~50 个 test binary 与 249s 的测试段完全不受益。**总账 17m40s → 13m21s 的 4m19s 里，
+  2m30s 来自 boundary 去重，缓存只占 68s。** 别把「加缓存」当成万能提速。
