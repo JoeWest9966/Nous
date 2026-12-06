@@ -38,8 +38,25 @@ head -c 32 /dev/urandom | base64 > token && chmod 600 token
 | `docs/` | spec、storage、plugins、deploy 等设计与判据文档 |
 | `wire.md` | 协议契约（客户端与服务端共享的唯一真相） |
 | `SOURCES.md` | 提货台账：哪个文件来自上游哪条路径（有机器判据） |
-| `scripts/` | verify.sh（判据总入口）、deploy.sh、judge.sh |
+| `scripts/` | verify.sh（判据总入口）、deploy.sh、judge.sh、tag-release.sh（发版打 tag） |
 | `vendor/pi-env-daemon` | 上游 daemon 的逐字节原样拷贝（只 build 不改） |
+
+## 发版
+
+**Release 正文 = tag 的注释**（`package.yml` 从 annotated tag 的 `%(contents)` 取），
+所以别手打 `git tag v0.1.52`（轻量 tag，页面上一行都没有）：
+
+```bash
+scripts/tag-release.sh --dry-run          # 只看草稿：版本号、按 type 分组的提交、验收数字
+scripts/tag-release.sh                    # 草稿 → $EDITOR 改 → 确认后打 annotated tag
+scripts/tag-release.sh --version 0.1.52   # 显式指定版本号（默认「上一个 tag 的 patch + 1」）
+```
+
+脚本只打本地 tag，**不推送**，也不 bump 版本号。它推之前检查：工作树干净、在 `main` 上、
+与 `origin/main` 同步、tag 不存在、版本只增不减、范围里有提交、正文非空且占位符已改。
+版本号三处要同步（`Cargo.toml` / `plugin-versions.json` / tag），脚本发现不一致会提示。
+
+推 `git push origin v0.1.52` 之后 CI 出 musl 产物并把正文发成 Release。
 
 ## 开发方式
 

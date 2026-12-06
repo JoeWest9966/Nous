@@ -37,7 +37,11 @@ jobs:
     timeout-minutes: 90
 
     steps:
+      # `fetch-tags: true` 是为了「发正式 Release」那步：默认 fetch-depth 1 不拉 tag，
+      # 而正文要从 annotated tag 的 `%(contents)` 里读。
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
 
       # 跟 `docs/deploy.md` 里 asus 需要的两样一致：musl 的 std + musl-gcc。
       # 其余是 openssl-free 的：这个仓用 rustls + ring + bundled sqlite（见 Cargo.lock）。
@@ -109,6 +113,11 @@ jobs:
                 [ -n "$old" ] && gh release delete-asset ci "$old" -y
               done
 
+      # Release 正文 = annotated tag 的注释 + 这段部署尾巴。
+      # 为什么不是 `--generate-notes`：我们的提交大多直接进 main（没有 PR），
+      # `--generate-notes` 只认 PR 标题，页面上就只剩一行（v0.1.49–v0.1.51 就是这样）。
+      # tag 注释由 `scripts/tag-release.sh` 生成并人工过一遍，比提交列表更像「发布说明」。
+      # `fetch-tags: true` 是必需的：默认 fetch-depth 1 不拉 tag，`%(contents)` 读不到。
       - name: 发正式 Release（打 tag）
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -116,7 +125,18 @@ jobs:
           NAME: ${{ steps.assets.outputs.name }}
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          git fetch --force --tags origin
+          BODY="$(git tag -l --format='%(contents)' "$TAG")"
+          if [ -z "${BODY//[[:space:]]/}" ]; then
+            BODY="$(git log -1 --format='%s%n%n%b' "$TAG")"
+            echo "::warning::tag $TAG 没有注释，退回用提交信息当正文（下次用 scripts/tag-release.sh）"
+          fi
+          {
+            printf '%s\n\n---\n\n' "$BODY"
+            printf 'musl 静态产物。部署：`NOUS_APP_BIN=%s scripts/deploy.sh`，再 `scripts/deploy-check.sh --wait=300` 验收。\n' "$NAME"
+          } > /tmp/release-body.md
           gh release create "$TAG" \
             --title "$TAG" \
-            --notes "musl 静态产物。部署：\`NOUS_APP_BIN=$NAME scripts/deploy.sh\`，再 \`scripts/deploy-check.sh --wait=300\` 验收。" \
+            --notes-file /tmp/release-body.md \
             "$NAME" "$NAME.sha256" "$NAME.licenses.tar.gz"
