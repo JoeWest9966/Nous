@@ -16,7 +16,7 @@ use pi_chord::delta::draft::Draft;
 use pi_chord::delta::{Op, Revision, Seg};
 use pi_durable::harness::generation::live_record;
 use pi_durable::harness::partial::PartialChanges;
-use pi_durable::harness::project::{message_changes, tool_changes, ToolChange};
+use pi_durable::harness::project::{message_changes, run_left, tool_changes, ToolChange};
 use pi_durable::session::publish::{CommitChange, DocumentCommitChange};
 use pi_durable::storage::import::ImportedStore;
 use pi_durable::types::DocumentRecord;
@@ -796,4 +796,71 @@ fn tool_events_are_zero_outside_a_live_tools_change() {
         )])),
     });
     assert!(tool_changes(&change).expect("不报错").is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// run_left（#170）：run 离场是「这一轮跑完了」的投影信号
+// ---------------------------------------------------------------------------
+
+fn run_left_of(value: Value, ops: &[Op]) -> bool {
+    run_left(&live_change(value, ops)).expect("run_left 不该失败")
+}
+
+/// 删 `run` / 置 `null` / 整根换掉后没有 `run` —— 三种离场形状都算。
+#[test]
+fn removing_the_run_key_marks_the_turn_as_left() {
+    // 批后 `pi.live` 只剩 `{}`（终态提交的真实形状：`("run", None)` → `d ["run"]`）。
+    assert!(run_left_of(json!({}), &[Op::Remove(vec![Seg::key("run")])]));
+    assert!(run_left_of(json!({}), &[Op::Set(vec![Seg::key("run")], Value::Null)]));
+    // 整根替换后没有 `run` 也算（批前有没有不可知；快照是替换基线，多一帧不伤语义）。
+    assert!(run_left_of(json!({}), &[Op::Replace(json!({}))]));
+}
+
+/// run 还在 / 只动子路径 / 空批 —— 都不是离场。
+#[test]
+fn a_live_run_or_a_sub_path_removal_is_not_a_leave() {
+    // run 还在（流式期间每 16ms 一发的提交都长这样）：不用解 op 就该判否。
+    let running = json!({ "run": { "taskId": 3, "inputs": [] } });
+    assert!(!run_left_of(
+        running,
+        &[Op::Set(vec![Seg::key("run"), Seg::key("turns")], json!(2))]
+    ));
+    // run 子路径的删除不是 run 离场。
+    assert!(!run_left_of(
+        json!({}),
+        &[Op::Remove(vec![Seg::key("run"), Seg::key("inputs")])]
+    ));
+    // `generation` 的删除（终态提交里常和 run 一起删，但单看这条 op 不算）。
+    assert!(!run_left_of(json!({}), &[Op::Remove(vec![Seg::key("generation")])]));
+    // 空批（文档刚建）不算。
+    assert!(!run_left_of(json!({}), &[]));
+}
+
+/// 非 `pi.live` 文档 / `Retire` / 非文档改动，一律不是离场。
+#[test]
+fn run_left_is_false_outside_a_live_document_change() {
+    let mut record = live_document();
+    record.kind = "pi.inbox".to_string();
+    let inbox = CommitChange::Document(DocumentCommitChange::Change {
+        record,
+        conversation_id: Some(2),
+        version: 1,
+        value: json!({}),
+        ops: Value::Array(Encoder::new().encode(&[Op::Remove(vec![Seg::key("run")])])),
+    });
+    assert!(!run_left(&inbox).expect("投影"), "pi.inbox 上删 run 不算离场");
+
+    let retire = CommitChange::Document(DocumentCommitChange::Retire {
+        record: live_document(),
+        conversation_id: Some(2),
+    });
+    assert!(!run_left(&retire).expect("投影"), "Retire 不算离场");
+
+    let entry = CommitChange::Entry(
+        serde_json::from_value::<pi_durable::types::EntryRecord>(json!({
+            "id": 12, "conversationId": 2, "kind": "pi.assistant"
+        }))
+        .expect("entry 形状"),
+    );
+    assert!(!run_left(&entry).expect("投影"), "entry 改动不算离场");
 }

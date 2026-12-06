@@ -16,7 +16,38 @@ use nous_wire::{Generation, RemoteEvent};
 use pi_durable::tasks::signals::{memo_consumed, memo_expired, parse_memo_name};
 use serde_json::{json, Value};
 
-use crate::source::SnapshotView;
+use crate::error::{Result, SessionError};
+use crate::source::{SessionSource, SnapshotView};
+
+/// 首帧（或轮内 run 离场那一帧）+ 它对应的切点 `seq`（信封用）。
+///
+/// 快照的 `seq` 永远是**切点**：轮内补推的那帧也一样 —— 它是在那次提交发布之后、
+/// 下一次提交之前读的，切点就是 run 离场那次提交。
+pub(crate) struct SnapshotFrame {
+    pub(crate) event: RemoteEvent,
+    pub(crate) seq: Option<i64>,
+}
+
+/// 组一帧快照：会话值 + 同一切点的 [`SnapshotView`]。只负责 404 与「会话值怎么序列化」，
+/// 形状在 [`event`]。
+///
+/// 调用方有两处：SSE 首帧（`routes`）与 run 离场补推（`observer`，`#170`）。
+/// 后者在提交观察者的同步回调里调 —— 那里只读库（每次新开只读连接），不碰写路径。
+pub(crate) fn frame(source: &dyn SessionSource, id: i64) -> Result<SnapshotFrame> {
+    let session = source
+        .sessions()?
+        .into_iter()
+        .find(|item| item.id == id)
+        .ok_or_else(|| SessionError::NotFound(format!("session {id} not found")))?;
+    let session = serde_json::to_value(&session)
+        .map_err(|error| SessionError::Internal(format!("serialize session: {error}")))?;
+    let view = source.snapshot_view(id)?;
+    let seq = view.seq;
+    Ok(SnapshotFrame {
+        event: event(session, view),
+        seq,
+    })
+}
 
 /// 组装首帧。
 pub fn event(session: Value, view: SnapshotView) -> RemoteEvent {

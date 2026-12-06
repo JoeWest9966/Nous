@@ -626,7 +626,7 @@ async fn events<H: Host>(
         return Err(SessionError::NotFound(format!("session {id} not found")));
     }
     let subscription = host.hub().subscribe(id);
-    let snapshot = snapshot(&*source, id)?;
+    let snapshot = crate::snapshot::frame(&*source, id)?;
 
     let (raw_tx, raw_rx) = mpsc::channel(256);
     tokio::spawn(forward(subscription, raw_tx));
@@ -761,30 +761,6 @@ async fn encode_with_backpressure(
             return;
         }
     }
-}
-
-/// 首帧：会话值 + [`crate::source::SnapshotView`]（同一份切点）交给
-/// [`crate::snapshot::event`] 拼。这个函数只负责 404 与「会话值怎么序列化」。
-fn snapshot(source: &dyn SessionSource, id: i64) -> Result<SnapshotFrame> {
-    let session = source
-        .sessions()?
-        .into_iter()
-        .find(|item| item.id == id)
-        .ok_or_else(|| SessionError::NotFound(format!("session {id} not found")))?;
-    let session = serde_json::to_value(&session)
-        .map_err(|error| SessionError::Internal(format!("serialize session: {error}")))?;
-    let view = source.snapshot_view(id)?;
-    let seq = view.seq;
-    Ok(SnapshotFrame {
-        event: crate::snapshot::event(session, view),
-        seq,
-    })
-}
-
-/// 首帧 + 它对应的提交 `seq`（信封用）。
-struct SnapshotFrame {
-    event: RemoteEvent,
-    seq: Option<i64>,
 }
 
 /// 广播 → mpsc。`Lagged` 表示客户端落后超过缓冲：补丁流已断，**断开连接**让客户端

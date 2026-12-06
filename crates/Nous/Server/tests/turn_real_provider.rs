@@ -498,7 +498,7 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         nous_server::ImportedSource::open(&path).unwrap(),
         commands.clone(),
     );
-    commands.attach(SessionObserver::new(state.hub().clone()));
+    commands.attach(SessionObserver::new(state.hub().clone(), state.source().clone()));
     let state = state
         .with_runtime(Arc::new(assembled))
         .with_models(catalog_with_default("catalog", "sse-model"));
@@ -529,9 +529,19 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {body}");
 
-    let mut types = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while types.iter().filter(|t| *t == "message_end").count() < 1 && tokio::time::Instant::now() < deadline {
+    let mut seen: Vec<(String, Value)> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    // 收齐两样才算完：`message_end`（增量收场）+ 它之后的那帧 `snapshot`（#170：
+    // run 离场补帧 —— 客户端不重连也能认「这一轮跑完了」）。
+    loop {
+        let settled = |seen: &Vec<(String, Value)>| {
+            let end = seen.iter().position(|(kind, _)| kind == "message_end");
+            let snap = seen.iter().position(|(kind, _)| kind == "snapshot");
+            matches!((end, snap), (Some(end), Some(snap)) if snap > end)
+        };
+        if settled(&seen) || tokio::time::Instant::now() >= deadline {
+            break;
+        }
         let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
             .await
             .expect("帧 3 秒内到")
@@ -541,15 +551,28 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(frame) = serde_json::from_str::<Value>(data) {
                     if let Some(kind) = frame["type"].as_str() {
-                        types.push(kind.to_string());
+                        seen.push((kind.to_string(), frame));
                     }
                 }
             }
         }
     }
     for expected in ["message_start", "message_end", "entry_appended"] {
-        assert!(types.iter().any(|seen| seen == expected), "缺 {expected}：{types:?}");
+        assert!(seen.iter().any(|(kind, _)| kind == expected), "缺 {expected}：{seen:?}");
     }
+    let end_at = seen.iter().position(|(kind, _)| kind == "message_end").expect("message_end 已收");
+    let snap_at = seen.iter().position(|(kind, _)| kind == "snapshot").expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
+    assert!(snap_at > end_at, "补帧必须在增量之后：{seen:?}");
+    let snapshot = &seen[snap_at].1;
+    assert!(
+        snapshot["live"]["run"].is_null(),
+        "补帧里 run 必须已经离场：{}",
+        snapshot["live"]
+    );
+    assert_eq!(snapshot["sessionId"], json!(1), "补帧要挂回会话：{snapshot}");
+    let end_seq = seen[end_at].1["seq"].as_i64().unwrap_or_default();
+    let snap_seq = snapshot["seq"].as_i64().expect("补帧带切点 seq");
+    assert!(snap_seq >= end_seq, "切点不早于增量：snapshot seq {snap_seq} vs message_end seq {end_seq}");
 }
 
 /// waitMs=0 与负数的判据：0 立即 202；负数/非数字 400。

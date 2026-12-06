@@ -30,6 +30,8 @@ tokio-util = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# 判据里构造编码后的 ops（真实 publication 的线上形状）：仅测试用，不进契约面。
+pi-chord = { workspace = true }
 nous-env-local = { workspace = true }
 nous-runtime = { workspace = true }
 nous-tools = { workspace = true }

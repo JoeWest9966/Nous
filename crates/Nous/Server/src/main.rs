@@ -312,7 +312,7 @@ async fn run() -> Result<(), RunError> {
     let toggles = nous_device::toggles::ModuleToggles::open(data_root.as_deref())
         .map_err(|error| RunError::Failed(format!("module toggles: {error}").into()))?;
     let state = state.with_module_toggles(toggles);
-    commands.attach(SessionObserver::new(state.hub().clone()));
+    commands.attach(SessionObserver::new(state.hub().clone(), state.source().clone()));
 
     // spec §3.4：监听地址是本进程自己的配置，不是「服务器地址发现」。生产配置里
     // 不许出现 `NOUS_SERVER_ADDR`（spec ch1 判据 11：发现唯一，走 resolve），所以
