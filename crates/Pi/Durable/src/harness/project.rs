@@ -38,6 +38,47 @@ use super::generation::LIVE_KIND;
 use super::HarnessError;
 use crate::session::publish::{CommitChange, DocumentCommitChange};
 
+/// 这一批 op 是否把 `pi.live.run` 拿掉了（`Remove` / 置 `null` / 整根换掉后没有 `run`）。
+/// `#170`：run 离场是「这一轮跑完了」的投影信号，SSE 观察者据此在同一条连接上补推一帧
+/// `snapshot`。
+///
+/// 先看**批后**的 `value`：`run` 还在就不用解 op（流式期间每 16ms 都有 `pi.live` 提交，
+/// 白解一遍是热路径上的纯开销）。`run` 不在才解这批 op，确认**是这一批**拿掉的 ——
+/// 只看批后会漏掉「本来就没有」的安静提交，每个都补一帧快照就是刷屏。
+pub fn run_left(change: &CommitChange) -> Result<bool, HarnessError> {
+    let CommitChange::Document(DocumentCommitChange::Change {
+        record,
+        value,
+        ops,
+        ..
+    }) = change
+    else {
+        return Ok(false);
+    };
+    if record.kind != LIVE_KIND {
+        return Ok(false);
+    }
+    if value.get("run").map(|run| !run.is_null()).unwrap_or(false) {
+        return Ok(false);
+    }
+    let wire = ops
+        .as_array()
+        .ok_or_else(|| HarnessError::Shape("publication ops is not an array".to_string()))?;
+    let decoded = Decoder::new()
+        .decode(wire)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    let run_path = [Seg::key("run")];
+    Ok(decoded.iter().any(|op| match op {
+        Op::Remove(path) => path.as_slice() == run_path.as_slice(),
+        Op::Set(path, replacement) => {
+            path.as_slice() == run_path.as_slice() && replacement.is_null()
+        }
+        // 整根替换后没有 `run`：批前有没有 run 不可知，但快照是替换基线，多一帧不伤语义。
+        Op::Replace(root) => root.get("run").map(|run| run.is_null()).unwrap_or(true),
+        _ => false,
+    }))
+}
+
 /// 一条 commit 改动的投影结果。
 ///
 /// 不产出消息帧的格子返回**空 vec**（不是 `Err`）：那是有意的语义，不是失败。只有 publication

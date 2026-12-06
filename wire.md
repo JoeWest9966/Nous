@@ -569,7 +569,7 @@ cacheWrite / reasoning 分项和 cost。
 
 | type | 我们依赖什么 | 备注 |
 |---|---|---|
-| `snapshot` | `generation?.message`；`entries[].model[].timestamp`；另有 `live` / `tasks` / `submissions` / `documents` / `signals` / `context`（见下面「首帧」一节） | 重连第一帧 + **完整基线**（同一读事务、同一 `seq` 切点）。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
+| `snapshot` | `generation?.message`；`entries[].model[].timestamp`；另有 `live` / `tasks` / `submissions` / `documents` / `signals` / `context`（见下面「首帧」一节） | 重连第一帧 + **完整基线**（同一读事务、同一 `seq` 切点）；**run 离场的那次提交也会在同一条连接上补推一帧**（#170，见下面「轮内终态信号」）。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
 | `message_start` | `message.role === "assistant"` | user/system 也发，只有 assistant 该开口一个气泡 |
 | `message_update` | `changes[]` | 见下 |
 | `message_end` | `entry.kind === "pi.assistant"` 时收尾 | 助手气泡结束，把攒的字定稿 |
@@ -578,6 +578,14 @@ cacheWrite / reasoning 分项和 cost。
 | `task_failed` | `message` `taskId` | 只在任务进入终态且 `outcome.status == "failed"` 时发；中途状态与成功的终态都不发 |
 | `tool_execution_start` | `toolCallId` `toolName` | 开一个工具卡片 |
 | `tool_execution_update` | `toolCallId` `output` | `output.append` / `output.set` 追加 / 覆盖 |
+
+#### 轮内终态信号（#170）
+
+`run` 离场的那次提交（正常答完 / abort / 失败收场都算），服务端在这份提交自己的帧之后、
+**同一条连接上**再推一帧 `snapshot`，切点就是那次提交（`seq` 与增量帧同源）。客户端不用
+重连、也不用等读流超时，就能认「这一轮跑完了」—— 快照里 `live.run` 已不在。它是替换
+基线，老客户端按普通 `snapshot` 处理即可，不新增事件族；也不改变「seq 跳号不是丢帧」的
+规则。run 还在的提交不补（流式期间每 16ms 都有提交，别每帧都刷基线）。
 
 #### 帧信封：`sessionId` + `seq`（#156）
 

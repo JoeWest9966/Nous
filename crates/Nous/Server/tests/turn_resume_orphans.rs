@@ -243,7 +243,7 @@ async fn a_restart_resumes_the_half_written_answer_on_the_same_submission() {
         nous_server::ImportedSource::open(&path).unwrap(),
         commands.clone(),
     );
-    commands.attach(SessionObserver::new(state.hub().clone()));
+    commands.attach(SessionObserver::new(state.hub().clone(), state.source().clone()));
     let state = state
         .with_runtime(runtime(slow_provider(), session))
         .with_models(catalog_with_default("catalog", "resume-model"));

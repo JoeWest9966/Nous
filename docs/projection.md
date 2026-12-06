@@ -125,3 +125,17 @@ fixture 机器查证（`python3` + `sqlite3.connect('file:…?mode=ro', uri=True
 op 就发一帧" → 0 帧负向红。
 
 ---
+
+## 4 run 离场 → 补一帧 `snapshot`（#170）
+
+`pi.live` 的改动除了 §2 的 `message_update` 与工具帧，还有一条**观察者级**的规则：这批 op
+把 `run` 拿掉（`d ["run"]` / `s ["run"] null` / 整根换掉后没有 `run`）时，
+`nous-sessions/src/observer.rs` 在这份 publication 自己的帧之后、**同一条 SSE 连接上**补推
+一帧 `snapshot`（切点 = 那次提交，`pi_durable::harness::project::run_left` 判定）。这是
+「这一轮跑完了」的轮内终态信号 —— 客户端不重连、不等读流超时就能收场。
+
+- run 还在的提交不补：批后 `value.run` 非空就直接判否，不解 op（流式热路径每 16ms 一发）。
+- 只认**顶层** `run` 键的离场；子路径（`run.inputs` 一类）不算。
+- 判据：`pi-durable` 的 `run_left` 真值表（`tests/harness_projection.rs`）+
+  观察者帧序（`nous-sessions/tests/run_exit_snapshot.rs`）+
+  端到端真 SSE 流（`nous-server/tests/turn_real_provider.rs`）。

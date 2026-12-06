@@ -228,7 +228,7 @@ impl AppState {
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
         });
-        commands.attach(SessionObserver::new(state.hub.clone()));
+        commands.attach(SessionObserver::new(state.hub.clone(), state.source.clone()));
         Ok(state)
     }
 
