@@ -197,15 +197,22 @@ fn unreadable_directory_is_forbidden_not_a_server_error() {
     std::fs::create_dir(&secret).unwrap();
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    // root 会穿透权限位，所以必须让 setpriv 把测试二进制降成 nobody 再跑请求。
+    // root 会穿透权限位，所以 root 下必须让 setpriv 把测试二进制降成 nobody 再跑请求。
+    // **已经是非 root 就不用降**：000 目录对本进程本来就读不进去，再 setpriv 只会
+    // `setresuid failed: Operation not permitted`（GitHub Actions 的 `runner` 用户就是这样，
+    // 2026-12-06 CI 真红过一次）。两种身份都落到「非 root 进程请求 000 目录 → 403」。
     let exe = std::env::current_exe().unwrap();
-    let result = Command::new("/usr/bin/setpriv")
-        .args([
-            "--reuid=65534",
-            "--regid=65534",
-            "--clear-groups",
-        ])
-        .arg(&exe)
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut command = if is_root {
+        let mut command = Command::new("/usr/bin/setpriv");
+        command
+            .args(["--reuid=65534", "--regid=65534", "--clear-groups"])
+            .arg(&exe);
+        command
+    } else {
+        Command::new(&exe)
+    };
+    let result = command
         .arg("--exact")
         .arg("permission_probe_test")
         .arg("--nocapture")
