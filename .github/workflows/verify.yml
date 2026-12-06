@@ -4,12 +4,15 @@ name: verify
 # spec 的唯一真相在同一个仓的 `spec/kernel-rust` 分支，这里 checkout 到 `spec/`，
 # 让 `scripts/judge.sh` 的 EX 编号自检（EX-57）在 CI 上是**真判**，不是"两端都空"的假绿。
 #
-# 耗时账（2026-12-06 实测一轮 16 分钟）：`cargo test --workspace` 522s 里 400+ 秒是
-# **冷编译**（33 个 crate，`verify.yml` 之前没有 rust-cache），`fixture` 165s、
+# 耗时账（2026-12-06 实测）：改动前一轮 17m40s，改动后 13m21s，省 4m19s。
+# `cargo test --workspace` 522s 里 400+ 秒是**冷编译**（33 个 crate），`fixture` 165s、
 # `boundary` 141s、`摘要` 又整份重跑一遍 `boundary` 再烧 141s。所以这里三件事：
-#   1. `Swatinem/rust-cache` —— 增量编译，改动小的轮次从 ~9 分钟掉到 ~2 分钟；
+#   1. `Swatinem/rust-cache` —— 命中后编译段 254s → 186s，**只省 68 秒**。rust-cache 会设
+#      `CARGO_INCREMENTAL=0`，缓存的是 `target/` 里的 `.rlib` 而非增量产物；依赖能复用，
+#      但 ~50 个 test binary 的**链接**和 249s 的**测试段**不受益。别指望它把一轮压到 2 分钟。
 #   2. `concurrency` —— 同分支连推时取消上一轮，别两轮同时烧同一份缓存；
 #   3. `boundary` 只跑**一次**，摘要从它自己的输出里取（`$GITHUB_STEP_SUMMARY`）。
+#      这条才是大头：省 2m30s（141s + 173s → 166s）。
 # 中间迭代不要靠 CI：`cargo test -p <crate> --test <目标>` 十几秒就能验完（见 docs/pitfalls.md）。
 
 on:
