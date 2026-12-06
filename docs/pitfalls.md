@@ -1451,3 +1451,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   tag ref 各 fetch 一次同名 tag —— `tag-release.sh` 那次改动顺手加上的（`main` 事件需要它）。
 - 解：`fetch-tags: ${{ !startsWith(github.ref, 'refs/tags/') }}`。tag 事件上不必拉 ——
   「发正式 Release」那步自己还有 `git fetch --force --tags origin` 兜底。
+
+## 2026-12-15 · 附录 A 的场景判据全部静默 SKIP
+
+**症状**：`./scripts/judge.sh EX-13` 永远打印 `SKIP: 判据执行器没编出来` 并 exit 0；换台干净机器也一样。
+
+**根因**：脚本的预编译命令里写了 `-p nous-app`，而 `nous-app` 是 `nous-server` 里的 **bin 目标**，
+不是包名 —— `cargo build` 以 101 退出，整条预编译失败（错误又被重定向进 `/dev/null`）。
+
+**解**：从列表里去掉 `-p nous-app`（`nous-server` 已经带它）；要单独构建 bin 用 `--bin nous-app`。
