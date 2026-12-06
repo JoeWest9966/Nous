@@ -1,6 +1,7 @@
 # 部署 nous-app（issue #52）
 
-一句版：在 asus 上 `scripts/deploy.sh`，一条命令装好；j1900 上 `scripts/deploy-check.sh --wait=300` 验收。
+一句版：在 asus 上 `scripts/deploy.sh`，一条命令装好；装完用 `GET /v1/device`（带 token）探针验收。
+（`deploy-check.sh` 已于 2026-12 删除：CI 已验过产物，线上只留探针，见 `decisions.md` 同日条。）
 
 **编译可以不在 asus 做**：静态产物在别的机器上编好后，`NOUS_APP_BIN=/path/to/nous-app scripts/deploy.sh`
 直接部署（跳过 `cargo build`，仍会校验「ELF + 静态链接」再搬）。这条给两种场合用：asus 上没装
@@ -110,23 +111,15 @@ rsync 到版本目录 → 写 manifest → `ln -sfn current` → unit 快照 + �
 > 上线当天第一个 `bash` 工具会是 `EACCES`：`/srv/nous/work` 首版是空目录，`nous` 还没有
 > 可写的对象。那不是装坏了。脚本**不会** `chown`/`chgrp` 任何 `/opt/*` 仓。
 
-验收：
+验收（deploy-check.sh 已删，只留探针）：
 
 ```sh
-scripts/deploy-check.sh --wait=300   # j1900
 nous-app --version
 ssh j1900 sudo -n curl -s -H "authorization: Bearer $(sudo cat /etc/nous/token)" \
   http://127.0.0.1:4789/v1/device | jq '{version,build,target}'
 ```
 
-`--wait=300` 是判据 2c 的真等待：改坏库版本后服务必须 `failed`/`exit-code`，300 秒后
-`NRestarts` 不涨。回读 `/v1/device` **必须带 token**：无/错 token 都是 401（`/health` 不存在，别拿它当探针）。
-
-判据 16（#113，重启续写）会**真的起一轮生成再 `systemctl restart`**：它新建一条一次性探针会话
-（名字带 `deploy-check-113`，跑完留在库里，不自动 purge），要一个能长时间吐字的真 provider；
-没有模型 / 探针起不了轮时它打 `SKIP` 而不是绿。**这条判据 2026-11-30 交付时还没在 j1900 上跑过**
-（那台机器没有从开发机直连的凭据），第一次跑请连 `journalctl -u nous-app -n 50` 一起看：
-启动日志里应该有一行 `启动扫描：… 待接管 1 条`，紧接着是 `接管会话 N 的断点：…`。
+回读 `/v1/device` **必须带 token**：无/错 token 都是 401（`/health` 不存在，别拿它当探针）。
 
 ## 2 · 升级 / 幂等
 
@@ -185,7 +178,7 @@ ssh j1900 sudo -n systemctl edit nous-app
 # Environment=NOUS_LISTEN=0.0.0.0:4789
 ssh j1900 sudo -n systemctl daemon-reload
 ssh j1900 sudo -n systemctl restart nous-app
-scripts/deploy-check.sh --wait=300   # 跑 401 判据：无/错/空 token → 401
+# 跑 401 判据：无/错/空 token → 401（探针：curl 带/不带 token 各打一次 /v1/device）
 ```
 
 不要在 deploy.sh 里偷偷改这一行；判据 9b 会在改口前一直红。
@@ -248,7 +241,7 @@ Desk 写（运行期）。**后读的优先**，所以 Desk 改过的变量以 `
 
 | 判据 | 为什么不能自动化 / 怎么做 |
 |---|---|
-| 2c | 真 sleep 300 秒看 `NRestarts` 不涨；`deploy-check.sh --wait=300` 已把等待参数化，但跑它会真把服务拉停一次 |
+| 2c | 真 sleep 300 秒看 `NRestarts` 不涨（人工做：改坏库版本后等 300 秒；会真把服务拉停一次） |
 | 4 | 第一次部署时没有“上一版产物”；要等第二次升级后才有回退对象 |
 | 11 | 需要一个真流式会话；跑 deploy.sh 后断言 entries 条数不变，且拒绝信息打印 task id + conversation id |
 | 5 | `--uninstall` / `--purge` 会真停服务并删数据，不在自检脚本里自动跑 |

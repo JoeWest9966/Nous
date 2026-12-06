@@ -139,7 +139,7 @@ jobs:
           fi
           {
             printf '%s\n\n---\n\n' "$BODY"
-            printf 'musl 静态产物。部署：`NOUS_APP_BIN=%s scripts/deploy.sh`，再 `scripts/deploy-check.sh --wait=300` 验收。\n' "$NAME"
+            printf 'musl 静态产物。部署：`NOUS_APP_BIN=%s scripts/deploy.sh`，装完用 `GET /v1/device`（带 token）探针验收。\n' "$NAME"
           } > /tmp/release-body.md
           gh release create "$TAG" \
             --title "$TAG" \

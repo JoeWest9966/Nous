@@ -54,7 +54,6 @@ env -u CARGO_TARGET_DIR ./scripts/verify.sh     # 唯一的"做完了"定义（�
 ./scripts/layer-paths.sh kernel                 # 取某一层的模块路径
 env -u CARGO_TARGET_DIR ./scripts/deploy.sh     # 编 musl → 送 j1900 → 装 unit → 重启
 NOUS_APP_BIN=/path/nous-app ./scripts/deploy.sh # 用现成静态产物（编译在别处做），跳过编译
-ssh j1900 '…' scripts/deploy-check.sh --wait=20 # 部署后的真行为判据（在 j1900 上跑）
 ```
 
 `env -u CARGO_TARGET_DIR` 不是装饰：这台机器的全局值指向仓外，不摘掉产物就落在别处。
