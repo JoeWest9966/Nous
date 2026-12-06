@@ -1390,3 +1390,40 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   只改 `Cargo.toml` 不会带着它一起走；v0.1.51 的发版提交只改了 `Cargo.toml`。
 - 解：版本 bump 时同一提交里补 `python3 scripts/plugin-versions.py --write-json` 并提交
   `plugin-versions.json`；`scripts/tag-release.sh` 会在打 tag 前把这条差异喊出来。
+
+## 2026-12-05 · 发版只改 `Cargo.toml`，两份 wire 快照和上游清单留在旧号
+
+- 症状：`v0.1.51` 的 `verify` 在 `capabilities_declares_modules_and_reasons` /
+  `device_response_pins_client_shape` 红，diff 只有 `server.version` / `node` 两处
+  `0.1.50` → `0.1.51`；`scripts/verify.sh` 的 0e 段（`--json-check`）也会报
+  `release: 文件 '0.1.50' ≠ 盘上 '0.1.51'`。
+- 根因：`release:` 提交只动了 `[workspace.package] version`。这三处是**同一次涨版的副本**：
+  两份快照钉 `env!("CARGO_PKG_VERSION")`，`plugin-versions.json` 的 `release` 也是它。
+- 解：涨版时一起改（快照从失败输出的 `actual` 取，别手敲；`plugin-versions.json` 跑
+  `scripts/plugin-versions.py --write-json`），再复跑全 workspace + `verify.sh` 确认绿。
+
+## 2026-12-06 · 沙盒路径用 `with_file_name`：所有判据开同一个 `/tmp/audit.db`
+
+- 症状：`cargo test --workspace` 里 `library-extend --test hook_frames` 偶发
+  `open audit db: Spawn("open db: storage sqlite: ... database is locked")`，单跑常绿。
+- 根因：`root` 是 `/tmp/nous-hook-<tag>-<pid>-<n>.sqlite`（当成目录用），而
+  `root.with_file_name("audit.db")` 把**文件名整个换掉、目录留在 `/tmp`** ——
+  10 条判据共用 `/tmp/audit.db`，并行就抢同一把 sqlite 锁。
+- 解：沙盒根去掉 `.sqlite` 后缀，库用 `root.join(...)` 落进本沙盒；判据里
+  `with_file_name` 只对「同目录换文件名」成立，对「目录 + 文件名」混用的路径是陷阱。
+
+## 2026-12-06 · 降权判据无条件 `setpriv`：CI 的 `runner` 本来就非 root
+
+- 症状：`fs_dirs::unreadable_directory_is_forbidden_not_a_server_error` 在 GitHub Actions 上
+  `rc=Some(127) stderr=setpriv: setresuid failed: Operation not permitted`，本地 root 跑却绿。
+- 根因：判据无条件 `setpriv --reuid=65534`，而 runner 没有 CAP_SETUID；降权失败 = 探针没跑。
+- 解：`geteuid() == 0` 才 setpriv，本来非 root 就直接跑 —— 两种身份验的都是「000 目录 → 403」。
+
+## 2026-12-06 · 帧子进程 `env_clear()`：裸 `node` 起不来，判据红成「文档不在库」
+
+- 症状：所有 codemode 判据红在 `run 文档不在库（task 901）` / `index out of bounds` /
+  `Terminal vs Waiting`，换台机器换个红法（编译机 `/usr/local/bin/node`、CI `/usr/bin/node`）。
+- 根因：`FrameProc::spawn_frame_process` 为隔离 `env_clear()`，`NodeHostSpawner` 传的是裸名字
+  `"node"`，execvp 在空环境里没有 PATH 可查 → 宿主进程压根没起来。
+- 解：`resolved_program()` 在**父进程**里按 PATH 解析成绝对路径再传给 `Command`；
+  带分隔符的值原样用，找不到就保留原值让 spawn 报 ENOENT。

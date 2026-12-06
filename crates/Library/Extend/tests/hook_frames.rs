@@ -74,7 +74,7 @@ struct Sandbox {
 impl Sandbox {
     fn new(tag: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
-            "nous-hook-{tag}-{}-{}.sqlite",
+            "nous-hook-{tag}-{}-{}",
             std::process::id(),
             NEXT_DB.fetch_add(1, Ordering::SeqCst)
         ));
@@ -85,8 +85,11 @@ impl Sandbox {
         std::fs::create_dir_all(&exts).expect("mkdir exts");
         std::fs::create_dir_all(&artifacts).expect("mkdir artifacts");
         std::fs::create_dir_all(&probe).expect("mkdir probe");
-        let db = root.with_file_name("session.db");
-        let audit_db = root.with_file_name("audit.db");
+        // 必须 `join` 进**本沙盒**目录：`with_file_name` 会把目录换掉，两个库都落到
+        // `/tmp/audit.db` —— 那是全文件共用的一个路径，并行判据同时开库就 `database is locked`
+        // （2026-12-06 CI 真红过一次）。
+        let db = root.join("session.db");
+        let audit_db = root.join("audit.db");
         let sandbox = Self {
             root,
             exts,
