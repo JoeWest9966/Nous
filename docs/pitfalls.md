@@ -1441,3 +1441,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   （编译段 254s → 186s）。rust-cache 会设 `CARGO_INCREMENTAL=0`，缓存 `.rlib` 不缓存增量产物；
   链接 ~50 个 test binary 与 249s 的测试段完全不受益。**总账 17m40s → 13m21s 的 4m19s 里，
   2m30s 来自 boundary 去重，缓存只占 68s。** 别把「加缓存」当成万能提速。
+
+## 2026-12-06 · tag 触发的 package：`fetch-tags: true` 与「已在 tag 上」冲突
+
+- 症状：`v0.1.52` 的 `package` 在 checkout 就红：
+  `fatal: Cannot fetch both <sha> and refs/tags/v0.1.52 to refs/tags/v0.1.52`；`main` 上的
+  同名 workflow 却是绿的。
+- 根因：tag 事件上 checkout 本来就在 `refs/tags/<tag>`，`fetch-tags: true` 又让它按 sha 和
+  tag ref 各 fetch 一次同名 tag —— `tag-release.sh` 那次改动顺手加上的（`main` 事件需要它）。
+- 解：`fetch-tags: ${{ !startsWith(github.ref, 'refs/tags/') }}`。tag 事件上不必拉 ——
+  「发正式 Release」那步自己还有 `git fetch --force --tags origin` 兜底。

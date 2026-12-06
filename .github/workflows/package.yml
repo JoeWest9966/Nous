@@ -39,9 +39,14 @@ jobs:
     steps:
       # `fetch-tags: true` 是为了「发正式 Release」那步：默认 fetch-depth 1 不拉 tag，
       # 而正文要从 annotated tag 的 `%(contents)` 里读。
+      #
+      # **只在非 tag 事件上拉**：tag 触发时 checkout 已经在 `refs/tags/vX.Y.Z` 上，再
+      # `fetch-tags: true` 会让它去 fetch 同一个名字两次（一次按 sha、一次按 tag ref），
+      # 报 `fatal: Cannot fetch both <sha> and refs/tags/vX.Y.Z to refs/tags/vX.Y.Z`
+      # —— `v0.1.52` 第一次打 tag 就栽在这（2026-12-06）。tag 事件上 tag 本来就已在本地。
       - uses: actions/checkout@v4
         with:
-          fetch-tags: true
+          fetch-tags: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       # 跟 `docs/deploy.md` 里 asus 需要的两样一致：musl 的 std + musl-gcc。
       # 其余是 openssl-free 的：这个仓用 rustls + ring + bundled sqlite（见 Cargo.lock）。
