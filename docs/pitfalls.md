@@ -1384,3 +1384,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   两份快照钉 `env!("CARGO_PKG_VERSION")`，`plugin-versions.json` 的 `release` 也是它。
 - 解：涨版时一起改（快照从失败输出的 `actual` 取，别手敲；`plugin-versions.json` 跑
   `scripts/plugin-versions.py --write-json`），再复跑全 workspace + `verify.sh` 确认绿。
+
+## 2026-12-06 · 沙盒路径用 `with_file_name`：所有判据开同一个 `/tmp/audit.db`
+
+- 症状：`cargo test --workspace` 里 `library-extend --test hook_frames` 偶发
+  `open audit db: Spawn("open db: storage sqlite: ... database is locked")`，单跑常绿。
+- 根因：`root` 是 `/tmp/nous-hook-<tag>-<pid>-<n>.sqlite`（当成目录用），而
+  `root.with_file_name("audit.db")` 把**文件名整个换掉、目录留在 `/tmp`** ——
+  10 条判据共用 `/tmp/audit.db`，并行就抢同一把 sqlite 锁。
+- 解：沙盒根去掉 `.sqlite` 后缀，库用 `root.join(...)` 落进本沙盒；判据里
+  `with_file_name` 只对「同目录换文件名」成立，对「目录 + 文件名」混用的路径是陷阱。
