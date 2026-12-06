@@ -3,10 +3,24 @@ name: verify
 # 编码仓的 CI。spec 不在本仓（`docs/spec/README.md` 只留指针）：
 # spec 的唯一真相在同一个仓的 `spec/kernel-rust` 分支，这里 checkout 到 `spec/`，
 # 让 `scripts/judge.sh` 的 EX 编号自检（EX-57）在 CI 上是**真判**，不是"两端都空"的假绿。
+#
+# 耗时账（2026-12-06 实测一轮 16 分钟）：`cargo test --workspace` 522s 里 400+ 秒是
+# **冷编译**（33 个 crate，`verify.yml` 之前没有 rust-cache），`fixture` 165s、
+# `boundary` 141s、`摘要` 又整份重跑一遍 `boundary` 再烧 141s。所以这里三件事：
+#   1. `Swatinem/rust-cache` —— 增量编译，改动小的轮次从 ~9 分钟掉到 ~2 分钟；
+#   2. `concurrency` —— 同分支连推时取消上一轮，别两轮同时烧同一份缓存；
+#   3. `boundary` 只跑**一次**，摘要从它自己的输出里取（`$GITHUB_STEP_SUMMARY`）。
+# 中间迭代不要靠 CI：`cargo test -p <crate> --test <目标>` 十几秒就能验完（见 docs/pitfalls.md）。
 
 on:
   push:
   pull_request:
+
+# 同分支（或同 PR）连推：取消还在跑的旧一轮。`github.ref` 在 PR 上是 `refs/pull/N/merge`，
+# 所以 PR 与分支各自成组，互不误杀。
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -41,6 +55,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # 冷编译是这轮的大头（实测 522s 里 400+ 秒）。缓存 `target/` 与 registry：
+      # 命中时只重编改动的 crate。`workspaces: repo` 指到 checkout 的子目录。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: repo
+
       - name: cargo test --workspace
         working-directory: repo
         run: cargo test --workspace --quiet
@@ -67,13 +87,17 @@ jobs:
             exit 1
           fi
 
-      - name: 边界判据（spec 第 1 章 15 条）
+      # 边界判据**只跑一次**（之前 141s 跑两遍：一遍判据、一遍只为 `tail -3` 打数字）。
+      # 日志全量留在 step 输出里，摘要写进 `$GITHUB_STEP_SUMMARY` —— 点进 run 就能看到
+      # 「绿/红/SKIP 各多少条」，不用翻日志。
+      - name: 边界判据（spec 第 1 章 15 条）+ 摘要
         working-directory: repo
         # 现在只剩判据 1 红（nous-app 还没接 tools/runtime，T5 接线）；7b 已由 #41 变绿。
         # 这里不挡流水线，但红/绿/数字都会打在日志里 —— 别加 continue-on-error 之后就没人看。
         continue-on-error: true
-        run: ./scripts/verify.sh boundary
-
-      - name: 摘要（红/绿/SKIP 各多少条）
-        working-directory: repo
-        run: ./scripts/verify.sh boundary 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | tail -3
+        run: |
+          set -o pipefail
+          ./scripts/verify.sh boundary 2>&1 \
+            | sed 's/\x1b\[[0-9;]*m//g' \
+            | tee /tmp/nous-boundary-ci.log
+          tail -3 /tmp/nous-boundary-ci.log >> "$GITHUB_STEP_SUMMARY"
