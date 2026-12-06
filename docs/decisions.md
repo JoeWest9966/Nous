@@ -5180,3 +5180,18 @@ durable 侧已完成。
 脚本里那条警告就可以删掉 —— 但别在 CI 里自动提交 tag 内容，那是另一个脆点。
 ③ 分组函数 `group_of` 依赖提交标题的 `type(scope): subject` 约定；约定变了它会把所有条目
 丢进「其它」，那时先改约定文档再改脚本。
+
+## 2026-12 · 删除 scripts/deploy-check.sh（部署后不再跑验收脚本）
+
+**选了什么**：删掉 `scripts/deploy-check.sh`，部署后的验收只留探针
+（`GET /v1/device` 带 token 回读 build 号；无/错 token 401）。
+`deploy.sh` 里的 `bash -n` 守卫、AGENTS.md / docs/deploy.md / package.yml 的
+引用同步清掉；历史记录（坑 / 验证 / 部署记录）按追加式规矩原样保留。
+
+**为什么**：CI（package.yml + verify.yml）已经对每个产物跑过构建、静态 ELF
+校验和测试；每次部署再在 j1900 上跑一遍 12 条判据（含真重启、真等待 300 秒、
+往线上库塞探针会话）成本高、还占停机窗口。用户拍板：装完探针绿即算部署完成。
+
+**反悔点**：线上出过一次「CI 绿但装上就坏」（比如 unit 改动 / 环境变量 / 库
+schema 与产物不匹配）的回归，就把这个脚本从 git 历史里捡回来
+（`git log --diff-filter=D -- scripts/deploy-check.sh`），别重写。

@@ -231,7 +231,6 @@ remote_state() {
 
 local_checks() {
 	bash -n scripts/deploy.sh || die "deploy.sh 语法错"
-	bash -n scripts/deploy-check.sh || die "deploy-check.sh 语法错"
 	# 判据 9b 的新口径（#50 落地后）：绑非回环是**允许**的，但必须成对出现
 	# ——`NOUS_LISTEN` 非回环 + `NOUS_TOKEN_FILE` 指向 token；缺一个就拒绝部署，
 	# 别等到进程起来 `refuse: no-token-on-non-loopback` 才发现。
