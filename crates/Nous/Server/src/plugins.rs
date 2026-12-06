@@ -559,6 +559,10 @@ impl nous_device::routes::Host for AppState {
         AppState::provider_kind(self)
     }
 
+    fn provider_configured(&self) -> bool {
+        AppState::provider_configured(self)
+    }
+
     fn origin(&self) -> String {
         AppState::origin(self).to_string()
     }

@@ -1460,3 +1460,12 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 不是包名 —— `cargo build` 以 101 退出，整条预编译失败（错误又被重定向进 `/dev/null`）。
 
 **解**：从列表里去掉 `-p nous-app`（`nous-server` 已经带它）；要单独构建 bin 用 `--bin nous-app`。
+
+## 2026-12-06 · capabilities 的 configured 写成 `kind == "faux"`
+
+- 症状：真 provider 明明能答，`GET /v1/capabilities` 自报 `configured:false` +「发消息会 503」，
+  Desk 每次发送都弹警告；同一时刻 `/v1/device` 的 `catalog` 还报 `state:"missing"`。
+- 根因：`configured` 被硬编码成「是不是 faux」，真装配永远 false；`/v1/device` 读的是静态编目而不是
+  当前编目，元素组明明绑好了模型却报 missing。
+- 解：组装根按「有绑定供应商 + 编目非空」给出 `provider_configured`；`/v1/device` 与
+  `/v1/models` 共用 `current_catalog`。判据：`providers_elements.rs::capabilities_and_device_report_a_bound_real_provider`。

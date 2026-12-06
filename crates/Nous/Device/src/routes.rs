@@ -155,6 +155,12 @@ pub trait Host {
     /// `faux` / `real` / …：`/v1/capabilities` 的 `runtime.provider` 用它说人话。
     fn provider_kind(&self) -> &'static str;
 
+    /// 这个进程**现在能不能发消息**：faux，或至少绑上了一个带模型的真供应商。
+    ///
+    /// 与 `provider_kind` 分家：`kind == "real"` 只说明没开 faux，不代表凭证能解出来；
+    /// 密钥全解不出来时 `/messages` 会在受理前 503（没有可用模型）。
+    fn provider_configured(&self) -> bool;
+
     /// 这个引擎对外报的地址（`NOUS_ORIGIN` 解析后的那个）。
     fn origin(&self) -> String;
 
@@ -235,6 +241,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn provider_kind(&self) -> &'static str {
         (**self).provider_kind()
+    }
+    fn provider_configured(&self) -> bool {
+        (**self).provider_configured()
     }
     fn origin(&self) -> String {
         (**self).origin()
@@ -390,7 +399,11 @@ pub async fn catalog_refresh<H: Host>(State(host): State<H>) -> Result<Json<Valu
 
 /// `GET /v1/device`：`node` 是引擎版本标识（About 面板显示），`startedAt` 是 epoch 毫秒。
 pub async fn device<H: Host>(State(host): State<H>) -> Json<Value> {
-    let body = crate::device(&host.models());
+    // #171：`/v1/device` 与 `/v1/models` 必须看同一份「当前编目」。以前这里直接读
+    // `host.models()`（只读静态/刷新那份），真装配走元素组时它是空表，于是设备页
+    // 一直报 `catalog.state=missing`，而模型其实已经绑好、能正常作答。
+    let models = current_catalog(&host).unwrap_or_default();
+    let body = crate::device(&models);
     let default = body["model"].clone();
     // 字段顺序按 wire.md 的既有快照钉住（serde_json 开了 preserve_order）。
     Json(json!({
@@ -467,9 +480,13 @@ pub async fn set_module_enabled<H: Host>(
 /// 不替换 `name` / `enabled` / `endpoints` / `reason` 的既有语义。
 pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
     let kind = host.provider_kind();
-    let configured = kind == "faux";
-    let message = if configured {
+    // #171：`configured` 说的是「这个进程现在能不能答」，不是「kind 是不是 faux」。
+    // 真装配下由组装根按「有绑定供应商 + 编目非空」算，不再拿 kind 硬编码。
+    let configured = host.provider_configured();
+    let message = if kind == "faux" {
         "假 provider，回复固定"
+    } else if configured {
+        "真实 provider 已就绪"
     } else {
         "没有配置真实 provider 凭证，发消息会 503"
     };
