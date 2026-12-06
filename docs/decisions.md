@@ -5142,3 +5142,41 @@ fixture 留着（不许删）、把 `old-snapshot.mjs` 的期望改成「拒绝 
 PR 正文写旧→新与 build 指纹；② `make.mjs` 拒绝用当前锁定版本造 fixture 的闸不许放宽；
 ③ 内部工具（`pi.codemode.models.*`）与 TS 声明段仍未接生产工具表，别把宿主侧判据当
 durable 侧已完成。
+
+## Release 正文用 tag 注释 + `scripts/tag-release.sh`（2026-12-06）
+
+**症状**：v0.1.49–v0.1.51 的 GitHub Release 页面只有一行「musl 静态产物。部署：…」。
+对比 pi 的 Release（完整中文清单）就能看出：我们的页面从来不是「发布说明」，只是下载页。
+
+**根因**：`package.yml` 的「发正式 Release」写死了 `--notes "musl 静态产物。部署：…"`，
+没有任何地方从提交/PR/tag 生成正文。而这个仓的提交几乎都直接进 `main`（本地 `--no-ff`
+合并，AGENTS.md「做完就停」），GitHub 的 `--generate-notes` 只认 PR 标题，对我们没用。
+
+**改为**：
+1. `package.yml` 的 Release 正文 = **annotated tag 的注释**（`git tag -l --format='%(contents)'`）
+   + 一段固定的部署尾巴（`NOUS_APP_BIN=<产物> scripts/deploy.sh`）。tag 注释为空时退回
+   `git log -1` 并打 `::warning::`。`checkout` 加 `fetch-tags: true`（默认 `fetch-depth: 1`
+   不拉 tag，`%(contents)` 读不到）。
+2. 新增 `scripts/tag-release.sh`：算下一个 patch 版本 → 把 `PREV..HEAD` 的提交按 type 分组
+   → 抓 `验证.md` 的验收数字 → 草稿丢 `$EDITOR` → 打 annotated tag。六道闸：工作树干净 /
+   在 `main` / 与 `origin/main` 同步 / tag 不存在 / 范围有提交 / 正文非空且占位符已改。
+
+**三个这个仓特有的坑（脚本里都处理了）**：
+- **「上一版」不能按版本号最大取**：仓里有 `v2026.11.14`（基线归档 tag）这种看着像版本号的
+  杂 tag，`--sort=-v:refname` 会把它排到 `v0.1.51` 前面，推出 `2026.11.15`。改成
+  「按 tag 的提交日期倒序，只认 `x.y.z` 形状 + 是 HEAD 祖先的第一个」。
+- **版本号三处**：`Cargo.toml` 的 `workspace.package.version`、`plugin-versions.json` 的
+  `release`、tag 本身。`verify.sh` 的 0e 判据逐字比对前两者 —— 脚本发现不一致会**警告并
+  指出补哪条命令**（`python3 scripts/plugin-versions.py --write-json`），但不改文件。
+  （现状：`plugin-versions.json` 的 `release` 还是 0.1.50，`Cargo.toml` 已是 0.1.51，
+  下一次 verify 会红 —— 发 v0.1.52 时必须一起补。）
+- **一版之间提交太多**（v0.1.44..HEAD 有 363 个）：全列出来就不是发布说明而是 `git log`。
+  默认只逐条列 `feat/fix/perf/refactor`，每组超 12 条（`TAG_RELEASE_CAP`）截断 + 报总数，
+  `test/docs/chore/style/ci` 只给一行计数；`--full` 全列。
+
+**反悔点**：① 如果以后改成「所有改动走 PR」（仓库没有 branch protection，技术上没阻碍），
+可以退回 `--generate-notes` + `.github/release.yml` 按 label 分组，那时删脚本、别两头都开。
+② 如果 `plugin-versions.json` 的 `release` 干脆由 CI 生成（`--write-json` 后自动提交），
+脚本里那条警告就可以删掉 —— 但别在 CI 里自动提交 tag 内容，那是另一个脆点。
+③ 分组函数 `group_of` 依赖提交标题的 `type(scope): subject` 约定；约定变了它会把所有条目
+丢进「其它」，那时先改约定文档再改脚本。

@@ -1374,6 +1374,23 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：终态后的断言改读结果 entry / 文档记录的 `retiredAt` / NestedCallDoc；要看窗口内容就在
   终态前读。#161 4
 
+## 2026-12-06 · `v2026.11.14` 这种杂 tag 会把「上一版」算成 2026.11.15
+
+- 症状：`scripts/tag-release.sh` 推出的下一个版本号是 `2026.11.15`，而 workspace 是 `0.1.51`。
+- 根因：仓里有 `v2026.11.14`（基线归档 tag），`git tag -l 'v*' --sort=-v:refname` 按版本排序时
+  把它排在 `v0.1.51` 前面 —— 它看着像「更大的版本号」。
+- 解：按 **tag 的提交日期**倒序找，且只认 `^v[0-9]+\.[0-9]+\.[0-9]+$` + 是 HEAD 祖先的第一个；
+  别用 `--sort=-v:refname` 当「上一版」的来源。
+
+## 2026-12-06 · 版本 bump 只改 `Cargo.toml` 会让 `verify.sh` 的 0e 判据红
+
+- 症状：`python3 scripts/plugin-versions.py --json-check` 报
+  `release: 文件 '0.1.50' ≠ 盘上 '0.1.51'`，`mismatched=1`，verify 的 0e 步红。
+- 根因：`plugin-versions.json` 的 `release` 是生成物（`plugin-versions.py` 从 `Cargo.toml` 读），
+  只改 `Cargo.toml` 不会带着它一起走；v0.1.51 的发版提交只改了 `Cargo.toml`。
+- 解：版本 bump 时同一提交里补 `python3 scripts/plugin-versions.py --write-json` 并提交
+  `plugin-versions.json`；`scripts/tag-release.sh` 会在打 tag 前把这条差异喊出来。
+
 ## 2026-12-05 · 发版只改 `Cargo.toml`，两份 wire 快照和上游清单留在旧号
 
 - 症状：`v0.1.51` 的 `verify` 在 `capabilities_declares_modules_and_reasons` /
