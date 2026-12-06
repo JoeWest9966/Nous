@@ -1394,3 +1394,10 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   10 条判据共用 `/tmp/audit.db`，并行就抢同一把 sqlite 锁。
 - 解：沙盒根去掉 `.sqlite` 后缀，库用 `root.join(...)` 落进本沙盒；判据里
   `with_file_name` 只对「同目录换文件名」成立，对「目录 + 文件名」混用的路径是陷阱。
+
+## 2026-12-06 · 降权判据无条件 `setpriv`：CI 的 `runner` 本来就非 root
+
+- 症状：`fs_dirs::unreadable_directory_is_forbidden_not_a_server_error` 在 GitHub Actions 上
+  `rc=Some(127) stderr=setpriv: setresuid failed: Operation not permitted`，本地 root 跑却绿。
+- 根因：判据无条件 `setpriv --reuid=65534`，而 runner 没有 CAP_SETUID；降权失败 = 探针没跑。
+- 解：`geteuid() == 0` 才 setpriv，本来非 root 就直接跑 —— 两种身份验的都是「000 目录 → 403」。
