@@ -1390,3 +1390,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   只改 `Cargo.toml` 不会带着它一起走；v0.1.51 的发版提交只改了 `Cargo.toml`。
 - 解：版本 bump 时同一提交里补 `python3 scripts/plugin-versions.py --write-json` 并提交
   `plugin-versions.json`；`scripts/tag-release.sh` 会在打 tag 前把这条差异喊出来。
+
+## 2026-12-06 · CI 一轮 16 分钟：没缓存 + boundary 跑两遍
+
+- 症状：`verify` 一轮 ~16 分钟，改一行再推就再等一轮，迭代一次等于一次冷编译。
+- 根因：`verify.yml` 没有 `Swatinem/rust-cache`（522s 的 `cargo test` 里 400+ 秒是冷编译 33 个
+  crate）；`摘要` step 把 `boundary` 整份重跑一遍只为 `tail -3`（141s ×2）；同分支连推还会
+  两轮并行烧同一份缓存。
+- 解：加 rust-cache（`workspaces: repo`）+ `concurrency.cancel-in-progress`（按 `github.ref` 分组）
+  + `boundary` 只跑一次、摘要写 `$GITHUB_STEP_SUMMARY`。中间迭代别靠 CI：
+  `cargo test -p <crate> --test <目标>` 十几秒。
