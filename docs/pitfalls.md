@@ -1373,3 +1373,14 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 根因：任务终态按 task-scope 规则退役，`find_document(Current)` 只找在世的；这不是丢数据。
 - 解：终态后的断言改读结果 entry / 文档记录的 `retiredAt` / NestedCallDoc；要看窗口内容就在
   终态前读。#161 4
+
+## 2026-12-05 · 发版只改 `Cargo.toml`，两份 wire 快照和上游清单留在旧号
+
+- 症状：`v0.1.51` 的 `verify` 在 `capabilities_declares_modules_and_reasons` /
+  `device_response_pins_client_shape` 红，diff 只有 `server.version` / `node` 两处
+  `0.1.50` → `0.1.51`；`scripts/verify.sh` 的 0e 段（`--json-check`）也会报
+  `release: 文件 '0.1.50' ≠ 盘上 '0.1.51'`。
+- 根因：`release:` 提交只动了 `[workspace.package] version`。这三处是**同一次涨版的副本**：
+  两份快照钉 `env!("CARGO_PKG_VERSION")`，`plugin-versions.json` 的 `release` 也是它。
+- 解：涨版时一起改（快照从失败输出的 `actual` 取，别手敲；`plugin-versions.json` 跑
+  `scripts/plugin-versions.py --write-json`），再复跑全 workspace + `verify.sh` 确认绿。
