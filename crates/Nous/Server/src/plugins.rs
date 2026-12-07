@@ -74,7 +74,7 @@ pub fn global_routing_routes() -> Vec<nous_routes::Route<Arc<AppState>>> {
     all.extend(nous_presets_admin::routes::routes::<Arc<AppState>>());
     all.extend(library_skill::routes::routes::<Arc<AppState>>());
     all.extend(nous_env::routes::routes::<Arc<AppState>>());
-    all.extend(nous_combos::routes::routes::<Arc<AppState>>());
+    all.extend(nous_combos::routes::<Arc<AppState>>());
     all.extend(nous_prompts::routes::routes::<Arc<AppState>>());
     all.extend(library_extend::routes::routes::<Arc<AppState>>());
     all.extend(nous_repo::routes::routes::<Arc<AppState>>());
