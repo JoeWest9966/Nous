@@ -5214,3 +5214,24 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 （行为退回现状，不会更糟）；真嫌大就把 ②（`run_end` 瘦帧）捡起来，`wire.md` 事件表
 加一行即可。② 如果以后快照组装变贵（会话树扫描改流式），把补帧挪到 tokio 任务时要
 重新论证帧序 —— 现在的「同步读 = 落库顺序」就不成立了。
+
+## 2026-12-07 · #172 §3：SSH 机器的真相落元素库（`element-ssh` 组），`NOUS_MACHINES_FILE` 降为只读兼容
+
+**选了什么**：机器是**元素包**（组 id `element-ssh`、包 `kind:"machine"`），机器键 = 包 id；
+`GET /v1/machines` 的优先级是 **元素组 → `NOUS_MACHINES_FILE` → 内置两台**，同名冲突按元素为准
+但**显式**写进 `diagnostics[]`（`code:"machine_name_conflict"`）。私钥只存 `credential://<id>`
+引用（值在 `data/credentials.json`，#103 的家），元素正文出现私钥/密钥路径一律 400。
+`/v1/machines` 与 `GET /v1/fs/dirs?machine=` 走**同一份解析**（`server/src/machines.rs`），
+`env-ssh` 不再自己摸 `NOUS_MACHINES_FILE`（`remote_subdirs_on` 收已解好的连接参数）。
+
+**为什么**：票面 §3 要求「不新增一套 SSH 元素端点」，而机器表今天有两份（设备编目文件 +
+`env-ssh` 自己读文件）—— 同一个名字在两处解析，迟早一处连得上、一处连不上。把机器做成元素包后，
+`lock` / `base` 指纹 / `requestId` 幂等 / git 版本 / 引用计数全部复用现成的 CRUD，Desk 不用第二套
+写面；私钥引用与凭证包同一个键空间，删凭证时 `references` 能点名谁会 401。
+`NOUS_MACHINES_FILE` 不删，是因为**部署方**（j1900 的 unit）今天还在用它给机器编目；删了等于
+让线上编目凭空消失。冲突不静默（`diagnostics[]`）是因为「随机挑一份」正是这次要消灭的毛病。
+
+**反悔点**：① 若运维需要「机器地址本身也不能进 git」（元素库是私库、会提交），就把元素组降为可选、
+`NOUS_MACHINES_FILE` 回到首选，`wire.md` 的 `source` 优先级同步改 —— 判据是 `machines.rs::merge`
+的单元测试与 `wire.md` 那一节，改一处得改全部。② 若出现「同一台机器要按用途分多条连接参数」，
+那说明包 id 不够当机器键，此时引入 `alias` 键而不是允许同 id 两条（后者会破坏会话/模板的绑定稳定性）。

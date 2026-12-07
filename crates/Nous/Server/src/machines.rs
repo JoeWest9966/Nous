@@ -337,8 +337,14 @@ mod tests {
 
     #[test]
     fn an_empty_element_group_does_not_hide_the_file_or_builtin() {
+        // 元素投影自己在 `diagnostics[]` 里说过「组不在」；这里照抄那份真形状（不是空数组）。
         let merged = merge(
-            Some(json!({ "state": "missing", "items": [], "missing": ["element-ssh"] })),
+            Some(json!({
+                "state": "missing",
+                "items": [],
+                "missing": ["element-ssh"],
+                "diagnostics": [{ "code": "machine_group_missing", "message": "没有 element-ssh 这个组" }],
+            })),
             Some(json!({ "machines": [{ "name": "j1900", "addr": "10.0.0.7" }] })),
             Vec::new(),
         );
