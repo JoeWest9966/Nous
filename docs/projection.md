@@ -126,16 +126,25 @@ op 就发一帧" → 0 帧负向红。
 
 ---
 
-## 4 run 离场 → 补一帧 `snapshot`（#170）
+## 4 基线变了但没有事件 → 补一帧 `snapshot`（#170 / #84）
 
-`pi.live` 的改动除了 §2 的 `message_update` 与工具帧，还有一条**观察者级**的规则：这批 op
-把 `run` 拿掉（`d ["run"]` / `s ["run"] null` / 整根换掉后没有 `run`）时，
+`pi.live` 的改动除了 §2 的 `message_update` 与工具帧，还有一条**观察者级**的规则：
+**这次提交改变了客户端必须看见、却没有专属事件族的基线**时，
 `nous-sessions/src/observer.rs` 在这份 publication 自己的帧之后、**同一条 SSE 连接上**补推
-一帧 `snapshot`（切点 = 那次提交，`pi_durable::harness::project::run_left` 判定）。这是
-「这一轮跑完了」的轮内终态信号 —— 客户端不重连、不等读流超时就能收场。
+一帧 `snapshot`（切点 = 那次提交）。同一次提交指向同一条会话只补一帧。
 
-- run 还在的提交不补：批后 `value.run` 非空就直接判否，不解 op（流式热路径每 16ms 一发）。
-- 只认**顶层** `run` 键的离场；子路径（`run.inputs` 一类）不算。
-- 判据：`pi-durable` 的 `run_left` 真值表（`tests/harness_projection.rs`）+
+四种触发（`publish_baseline_snapshots` 的 `needs_baseline`）：
+
+| 触发 | 判定 | 为什么需要 |
+|---|---|---|
+| run 离场 | `run_left`：`d ["run"]` / `s ["run"] null` / 整根换掉后没有 `run` | 「这一轮跑完了」的轮内终态信号（#170） |
+| run 写入 / 改写 | `run_written`：批后 `run` 非空，且 ops 整键写 `run`（或 `DocumentCreate` 的空 ops） | 开轮 / `afterRun` / `inputs` / `yield` —— 订阅快照是发送**之前**算的，客户端整轮都看不到「停止范围」 |
+| task 状态转换 | `CommitChange::Task` 的每一次提交 | `abortRequested` 与 pending / running 只存在于快照 `tasks[]`；`task_failed` 只覆盖失败终态 |
+| `pi.inbox` 变化 | 文档 kind == `pi.inbox` 的 Change / Retire | 排队输入的 `onAbort: keep / withdraw` 没有事件族 |
+
+- run 还在、只动 `generation` 的提交不补：流式热路径每 16ms 一发，消息增量有自己的帧。
+- `run` 的子路径（`run.inputs` 一类）**单看**不算；整键 `s ["run"]` 才算（`afterRun` /
+  `yield` 走整键写）。
+- 判据：`pi-durable` 的 `run_left` / `run_written` 真值表（`tests/harness_projection.rs`）+
   观察者帧序（`nous-sessions/tests/run_exit_snapshot.rs`）+
   端到端真 SSE 流（`nous-server/tests/turn_real_provider.rs`）。

@@ -569,7 +569,7 @@ cacheWrite / reasoning 分项和 cost。
 
 | type | 我们依赖什么 | 备注 |
 |---|---|---|
-| `snapshot` | `generation?.message`；`entries[].model[].timestamp`；另有 `live` / `tasks` / `submissions` / `documents` / `signals` / `context`（见下面「首帧」一节） | 重连第一帧 + **完整基线**（同一读事务、同一 `seq` 切点）；**run 离场的那次提交也会在同一条连接上补推一帧**（#170，见下面「轮内终态信号」）。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
+| `snapshot` | `generation?.message`；`entries[].model[].timestamp`；另有 `live` / `tasks` / `submissions` / `documents` / `signals` / `context`（见下面「首帧」一节） | 重连第一帧 + **完整基线**（同一读事务、同一 `seq` 切点）；**run 离场 / run 写入 / task 状态转换 / `pi.inbox` 变化的那次提交也会在同一条连接上补推一帧**（#170 / #84，见下面「轮内基线信号」）。**`entries` 是唯一的时间源**：`/v1/entries` 不给时间（引擎的 `activity.json` 只按会话记一个时刻），按天分组目录读这里 |
 | `message_start` | `message.role === "assistant"` | user/system 也发，只有 assistant 该开口一个气泡 |
 | `message_update` | `changes[]` | 见下 |
 | `message_end` | `entry.kind === "pi.assistant"` 时收尾 | 助手气泡结束，把攒的字定稿 |
@@ -579,13 +579,22 @@ cacheWrite / reasoning 分项和 cost。
 | `tool_execution_start` | `toolCallId` `toolName` | 开一个工具卡片 |
 | `tool_execution_update` | `toolCallId` `output` | `output.append` / `output.set` 追加 / 覆盖 |
 
-#### 轮内终态信号（#170）
+#### 轮内基线信号（#170 / #84）
 
-`run` 离场的那次提交（正常答完 / abort / 失败收场都算），服务端在这份提交自己的帧之后、
-**同一条连接上**再推一帧 `snapshot`，切点就是那次提交（`seq` 与增量帧同源）。客户端不用
-重连、也不用等读流超时，就能认「这一轮跑完了」—— 快照里 `live.run` 已不在。它是替换
-基线，老客户端按普通 `snapshot` 处理即可，不新增事件族；也不改变「seq 跳号不是丢帧」的
-规则。run 还在的提交不补（流式期间每 16ms 都有提交，别每帧都刷基线）。
+**没有专属事件族、但客户端必须看见的基线变化**，服务端在这份提交自己的帧之后、
+**同一条连接上**再推一帧 `snapshot`，切点就是那次提交（`seq` 与增量帧同源）。四种：
+
+- **run 离场**（正常答完 / abort / 失败收场都算）—— 客户端不用重连、不用等读流超时，
+  就能认「这一轮跑完了」：快照里 `live.run` 已不在（#170）。
+- **run 写入 / 改写**（开轮、`inputs`、`afterRun`、`yield`）—— 订阅那帧快照是发送**之前**
+  算的，没有这一帧客户端整轮都拿不到「停止范围」（#84）。
+- **task 状态转换** —— `abortRequested` 与 pending / running 只在快照 `tasks[]` 里；
+  `task_failed` 只覆盖失败终态（#84）。
+- **`pi.inbox` 变化** —— 排队输入的 `onAbort: keep / withdraw` 只写在这份文档里（#84）。
+
+同一次提交指向同一条会话只补一帧。它是替换基线，老客户端按普通 `snapshot` 处理即可，
+不新增事件族；也不改变「seq 跳号不是丢帧」的规则。消息增量（`message_update`）与工具
+输出本身有帧，**不会**触发补帧（流式期间每 16ms 都有提交，别每帧都刷基线）。
 
 #### 帧信封：`sessionId` + `seq`（#156）
 
