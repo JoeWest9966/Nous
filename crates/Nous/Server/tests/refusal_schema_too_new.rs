@@ -90,10 +90,13 @@ fn a_database_newer_than_the_code_refuses_with_exit_78_not_2() {
     // ① 先让程序把库建出来（真启动一次、拿到 listening）。
     boot_once(&dir, &db);
 
+    // #176：旧单库被领养进 `databases/default/`，真正要 bump 的是那一份。
+    let live = dir.join("databases/default/nous.db");
+
     // ② 把 durable 的版本推到「代码看不懂」那一版。这里用真 SQL，不调我们的迁移代码 ——
     //    判据要模拟的是「别的版本写过这个库」，而不是「我们的代码改了版本号」。
     {
-        let conn = rusqlite::Connection::open(&db).expect("打开库");
+        let conn = rusqlite::Connection::open(&live).expect("打开库");
         let bumped: u32 = conn
             .query_row(
                 "select version + 1 from durable_schema where singleton = 1",

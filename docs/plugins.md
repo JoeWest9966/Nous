@@ -29,7 +29,7 @@
    `README_MISSING` / `README_TOO_LONG`。桌面端「关于 → 插件」直接读这份正文（随产物发布到
    `<产物目录>/docs/plugins/<module>.md`，换文档不用重编译）。**库模块的正文也读得到**：
    `GET /v1/plugins/{name}/readme` 的白名单是盘上 `plugin.toml` 全集（`#97`），
-   不是 `meta::MANIFEST` 那 16 个端点模块。
+   不是 `meta::MANIFEST` 那 17 个端点模块。
 
 8. **插件版本独立**：`plugin.toml` 的 `version` 是**这个插件自己的** semver，不再等于
    workspace / `Cargo.toml` 的版本（那是发行版号，跟着 `chore(release)` 走）。Magento 2 的模块

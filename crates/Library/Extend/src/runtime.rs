@@ -1364,6 +1364,28 @@ impl Runtime {
         result
     }
 
+    /// 同 [`call_tool_resumed`](Self::call_tool_resumed)，但把「这次调用属于哪个库」带下去
+    ///（#176）：扩展运行时全局一份，审计 / `pi.ext` 提交要落到**对应库**的提交线。
+    ///
+    /// `db = None` 时等价于 `call_tool_resumed`（上下文不设，提交线回落到默认库）。库 id
+    /// 只在这次同步调用期间挂在 thread-local 上（见 [`crate::callscope`]）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_tool_resumed_in_db(
+        &self,
+        name: &str,
+        tool: &str,
+        args: Value,
+        db: Option<&str>,
+        conversation: i64,
+        durable_call_id: Option<u64>,
+        wake: Option<Value>,
+        checkpoint: Option<Value>,
+    ) -> ExtResult<ToolOutcome> {
+        crate::callscope::with_database(db, || {
+            self.call_tool_resumed(name, tool, args, conversation, durable_call_id, wake, checkpoint)
+        })
+    }
+
     fn call_tool_inner(
         &self,
         name: &str,

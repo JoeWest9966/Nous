@@ -231,16 +231,34 @@ pub(crate) fn turn_model(
 ) -> Result<pi_ai::Model> {
     let catalog = nous_device::routes::current_catalog(state)
         .map_err(ServerError::ServiceUnavailable)?;
-    let session_model = state
-        .source()
+    turn_model_from(
+        state.source().as_ref(),
+        &catalog,
+        state.provider_kind(),
+        session,
+        request,
+    )
+}
+
+/// [`turn_model`] 的装配无依赖内核：读投影（找会话 model）、编目、provider 种类都由调用方给。
+///
+/// 多库（#176）下每个库用自己的 `SessionSource` 找会话 model，编目 / provider 种类是全局一份。
+pub(crate) fn turn_model_from(
+    source: &dyn SessionSource,
+    catalog: &nous_device::ModelsResponse,
+    provider_kind: &str,
+    session: i64,
+    request: Option<&nous_device::ModelRef>,
+) -> Result<pi_ai::Model> {
+    let session_model = source
         .sessions()?
         .into_iter()
         .find(|item| item.id == session)
         .and_then(|item| item.model);
-    let reference = crate::runtime::resolve_model_ref(request, session_model.as_deref(), &catalog)
+    let reference = crate::runtime::resolve_model_ref(request, session_model.as_deref(), catalog)
         .ok_or_else(|| ServerError::ServiceUnavailable("没有可用模型".to_string()))?;
     // #51：faux 验收模式没显式指定模型时仍用固定 echo 模型；否则用解析出的引用构造。
-    if state.provider_kind() == "faux" && request.is_none() {
+    if provider_kind == "faux" && request.is_none() {
         return Ok(pi_ai::Model::new(
             crate::runtime::FAUX_MODEL_ID,
             "Faux Echo",

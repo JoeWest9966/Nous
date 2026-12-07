@@ -234,6 +234,8 @@ pub const MANIFEST: &[ManifestEntry] = &[
     // 元素库：旧面板 `k3skws` 块的 Rust 落点；盘上真相 = 第五套私库。
     ManifestEntry { name: "Models", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-models`", description: "盘上真相在 `element-core`；解析 / 合并 / 投影是纯函数（不读盘、不联网、不看时钟）" },
     ManifestEntry { name: "Element_Core", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-core`", description: "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素；8 条端点自带 handler（`crates/Element/Core/src/routes.rs`）" },
+    // #175/#176：多库执行面的库清单真相 + 4 条 `/v1/databases*` 端点。
+    ManifestEntry { name: "Data_Databases", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`data-databases`", description: "多库执行面（#174）的库清单真相（#175）：`databases/manifest.json` 原子写 + intent 对账；`StorageProvider` 缝（本地文件实现，Cloudflare 只留缝）" },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

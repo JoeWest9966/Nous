@@ -5275,3 +5275,72 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 **反悔点**：若用户要求「删库可恢复」，改成先 `rename` 到 `databases/trash/<id>-<at>/`
 再摘清单行，并给 trash 加保留期清理；那时 `DELETE` 的回包要加 `trash` 字段，
 `wire.md` 与 Desk 一起动。
+
+## 2026-12 · #176：`DatabaseRuntime` 束放 `nous-server`，不放 `data-databases`
+
+**选了什么**：一个库运行起来需要的一切（`Storage` + `Session`（单 owner）+ `Hub` +
+读投影 / 写命令 + 本库 `nous-plugins.db`（`TriggerRuntime`）+ `resources/` + 凭证 / 归档 /
+stats 路径 + 本库 `AssembledRuntime`（driver 绑本库 Session）+ `host::spawn` 句柄）收拢成
+`crates/Nous/Server/src/databases.rs` 的 `DatabaseRuntime`。库清单 / 生命周期仍在
+`data-databases`（`Databases` / `StorageProvider`），宿主只消费它们。
+
+**为什么**：束里全是宿主装配物（`Session` / `Hub` / `TriggerRuntime` / `AssembledRuntime` /
+`ResourceStore`）。放进 `data-databases` 会让那个插件反依赖 `trigger-core` / `nous-sessions` /
+`nous-server`，与「插件不认识 server、`cargo tree` 判据不许反向依赖」的边界直接打架。
+`data-databases` 只该知道「库清单 + 怎么开一份 Storage」，不该知道「怎么把它跑起来」。
+
+**反悔点**：若以后要把「每库 runtime 的生命周期（打开 / 关闭 / 迁移 drain）」也搬进
+`data-databases`，先把它拆成纯接口（`trait DatabaseRunner`），由 `nous-server` 实现、
+`data-databases` 只持有 trait 对象 —— 不要直接把 `Session` / `TriggerRuntime` 塞进插件。
+
+## 2026-12 · #176：打开任一库失败 = 拒绝启动（退出 78），不跳过
+
+**选了什么**：启动时读清单、逐个打开所有库。任一库打开失败 → 进程拒绝启动（`EXIT_REFUSED`
+=78，配 unit 的 `RestartPreventExitStatus=78` 停在 failed）。分三种 slug：
+- `schema-too-new`：库的 schema 比本代码新（沿用既有理由表）；
+- `database-open-failed`：其它打开失败（目录 / 磁盘 / 权限）；
+- 上游 v2 副本：给出可操作的 `NOUS_ADOPT_LEGACY` 提示，仍走一般失败（2，与旧行为一致）；
+- `duplicate-database`：同一物理目录被两个库 id 指到（见下条）。
+
+**为什么**：半开引擎比不开更难解释 —— 一部分库的后台任务停摆，用户却以为服务整体在跑。
+「打开所有库 + 各自 `resume()`」是用户拍板的前提（父票 #174），跳过就等于偷偷降级。
+
+**反悔点**：若线上出现「某库目录临时不可用（NAS 没挂上）就整机起不来」，改成「保留清单行、
+标 `state:"missing"`、读写该库 503，其它库照跑」，并把这一条从「拒绝启动」降为「部分可用」；
+那时 `GET /v1/databases` 的回包要先加 `state` 列（`wire.md` 先改）。
+
+## 2026-12 · #176：同一物理文件不许被两个 runtime 打开（装配层负向哨兵）
+
+**选了什么**：`main` 打开每个库前，先把它的 `databases/<id>/` 规范化（`canonicalize`）放进
+一个内存集合；同一物理目录出现两次（清单里两个 id 指向同一目录，比如符号链接）→
+`refuse: duplicate-database`。这是上游 #11497 的「同一份 Storage 只能一个 owner，第二个
+owner 会 mint 重号 ID」在装配层的硬闸，不依赖 `Storage::open` 自己报错（SQLite 允许第二个
+连接，重号是**逻辑**死法，不报错）。
+
+**为什么**：`pi-durable` 零改动；一个进程可以开多份**不同**的 Storage，但同一份文件只能一个
+写 owner。重号只会在跑到一半时以「id 冲突 / 数据串库」暴露，越晚越难查 —— 挡在装配层最便宜。
+
+**反悔点**：若未来库 id 允许指向**同一份** Storage 的别名（例如两个显示视图共享一份物理库），
+这条哨兵就要改成「共享同一 runtime / 同一个 `Arc<Session>`」，而不是各自开一份；那时
+`map<dbId, Arc<DatabaseRuntime>>` 要允许一个 `DatabaseRuntime` 挂多个 id。
+
+## 2026-12 · #176：dispatcher 一条循环遍历各库；driver / 编目每库一份
+
+**选了什么**：
+- **dispatcher**：新增 `nous_dispatcher::run_dispatcher_multi(Vec<Arc<Session>>, …)`，**一条**
+  `tokio` 循环、一个常驻 task，每拍对每个库调一次 `arm_next_tick`。`run_dispatcher`（单库）
+  保留为 `…_multi(vec![session])` 的薄壳，老调用一字不改。**不按库乘常驻任务。**
+- **driver**：每库调一次 `runtime::assemble_for_database(...)`，driver 绑**本库** `Session`
+  （`HarnessTurnDriver::with_db`），并把库 id 带进 driver。代价是每库各建一份 `ProviderRegistry`
+  / 元素投影（N 很小，典型 1–3）。`AppState` 的全局 `runtime` = 默认库那份。
+- **编目 / 扩展运行时**：全局一份（`AppState.models` / `ext` 只装配/暴露默认库那份的语义）。
+
+**为什么**：上游 `runtime::assemble(session)` 产出的 `driver` 与**一条** `Session` 绑定（轮次
+写回那条库）——「一套全局 driver + N 条 session」会让轮次写错库，这是方案 B 的核心改造点。
+每库一份 driver 是最不容易写错的形态；dispatcher 单循环则是票面硬要求（不得按库乘常驻任务）。
+
+**反悔点**：① 若库数上去后「N 份 provider 注册表 / 元素投影」成为瓶颈（每次都读一遍盘、
+解一遍凭证），把 `assemble_in` 拆成「共享 core（provider / tools / 元素投影 / ext）+ 每库
+bind(session)」，driver 仍绑本库 Session，只是共享不可变部分。② 若 dispatcher 单循环在某库
+`Session` 关闭时**拖停**其它库成为问题（当前实现：任一库关闭即收敛整条循环），改成「摘掉关闭
+的库、其余继续」，但那就得按库记录关闭位、而不是 `select_all` 一把收敛。

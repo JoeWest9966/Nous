@@ -1145,6 +1145,21 @@ body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名�
   `force=true`，否则 409。库不在 404；第二次删同一 id 也是 404（没有第二次变更）。
 - 崩溃窗口（目录已删、清单还没写）由重启对账按「清单有、目录没有」摘除。
 
+#### 装配（#176：启动全开 + dispatcher 单循环 + audit 按库）
+
+- **启动全开**：进程启动时读清单，**打开所有库**并各自 `resume()`（未打开库的后台任务停摆
+  不可接受）。任一库打开失败 = 拒绝启动（退出码 78；`schema-too-new` / `database-open-failed`
+  / `duplicate-database` 三种 slug）。同一物理文件被两个库 id 打开 = 拒绝启动（上游 #11497
+  的重号死法）。
+- **本票不改路由语义**：旧的 `/v1/sessions*`、`/v1/stats*`、`/v1/archive*` 等仍只服务
+  `default` 库（薄别名）；库维度路由 `/v1/databases/:db/*` 归 #177。`/v1/databases*` 本身
+  在本票挂进 `nous-server`，`sessions` / `tasks` / `live*` 报的是各库真实用量。
+- **每库一份**：`Storage` / `Session`（单 owner）/ `Hub`（SSE）/ `nous-plugins.db`（触发器
+  / fires）/ `resources/` / stats 两条路径。**全局一份**：模型编目、私库、扩展运行时
+  （子进程不按库乘进程）；扩展工具调用的 audit / `pi.ext` 提交落到**调用方所在库**的
+  `Session::commit`，不给任何库开第二写者。
+- **dispatcher 单循环**：一条常驻循环遍历各库推进 `sleeping` 任务，不按库乘常驻任务。
+
 ### presets：模板 / 预设（#60 · TS 内核同形）
 
 模板私库（`NOUS_PRESETS`，默认 `/opt/Nous-Template`）的 HTTP 面。**盘是唯一真相**：

@@ -36,6 +36,9 @@ pub enum DatabasesError {
     },
     /// `pi_durable` 打开库失败。
     Storage(String),
+    /// 库的 schema 比本代码新（上游 v2 或更高）：**不想起**（78），不是普通打开失败。
+    /// #176：装配层据此走 `refuse: schema-too-new`。
+    SchemaTooNew(String),
 }
 
 impl From<std::io::Error> for DatabasesError {
@@ -76,6 +79,9 @@ impl fmt::Display for DatabasesError {
                 "库 {id} 非空（会话 {sessions} / 任务 {tasks}）；要删请显式 force"
             ),
             DatabasesError::Storage(message) => write!(f, "库打开失败: {message}"),
+            DatabasesError::SchemaTooNew(message) => {
+                write!(f, "库 schema 比代码新: {message}")
+            }
         }
     }
 }

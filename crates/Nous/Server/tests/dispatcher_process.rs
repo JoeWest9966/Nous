@@ -75,7 +75,7 @@ fn get_scheduler(port: u16) -> Value {
 
 fn tick_count(dir: &std::path::Path) -> i64 {
     let conn = rusqlite::Connection::open_with_flags(
-        dir.join("nous.db"),
+        dir.join("databases/default/nous.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("临时库可读");
@@ -90,7 +90,7 @@ fn tick_count(dir: &std::path::Path) -> i64 {
 
 fn tick_seq(dir: &std::path::Path) -> Option<i64> {
     let conn = rusqlite::Connection::open_with_flags(
-        dir.join("nous.db"),
+        dir.join("databases/default/nous.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .expect("临时库可读");
@@ -124,9 +124,12 @@ fn wait_for_seq_at_least(dir: &std::path::Path, want: i64, timeout: Duration) ->
 #[test]
 fn production_process_runs_a_real_dispatcher_tick_loop() {
     let dir = tempfile::tempdir().unwrap();
-    // 先建库，让进程启动前 lastTickAt 诚实地是 null。
-    let _storage = pi_durable::Storage::open(dir.path().join("nous.db")).unwrap();
-    let _store = nous_store::Store::open(dir.path().join("nous-plugins.db")).unwrap();
+    // 先建库（#176：默认库已住在 databases/default/ 下），让进程启动前 lastTickAt 诚实地是 null。
+    // 建完即关（不能留一个还开着的写者）。直接建在 databases/default/ —— 启动的对账会领养它。
+    let default_dir = dir.path().join("databases/default");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    drop(pi_durable::Storage::open(default_dir.join("nous.db")).unwrap());
+    drop(nous_store::Store::open(default_dir.join("nous-plugins.db")).unwrap());
     assert_eq!(tick_count(dir.path()), 0);
 
     let port = 47_900 + (std::process::id() % 500) as u16;

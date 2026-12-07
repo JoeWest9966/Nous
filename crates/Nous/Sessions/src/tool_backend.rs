@@ -40,6 +40,8 @@ pub struct SessionToolBackend {
     callable: Vec<ToolDecl>,
     /// 进程外扩展运行时：有它，扩展工具的 execute 接 `call_tool_resumed`（A2）。
     ext: Option<Arc<library_extend::Runtime>>,
+    /// 多库（#176）：这一轮属于哪个库 —— 扩展工具调用的审计写回本库提交线。
+    db_id: Option<String>,
 }
 
 impl SessionToolBackend {
@@ -62,7 +64,14 @@ impl SessionToolBackend {
             conversation,
             callable,
             ext,
+            db_id: None,
         }
+    }
+
+    /// 多库（#176）：把本轮所属库交给扩展工具调用（审计写本库）。
+    pub fn with_db(mut self, db_id: Option<String>) -> Self {
+        self.db_id = db_id;
+        self
     }
 
     /// 内置目录的声明（缺省声明的补 `ToolDecl::new`）。
@@ -111,10 +120,11 @@ impl SessionToolBackend {
             .and_then(|id| id.parse::<u64>().ok());
         let owner = self.extension_name(ext, &request.tool);
         let outcome = ext
-            .call_tool_resumed(
+            .call_tool_resumed_in_db(
                 &owner,
                 &request.tool,
                 request.arguments.clone(),
+                self.db_id.as_deref(),
                 self.conversation,
                 durable_id,
                 request.wake.clone(),

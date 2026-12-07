@@ -53,6 +53,13 @@ impl StorageProvider for LocalStorageProvider {
         let path = self.durable_path(&id);
         // 新建库的目录里还没有 `nous.db`：写模式打开会建库 / 迁移，所以不在这里做
         // 「文件必须已存在」的闸。目录不在时由 sqlite 层明确报错。
-        Storage::open(&path).map_err(|error| DatabasesError::Storage(error.to_string()))
+        Storage::open(&path).map_err(|error| {
+            // #176：schema 比代码新是「不想起」（拒绝启动 78），不能当普通打开失败（2）。
+            if error.is_schema_too_new() {
+                DatabasesError::SchemaTooNew(error.to_string())
+            } else {
+                DatabasesError::Storage(error.to_string())
+            }
+        })
     }
 }

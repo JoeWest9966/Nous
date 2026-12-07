@@ -288,7 +288,9 @@ if [ "$WHAT" = all ] || [ "$WHAT" = boot ]; then
 		if cargo build --release --quiet -p "$BIN_PKG" --bin "$BIN" >/dev/null 2>&1; then
 			# 端口用 0（临时端口）：固定端口会和「正在跑的那个服务」撞车。
 			# 顺手把「到底 bind 上了没有」变成断言：只打日志不看 rc 的话，起不来也算过。
-			timeout 5 env NOUS_LISTEN=127.0.0.1:0 "${CARGO_TARGET_DIR:-./target}/release/$BIN" >/tmp/nous-boot.log 2>&1
+			# #176：数据根落到临时目录，不要把 `databases/` 建在仓库根（cwd）。
+			BOOT_DATA=$(mktemp -d)
+			timeout 5 env NOUS_LISTEN=127.0.0.1:0 NOUS_DATA="$BOOT_DATA" "${CARGO_TARGET_DIR:-./target}/release/$BIN" >/tmp/nous-boot.log 2>&1
 			rc=$?
 			if ! grep -q "listening on 127.0.0.1:" /tmp/nous-boot.log; then
 				bad "没打出 listening 行 —— 起来了但没 bind，或启动日志变了：$(head -3 /tmp/nous-boot.log)"
@@ -341,11 +343,13 @@ if [ "$WHAT" = all ] || [ "$WHAT" = boot ] || [ "$WHAT" = auth ]; then
 
 			# 判据 1：无 header / 错 token / 空 token → 401 + WWW-Authenticate，
 			# 且库里 entries 条数不变。
+			# #176：旧单库被领养进 `<data root>/databases/default/nous.db`，计数指向真实位置。
+			AUTH_DB="$AUTH_TMP/databases/default/nous.db"
 			count_entries() {
 				python3 -c 'import sqlite3,sys
 try:
  c=sqlite3.connect(sys.argv[1]); print(c.execute("select count(*) from entries").fetchone()[0])
-except Exception: print("ERR")' "$AUTH_TMP/test.db" 2>/dev/null || echo ERR
+except Exception: print("ERR")' "$AUTH_DB" 2>/dev/null || echo ERR
 			}
 			BEFORE=$(count_entries)
 			A1_OK=1

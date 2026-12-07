@@ -23,6 +23,7 @@ pub mod app;
 pub use nous_sessions::{coalesce, commands, hub, observer, project, records, source};
 pub mod auth;
 pub mod clock;
+pub mod databases;
 pub mod error;
 pub mod extensions;
 pub mod host;

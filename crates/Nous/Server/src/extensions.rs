@@ -44,16 +44,38 @@ pub fn assemble_extensions_with(
     db: &str,
     tweak: impl FnOnce(&mut library_extend::RuntimeConfig),
 ) -> Arc<AppState> {
+    // #159 ②：单库——会话级 sink 绑这一条 Session。多库装配走 `assemble_extensions_with_sinks`。
+    let sinks = state.durable_session().map(|session| {
+        Arc::new(nous_sessions::ext_store::SessionSinks::new(session, db))
+            as Arc<dyn library_extend::SessionSinkFactory>
+    });
+    assemble_extensions_inner(state, root, sinks, tweak)
+}
+
+/// 多库（#176）：审计 sink 由调用方给（按库选提交线的 router）。扩展运行时仍全局一份。
+pub fn assemble_extensions_with_sinks(
+    state: Arc<AppState>,
+    root: impl AsRef<Path>,
+    sinks: Option<Arc<dyn library_extend::SessionSinkFactory>>,
+    tweak: impl FnOnce(&mut library_extend::RuntimeConfig),
+) -> Arc<AppState> {
+    assemble_extensions_inner(state, root, sinks, tweak)
+}
+
+fn assemble_extensions_inner(
+    state: Arc<AppState>,
+    root: impl AsRef<Path>,
+    sinks: Option<Arc<dyn library_extend::SessionSinkFactory>>,
+    tweak: impl FnOnce(&mut library_extend::RuntimeConfig),
+) -> Arc<AppState> {
     let root = root.as_ref().to_path_buf();
     let artifacts = artifacts_for(&root);
     let mut config = library_extend::RuntimeConfig::new(root.clone(), artifacts);
     tweak(&mut config);
-    // #159 ②：会话级 sink 由工厂按会话给（今天全库一个 Session，共用同一把写锁）。
-    // 只读装配没有写后端 Session → 不注入（扩展运行时仍可装载，只是不落提交）。
-    if let Some(session) = state.durable_session() {
-        config.session_sinks = Some(Arc::new(
-            nous_sessions::ext_store::SessionSinks::new(session, db),
-        ));
+    // #159 ②：会话级 sink 由工厂按会话给。只读装配没有写后端 Session → 不注入
+    // （扩展运行时仍可装载，只是不落提交）。多库时 sinks 是按库选提交线的 router。
+    if let Some(factory) = sinks {
+        config.session_sinks = Some(factory);
     }
     config.handles.insert(
         "skills".to_string(),

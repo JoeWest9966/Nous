@@ -25,6 +25,10 @@ pub const REFUSAL_REASONS: &[RefusalReason] = &[
     RefusalReason { code: "workdir-missing", slug: "workdir-missing", exit: EXIT_REFUSED },
     RefusalReason { code: "no-token-on-non-loopback", slug: "no-token-on-non-loopback", exit: EXIT_REFUSED },
     RefusalReason { code: "faux-on-non-loopback", slug: "faux-on-non-loopback", exit: EXIT_REFUSED },
+    // #176：同一物理库文件被两个 `DatabaseRuntime` open = 上游 #11497 的重号死法，装配层拒绝。
+    RefusalReason { code: "duplicate-database", slug: "duplicate-database", exit: EXIT_REFUSED },
+    // #176：打开某个库失败 = 拒绝启动（半开引擎比不开更难解释，见 decisions）。
+    RefusalReason { code: "database-open-failed", slug: "database-open-failed", exit: EXIT_REFUSED },
 ];
 
 /// 纯映射；未知 code 返回 `None`，由调用方按一般错误处理。
@@ -77,6 +81,8 @@ mod tests {
             "workdir-missing",
             "no-token-on-non-loopback",
             "faux-on-non-loopback",
+            "duplicate-database",
+            "database-open-failed",
         ] {
             assert!(decide_refusal(code).is_some(), "{code} 必须在理由表里");
         }

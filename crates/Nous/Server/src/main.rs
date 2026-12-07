@@ -25,16 +25,17 @@
 use std::io::Write;
 use std::sync::Arc;
 use std::process::ExitCode;
+use std::collections::{BTreeMap, HashSet};
 
 use axum::Router;
-use pi_durable::storage::{adopt_legacy_copy, SqliteStore};
+use pi_durable::storage::adopt_legacy_copy;
 use pi_durable::StorageError;
-use nous_server::{auth, refusal, router, AppState, DurableCommands, SessionObserver};
+use nous_server::{auth, refusal, router, AppState};
 use nous_server::refusal::{decide_refusal, EXIT_ERROR, EXIT_REFUSED};
 #[allow(unused_imports)]
 use refusal::REFUSAL_REASONS;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_ADDR: &str = "127.0.0.1:4789";
 const DEFAULT_DB: &str = "./nous.db";
@@ -234,7 +235,19 @@ async fn run() -> Result<(), RunError> {
     }
 
     let token_path = auth::token_path();
+    // #176：`NOUS_DB` 是旧单库语义（默认 ./nous.db）。数据根推导（写进 decisions）：
+    // `NOUS_DATA` 优先；否则取 `NOUS_DB` 的父目录（默认 ./nous.db → "."）。旧单库由 #175 的
+    // 领养式迁移搬进 `databases/default/`。
     let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
+    let data_root: PathBuf = match std::env::var_os("NOUS_DATA") {
+        Some(root) if !root.is_empty() => PathBuf::from(root),
+        _ => {
+            let parent = Path::new(&db).parent().filter(|p| !p.as_os_str().is_empty());
+            parent.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
+        }
+    };
+    // 上游 v2 副本的显式领养（只针对 `NOUS_DB` 那份文件；#175 的领养式迁移把它搬进
+    // `databases/default/`）。放在 `Databases::open` 之前：先让它成为本库可写，再搬。
     if std::env::var("NOUS_ADOPT_LEGACY").is_ok_and(|value| value == "1") && Path::new(&db).exists() {
         match adopt_legacy_copy(&db) {
             Ok(()) => eprintln!("nous-server: adopted legacy copy at {db}"),
@@ -244,178 +257,171 @@ async fn run() -> Result<(), RunError> {
         }
     }
 
-    let registry = pi_durable::session::ObserverRegistry::new();
-    // 写者与观察者必须共用同一张 `ObserverRegistry`：`Session::open` 会另造一张，
-    // 于是 `commands.attach(...)` 挂到的是一张空名单，真实提交永远播不出来（#51 合并时发现）。
-    let session = match pi_durable::Storage::open(&db) {
-        Ok(storage) => Arc::new(pi_durable::session::Session::with_observers(
-            storage,
-            registry.clone(),
-        )),
-        Err(error) => {
-            // 「库比代码新」是**不想起**（78 + `refuse: schema-too-new`），不是崩了（2）。
-            // `StorageError::is_schema_too_new()` 早就写好了，但一直没人接上，于是
-            // SchemaTooNew 走下面那条泛化路径 → 退出码 2 → systemd 每 3 秒拉一次，
-            // 正是 unit 里 `RestartPreventExitStatus=78` 要挡的那件事（j1900 上实测抓到）。
-            if error.is_schema_too_new() {
+    // #176：读清单 → 打开所有库（每库一份 Session，单 owner）。打开失败 = 拒绝启动。
+    let engine = Arc::new(std::sync::Mutex::new(
+        data_databases::Databases::open(data_root.clone()).map_err(|error| {
+            RunError::Failed(format!("open databases {}: {error}", data_root.display()).into())
+        })?,
+    ));
+    let entries = engine
+        .lock()
+        .map_err(|_| RunError::Failed("databases 清单锁中毒".to_string().into()))?
+        .list();
+    if entries.is_empty() {
+        return Err("databases 清单为空（至少应有 default）".to_string().into());
+    }
+
+    let provider = data_databases::LocalStorageProvider::new(data_root.clone());
+    let scan_now_ms = nous_server::clock::system_clock().now_ms();
+    let takeover_limits = nous_server::takeover::limits_from_env();
+    nous_server::takeover::announce(&takeover_limits);
+
+    // 同一物理文件被两个 runtime open = 负向哨兵（上游 #11497：第二个 owner 会 mint 重号 ID）。
+    // 先按规范化目录判重，再开 Storage —— 在真正 open（mint 重号）之前就挡住。
+    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut cores: BTreeMap<String, nous_server::databases::DatabaseCore> = BTreeMap::new();
+    for entry in &entries {
+        let dir = nous_server::databases::DatabasePaths::for_id(&data_root, &entry.id).dir;
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if !seen_dirs.insert(canonical.clone()) {
+            return Err(RunError::Refused(
+                "duplicate-database",
+                format!(
+                    "两个库指向同一物理目录：{}（同一文件不许被 open 两次；改清单/目录后重试）",
+                    canonical.display()
+                ),
+            ));
+        }
+        let core = match nous_server::databases::open_core(
+            &provider,
+            entry,
+            &data_root,
+            scan_now_ms,
+            takeover_limits,
+        )
+        .await
+        {
+            Ok(core) => core,
+            Err(nous_server::databases::DatabaseOpenError::SchemaTooNew(detail)) => {
                 return Err(RunError::Refused(
                     "schema-too-new",
-                    format!("{db}: {error}"),
+                    format!("{}: {detail}", entry.id),
                 ));
             }
-            if is_upstream_v2(&db) {
+            Err(nous_server::databases::DatabaseOpenError::UpstreamV2) => {
                 return Err(format!(
-                    "{db} is an upstream v2 library; the writer refuses it by design \
+                    "{} is an upstream v2 library; the writer refuses it by design \
                      (docs/storage.md §12.3).\n\
                      Work on a throwaway copy and adopt it explicitly:\n  \
                      cp <legacy.sqlite> /var/tmp/nous-e2e.db\n  \
-                     NOUS_ADOPT_LEGACY=1 NOUS_DB=/var/tmp/nous-e2e.db nous-server"
+                     NOUS_ADOPT_LEGACY=1 NOUS_DB=/var/tmp/nous-e2e.db nous-server",
+                    entry.id
                 )
                 .into());
             }
-            return Err(error.to_string().into());
-        }
-    };
-    // `#156`：`NOUS_FAUX_SCENARIO` 在装配根读一次。场景**只写一次库**（幂等），
-    // 之后照样走真轮次 / 真 HTTP / 真 SSE；名字不在目录里就拒绝启动（别静默跑空场景）。
+            Err(nous_server::databases::DatabaseOpenError::Other(message)) => {
+                return Err(RunError::Refused(
+                    "database-open-failed",
+                    format!("{}: {message}", entry.id),
+                ));
+            }
+        };
+        cores.insert(entry.id.clone(), core);
+    }
+
+    // #156：`NOUS_FAUX_SCENARIO` 在装配根读一次。场景**只写一次库**（幂等），种到默认库；
+    // 多库场景归 #180。名字不在目录里就拒绝启动（别静默跑空场景）。
     let scenario = nous_server::scenarios::from_env();
     if let Some(name) = scenario.as_deref() {
-        match nous_server::scenarios::seed(&session, name).await {
+        let default = cores
+            .get("default")
+            .ok_or_else(|| RunError::Failed("清单缺 default 库".to_string().into()))?;
+        match nous_server::scenarios::seed(&default.session, name).await {
             Ok(true) => eprintln!("nous-server: faux scenario {name} seeded"),
             Ok(false) => eprintln!("nous-server: faux scenario {name} already seeded"),
             Err(detail) => return Err(detail.into()),
         }
     }
-    let commands = DurableCommands::with_session(session.clone(), registry);
+
     let address = std::env::var("NOUS_LISTEN").unwrap_or_else(|_| DEFAULT_ADDR.to_string());
     // 场景自带状态时也要 faux provider（否则 503，场景等于没起）。
     let faux = nous_server::runtime::provider_kind(&nous_server::runtime::ProcessEnvValues) == "faux"
         || scenario.is_some();
 
+    // 默认库的骨架先立起来（扩展装配要一个 `AppState`）；hub/source/commands/resources 全是
+    // 本库的同一份 —— 观察者、SSE 订阅、写命令必须指向同一个库对象，不能各开一份。
+    let default_core = cores
+        .get("default")
+        .ok_or_else(|| RunError::Failed("清单缺 default 库".to_string().into()))?;
     let state = AppState::durable_with_commands(
-        nous_server::ImportedSource::open(&db)?,
-        commands.clone(),
-    );
-    // L2：模块运行时覆盖集在启动时读一次盘；NOUS_DATA 未设就只在内存里。
-    let data_root = std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from);
-    // #123：附件库落在数据目录下（`<data>/resources/`），不进 `nous.db`（见 `resources.rs`）。
-    // 没有 data 根就**不装**：那时 `/v1/resources` 回 503、`capabilities.resources.upload`
-    // 是 false —— 「这个进程能不能收附件」不许靠猜。
-    let state = match data_root.as_ref() {
-        Some(root) => {
-            let store = nous_sessions::resources::ResourceStore::open(root.join("resources"))
-                .map_err(|error| RunError::Failed(format!("open resources: {error}").into()))?;
-            state.with_resources(Arc::new(store))
-        }
-        None => state,
-    };
-    let toggles = nous_device::toggles::ModuleToggles::open(data_root.as_deref())
+        default_core.source.clone(),
+        default_core.commands.clone(),
+    )
+    .with_hub(default_core.hub.clone())
+    .with_resources(default_core.resources.clone());
+    // L2：模块运行时覆盖集在启动时读一次盘。
+    let toggles = nous_device::toggles::ModuleToggles::open(Some(data_root.as_path()))
         .map_err(|error| RunError::Failed(format!("module toggles: {error}").into()))?;
     let state = state.with_module_toggles(toggles);
-    commands.attach(SessionObserver::new(state.hub().clone(), state.source().clone()));
 
-    // spec §3.4：监听地址是本进程自己的配置，不是「服务器地址发现」。生产配置里
-    // 不许出现 `NOUS_SERVER_ADDR`（spec ch1 判据 11：发现唯一，走 resolve），所以
-    // 这个变量叫 `NOUS_LISTEN`。测试与 verify.sh 冷启动段用它给临时端口。
-    // 整机崩 / 重启留下的孤儿：启动扫一次，补一条 `abandoned`。幂等（连重启三次只多一条），
-    // 进程熔断不走这里（那是 `extension_crash`）。**走 `state` 已经持有的那个写者** ——
-    // 另开 `Session` 就是第二条写通道（`#38` 收尾，2026-11-18）。
-    //
-    // #113：这次扫描回两样 —— 补了几条 `abandoned`、该接管哪些断点。时间从组装根注入
-    // （kernel 不读墙钟）；接管本身在 `assemble` 之后（它要 provider 与工具表）。
-    // 这一毫秒也当接管屏障的锚（`startedAt >= 它` = 这一轮已经落过第一次提交）。
-    let scan_now_ms = nous_server::clock::system_clock().now_ms();
-    // #122：接管旋钮在这里读一次（kernel 不读 env）。缺省 = 10 分钟 / 3 次，行为一字不变；
-    // 只给验收脚本用（判据 16 靠它把「重启」落进窗口里）。非默认值会打一行日志。
-    let takeover_limits = nous_server::takeover::limits_from_env();
-    nous_server::takeover::announce(&takeover_limits);
-    let orphan_scan = state.reclaim_orphans(scan_now_ms, takeover_limits).await?;
-    if orphan_scan.abandoned > 0 || !orphan_scan.takeover.is_empty() {
-        eprintln!(
-            "nous-server: 启动扫描：abandoned {} 条，待接管 {} 条",
-            orphan_scan.abandoned,
-            orphan_scan.takeover.len()
-        );
+    // #81：扩展运行时**全局一份**（子进程不按库乘进程）；#176：审计提交线按库选
+    // （`SessionSinks::with_databases`，扩展调用携带库 id → 落到本库 `Session::commit`）。
+    let sink_databases: Vec<(String, Arc<pi_durable::session::Session>, PathBuf)> = cores
+        .iter()
+        .map(|(id, core)| (id.clone(), core.session.clone(), core.paths.durable.clone()))
+        .collect();
+    let sinks: Arc<dyn library_extend::SessionSinkFactory> = Arc::new(
+        nous_sessions::ext_store::SessionSinks::with_databases("default", sink_databases),
+    );
+    let state = nous_server::extensions::assemble_extensions_with_sinks(
+        state,
+        nous_env::EXTEND.resolve(),
+        Some(sinks),
+        |_| {},
+    );
+    let ext = state.ext().cloned();
+
+    // 逐库第二段：本库 AssembledRuntime（driver 绑本库 Session）+ 触发器 + 接管断点 + 宿主循环。
+    let cwd = std::env::current_dir()?;
+    let clock = nous_server::clock::system_clock();
+    let mut runtimes: BTreeMap<String, Arc<nous_server::databases::DatabaseRuntime>> = BTreeMap::new();
+    for (id, core) in cores {
+        let runtime = core
+            .finish(
+                id.clone(),
+                &cwd,
+                &nous_server::runtime::ProcessEnvValues,
+                ext.clone(),
+                faux,
+                clock.clone(),
+                scan_now_ms,
+            )
+            .await?;
+        runtimes.insert(id, runtime);
     }
 
-    // #81: 扩展运行时在组装根**之前**装配完（hook 帧路由要从它建；观测/重载都打同一个实例）。
-    // 放在 `assemble` 之前：TurnRuntime 的 generation hook 注册表由扩展运行时的装载序决定。
-    let state = nous_server::extensions::assemble_extensions(state, &db);
-
-    // 组装根：这里构造 provider / tool 两张注册表，交给 sessions 的轮次驱动器。
-    // 只装配、不绑定监听；真轮次由命令层构造 TurnRequest 时调用 driver.run。
-    // 它和写命令**共用同一个 `Session`**（`session.clone()`）—— 另开一条就是第二个写者。
-    let assembled = nous_server::runtime::assemble(
-        std::env::current_dir()?,
-        &nous_server::runtime::ProcessEnvValues,
-        session,
-        // #159：进程外扩展的 generation hook 帧路由（未装配扩展 = None，行为同接线前）。
-        state.ext().cloned(),
-    )?;;
-    // 只有 faux 装配才在点火后自动跑一轮（和 `POST /messages` 同一条规矩：真 provider
-    // 的轮次由各自的生成路径负责，这里拿 faux Model 硬跑一轮会产出一条假回复）。
-    let trigger_driver = if faux { Some(assembled.driver.clone()) } else { None };
-    // fixspec ⑤：宿主循环要 driver（睡眠的 generation 续跑走它）—— 先 clone 再 move。
-    let host_driver = assembled.driver.clone();
-    let state = state.with_runtime(Arc::new(assembled));
-    // faux 验收模式保留自己的固定编目（原来由 assemble 注入），它优先于文件编目。
-    // 真 provider 走 `nous_device` 的文件/内联来源。
+    // 默认库那一份接到 `AppState` 的全局字段上（旧路由仍只服务 default，#177 才长 scoped 路由）。
+    let default_runtime = runtimes
+        .get("default")
+        .cloned()
+        .ok_or_else(|| RunError::Failed("清单缺 default 库".to_string().into()))?;
+    let state = state
+        .with_runtime(default_runtime.runtime.clone())
+        .with_triggers_arc(default_runtime.triggers.clone())
+        .with_plugins_db(default_runtime.paths.plugins_db.clone())
+        .with_stats(default_runtime.stats.clone());
+    // faux 验收模式保留自己的固定编目（与单库一致）。
     let state = if faux {
         state.with_models(nous_server::runtime::faux_catalog())
     } else {
         state
     };
-    // #113：把上一辈子断在半轮的生成接着写完。
-    // 位置是被逼的：续写要 driver / provider / 工具表（`assemble` 之后才有），
-    // 又要早于 dispatcher —— 两者抢同一把 `Session` 写锁。
-    //
-    // 「先接管、后点火」不是靠这里的**调用顺序**成立的（`resume_orphans` 内部是 `spawn`）：
-    // 每条接管返回前都等到了这一轮的第一次提交（屏障在 `nous_sessions::commands::resume_orphan`
-    // 的 `wait_for_first_commit`）。它只保证写者被拿过一次，不保证这一轮跑完（那要等 provider）。
-    let resumed =
-        nous_server::resume::resume_orphans(&state, orphan_scan.takeover, scan_now_ms).await;
-    if resumed > 0 {
-        eprintln!("nous-server: 已接管 {resumed} 条断点（起轮提交已落库）");
-    }
 
-    // fixspec ⑤：引擎启动路径接上调度器 —— `Scheduler::open`（全库 running 对账 +
-    // abandonOnRestart 首轮 pass）+ Harness 宿主循环（睡眠 / signal 唤醒）。放在接管之后：
-    // 接管先起轮（登记在飞），宿主循环只补「睡着的 generation」唤醒，不双驱。
-    // 这是「kill -9 → 重启续跑」在真引擎上成立的前提。
-    if state.runtime().is_some() {
-        let session = state
-            .commands()
-            .session()
-            .expect("有 runtime 就一定有写后端 Session");
-        match nous_server::host::spawn(
-            session,
-            host_driver,
-            state.commands().clone(),
-            nous_server::clock::system_clock(),
-        )
-        .await
-        {
-            Ok(_) => {
-                eprintln!("nous-server: 宿主循环已启动（调度器 open + Harness 唤醒）")
-            }
-            Err(error) => eprintln!("nous-server: 宿主循环启动失败：{error}"),
-        }
-    }
-
-    // #57：Nous 自己的库（`nous-plugins.db`：triggers/fires，往后是审计与别的插件数据），
-    // 点火走的是上面那条同一个 Session。路径推导和 `--triggers` 共用一个函数
-    // （`plugins_db_path`）—— 两处各推一次就会分叉：CLI 读 A 库、服务写 B 库，
-    // 「同一个读口」就只剩函数名相同了。
-    let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
-    // #110：只读 refs 也走同一份路径推导，不另开第二份环境变量读取。
-    let state = state.with_plugins_db(&plugins_db);
-    let trigger_store = nous_store::Store::open(&plugins_db)
-        .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
-    // #60：模板面 = 模板私库根（NOUS_PRESETS）+ 同一份插件库（修订表）+ 三个外部名册根。
-    // 路径解析只走 env 插件，不在这里自己读环境变量；写者在插件里，宿主只交来源。
+    // #60：模板面 = 模板私库根 + 本库插件库（修订表）+ 外部名册根。**全局一份**（#178 边界），
+    // `db` 取默认库的 plugins_db（修订表随库走的那半归 #178）。
     let state = state.with_presets(nous_presets_admin::routes::Sources {
         root: nous_env::PRESETS.resolve(),
-        db: std::path::PathBuf::from(&plugins_db),
+        db: default_runtime.paths.plugins_db.clone(),
         skills: nous_env::SKILLS.resolve(),
         prompts: nous_env::PROMPTS.resolve(),
         extensions: nous_env::EXTEND.resolve(),
@@ -424,73 +430,38 @@ async fn run() -> Result<(), RunError> {
         device_model: None,
         catalog_env: nous_device::CatalogEnvironment::from_env(),
     });
-    // #61：combos 复用同一份模板私库根；触发器名册从 NOUS_TRIGGER 读（两个根都只在这里解析一次）。
-    let state = state.with_combos_roots(
-        nous_env::PRESETS.resolve(),
-        triggers_root(),
-    );
-    let readonly = Arc::new(std::sync::Mutex::new(pi_durable::Storage::open_read_only(&db)?));
-    let lookup: trigger_core::TemplateLookup = Arc::new(move |name: &str| {
-        let readonly = readonly.lock().unwrap_or_else(|p| p.into_inner());
-        let address = serde_json::json!({
-            "kind": "presets.Session-Template",
-            "scope": { "kind": "session" },
-            "key": name,
-        });
-        let Ok(Some(record)) = readonly
-            .find_document(&address, pi_durable::DocumentPoint::Current)
-        else {
-            return None;
-        };
-        let id = record.get("id").and_then(serde_json::Value::as_i64)?;
-        readonly
-            .materialize(id, pi_durable::DocumentPoint::Current)
-            .ok()
-            .flatten()
-            .and_then(|doc| doc.value.get("body").and_then(serde_json::Value::as_str).map(str::to_string))
-    });
-    let trigger_runtime = trigger_core::TriggerRuntime::new(
-        trigger_store,
-        commands.session().clone(),
-        lookup,
-        trigger_driver,
-        None,
-        std::path::PathBuf::from(&db),
-    )?;
-    // #82：试跑判定复用 #73 的 evaluate —— 时钟由这里注入一次，许可名单看当前触发器定义。
+    // #61：combos 复用同一份模板私库根；触发器名册从 NOUS_TRIGGER 读。
+    let state = state.with_combos_roots(nous_env::PRESETS.resolve(), triggers_root());
+
+    // #82：试跑判定复用 #73 的 evaluate —— 时钟由这里注入一次，许可名单看默认库的触发器定义。
     let clock_allowed = {
-        let store = trigger_runtime.store.lock().await;
+        let store = default_runtime.triggers.store.lock().await;
         trigger_core::TriggerRuntime::open_definitions_only(&store)
-            .map(|definitions| definitions.iter().any(|definition| {
-                definition.spec().on.as_deref().is_some_and(|on| on == "cron" || on == "clock")
-                    || definition.spec().schedule.is_some()
-            }))
+            .map(|definitions| {
+                definitions.iter().any(|definition| {
+                    definition.spec().on.as_deref().is_some_and(|on| on == "cron" || on == "clock")
+                        || definition.spec().schedule.is_some()
+                })
+            })
             .unwrap_or(false)
     };
-    let state = state.with_triggers(trigger_runtime);
-    let state = state.with_combos_action_clock(nous_server::clock::system_clock(), clock_allowed);
+    let state = state.with_combos_action_clock(clock.clone(), clock_allowed);
 
-    // #73：常驻调度节拍在 app 的唯一装配处起。真实 Clock 由 dispatcher 提供，
-    // 这里只注入它；间隔从 NOUS_DISPATCHER_INTERVAL_MS 读（默认 60s）。
-    // 心跳推进 durable 的 sleeping 任务与 tick 记录；点火仍走 TriggerRuntime::fire。
+    // #73/#176：**一条**调度循环遍历各库（不按库乘常驻任务）。心跳推进各库 sleeping 任务，
+    // 点火仍走各库自己的 TriggerRuntime::fire。
     let dispatcher_cancel = tokio_util::sync::CancellationToken::new();
-    let dispatcher_session = commands.session().clone();
-    let dispatcher_clock: Arc<dyn pi_durable::harness::clock::Clock> =
-        nous_server::clock::system_clock();
+    let dispatcher_sessions: Vec<Arc<pi_durable::session::Session>> =
+        runtimes.values().map(|runtime| runtime.session.clone()).collect();
     let dispatcher_interval = nous_dispatcher::interval_from_env();
-    let dispatcher_task = tokio::spawn(nous_dispatcher::run_dispatcher(
-        dispatcher_session.clone(),
-        dispatcher_clock,
+    let dispatcher_task = tokio::spawn(nous_dispatcher::run_dispatcher_multi(
+        dispatcher_sessions,
+        clock.clone(),
         dispatcher_interval,
         dispatcher_cancel.clone(),
     ));
 
-    // #62：stats 的只读句柄。库路径与启动/`--check`/`--triggers` 共用 `db` 与
-    // `plugins_db_path()` 的推导，不让三条端点读另一份库。
-    let state = state.with_stats(data_data_manager::routes::Paths {
-        durable: std::path::PathBuf::from(&db),
-        plugins: std::path::PathBuf::from(&plugins_db),
-    });
+    // 库表 + 清单引擎交给 `AppState`（`GET/POST/PATCH/DELETE /v1/databases` 用真数字）。
+    let state = state.with_databases(runtimes.clone(), engine.clone(), "default");
 
     // 认证：token 文件存在就启用，不存在时只有绑回环才放行（且不启用中间件，
     // 判据 4「无 token 照常可用」）。绑非回环必须有 token，否则拒绝启动。
@@ -557,12 +528,4 @@ async fn run() -> Result<(), RunError> {
     let _ = dispatcher_task.await;
     served?;
     Ok(())
-}
-
-/// 只读地看一眼：这是不是一份上游 v2 库（没有认门列、版本 2）。用来给出可操作的报错。
-fn is_upstream_v2(db: &str) -> bool {
-    let Ok(store) = SqliteStore::open_read_only(db) else {
-        return false;
-    };
-    matches!(store.writer(), Ok(None)) && store.schema_version().ok() == Some(2)
 }

@@ -120,20 +120,47 @@ pub async fn run_dispatcher(
     period_ms: u64,
     cancel: CancellationToken,
 ) {
+    run_dispatcher_multi(vec![session], clock, period_ms, cancel).await
+}
+
+/// 多库（#176）：**一条**循环遍历各库，不按库乘常驻任务。
+///
+/// 每拍对每个库调一次 [`arm_next_tick`]（各库自己的 `Session` + 同一个注入 Clock）。
+/// 节拍到点 / `cancel()` / **任一库的 `Session` 关闭** 三者之一收敛这条循环（与单库口径一致：
+/// 存储失败把那个库关掉，进程本来就该收场）。点火仍由各库自己的 `TriggerRuntime::fire` 走。
+pub async fn run_dispatcher_multi(
+    sessions: Vec<Arc<Session>>,
+    clock: Arc<dyn Clock>,
+    period_ms: u64,
+    cancel: CancellationToken,
+) {
     let period_ms = period_ms.max(1);
     let mut seq = 0_u64;
     loop {
         let wait_until = clock.now_ms() + period_ms;
+        // 「任一库关闭」：把这些 `closed()` 聚合起来，谁先收场就唤醒。
+        let any_closed = async {
+            let futs: Vec<_> = sessions
+                .iter()
+                .map(|session| Box::pin(session.closed()))
+                .collect();
+            if futs.is_empty() {
+                std::future::pending::<()>().await;
+            }
+            let _ = futures::future::select_all(futs).await;
+        };
         tokio::select! {
             _ = cancel.cancelled() => return,
-            _ = session.closed() => return,
+            _ = any_closed => return,
             _ = clock.wait_until(wait_until) => {}
         }
         if cancel.is_cancelled() {
             return;
         }
-        if let Err(error) = arm_next_tick(&session, &clock, seq, period_ms).await {
-            eprintln!("nous-dispatcher: 第 {seq} 拍写库失败：{error}");
+        for session in &sessions {
+            if let Err(error) = arm_next_tick(session, &clock, seq, period_ms).await {
+                eprintln!("nous-dispatcher: 第 {seq} 拍写库失败：{error}");
+            }
         }
         seq = seq.wrapping_add(1);
     }
