@@ -1480,3 +1480,10 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：观察者按「基线变了但没有帧」补推快照：`run_left` / `run_written` / 每次任务提交 /
   `pi.inbox` 文档变化（`publish_baseline_snapshots`），同一次提交同会话只补一帧。
   判据 `nous-sessions/tests/run_exit_snapshot.rs` 四种触发 + 流式增量负向。
+
+- 症状：加了新插件后 `verify.sh` 0d（`plugin-versions.py --doc-check`）红，报某几个模块的
+  补丁计数落后，而代码一行没错。
+  根因：`docs/plugin-versions.md` 的补丁计数是**按当前分支 git log 现算**的生成物；任何
+  非合并提交（包括 merge 进来的基线修复）都会让某个模块的计数前进。
+  解：merge 完 `origin/<集成分支>`、push 前跑 `python3 scripts/plugin-versions.py --write-doc
+  --write-json` 再提交；0d/0e 是生成物 treadmill，不是功能代码的红。

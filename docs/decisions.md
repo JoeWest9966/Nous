@@ -5226,7 +5226,8 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 未来 Cloudflare DO 那一版更没法照抄。
 
 **只搬不改格式**：`archives/` 的**新路径策略**归 #179，本票只是把旧目录整体挪进
-`default/`；`credentials.json` 留在数据根（#103 的口径是全局凭证文件，不是每库一件）。
+`default/`；`credentials.json` 也一并迁入（父票 #174 的每库目录结构；#103 今天是全局
+实现，边界由 #178 改）。
 
 **反悔点**：若 #179 决定归档库必须留在数据根（跨库共用一个 `archives/`），迁入的
 `default/archives/` 要再搬回去；那时先改 #179 的路径表，再改 `LEGACY_FILES` 一行。
