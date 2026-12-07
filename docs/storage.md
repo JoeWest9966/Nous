@@ -596,3 +596,20 @@ EXISTS` 幂等地把索引建出来、版本站到 2（`tests/adoption.rs::adopt
 第 1 轮补写 3.30 ms，第 2/3 轮（无事可做）0.45 ms / 0.39 ms（`cargo test -p nous-durable
 --test cancel startup_scan_adds_exactly_one_abandoned_and_stays_idempotent -- --nocapture`）。
 这只是这条测试上的读数，不是吞吐承诺；扫描上限 10,000，撞到会 `eprintln!` 报可能漏的条目。
+
+### 12.11 多库：库清单与目录（#175）
+
+`pi-durable` 仍是「一份文件一个 owner」，多库是**宿主层**开多份 `Storage`，不是让一个 Session
+管多个文件。库身份的真相在 `<data root>/databases/manifest.json`（原子写：临时文件 + rename）：
+
+```
+<data root>/databases/manifest.json   {databases:[{id, displayName, createdAt, version, requestId?}]}
+<data root>/databases/<dbId>/         nous.db / nous-plugins.db / archives/ / resources/
+<data root>/databases/intents/        物理改名的 intent（固定名 rename.json）
+```
+
+- **对账**：清单有 / 目录没有 → 摘除并报告；目录有 / 清单没有 → 领养并报告（建库的崩溃窗口）；
+  改名 intent 在、新目录在、清单还是旧 id → 补完。策略与反悔点见 `docs/decisions.md` 2026-12 #175。
+- **删库**：空库或 `force`，活会话 / 活任务 409；先删目录、后改清单（崩溃窗口落到「摘除」）。
+- **打开**：`StorageProvider::open(dbId)`（本票只有本地 `<root>/databases/<dbId>/nous.db`）；
+  同 id 不许开两次的账本归 #176 的 `DatabaseRuntime`，不在 provider 里做。

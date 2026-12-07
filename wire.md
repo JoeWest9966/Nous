@@ -1103,6 +1103,48 @@ body `{"gen":"YYYYMMDD"}`（哪一份复印件，取自 `GET /v1/archive`）。
   这个约束是引擎强制的，不是产品挑的。
 - 四个动作的回包都是同一形状 `{<动作过去分词>: [ids], gen, rows}`，客户端一律不读。
 
+### 库生命周期（#175：`/v1/databases*`）
+
+多库执行面的**库清单**。库 id（`default`、`work`…）是路由 / SSE / Desk 状态 / 备份清单的
+唯一身份；显示名随便改，不参与路径。真相落在 `<data root>/databases/manifest.json`，
+每库目录 `<data root>/databases/<dbId>/`；默认库 id 固定 `default`。
+
+- `busy` 是**布尔**（活会话 / 活任务 > 0），不是 `GET /v1/sessions` 里那个
+  `"queued" | "running" | null` —— 两者同名不同义，客户端按端点区分。
+- 库 id 只允许小写字母 / 数字 / `-` / `_`，且不得以 `.` 开头；大写、`/`、`\`、`..`
+  一律 400（这同时挡住路径穿越与大小写冲突）。
+
+#### GET /v1/databases
+
+回 `{"databases":[{id, displayName, createdAt, version, sessions, tasks, liveSessions,
+liveTasks, busy, size}]}`。`size` 是目录字节数；`sessions` / `tasks` 是总条数，
+`liveSessions` / `liveTasks` 是活着的（删 / 改名看这个）。
+
+#### POST /v1/databases
+
+body `{id?, displayName, requestId}`（`id` 缺省由引擎铸，形如 `db-1`）。回 201
+`{database:{…同 GET 的行…}, created:true, replay:false}`；同 `requestId` 重放回 200、
+`replay:true`，不建第二份。同名库（大小写不敏感）409；同一 `requestId` 指向另一个库 409。
+
+#### PATCH /v1/databases/:db
+
+body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名；带 `id` 且与原 id
+不同 = **库迁移**（drain/关闭 → intent → 目录原子 `rename` → 更新清单 → reopen）。
+回 `{database, renamed, replay}`。
+
+- 幂等与 pin 同口径：先看 `requestId`（同 id 重放原样回，`replay:true`），再看 `version`
+  （与清单当前修订号不符 = 409）。改成功一次 `version` +1。
+- 有活会话 / 活任务时物理改名 409（`renamed` 不会为 true）；库不在 404。
+- 崩溃安全：改名前落 intent；重启对账把半截的改名补完或当作没改（无「目录 new / 清单 old」）。
+
+#### DELETE /v1/databases/:db?force=true
+
+删库 = **目录整体下线**（直接删，不先归档），回 200 `{id, deleted:true}`。
+
+- 活会话 / 活任务一律 409，`force` 也不放行。非空库（`sessions` / `tasks` 非 0）要显式
+  `force=true`，否则 409。库不在 404；第二次删同一 id 也是 404（没有第二次变更）。
+- 崩溃窗口（目录已删、清单还没写）由重启对账按「清单有、目录没有」摘除。
+
 ### presets：模板 / 预设（#60 · TS 内核同形）
 
 模板私库（`NOUS_PRESETS`，默认 `/opt/Nous-Template`）的 HTTP 面。**盘是唯一真相**：
