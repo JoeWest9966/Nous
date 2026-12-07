@@ -1,6 +1,6 @@
 {
  "release": "0.1.52",
- "generatedAt": "2026-12-07T19:01:45Z",
+ "generatedAt": "2026-12-07T20:42:52Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -25,7 +25,7 @@
   {
    "name": "Data_Databases",
    "crate": "data-databases",
-   "version": "0.1.1"
+   "version": "0.1.2"
   },
   {
    "name": "Device",
@@ -100,7 +100,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.7.2"
+   "version": "0.7.3"
   },
   {
    "name": "Sessions",
