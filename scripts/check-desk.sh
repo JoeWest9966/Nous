@@ -58,6 +58,7 @@ if [ -z "$ADDR" ]; then
 fi
 
 FAILED=0
+SKIPPED=0
 check() { # $1=描述 $2=实际值 $3=期望值
 	if [ "$2" = "$3" ]; then
 		printf '  ✓ %s: %s\n' "$1" "$2"
@@ -93,11 +94,51 @@ fi
 CODE=$(curl -sS --max-time 5 -o "$TMP/combos.json" -w '%{http_code}' \
 	"http://$ADDR/v1/combos/Ultimate-Template")
 check 'GET /v1/combos/Ultimate-Template' "$CODE" '200'
-COMBOS_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1]))["combos"], list) else "false")' "$TMP/combos.json")
+CODES_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1]))["combos"], list) else "false")' "$TMP/combos.json")
 check 'combos 是数组' "$COMBOS_OK" 'true'
 
-if [ "$FAILED" -ne 0 ]; then
-	printf 'check-desk: 红（%d 条）\n' "$FAILED" >&2
+# ── 库生命周期（#175）：模块自带 4 条 /v1/databases*，handler 在
+#    crates/Data/Databases/src/routes.rs。**装配在 #176**，所以没挂载时是 SKIP，不是 PASS。
+DBCODE=$(curl -sS --max-time 5 -o "$TMP/databases.json" -w '%{http_code}' \
+	"http://$ADDR/v1/databases")
+if [ "$DBCODE" = '404' ]; then
+	printf 'SKIP: /v1/databases 还没挂载（#175 模块自带 routes，装配在 #176）\n' >&2
+	SKIPPED=$((SKIPPED + 1))
+else
+	check 'GET /v1/databases' "$DBCODE" '200'
+	DBLIST_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1])).get("databases"), list) else "false")' "$TMP/databases.json")
+	check 'databases 是数组' "$DBLIST_OK" 'true'
+
+	cat >"$TMP/db-create.json" <<'JSON'
+{"id":"desk-gate","displayName":"Desk 闸门","requestId":"desk-db-1"}
+JSON
+	DBCODE=$(curl -sS --max-time 5 -o "$TMP/db-created.json" -w '%{http_code}' \
+		-X POST -H 'content-type: application/json' \
+		--data-binary @"$TMP/db-create.json" \
+		"http://$ADDR/v1/databases")
+	check 'POST /v1/databases' "$DBCODE" '201'
+	DBCODE=$(curl -sS --max-time 5 -o "$TMP/db-replay.json" -w '%{http_code}' \
+		-X POST -H 'content-type: application/json' \
+		--data-binary @"$TMP/db-create.json" \
+		"http://$ADDR/v1/databases")
+	check 'POST /v1/databases 重放' "$DBCODE" '200'
+
+	cat >"$TMP/db-patch.json" <<'JSON'
+{"version":0,"requestId":"desk-db-2","displayName":"Desk 闸门（改名）"}
+JSON
+	DBCODE=$(curl -sS --max-time 5 -o "$TMP/db-patched.json" -w '%{http_code}' \
+		-X PATCH -H 'content-type: application/json' \
+		--data-binary @"$TMP/db-patch.json" \
+		"http://$ADDR/v1/databases/desk-gate")
+	check 'PATCH /v1/databases/desk-gate' "$DBCODE" '200'
+
+	DBCODE=$(curl -sS --max-time 5 -o "$TMP/db-deleted.json" -w '%{http_code}' \
+		-X DELETE "http://$ADDR/v1/databases/desk-gate?force=true")
+	check 'DELETE /v1/databases/desk-gate' "$DBCODE" '200'
+fi
+
+if [ "$FAILED" -ne 0 ] || [ "$SKIPPED" -ne 0 ]; then
+	printf 'check-desk: 红（%d 条红 / %d 条 SKIP；SKIP 不是 PASS）\n' "$FAILED" "$SKIPPED" >&2
 	exit 1
 fi
 printf 'check-desk: 绿\n'

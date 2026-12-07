@@ -23,6 +23,7 @@
 | `nous-routes` | 无 | 端点契约层：一条声明同时是「装进 Router」和「注册表登记」。零 `nous-*` 依赖是硬要求 —— `nous-env` 依赖它，任何反向依赖都会成环（`env → routes → … → env`）。HTTP 回包壳 `HttpRefusal` 只认状态码数值 + JSON 体，不认领域错误类型 |
 | `element-models` | `element-core` `nous-runtime` `nous-env` `nous-repo` `nous-routes` | 模型编目插件：读元素库、投影成编目、自带 `GET /v1/models/elements` 与密钥写面 |
 | `data-archive` | `pi-durable` `nous-routes` | #67 会话归档插件：三条命令走 durable 的 session commands（活库写锁 + 补偿方向在那里），端点由 `routes()` 声明 |
+| `data-databases` | `pi-durable` `nous-routes` | #175 库清单模块：清单 / 生命周期 / 物理改名 / 删除；`StorageProvider` 缝只碰 durable 的 `Storage`，端点由 `routes()` 声明 |
 | `element-core` | `nous-env` `nous-repo` `nous-routes` | 元素库插件：盘上真相与「写一次提交一次」在 repo，自带 8 条 `/v1/elements*`（读写 / 锁 / 补推） |
 | `nous-combos` | `nous-dispatcher` `pi-durable` `nous-repo` `nous-routes` | #61/#82 组合插件：名册扫盘 + 开关写穿 + 试跑 / launch；判定走 dispatcher 的纯函数，起会话与写血缘走 durable 的命令面，内容版本号复用 repo 的 sha256 |
 | `library-skill` | `nous-env` `nous-repo` `nous-routes` | 技能插件：`SKILL.md` 解析层 + 自带 7 条 `/v1/skills*`；盘面规矩在 `nous_repo::entries`，与 `prompts` / `extend` 共用同一份 |

@@ -69,7 +69,7 @@
     所以「换出品方」不是改一行文档：目录挪到 `crates/<新 vendor>/`（#99 起这批只换目录与全名，
     包名保留避免全仓 cargo rename）、
     `docs/dependency-graph.toml` 与 `docs/streaming.md` §7 的边名一起改（这些是票面要写清的）。
-    现状七家：`Nous`（多数）、`Data`（`data-manager` / `archive`）、`Element`（`Models`）、
+    现状七家：`Nous`（多数）、`Data`（`data-manager` / `archive` / `databases`）、`Element`（`Models`）、
     `Trigger`（`Trigger_Core` / `Dispatcher`）、`Pi`（`ai` / `chord` / `durable`）、
     `Template`（`Presets` / `Presets-Admin` / `Combos`）、`Settings`（`About_Modules`）。
     语义（#99 拍板）：`Template` = 预设 / 模板域（三者同数据根 `NOUS_PRESETS`）；
@@ -167,6 +167,7 @@
 | `Routes` | Nous | `nous-routes` | platform | 编译期 | 插件自带端点的契约：`Route`（一条声明同时产出「装进 Router」与「注册表登记」）/ `Declaration`（`:id` 形式的注册表视图） | 否 | 端点归属的落点：`server` 只做「收集 → 装配 → 分发」，插件交出自己的 `routes()`；`plugin.toml` 不再有 `endpoints` 字段（规则 11：端点只由 `routes()` 声明，三处读口都从它生成） |
 | `Data_Archive` | Data | `data-archive` | app | 编译期 | 会话归档：`POST /v1/sessions/:id/archive` · `GET /v1/archive` · `POST /v1/archive/:id/restore`（#67：闭包复印进 `archives/gen-YYYYMMDD.db`，墓碑住 `qrd3wh.sessions`；purge 走 sessions） | 否 | 三条端点自带 handler（`crates/Data/Archive/src/routes.rs`）；供应商 `data`，包名 `data-archive` |
 | `Data_DataManager` | Data | `data-data-manager` | app | 编译期 | `GET /v1/stats/usage` + `GET /v1/stats/tasks` + `GET /v1/stats/db`（#62：只读聚合，不建表、不写库）+ 六屏明细 `overview` / `conversations` / `conversation/:id` / `cost` / `health`（数据监控室复原：dbstat 真页数 / prompt 重建 / usage 分项 + byHour / 健康明细） | 否 | 归口监控六屏；与 `--check` 共读口，tasks 现算 |
+| `Data_Databases` | Data | `data-databases` | app | 编译期 | 4 条端点自带 handler（`crates/Data/Databases/src/routes.rs`）：`GET/POST /v1/databases`、`PATCH/DELETE /v1/databases/:db`（库清单 / 建 / 改显示名 / 物理改名（库迁移）/ 删；`requestId` 幂等 + `version`） | 否 | 多库执行面（#174）的库清单真相（#175）：`databases/manifest.json` 原子写 + intent 对账；`StorageProvider` 缝（本地文件实现，Cloudflare 只留缝） |
 | `build-worker` | Nous | — | app | 运行时外挂 | 待定（编译派发） | 否 | 将来 |
 | `Presets` | Template | `nous-presets` | app | 编译期 | 模板 / 终极模板名册 + `/v1/presets`（13 条归本模块、19 条归 `Presets-Admin`；#60 搬家静态表原样。判定归 `Presets-Admin`）；这 13 条的**实现暂时薄壳转发同 vendor 的 `Presets-Admin`**（包 `nous-presets-admin`，`crates/Template/Presets/src/lib.rs`）—— 所以 `plugin.toml` 的 `[requires]` 与 `docs/dependency-graph.toml` 那条 `nous-presets → nous-presets-admin` 边是**暂时形态，不是语义依赖**（读面不靠写面），拆 handler 的四步顺序见 `docs/decisions.md` 2026-11-29 #98 那条的 #118 补记 | 否 | 数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `Presets-Admin` |
 | `Combos` | Template | `nous-combos` | app | 编译期 | `GET /v1/combos/:section` + `PATCH /v1/combos/:section/:name`（#61：名册扫 `NOUS_PRESETS` 目录，enabled 由引擎算，写穿 `spec.enabled`，If-Match + requestId 幂等） + `POST /v1/combos/:section/:name/fire` + `POST /v1/presets/Ultimate-Template/launch`（#82：试跑复用 #73 的 evaluate，写 #74 血缘）；**四条端点自带 handler**（`routes.rs`） | 否 | 数据根 `NOUS_PRESETS`（与 `Presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘 |
@@ -204,12 +205,12 @@
 
 ## 注：与 `ls -d crates/*/*/` 的一一对应
 
-今天 `crates/*/*` 下 32 个目录（`crates/Nous/` 21 个 + `crates/Library/` 3 个 + `crates/Template/` 3 个 + `crates/Data/` 2 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/Settings/` 1 个），
-本表里 `crate` 列不是 `(待建)`、也不是 `—` 的正好 32 行：
+今天 `crates/*/*` 下 33 个目录（`crates/Nous/` 21 个 + `crates/Library/` 3 个 + `crates/Template/` 3 个 + `crates/Data/` 3 个 + `crates/Element/` 1 个 + `crates/Trigger/` 1 个 + `crates/Settings/` 1 个），
+本表里 `crate` 列不是 `(待建)`、也不是 `—` 的正好 33 行：
 `Wire` `chord` `durable` `env` `ai` `ai-types` `Tools` `Runtime` `Telemetry`
 `Store` `Extend` `Extend-Probe` `Extend-SDK` `Sessions` `Server` `Fixture` `Element_Core` `env-ssh` `Repo`
 `Routes` `Prompts` `Presets` `Presets-Admin` `Dispatcher` `Device` `Skill` `Models` `Combos`
-`Data_DataManager` `Data_Archive` `Trigger_Core` `About_Modules`。
+`Data_DataManager` `Data_Archive` `Data_Databases` `Trigger_Core` `About_Modules`。
 新增模块 → 先加一行；删模块 → 先删一行。
 
 （`ai` 今天住着 `pi-ai` 一个包：目录不叫 `ai-providers`，是因为 spec 判据 6b 用
