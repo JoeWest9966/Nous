@@ -124,10 +124,12 @@ fn wait_for_seq_at_least(dir: &std::path::Path, want: i64, timeout: Duration) ->
 #[test]
 fn production_process_runs_a_real_dispatcher_tick_loop() {
     let dir = tempfile::tempdir().unwrap();
-    // 先建库，让进程启动前 lastTickAt 诚实地是 null。建完即关（#176：启动会把这族旧单库
-    // 领养进 databases/default/，不能留一个还开着的写者给 adoption 捣乱）。
-    drop(pi_durable::Storage::open(dir.path().join("nous.db")).unwrap());
-    drop(nous_store::Store::open(dir.path().join("nous-plugins.db")).unwrap());
+    // 先建库（#176：默认库已住在 databases/default/ 下），让进程启动前 lastTickAt 诚实地是 null。
+    // 建完即关（不能留一个还开着的写者）。直接建在 databases/default/ —— 启动的对账会领养它。
+    let default_dir = dir.path().join("databases/default");
+    std::fs::create_dir_all(&default_dir).unwrap();
+    drop(pi_durable::Storage::open(default_dir.join("nous.db")).unwrap());
+    drop(nous_store::Store::open(default_dir.join("nous-plugins.db")).unwrap());
     assert_eq!(tick_count(dir.path()), 0);
 
     let port = 47_900 + (std::process::id() % 500) as u16;
