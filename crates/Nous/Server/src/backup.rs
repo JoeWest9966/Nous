@@ -39,7 +39,7 @@ pub struct CheckReport {
     pub plugins_schema: Option<u32>,
 }
 
-/// 清单里的库 id（稳定排序）。清单空但旧单库在 → 兜底一个 `default`。
+/// 清单里的库 id（稳定排序）。清单空时兜底：先看旧单库，再扫 `databases/*/nous.db`。
 pub fn database_ids(data_root: &Path) -> Result<Vec<String>, String> {
     let manifest = manifest::read_manifest(data_root)
         .map_err(|error| format!("read manifest {}: {error}", data_root.display()))?;
@@ -48,19 +48,36 @@ pub fn database_ids(data_root: &Path) -> Result<Vec<String>, String> {
         .into_iter()
         .map(|entry| entry.id)
         .collect();
-    ids.sort();
-    if ids.is_empty() && data_root.join("nous.db").exists() {
-        ids.push("default".to_string());
+    if ids.is_empty() {
+        // 迁移前：旧单库还在数据根上。
+        if data_root.join("nous.db").exists() {
+            ids.push("default".to_string());
+        } else {
+            // 清单丢了但库目录还在：按目录兜底（与 `Databases::open` 的「目录有清单无=领养」同精神）。
+            let root = manifest::databases_root(data_root);
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    if entry.path().join("nous.db").exists() {
+                        if let Some(name) = entry.file_name().to_str() {
+                            ids.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
     }
+    ids.sort();
     Ok(ids)
 }
 
 /// 一份库的源目录：迁移后是 `databases/<id>/`，迁移前 `default` 落在数据根本身。
 fn source_dir(data_root: &Path, id: &str) -> PathBuf {
     let dir = manifest::database_dir(data_root, id);
-    if dir.is_dir() {
+    // 真正的库文件在 `databases/<id>/` 里 → 用新布局。
+    if dir.join("nous.db").exists() {
         return dir;
     }
+    // 新目录在但库还没搬进去（迁移半截）：旧单库仍在数据根 → 以旧根为准，别备空。
     if id == "default" && data_root.join("nous.db").exists() {
         return data_root.to_path_buf();
     }
