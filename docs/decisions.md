@@ -5227,7 +5227,11 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 
 **只搬不改格式**：`archives/` 的**新路径策略**归 #179，本票只是把旧目录整体挪进
 `default/`；`credentials.json` 也一并迁入（父票 #174 的每库目录结构；#103 今天是全局
-实现，边界由 #178 改）。
+实现，边界由 #178 改）。**SQLite 的 WAL / 侧车文件（`nous.db-wal` / `-shm` / `-journal`、
+`nous-plugins.db-*`）必须跟主库一起搬**：`journal_mode=WAL` 下提交先落 WAL，只搬主库会
+把「已提交但未 checkpoint」的事务留在旧根（重启后凭空消失）。顺序是主库 → 它的侧车；
+搬一半被 kill -9，下次启动按「根上剩下的那个文件」接着搬（`LEGACY_FILES` 覆盖全部侧车，
+侧车只在主库源/目标至少一边在时才搬，孤立侧车不造库）。
 
 **反悔点**：若 #179 决定归档库必须留在数据根（跨库共用一个 `archives/`），迁入的
 `default/archives/` 要再搬回去；那时先改 #179 的路径表，再改 `LEGACY_FILES` 一行。
