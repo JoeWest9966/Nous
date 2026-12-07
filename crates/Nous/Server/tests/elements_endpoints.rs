@@ -831,6 +831,10 @@ async fn an_inline_private_key_is_refused_before_it_reaches_git() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(body["error"].as_str().unwrap().contains("privateKey"), "{body}");
+    assert_eq!(body["field"], "privateKey", "{body}");
+    assert!(
+        body["problem"].as_str().unwrap().contains("privateKeyRef"),
+        "要说清楚下一步写什么：{body}"
+    );
     assert_eq!(commits(&root), before, "拒掉就不许留提交");
 }
