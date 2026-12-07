@@ -518,9 +518,12 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
 
-    let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
+    // 超时按 CI 的慢机器算（2026-12-07 基线修复）：GitHub runner 上整轮测试与
+    // 别的 test binary 抢 CPU，2/3 秒会把「慢」误判成「没来」。判据是**帧序**，
+    // 不是到达速度 —— 所以这里只把等待放宽，断言一格没松。
+    let first = tokio::time::timeout(Duration::from_secs(20), stream.next())
         .await
-        .expect("snapshot 2 秒内到")
+        .expect("snapshot 20 秒内到")
         .expect("流不该先关")
         .expect("块可读");
     let text = String::from_utf8(first.to_vec()).unwrap();
@@ -530,7 +533,7 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {body}");
 
     let mut seen: Vec<(String, Value)> = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     // 收齐两样才算完：`message_end`（增量收场）+ 它之后的那帧 `snapshot`（#170：
     // run 离场补帧 —— 客户端不重连也能认「这一轮跑完了」）。
     loop {
@@ -542,9 +545,9 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         if settled(&seen) || tokio::time::Instant::now() >= deadline {
             break;
         }
-        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        let chunk = tokio::time::timeout(Duration::from_secs(20), stream.next())
             .await
-            .expect("帧 3 秒内到")
+            .expect("帧 20 秒内到")
             .expect("流不该先关")
             .expect("块可读");
         for line in String::from_utf8(chunk.to_vec()).unwrap().lines() {
