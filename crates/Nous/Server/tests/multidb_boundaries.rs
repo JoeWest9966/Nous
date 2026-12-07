@@ -47,7 +47,7 @@ fn build_runtime(root: &Path, id: &str) -> Arc<DatabaseRuntime> {
     let registry = ObserverRegistry::new();
     let session = Arc::new(Session::with_observers(storage, registry.clone()));
     let durable_commands = DurableCommands::with_session(session.clone(), registry);
-    let source: Arc<dyn SessionSource> = Arc::new(ImportedSource::open(&paths.durable).unwrap());
+    let source: Arc<dyn SessionSource> = ImportedSource::open(&paths.durable).unwrap();
     let hub = Hub::new();
     durable_commands.attach(SessionObserver::new(hub.clone(), source.clone()));
     let commands: Arc<dyn CommandSource> = durable_commands;
