@@ -902,6 +902,11 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
 分别是 session 命令 `archive_conversation` / `purge_session` / `list_archives` /
 `restore_conversation`，UI 层一行 HTTP 都不碰。
 
+**每库一份（#179）**：多库后归档目录是**活库所在目录的同级** `archives/`，即
+`<data root>/databases/<dbId>/archives/`。`gen-YYYYMMDD.db` 两个库同日各落各自目录、
+**不跨库撞名**；`GET /v1/archive` 只列本库（default 别名）的世代。scoped 版
+`GET /v1/databases/:db/archive` 归 #177（旧 `/v1/archive*` 继续绑 `default`）。
+
 #### GET /v1/openapi.json
 
 只读机读视图：从 `meta::ROUTES` 生成 OpenAPI `paths`，与 `/v1/capabilities` / `/v1/_routes`
@@ -1102,6 +1107,22 @@ body `{"gen":"YYYYMMDD"}`（哪一份复印件，取自 `GET /v1/archive`）。
   `{"error":"会话 699 已经在活库里 —— 不用捞"}`。所以 UI 只在「已销毁 / 无墓碑」上给「打捞」——
   这个约束是引擎强制的，不是产品挑的。
 - 四个动作的回包都是同一形状 `{<动作过去分词>: [ids], gen, rows}`，客户端一律不读。
+
+### 备份 / `--check`（CLI，按库，#179）
+
+不启服务、不碰 `Session`；操作的是**整库目录**，不是只 durable 一个文件。
+
+- `nous-app --backup-all <dir>`：按 `<data root>/databases/manifest.json` 逐库备份到
+  `<dir>/<dbId>/`，stdout 每行一个库 id。每库覆盖 `nous.db` + `nous-plugins.db` +
+  `archives/` + `resources/`（+ `credentials.json`）。整库可恢复，不是只恢复 durable 行。
+- `nous-app --backup <dir> --database <id>`：只备一份库（形状同上）。
+- `nous-app --backup <file>`：**旧单库口径不变**（SQLite backup API 写单个 durable 文件）。
+- `nous-app --check-all` / `--check --database <id>`：按库检查（durable + plugins 各一份
+  `quick_check` / schema）；`--check <file>` 仍是旧两行 `quick_check=ok` / `schema=<n>`。
+- **原子就位**：每库先写临时目录再 `rename`，中断（kill -9）只会得到「上一份完整备份」
+  或「不存在」，**没有半份**。部署时 `backup_and_manifest` 按清单逐库跑并把每库
+  sha8 / 字节数写进 `backups/nous-<ts>.json`。
+- `NOUS_DB` 的父目录是**数据根**（含 `databases/`）；`NOUS_DATA` 是上游/凭证根，不是数据库根。
 
 ### 库生命周期（#175：`/v1/databases*`）
 

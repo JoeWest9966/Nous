@@ -216,14 +216,15 @@ build_binary() {
 # 远端库状态。票面 D9：首次/升级只按 nous.db 分叉，不按产物分叉。
 remote_state() {
 	local out rc=0
-	out=$(rs sh -c 'test -e /var/lib/nous/nous.db && echo db=yes || echo db=no; test -L /opt/nous-app/current && echo current=yes || echo current=no' 2>&1) || rc=$?
+	# #179：多库后「库在不在」看清单 / `databases/default/`，同时兼容升级前的旧单库 `/var/lib/nous/nous.db`。
+	out=$(rs sh -c '{ test -e /var/lib/nous/nous.db || test -e /var/lib/nous/databases/manifest.json || test -e /var/lib/nous/databases/default/nous.db; } && echo db=yes || echo db=no; test -L /opt/nous-app/current && echo current=yes || echo current=no' 2>&1) || rc=$?
 	[ $rc -eq 0 ] || die "读远端状态失败：$out"
 	DB_PRESENT=$(printf '%s\n' "$out" | sed -n 's/^db=//p')
 	CURRENT_PRESENT=$(printf '%s\n' "$out" | sed -n 's/^current=//p')
 	if [ "$DB_PRESENT" = yes ]; then
 		FIRST_RUN=0
 	elif [ "$CURRENT_PRESENT" = yes ]; then
-		die "nous.db 不在但 current 在：不猜首次，人工对账后再部署"
+		die "库文件不在但 current 在：不猜首次，人工对账后再部署"
 	else
 		FIRST_RUN=1
 	fi
@@ -274,39 +275,58 @@ install -d -m 0755 /opt/nous-app' 2>&1) || rc=$?
 	[ $rc -eq 0 ] || die "建目录/token 失败：$out"
 }
 
-# 单库备份：backups/nous-<ts>.db + nous-<ts>.json（票面 D8）。
+# 按库整库备份：backups/nous-<ts>/<dbId>/… + backups/nous-<ts>.json（#179）。
+# 每库覆盖 nous.db + nous-plugins.db + archives/ + resources/（+ credentials.json），
+# manifest 记每库 sha8 / 字节数。
 backup_and_manifest() {
-	local ts=$1 bin=$2 base backup manifest tmp_check out rc=0
+	local ts=$1 bin=$2 base backupdir manifest tmp_check out rc=0
 	base=/var/lib/nous/backups
-	backup=$base/nous-$ts.db
+	backupdir=$base/nous-$ts
 	manifest=$base/nous-$ts.json
 	out=$(rs sh -c "set -e; install -d -m 0750 -o nous -g nous '$base'" 2>&1) || rc=$?
 	[ $rc -eq 0 ] || die "建备份目录失败：$out"
 
-	out=$(rs sh -c "NOUS_DB='$DATA_DIR/nous.db' '$bin' --backup '$backup' >/dev/null" 2>&1) || rc=$?
-	[ $rc -eq 0 ] || die "备份失败：$out"
+	# `--backup-all` 按清单逐库备份，stdout 逐行回库 id（迁移前旧单库也兜底成 default）。
+	local ids
+	ids=$(rs_out sh -c "NOUS_DB='$DATA_DIR/nous.db' '$bin' --backup-all '$backupdir'" 2>&1) || rc=$?
+	[ $rc -eq 0 ] || die "整库备份失败：$ids"
+	[ -n "$ids" ] || die "备份未产出任何库（清单为空？$DATA_DIR/databases/manifest.json）"
 
-	CHECK_TEXT=$(rs_out sh -c "NOUS_DB='$DATA_DIR/nous.db' '$bin' --check '$backup'" 2>&1) || rc=$?
-	[ $rc -eq 0 ] || die "--check 失败：$CHECK_TEXT"
-	parse_check "$CHECK_TEXT" || die "--check 输出不可解析（必须 quick_check=ok + schema=<n>）：$CHECK_TEXT"
+	# 每库跑 `--check`（durable）；parse_check 认 durable 的 quick_check=ok + schema=<n>。
+	local id CHECK_TEXT dbs_json="[]" dbytes pbytes dsha psha schema_version=""
+	while IFS= read -r id; do
+		[ -n "$id" ] || continue
+		CHECK_TEXT=$(rs_out sh -c "NOUS_DB='$DATA_DIR/nous.db' '$bin' --check '$backupdir/$id/nous.db'" 2>&1) || rc=$?
+		[ $rc -eq 0 ] || die "库 $id --check 失败：$CHECK_TEXT"
+		parse_check "$CHECK_TEXT" || die "库 $id --check 输出不可解析：$CHECK_TEXT"
+		[ -n "$schema_version" ] || schema_version=$CHECK_SCHEMA
+		dbytes=$(rs_out stat -c %s "$backupdir/$id/nous.db" 2>/dev/null || echo 0)
+		pbytes=$(rs_out stat -c %s "$backupdir/$id/nous-plugins.db" 2>/dev/null || echo 0)
+		dsha=$(rs_out sh -c "sha256sum '$backupdir/$id/nous.db' 2>/dev/null | cut -c1-8" || true)
+		psha=$(rs_out sh -c "sha256sum '$backupdir/$id/nous-plugins.db' 2>/dev/null | cut -c1-8" || true)
+		dbs_json=$(printf '%s' "$dbs_json" | jq \
+			--arg id "$id" --argjson db "$dbytes" --arg dsha "$dsha" \
+			--argjson pb "$pbytes" --arg psha "$psha" \
+			'. + [{id:$id,durable_bytes:$db,durable_sha8:$dsha,plugins_bytes:$pb,plugins_sha8:$psha}]')
+	done <<EOF
+$ids
+EOF
 
-	local usha bytes
+	local usha predecessor
 	usha=$(unit_sha)
-	bytes=$(rs_out stat -c %s "$backup" 2>/dev/null || echo 0)
 	PREV_MANIFEST=$(rs_out sh -c 'ls -1t /var/lib/nous/backups/nous-*.json 2>/dev/null | head -1' 2>/dev/null || true)
-	local predecessor
 	predecessor=${PREV_MANIFEST##*/}
 	[ -n "$predecessor" ] || predecessor=null
 	tmp_check=$(mktemp)
 	jq -n \
 		--arg binary_sha8 "$BIN_SHA" \
 		--arg target "$TARGET" \
-		--argjson schema_version "$CHECK_SCHEMA" \
+		--argjson schema_version "${schema_version:-0}" \
 		--arg unit_sha256 "$usha" \
 		--arg deployed_at "$(date -u +%FT%TZ)" \
 		--arg predecessor "$predecessor" \
-		--argjson db_bytes "$bytes" \
-		'{binary_sha8:$binary_sha8,target:$target,schema_version:$schema_version,unit_sha256:$unit_sha256,deployed_at:$deployed_at,predecessor:$predecessor,db_bytes:$db_bytes}' >"$tmp_check"
+		--argjson databases "$dbs_json" \
+		'{binary_sha8:$binary_sha8,target:$target,schema_version:$schema_version,unit_sha256:$unit_sha256,deployed_at:$deployed_at,predecessor:$predecessor,databases:$databases}' >"$tmp_check"
 	out=$(rs sh -c "cat > '$manifest.tmp' && chmod 0640 '$manifest.tmp' && mv -f '$manifest.tmp' '$manifest'" <"$tmp_check" 2>&1) || rc=$?
 	rm -f "$tmp_check"
 	[ $rc -eq 0 ] || die "写 manifest 失败：$out"
@@ -623,10 +643,11 @@ rollback() {
 	# 以前取的是「第二新的 manifest + 它的 predecessor」—— 那是往回退两档，等于把库
 	# 退回上上次部署前，和产物（上一版）对不上。取本次那份才对得上。
 	manifest=$(rs_out sh -c "ls -1t $DATA_DIR/backups/nous-*.json 2>/dev/null | head -1" 2>/dev/null || true)
+	restore_dir=""
 	restore_db=""
 	if [ -n "$manifest" ]; then
 		case "$manifest" in
-		*.json) restore_db=${manifest%.json}.db ;;
+		*.json) restore_dir=${manifest%.json}; restore_db=${manifest%.json}.db ;;
 		esac
 	fi
 	# 单元快照按部署时间戳命名：要的是**上一次**的那份，所以按名字（=时间）倒序挑
@@ -637,7 +658,14 @@ rollback() {
 	out=$(rs sh -c "$(switch_current_command)" _ "$REMOTE_ROOT" "$prev" 2>&1) || rc=$?
 	[ $rc -eq 0 ] || { info "回退切链失败：$out"; return 1; }
 	out=$(rs sh -c "set -e
-if [ -n '$restore_db' ] && [ -f '$restore_db' ]; then
+if [ -n '$restore_dir' ] && [ -d '$restore_dir' ]; then
+  rm -rf /var/lib/nous/databases.restore
+  mkdir -p /var/lib/nous/databases.restore
+  cp -a '$restore_dir'/. /var/lib/nous/databases.restore/
+  rm -rf /var/lib/nous/databases.rollback-old
+  if [ -d /var/lib/nous/databases ]; then mv /var/lib/nous/databases /var/lib/nous/databases.rollback-old; fi
+  mv /var/lib/nous/databases.restore /var/lib/nous/databases
+elif [ -n '$restore_db' ] && [ -f '$restore_db' ]; then
   cp '$restore_db' /var/lib/nous/nous.db.tmp
   mv -f /var/lib/nous/nous.db.tmp /var/lib/nous/nous.db
 fi
@@ -753,26 +781,30 @@ do_deploy() {
 		# `--uninstall` 之后 unit 不在（数据还在），这条命令必须容错：
 		# 否则「卸载 → 再部署」这个正常流程会死在 stop 上。
 		rs sh -c "systemctl stop nous-app 2>/dev/null || true" || die "stop 失败"
-		local bin_old tasks
+		local bin_old tasks ids id dbp
 		bin_old=$(rs_out readlink -f /opt/nous-app/current/nous-app 2>/dev/null || true)
 		# 闸门必须用**即将上场的产物**数任务：用旧二进制数 = 改口径那一版永远上不去
 		# （2026-11-22 实测：新版数出 0，旧版数出 7805，闸门信了旧的）。产物不在才退回落 current。
 		local probe
 		probe=$(gate_probe "$REMOTE_ROOT/$BIN_NAME/nous-app" "$bin_old")
 		if [ -n "$probe" ]; then
-			# `NOUS_DB` 必须显式给：unit 里那是 `Environment=`，ssh 里没有，默认 `./nous.db` 会打不开。
-			tasks=$(rs_out sh -c "NOUS_DB='$DATA_DIR/nous.db' '$probe' --active-tasks" 2>&1) || die "--active-tasks 失败：$tasks"
-			if printf '%s' "$tasks" | grep -qE 'task|conversation'; then
-				printf '%s\n' "$tasks" >&2
-				rs systemctl start nous-app >/dev/null 2>&1 || true
-				die "有活跃任务，拒绝升级（task id + conversation id 见上）"
-			fi
-			# 闸门口径（#91）：只数在飞的任务（pending/running/waiting/completing）；
-			# `sleeping` 是触发器排队，不算在跑 —— 按 "非 terminal" 数会让升级永久被拒。
-			if printf '%s' "$tasks" | grep -qE '^[1-9][0-9]*$'; then
-				rs systemctl start nous-app >/dev/null 2>&1 || true
-				die "有 $tasks 个在飞的任务（pending/running/waiting/completing），拒绝升级"
-			fi
+			# #179：逐库数任务（迁移前清单不在 → 兜底旧单库 default）。
+			ids=$(rs_out sh -c "if [ -f '$DATA_DIR/databases/manifest.json' ]; then jq -r '.databases[].id' '$DATA_DIR/databases/manifest.json'; elif [ -e '$DATA_DIR/nous.db' ]; then echo default; fi" 2>/dev/null || true)
+			for id in $ids; do
+				# `NOUS_DB` 必须显式给：unit 里那是 `Environment=`，ssh 里没有，默认 `./nous.db` 会打不开。
+				tasks=$(rs_out sh -c "db='$DATA_DIR/databases/$id/nous.db'; [ -f \"\$db\" ] || db='$DATA_DIR/nous.db'; [ -f \"\$db\" ] || exit 0; NOUS_DB=\"\$db\" '$probe' --active-tasks" 2>&1) || die "--active-tasks（$id）失败：$tasks"
+				if printf '%s' "$tasks" | grep -qE 'task|conversation'; then
+					printf '%s\n' "$tasks" >&2
+					rs systemctl start nous-app >/dev/null 2>&1 || true
+					die "库 $id 有活跃任务，拒绝升级（task id + conversation id 见上）"
+				fi
+				# 闸门口径（#91）：只数在飞的任务（pending/running/waiting/completing）；
+				# `sleeping` 是触发器排队，不算在跑 —— 按 "非 terminal" 数会让升级永久被拒。
+				if printf '%s' "$tasks" | grep -qE '^[1-9][0-9]*$'; then
+					rs systemctl start nous-app >/dev/null 2>&1 || true
+					die "库 $id 有 $tasks 个在飞的任务（pending/running/waiting/completing），拒绝升级"
+				fi
+			done
 		fi
 		backup_and_manifest "$TS" "${bin_old:-$REMOTE_ROOT/$BIN_NAME/nous-app}"
 	fi
@@ -781,7 +813,7 @@ do_deploy() {
 	if health_check; then
 		prune_keep_two "$REMOTE_ROOT" 'nous-app-*'
 		[ "$FIRST_RUN" -eq 0 ] && prune_keep_two /var/lib/nous/backups 'nous-*.json'
-		[ "$FIRST_RUN" -eq 0 ] && prune_keep_two /var/lib/nous/backups 'nous-*.db'
+		[ "$FIRST_RUN" -eq 0 ] && prune_keep_two /var/lib/nous/backups 'nous-*Z'
 		info "部署完成（$BIN_NAME，sha8=$BIN_SHA）"
 		exit 0
 	fi

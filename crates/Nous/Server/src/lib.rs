@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod backup;
 
 // 会话的读投影 / 写命令 / 请求形状已经住进 `nous-sessions`（端点也要住那里）。
 // 这里重导出保持 `crate::commands::…` 的老写法有效，等 18 条端点搬完就只剩插件路径。

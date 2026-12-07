@@ -1492,3 +1492,8 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   根因：`journal_mode=WAL` 下提交先落 `nous.db-wal`；领养只 `rename` 了 `nous.db`，WAL/SHM 留在旧根。
   解：`LEGACY_FILES` 覆盖 `nous.db-wal/-shm/-journal` 与 `nous-plugins.db-*`，主库→侧车顺序搬；
   测试用 `mem::forget(Storage)` 造「已提交未 checkpoint」的 WAL 并断言重开后读得到。
+
+- 症状：只想格式化改过的 `main.rs` / `lib.rs`，`git diff --stat` 却冒出几十个没碰过的文件。
+  根因：`rustfmt`/`cargo fmt` 会顺着 `mod` 声明递归格式化整个 crate（lib.rs → 全模块）。
+  解：只 `rustfmt <新文件>`；对已存在的大 crate 别拿 `lib.rs`/`main.rs` 当入口，改完用
+  `git checkout -- <被连带改的无关文件>` 收干净再提交。
