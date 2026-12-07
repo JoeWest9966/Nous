@@ -347,7 +347,8 @@ pub fn project(groups: &Scan, packages: &Scan) -> Value {
         }
     }
 
-    for id in listed {
+    for id in &listed {
+        let id = id.as_str();
         // 盘上那份包（读得出来 / 读不出来分开报）。
         if packages.broken.iter().any(|broken| broken.id == id) {
             let detail = packages
@@ -361,7 +362,7 @@ pub fn project(groups: &Scan, packages: &Scan) -> Value {
                 "field": "file",
                 "problem": detail,
             }));
-            machines.push(problem_item(&id, "machine_package_broken", &detail));
+            machines.push(problem_item(id, "machine_package_broken", &detail));
             continue;
         }
         let Some(item) = packages.items.iter().find(|item| item.id == id) else {
@@ -381,7 +382,7 @@ pub fn project(groups: &Scan, packages: &Scan) -> Value {
                 "problem": format!("组里的机器包 kind 必须是 \"{KIND}\"，现在是 {:?}", item.fields.get("kind")),
             }));
             machines.push(problem_item(
-                &id,
+                id,
                 "machine_package_kind",
                 &format!("组里的机器包 kind 必须是 \"{KIND}\""),
             ));
@@ -399,9 +400,9 @@ pub fn project(groups: &Scan, packages: &Scan) -> Value {
                     .fields
                     .get("name")
                     .and_then(Value::as_str)
-                    .unwrap_or(&id);
+                    .unwrap_or(id);
                 let mut row = Map::new();
-                row.insert("name".into(), Value::String(id.clone()));
+                row.insert("name".into(), Value::String(id.to_string()));
                 row.insert("label".into(), Value::String(label.to_string()));
                 row.insert("source".into(), Value::String("elements".into()));
                 row.insert(

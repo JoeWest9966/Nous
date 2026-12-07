@@ -66,15 +66,19 @@ impl ResolveError {
 /// 当前机器编目（`GET /v1/machines` 与机器查找共用这一份）。
 pub fn catalog(state: &AppState) -> Value {
     let mut diagnostics = Vec::new();
-    let elements = state.repo(element_core::routes::REPO_KEY).map(|repo| {
-        element_core::machines::projection(&repo).map_err(|problem| {
-            diagnostics.push(json!({
-                "code": "machine_elements_unreadable",
-                "message": problem,
-            }));
-        })
-    });
-    let elements = elements.and_then(|result| result.ok());
+    let elements = match state.repo(element_core::routes::REPO_KEY) {
+        Some(repo) => match element_core::machines::projection(repo.as_ref()) {
+            Ok(view) => Some(view),
+            Err(problem) => {
+                diagnostics.push(json!({
+                    "code": "machine_elements_unreadable",
+                    "message": problem,
+                }));
+                None
+            }
+        },
+        None => None,
+    };
     let file = file_catalog(&mut diagnostics);
     merge(elements, file, diagnostics)
 }
