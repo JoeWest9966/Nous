@@ -1,6 +1,6 @@
 name = "Routes"
 vendor = "Nous"
-version = "0.4.0"  # 新增 HttpRefusal（状态码数值 + 回包体 → HTTP 响应）= 新公开面，minor
+version = "0.4.1"  # #177 `Route::mount_at`（同一张表挂到别的路径，按库实例化用）= 新公开面，patch；新增 HttpRefusal（状态码数值 + 回包体 → HTTP 响应）= 新公开面，minor
 layer = "platform"
 crate = "nous-routes"
 
