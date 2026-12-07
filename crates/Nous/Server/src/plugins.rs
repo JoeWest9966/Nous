@@ -42,6 +42,46 @@ pub fn declarations() -> Vec<nous_routes::Declaration> {
         .collect()
 }
 
+/// 多库（#177）：**按库实例化**的端点 = 会话语义那一批。
+///
+/// `router()` 把这张表分别挂到 `/v1/...`（default 兼容别名，绑默认库）与
+/// `/v1/databases/<id>/...`（按库）上 —— 同一张 `Route` 列表、同一批 handler，只是
+/// `State<Arc<AppState>>` 拿到的是**对应库**的视图。`messages` 也在这里（它留在宿主侧，
+/// 但同样要按库拿 commands/source/driver）。
+///
+/// **声明（`declarations()` / `routes()`）不走这里**：注册表里仍是别名口径那套路径，
+/// scoped 路由是运行期多挂的一份，不进 `/v1/_routes`（不改变既有端点集）。
+pub fn per_db_routing_routes() -> Vec<nous_routes::Route<Arc<AppState>>> {
+    let mut all: Vec<nous_routes::Route<Arc<AppState>>> = Vec::new();
+    all.extend(data_data_manager::routes::routes::<Arc<AppState>>());
+    all.extend(data_archive::routes::routes::<Arc<AppState>>());
+    all.extend(nous_sessions::routes::routes::<Arc<AppState>>());
+    all.extend(trigger_core::routes::routes::<Arc<AppState>>());
+    // `messages` 留在 server（要组装根 driver / completions 与提示词注入），声明在
+    // `meta::ROUTES`；这里只把它加进**按库**的路由表，不重复声明。
+    all.push(crate::routes::messages_route());
+    all
+}
+
+/// 多库（#177）：全局件端点（设备 / 模型 / 库清单 CRUD / 元素 / 私库 / 组合 / 扩展 /
+/// 仓库 / 自省）。它们**不按库乘**，只在进程里挂一次。
+pub fn global_routing_routes() -> Vec<nous_routes::Route<Arc<AppState>>> {
+    let mut all: Vec<nous_routes::Route<Arc<AppState>>> = Vec::new();
+    all.extend(nous_device::routes::routes::<Arc<AppState>>());
+    all.extend(element_models::routes::routes::<Arc<AppState>>());
+    all.extend(data_databases::routes::routes::<Arc<AppState>>());
+    all.extend(element_core::routes::routes::<Arc<AppState>>());
+    all.extend(nous_presets_admin::routes::routes::<Arc<AppState>>());
+    all.extend(library_skill::routes::routes::<Arc<AppState>>());
+    all.extend(nous_env::routes::routes::<Arc<AppState>>());
+    all.extend(nous_combos::routes::routes::<Arc<AppState>>());
+    all.extend(nous_prompts::routes::routes::<Arc<AppState>>());
+    all.extend(library_extend::routes::routes::<Arc<AppState>>());
+    all.extend(nous_repo::routes::routes::<Arc<AppState>>());
+    all.extend(aboutme_module_relationship_network::routes::routes::<Arc<AppState>>());
+    all
+}
+
 /// `element-models` 插件要的那一件事：元素库仓库。
 ///
 /// 插件不认识 `AppState`，只认识这个 trait；这里把宿主的能力显式交出去。
@@ -592,6 +632,19 @@ impl nous_device::routes::Host for AppState {
     /// 但它的 `/v1/resources` 会回 503，所以这里不许报 `true`（与 `resumeOrphans` 同理）。
     fn resources_upload(&self) -> bool {
         AppState::resources(self).is_some()
+    }
+
+    /// #177：多库能力位。列库 / 建库 / 改名 / 删库四门都看「库清单引擎装配了没有」——
+    /// 没有引擎时四个端点都会回 409/503，就如实报 false + 原因（不说谎）。
+    fn databases_capability(&self) -> serde_json::Value {
+        let assembled = AppState::databases_engine(self).is_some();
+        nous_device::capabilities::databases_gates(
+            assembled,
+            assembled,
+            assembled,
+            assembled,
+            Some("数据库清单未装配（宿主没给 databases 根）"),
+        )
     }
 
     fn module_toggles(&self) -> &nous_device::toggles::ModuleToggles {

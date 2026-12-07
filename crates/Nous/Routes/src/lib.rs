@@ -90,6 +90,15 @@ where
     pub fn mount(&self, router: Router<S>) -> Router<S> {
         router.route(self.path, (self.build)())
     }
+
+    /// 装进 Router，但用**调用方给的路径**（不是声明里那条）。
+    ///
+    /// 多库（#177）：同一张 `Route` 列表要按库实例化到不同前缀
+    /// （`/v1/sessions` / `/v1/databases/default/sessions` / …）。handler 不复制，
+    /// 只是把同一条声明挂到另一个路径上 —— 声明里的 `path` 仍是注册表那条（别名口径）。
+    pub fn mount_at(&self, router: Router<S>, path: &str) -> Router<S> {
+        router.route(path, (self.build)())
+    }
 }
 
 /// `{id}` / `{kind}` → `:id` / `:kind`（axum 0.8 的写法 → `wire.md` 的写法）。
