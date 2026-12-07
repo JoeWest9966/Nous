@@ -309,7 +309,7 @@
     },
     {
       "name": "Device",
-      "version": "0.15.1",
+      "version": "0.15.2",
       "kind": "编译期",
       "layer": "app",
       "required": true,
