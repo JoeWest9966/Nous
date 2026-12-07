@@ -1,6 +1,6 @@
 {
  "release": "0.1.52",
- "generatedAt": "2026-12-07T21:42:09Z",
+ "generatedAt": "2026-12-07T23:00:30Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -100,7 +100,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.7.3"
+   "version": "0.8.0"
   },
   {
    "name": "Sessions",
@@ -155,7 +155,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.7.2"
+   "version": "0.7.3"
   },
   {
    "name": "env",
