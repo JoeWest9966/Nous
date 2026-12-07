@@ -758,3 +758,79 @@ async fn a_group_whose_name_is_not_the_package_host_is_marked() {
         "{body}"
     );
 }
+
+/// #172 §3：`element-ssh` 组的机器包 → `GET /v1/machines`（机器键是包 id，不是下标）。
+#[tokio::test]
+async fn machines_project_the_element_ssh_group_by_package_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("Nous-Elements");
+    std::fs::create_dir_all(root.join("groups")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    std::fs::write(
+        root.join("groups/element-ssh.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "element-ssh", "name": "SSH 机器", "packages": ["build-host"]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("packages/build-host.json"),
+        serde_json::to_string_pretty(&json!({
+            "id": "build-host", "name": "构建机", "kind": "machine",
+            "user": "builder", "host": "10.0.0.9", "port": 2222,
+            "defaultCwd": "/workspace",
+            "privateKeyRef": "credential://ssh-build-host",
+            "futureField": { "kept": true }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["config", "user.email", "t@e"]);
+    git(&root, &["config", "user.name", "T"]);
+    git(&root, &["config", "commit.gpgsign", "false"]);
+    git(&root, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "init"]);
+
+    let app = app_with(&root);
+    let (status, body) = call(&app, "GET", "/v1/machines", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["source"], "elements");
+    let items = body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{body}");
+    assert_eq!(items[0]["name"], "build-host", "机器键 = 包 id");
+    assert_eq!(items[0]["label"], "构建机");
+    assert_eq!(items[0]["addr"], "10.0.0.9");
+    assert_eq!(items[0]["user"], "builder");
+    assert_eq!(items[0]["port"], 2222);
+    assert_eq!(items[0]["defaultCwd"], "/workspace");
+    assert_eq!(items[0]["sourceElement"], "element-ssh/machine/build-host");
+    assert_eq!(items[0]["privateKeyRef"], "credential://ssh-build-host");
+    assert_eq!(items[0]["futureField"]["kept"], true, "未知字段原样透传");
+    // `machines` 与 `items` 是同一份（老客户端读前一个）。
+    assert_eq!(body["machines"], body["items"]);
+}
+
+/// #172 §3.3：私钥值（或私钥路径）不能写进元素库 —— 只认 `credential://` 引用。
+#[tokio::test]
+async fn an_inline_private_key_is_refused_before_it_reaches_git() {
+    let (_tmp, root) = fixture();
+    let app = app_with(&root);
+    let before = commits(&root);
+    let (status, body) = call(
+        &app,
+        "PUT",
+        "/v1/elements/packages/build-host",
+        Some(json!({ "fields": {
+            "id": "build-host", "name": "构建机", "kind": "machine",
+            "user": "builder", "host": "10.0.0.9",
+            "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----"
+        } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("privateKey"), "{body}");
+    assert_eq!(commits(&root), before, "拒掉就不许留提交");
+}

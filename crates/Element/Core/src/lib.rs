@@ -28,6 +28,7 @@
 use nous_repo::{CommitResult, Pushed, Repo, RepoError, Result, WriteCommit};
 use serde_json::{json, Map, Value};
 
+pub mod machines;
 pub mod routes;
 
 /// #103：凭证包在元素库里的 `kind` 字面量。值与元数据的分界线就靠它。
@@ -580,6 +581,10 @@ fn validate_fields(kind: Kind, id: &str, fields: &Value) -> Result<()> {
                             .into(),
                     });
                 }
+            }
+            // #172 §3：SSH 机器包的形状（`kind:"machine"`）。私钥只存引用，值不进元素库。
+            if let Err((field, problem)) = machines::validate(fields) {
+                return Err(RepoError::Validation { field, problem });
             }
         }
     }

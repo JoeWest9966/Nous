@@ -396,10 +396,32 @@ impl nous_env::routes::Host for AppState {
         limit: usize,
     ) -> Result<nous_env::BrowseDirs, nous_routes::HttpRefusal> {
         use nous_env_ssh::RemoteDirsError;
+        use crate::machines::ResolveError;
         let refused = |status: u16, message: &str| {
             nous_routes::HttpRefusal::new(status, serde_json::json!({ "error": message }))
         };
-        nous_env_ssh::remote_subdirs(machine, path, include_hidden, limit)
+        // #172 §3.2：连接参数与私钥走同一份机器编目（`element-ssh` 优先）；
+        // 元素库未装配 / 没建这个组时它自然退化成 `NOUS_MACHINES_FILE`。
+        let resolved = match crate::machines::resolve(self, machine) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let message = error.message();
+                return Err(match error {
+                    ResolveError::Unknown => refused(404, &message),
+                    ResolveError::Problem(_)
+                    | ResolveError::Unreadable(_)
+                    | ResolveError::CredentialMissing(_)
+                    | ResolveError::CredentialInvalid(_) => refused(409, &message),
+                });
+            }
+        };
+        nous_env_ssh::remote_subdirs_on(
+            resolved.machine,
+            resolved.pem.as_deref(),
+            path,
+            include_hidden,
+            limit,
+        )
             .await
             .map_err(|error| match error {
                 RemoteDirsError::MachineNotFound => refused(404, "机器不在编目里".into()),
@@ -612,5 +634,13 @@ impl nous_device::routes::Host for AppState {
 
     fn manifest_has(&self, name: &str) -> bool {
         crate::meta::manifest_lines().iter().any(|line| line.name == name)
+    }
+
+    /// #172 §3.2：机器编目由宿主装配（`element-ssh` → `NOUS_MACHINES_FILE` → 内置），
+    /// 插件只把它原样交出去。`/v1/fs/dirs?machine=` 用的是<
+    /// [`machines::resolve`](crate::machines::resolve)>
+    /// 同一份。
+    fn machine_catalog(&self) -> Option<serde_json::Value> {
+        Some(crate::machines::catalog(self))
     }
 }

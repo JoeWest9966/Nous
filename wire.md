@@ -1547,10 +1547,18 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 
 ### GET /v1/machines
 
-`{ at, machines: [{ name, user, port, ips: [{addr,label}], addr, note, tags }] }`。
+`{ at, source, machines: [...], items: [...], diagnostics, problems }`（`machines` 与 `items` 是同一份）。
 
-- #65：机器编目优先读 `NOUS_MACHINES_FILE` 给的 JSON；没有就用内置两台（形状不变）。
-
+- #172：来源优先级是 **`element-ssh` 元素组 → `NOUS_MACHINES_FILE`（只读兼容）→ 内置两台**。
+  内置表只在两个来源都空时出现。每条带 `source: "elements" | "file" | "builtin"`。
+- 元素来源的条目另有 `sourceElement`（`element-ssh/machine/<id>`）、`label`、`defaultCwd`、
+  `privateKeyRef`、`state`（`ok | problem`）；`name` 是**包 id**（机器键），不是显示名。
+- **同名冲突显式报**：元素与文件都有这个名字时按元素为准，冲突进
+  `diagnostics[]`（`code:"machine_name_conflict"`、`sources:["elements","file"]`）—— 不随机挑一份。
+- 组 / 包读不出来：`problems[]` 点名 `{element, field, problem}`，`missing[]` 列缺的引用；
+  同一组里读得出来的机器照列。文件坏是 `diagnostics[]`（`machine_file_unreadable`），不是静默退回。
+- `GET /v1/fs/dirs?machine=` 与这张表**同一份解析**（`element-ssh` 优先；私钥按
+  `privateKeyRef` 现解，不回显、不进日志）。
 - 没有 `machine` 字段 = **本机**。名字要和创建请求里的 `machine` 对得上。
 - 本库的静态编目不知道具体 `user` / `port` / `ips` / `addr`，就回 `null` / `[]` / `""` ——
   不编造地址。旧字段（`hostname` / `os` / `arch` / `triples` / `rustc` / `roles` /
@@ -1828,6 +1836,27 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   （值只从 env 读，**不进 argv**），ssh-key 走临时 key 文件 + `GIT_SSH_COMMAND`，
   用完即删；`insecure_tls` 翻成 `-c http.<host>/.sslVerify=false`（按域，不是全局关 TLS）。
   引用的包**缺值 / 不存在 / ckind 读不出来** 一律 `kind:"auth-failed"`（不是 `unreachable`）。
+
+#### SSH 机器组（#172 §3）：`kind:"machine"`
+
+机器是**元素包**，不是新端点：组 id 固定 `element-ssh`，组里 `packages[]` 引用
+`kind:"machine"` 的包。
+
+```jsonc
+{ "id": "build-host", "name": "构建机", "kind": "machine",
+  "user": "builder", "host": "…", "port": 22, "defaultCwd": "/workspace",
+  "privateKeyRef": "credential://ssh-build-host" }
+```
+
+- **机器键是包 id**（`build-host`）：会话 / 模板 / `?machine=` 里写的就是它；显示名 `name`
+  只给人看，改它不动机器键（没有数组下标那种会漂的键）。
+- 必填 `user` / `host`；`port` 缺省 22；`defaultCwd` 必须绝对路径（缺省远端 `~`）。
+- **`privateKeyRef` 只认 `credential://<id>`**：值在 `data/credentials.json`（#103 的家）。
+  元素正文里出现 `privateKey` / `keyPath` 或 `PRIVATE KEY` 一律 **400** —— 私钥进 git
+  一次就擦不掉。
+- 未知字段原样透传；写面就是上一条的通用 CRUD（`lock` / `base` / `requestId` 全复用），
+  没有 `/v1/machines` 写端点、也没有 `/v1/machines/{id}`。
+- `host` 是地址，不带协议 / 路径 / 用户（`user` 有单独的键）。
 
 ### GET /v1/models/elements —— 模型入口组 → 编目
 
