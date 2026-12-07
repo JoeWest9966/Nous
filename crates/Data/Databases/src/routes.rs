@@ -96,6 +96,9 @@ fn http(error: DatabasesError) -> HttpRefusal {
         DatabasesError::Io(error) => HttpRefusal::internal(format!("库清单 io: {error}")),
         DatabasesError::Json(message) => HttpRefusal::internal(format!("库清单 json: {message}")),
         DatabasesError::Storage(message) => HttpRefusal::internal(format!("库打开失败: {message}")),
+        DatabasesError::SchemaTooNew(message) => HttpRefusal::internal(format!(
+            "库 schema 比代码新（拒绝服务，需升级引擎）: {message}"
+        )),
     }
 }
 

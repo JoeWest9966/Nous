@@ -39,7 +39,78 @@ use std::sync::Arc;
 use pi_durable::session::commands::TakeoverPlan;
 
 use crate::app::AppState;
-use crate::routes::turn_model;
+use crate::routes::{turn_model, turn_model_from};
+use nous_sessions::commands::CommandSource;
+use nous_sessions::source::SessionSource;
+use nous_sessions::turn::TurnDriver;
+
+/// 多库（#176）：为**一个库**接管断点。
+///
+/// 与 [`resume_orphans`] 同一套语义，只是本库的 `Session` / `source` / `driver` / `commands`
+/// 由装配层直接给（不经过单一 `AppState`），这样每个库都能拿自己的会话 model。编目 / provider
+/// 种类是全局——`catalog` 用本库 `AssembledRuntime.models`（各库一致）。
+#[allow(clippy::too_many_arguments)]
+pub async fn resume_orphans_for(
+    session: Arc<pi_durable::session::Session>,
+    driver: Arc<dyn TurnDriver>,
+    commands: Arc<dyn CommandSource>,
+    source: Arc<dyn SessionSource>,
+    catalog: &nous_device::ModelsResponse,
+    provider_kind: &str,
+    plans: Vec<TakeoverPlan>,
+    since_ms: u64,
+) -> usize {
+    let mut started = 0usize;
+    for plan in plans {
+        let model = match turn_model_from(
+            source.as_ref(),
+            catalog,
+            provider_kind,
+            plan.conversation,
+            None,
+        ) {
+            Ok(model) => model,
+            Err(error) => {
+                eprintln!(
+                    "nous-server: 续写会话 {} 起不来（{error}），把 submission {} 收敛成未答",
+                    plan.conversation, plan.submission
+                );
+                if let Err(fail) = commands
+                    .fail_submission(plan.conversation, plan.submission, "model_error")
+                    .await
+                {
+                    eprintln!("nous-server: submission 收敛失败：{fail}");
+                }
+                continue;
+            }
+        };
+        eprintln!(
+            "nous-server: 接管会话 {} 的断点：submission {}，attempt {} → {}，{}",
+            plan.conversation,
+            plan.submission,
+            plan.attempt,
+            plan.attempt.saturating_add(1),
+            match plan.partial {
+                Some(_) => "从半截回答接着写",
+                None => "一个字都没生成，重跑整轮",
+            }
+        );
+        match nous_sessions::commands::resume_orphan(
+            session.clone(),
+            driver.clone(),
+            commands.clone(),
+            plan,
+            model,
+            since_ms,
+        )
+        .await
+        {
+            Ok(()) => started += 1,
+            Err(error) => eprintln!("nous-server: 接管没接上：{error}"),
+        }
+    }
+    started
+}
 
 /// 逐条接管：解析模型 → 交给 sessions 起轮（复用原 submission / 原 attempt+1 / 半截作 prefill）。
 ///

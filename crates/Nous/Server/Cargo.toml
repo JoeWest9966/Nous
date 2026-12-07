@@ -38,6 +38,7 @@ trigger-core = { workspace = true }
 nous-sessions = { workspace = true }
 data-data-manager = { workspace = true }
 data-archive = { workspace = true }
+data-databases = { workspace = true }
 nous-routes = { workspace = true }
 nous-runtime = { workspace = true }
 nous-tools = { workspace = true }

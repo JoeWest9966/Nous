@@ -19,6 +19,7 @@ pub fn routes() -> Vec<nous_routes::Route<Arc<AppState>>> {
     all.extend(element_models::routes::routes::<Arc<AppState>>());
     all.extend(data_data_manager::routes::routes::<Arc<AppState>>());
     all.extend(data_archive::routes::routes::<Arc<AppState>>());
+    all.extend(data_databases::routes::routes::<Arc<AppState>>());
     all.extend(element_core::routes::routes::<Arc<AppState>>());
     all.extend(nous_presets_admin::routes::routes::<Arc<AppState>>());
     all.extend(library_skill::routes::routes::<Arc<AppState>>());
@@ -224,6 +225,20 @@ impl element_models::routes::Secrets for AppState {
 impl data_data_manager::routes::Host for AppState {
     fn stats_paths(&self) -> Option<data_data_manager::routes::Paths> {
         self.stats().cloned()
+    }
+}
+
+/// `Data_Databases` 插件要的两件事：库清单引擎 + 每库真实用量。
+///
+/// 引擎由宿主装配（`Databases::open(<data root>)`）；`database_usage` 从每库的
+/// `DatabaseRuntime` 现读（会话 / 任务 / 活会话 / 活任务），库没打开就报零（不猜）。
+impl data_databases::routes::Host for AppState {
+    fn databases(&self) -> Option<Arc<std::sync::Mutex<data_databases::Databases>>> {
+        AppState::databases_engine(self)
+    }
+
+    fn database_usage(&self, db_id: &str) -> data_databases::DatabaseUsage {
+        AppState::database_usage(self, db_id)
     }
 }
 

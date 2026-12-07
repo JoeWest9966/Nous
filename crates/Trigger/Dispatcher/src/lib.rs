@@ -10,6 +10,6 @@ mod scheduler;
 pub use evaluate::{evaluate, reason_text, validate_params, Decision, Reason, SpecView, StateView};
 pub use scheduler::{
     arm_next_tick, decide_tick, read_sleeping_ticks, scheduler_lag_with_tick_ms, tick_from_rows,
-    interval_from_env, run_dispatcher, tick_history_count, TickDecision, TickRecord,
-    INTERVAL_ENV, SCHEDULER_TICK_MS,
+    interval_from_env, run_dispatcher, run_dispatcher_multi, tick_history_count, TickDecision,
+    TickRecord, INTERVAL_ENV, SCHEDULER_TICK_MS,
 };

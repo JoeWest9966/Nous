@@ -49,7 +49,8 @@ pub struct AppState {
     /// `capabilities.services[engine].base` 的单一来源：环境变量优先，绑定后由 `main` 覆盖。
     origin: String,
     /// #57：点火路径的装配（store + 同一个 Session + 模板读取）。未装配的测试路由回 503。
-    triggers: Option<trigger_core::TriggerRuntime>,
+    /// 多库（#176）：默认库那份（`Arc`，与 `DatabaseRuntime.triggers` 同一份）。
+    triggers: Option<Arc<trigger_core::TriggerRuntime>>,
     /// #77：镜像缓存根（`data/upstream/<name>/`）。`None` = 没有 data 根，上游路由如实报错。
     upstream_data: Option<std::path::PathBuf>,
     /// #101：头像上游基地址。`None` = 生产的 `https://github.com`；测试注入本地假上游。
@@ -84,6 +85,14 @@ pub struct AppState {
     module_toggles: Arc<nous_device::toggles::ModuleToggles>,
     /// 启动期折好的 (method, path) → module 表，middleware 请求期只查它。
     route_owners: Arc<crate::module_toggles::RouteOwners>,
+    /// 多库（#176）：`dbId → DatabaseRuntime`。**本票不动路由语义**，旧路由仍只服务
+    /// `default`（其余库的 runtime 在这里备命，等 #177 长 scoped 路由）。
+    databases: Arc<std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>>>,
+    /// 库清单引擎（`data-databases`，一份进程一份）。`GET/POST/PATCH/DELETE /v1/databases`
+    /// 的宿主句柄；`None` = 未装配（测试 router / 只读装配）。
+    databases_engine: Option<Arc<std::sync::Mutex<data_databases::Databases>>>,
+    /// 默认库 id（旧路由的别名解析目标）。多库装配后是 `default`；未装配也是 `default`。
+    default_db: String,
 }
 
 impl AppState {
@@ -124,6 +133,9 @@ impl AppState {
             signals: self.signals.clone(),
             module_toggles: self.module_toggles.clone(),
             route_owners: self.route_owners.clone(),
+            databases: self.databases.clone(),
+            databases_engine: self.databases_engine.clone(),
+            default_db: self.default_db.clone(),
         };
         f(&mut next);
         Arc::new(next)
@@ -163,6 +175,9 @@ impl AppState {
             signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            databases: Arc::new(std::collections::BTreeMap::new()),
+            databases_engine: None,
+            default_db: "default".to_string(),
         })
     }
 
@@ -227,6 +242,9 @@ impl AppState {
             signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
+            databases: Arc::new(std::collections::BTreeMap::new()),
+            databases_engine: None,
+            default_db: "default".to_string(),
         });
         commands.attach(SessionObserver::new(state.hub.clone(), state.source.clone()));
         Ok(state)
@@ -252,6 +270,11 @@ impl AppState {
 
     pub fn hub(&self) -> &Arc<Hub> {
         &self.hub
+    }
+
+    /// 多库（#176）：用本库同一个 `Hub`（观察者与 SSE 订阅必须同一份，否则帧分叉）。
+    pub fn with_hub(self: Arc<Self>, hub: Arc<Hub>) -> Arc<Self> {
+        self.rebuild(|this| this.hub = hub.clone())
     }
 
     /// #160 C：signal 定义表。装配根 / 判据往里装定义，`POST /v1/tasks/:id/signal` 按名查它。
@@ -513,7 +536,18 @@ impl AppState {
     /// #57 的点火装配（只有 main 注入一次）。
     pub fn with_triggers(self: Arc<Self>, triggers: trigger_core::TriggerRuntime) -> Arc<Self> {
         self.rebuild(|this| {
-            this.triggers = Some(triggers);
+            this.triggers = Some(Arc::new(triggers));
+            this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
+        })
+    }
+
+    /// 多库（#176）：把默认库那份触发器 `Arc` 接上（与 `DatabaseRuntime.triggers` 同一份）。
+    pub fn with_triggers_arc(
+        self: Arc<Self>,
+        triggers: Arc<trigger_core::TriggerRuntime>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| {
+            this.triggers = Some(triggers.clone());
             this.route_owners = Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations()));
         })
     }
@@ -548,7 +582,51 @@ impl AppState {
     }
 
     pub fn triggers(&self) -> Option<&trigger_core::TriggerRuntime> {
-        self.triggers.as_ref()
+        self.triggers.as_deref()
+    }
+
+    /// 多库（#176）：`dbId → DatabaseRuntime`（本票只备命，路由仍走 default）。
+    pub fn databases_map(
+        &self,
+    ) -> &std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>> {
+        &self.databases
+    }
+
+    /// 某个库的运行时束（没打开就是 `None`）。
+    pub fn database(&self, db_id: &str) -> Option<Arc<crate::databases::DatabaseRuntime>> {
+        self.databases.get(db_id).cloned()
+    }
+
+    /// 默认库 id（旧路由的别名解析目标）。
+    pub fn default_db(&self) -> &str {
+        &self.default_db
+    }
+
+    /// 库清单引擎句柄（宿主 `Data_Databases` 的 `databases()` 交出去）。
+    pub fn databases_engine(&self) -> Option<Arc<std::sync::Mutex<data_databases::Databases>>> {
+        self.databases_engine.clone()
+    }
+
+    /// 某库的真实用量（`Data_Databases::Host::database_usage`）。没打开的库 = 零。
+    pub fn database_usage(&self, db_id: &str) -> data_databases::DatabaseUsage {
+        self.databases
+            .get(db_id)
+            .map(|runtime| runtime.usage())
+            .unwrap_or_default()
+    }
+
+    /// 多库（#176）：装上库表 + 清单引擎 + 默认库 id（main 装配一次）。
+    pub fn with_databases(
+        self: Arc<Self>,
+        databases: std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>>,
+        engine: Arc<std::sync::Mutex<data_databases::Databases>>,
+        default_db: impl Into<String>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| {
+            this.databases = Arc::new(databases);
+            this.databases_engine = Some(engine);
+            this.default_db = default_db.into();
+        })
     }
 
     /// #82：试跑判定的装配（未装配时动作端点回 503，不假装判定过）。

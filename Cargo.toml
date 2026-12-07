@@ -77,6 +77,7 @@ nous-sessions = { path = "crates/Nous/Sessions", version = "0.1.0" }
 nous-fixture = { path = "crates/Nous/Fixture", version = "0.1.0" }
 data-data-manager = { path = "crates/Data/DataManager", version = "0.1.0" }
 data-archive = { path = "crates/Data/Archive", version = "0.1.0" }
+data-databases = { path = "crates/Data/Databases", version = "0.1.0" }
 nous-store = { path = "crates/Nous/Store", version = "0.1.0" }
 trigger-core = { path = "crates/Trigger/Core", version = "0.1.0" }
 nous-dispatcher = { path = "crates/Trigger/Dispatcher", version = "0.1.0" }

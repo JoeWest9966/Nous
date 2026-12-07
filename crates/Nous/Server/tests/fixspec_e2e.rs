@@ -369,7 +369,9 @@ async fn fixspec_host_loop_reconciles_running_tasks_on_start() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     drop(server);
 
-    let storage = pi_durable::Storage::open_read_only(&db).unwrap();
+    // #176：旧单库被领养进 databases/default/，读领养后的真实位置。
+    let storage =
+        pi_durable::Storage::open_read_only(&dir.join("databases/default/nous.db")).unwrap();
     let task = storage
         .task(900)
         .unwrap()
@@ -475,8 +477,10 @@ async fn fixspec_host_loop_resumes_a_sleeping_generation_after_restart() {
     // 退避点（now+3s）过后：接管轮会 parked（没到点不推进），宿主循环到点把这条
     // sleeping 的 generation 交给 driver 续跑（§5.6 的唤醒点）。
     let deadline = Instant::now() + Duration::from_secs(15);
+    // #176：读领养后的真实位置。
+    let live_db = dir.join("databases/default/nous.db");
     loop {
-        let storage = pi_durable::Storage::open_read_only(&db).unwrap();
+        let storage = pi_durable::Storage::open_read_only(&live_db).unwrap();
         let has_answer = storage
             .scan_entries(
                 &pi_durable::EntryQuery {

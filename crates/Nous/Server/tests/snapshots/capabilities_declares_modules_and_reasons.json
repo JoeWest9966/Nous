@@ -420,6 +420,24 @@
         "POST /v1/elements/:kind/:id/lock",
         "POST /v1/elements/push"
       ]
+    },
+    {
+      "name": "Data_Databases",
+      "version": "0.1.0",
+      "kind": "编译期",
+      "layer": "app",
+      "required": false,
+      "crate": "`data-databases`",
+      "vendor": "Data",
+      "description": "多库执行面（#174）的库清单真相（#175）：`databases/manifest.json` 原子写 + intent 对账；`StorageProvider` 缝（本地文件实现，Cloudflare 只留缝）",
+      "enabledSource": "manifest",
+      "enabled": true,
+      "endpoints": [
+        "GET /v1/databases",
+        "POST /v1/databases",
+        "PATCH /v1/databases/:db",
+        "DELETE /v1/databases/:db"
+      ]
     }
   ],
   "runtime": {

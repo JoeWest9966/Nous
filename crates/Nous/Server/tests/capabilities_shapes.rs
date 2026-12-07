@@ -485,7 +485,7 @@ async fn capabilities_declares_modules_and_reasons() {
 
     let modules = body["modules"].as_array().unwrap();
     // #88：每个 module（含未启用的）都带六列，且 enum 闭集。
-    assert_eq!(modules.len(), 16, "#90 下线 documents、#60 补 presets-admin、元素库 elements + Models 后是 15；\n       2026-11-28 补 AboutME 关系网（端点早就有、MANIFEST 漏了）→ 16");
+    assert_eq!(modules.len(), 17, "#90 下线 documents、#60 补 presets-admin、元素库 elements + Models 后是 15；\n       2026-11-28 补 AboutME 关系网（端点早就有、MANIFEST 漏了）→ 16；\n       #175/#176 补 Data_Databases（多库库清单）→ 17");
     for module in modules {
         let name = module["name"].as_str().unwrap();
         let where_ = format!("capabilities.modules[{name}]");

@@ -175,6 +175,9 @@ pub struct HarnessTurnDriver {
     codemode: Option<Arc<dyn crate::codemode::HostSpawner>>,
     /// #160 B：判据注入的 `maxTurns`（`with_max_turns`）。
     max_turns: Option<u64>,
+    /// 多库（#176）：这一轮属于哪个库 —— 扩展工具调用的审计 / `pi.ext` 提交落到这个库。
+    /// `None` = 单库 / 不指定（扩展运行时回落到默认库）。
+    db_id: Option<String>,
 }
 
 impl HarnessTurnDriver {
@@ -191,6 +194,7 @@ impl HarnessTurnDriver {
             tool_backend_override: None,
             codemode: None,
             max_turns: None,
+            db_id: None,
         }
     }
 
@@ -217,6 +221,12 @@ impl HarnessTurnDriver {
     /// 装上「每调用环境 + 绑定工具」的工厂（`HarnessOptions.env`）。
     pub fn with_materials(mut self, materials: Arc<dyn CallMaterials>) -> Self {
         self.materials = Some(materials);
+        self
+    }
+
+    /// 多库（#176）：这一轮属于哪个库。扩展工具调用据此把审计写回**本库**的提交线。
+    pub fn with_db(mut self, db: Option<String>) -> Self {
+        self.db_id = db;
         self
     }
 
@@ -330,7 +340,8 @@ impl TurnDriver for HarnessTurnDriver {
                     conversation,
                     callable,
                     self.ext_tools.clone(),
-                )),
+                )
+                .with_db(self.db_id.clone())),
             };
         // #161 2a：装了 Code Mode 就包上驱动（codemode 进状态机，其余原样转内层）。
         let tool_backend = match self.codemode.clone() {

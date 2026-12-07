@@ -188,7 +188,26 @@ pub fn assemble(
     // #159：扩展运行时（组装根在 `main` 里先装配扩展再调这里；`None` = 不接 hook 帧）。
     ext: Option<Arc<library_extend::Runtime>>,
 ) -> Result<AssembledRuntime> {
-    assemble_in(cwd, values, session, nous_env::ELEMENTS.resolve(), ext)
+    assemble_in(cwd, values, session, nous_env::ELEMENTS.resolve(), ext, None)
+}
+
+/// 多库（#176）：建本库的组装根，driver 绑本库 Session，并把库 id 带进 driver
+/// （扩展工具调用据此把 audit 写回本库提交线）。除库 id 外与 [`assemble`] 同一装配。
+pub fn assemble_for_database(
+    cwd: impl AsRef<Path>,
+    values: &dyn ValueSource,
+    session: Arc<pi_durable::session::Session>,
+    ext: Option<Arc<library_extend::Runtime>>,
+    db_id: &str,
+) -> Result<AssembledRuntime> {
+    assemble_in(
+        cwd,
+        values,
+        session,
+        nous_env::ELEMENTS.resolve(),
+        ext,
+        Some(db_id),
+    )
 }
 
 /// 同 [`assemble`]，但元素库的位置由调用方给定（测试用临时库，生产走 `NOUS_ELEMENTS`）。
@@ -200,7 +219,7 @@ pub fn assemble_with_elements(
     // #159：扩展运行时（`None` = 不接 hook 帧）。
     ext: Option<Arc<library_extend::Runtime>>,
 ) -> Result<AssembledRuntime> {
-    assemble_in(cwd, values, session, elements.as_ref().to_path_buf(), ext)
+    assemble_in(cwd, values, session, elements.as_ref().to_path_buf(), ext, None)
 }
 
 fn assemble_in(
@@ -211,6 +230,8 @@ fn assemble_in(
     // #159：扩展运行时 —— generation hook 帧路由从它建（`None` = `NoGenerationHooks`，
     // 行为同接线前）。
     ext: Option<Arc<library_extend::Runtime>>,
+    // 多库（#176）：本库 id；`None` = 不指定（老单库调用）。
+    db_id: Option<&str>,
 ) -> Result<AssembledRuntime> {
     // 构造点：模型注册表从宿主配置解析，工具注册表从本地执行环境装箱。
     // 轮次运行时拿走这两张表，server 保留句柄供编目/诊断使用。
@@ -399,10 +420,13 @@ fn assemble_in(
     // B5 #142：工具任务每次执行前用 `CallMaterials` 现造环境（`HarnessOptions.env` 的接缝）。
     // 默认 agent cwd 就是装配时的 cwd（行为不变）；换成「每会话一个目录 / 容器」只改这一处。
     let materials: Arc<dyn CallMaterials> = Arc::new(LocalMaterials { cwd: base_cwd.clone() });
+    // 多库（#176）：把本库 id 带进每条 driver（含带 SSE sink 的那条）。
+    let driver_db = db_id.map(str::to_string);
     let make_driver = Arc::new({
         let providers = faux_or_offline.clone();
         let clock = driver_clock.clone();
         let materials = materials.clone();
+        let driver_db = driver_db.clone();
         let codemode = codemode_spawner.clone();
         move |sink: Arc<dyn Fn(&nous_wire::RemoteEvent) + Send + Sync>| {
             let mut driver = HarnessTurnDriver::new(
@@ -418,6 +442,8 @@ fn assemble_in(
             .with_actor(driver_actor.clone())
             .with_event_sink(sink)
             .with_materials(materials.clone())
+            // 多库（#176）：扩展工具调用把 audit 写回本库提交线。
+            .with_db(driver_db.clone())
             // #160 A：工具链上的 hook 帧（beforeTool gate fail-closed / afterTool）
             // 与扩展工具执行（call_tool_resumed）都从同一个扩展运行时走。
             .with_ext(ext.clone());

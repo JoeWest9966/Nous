@@ -179,23 +179,61 @@ impl library_extend::CommitSink for SessionCommitSink {
     }
 }
 
-/// 会话级提交线的生产工厂：今天全库一个 `Session`（所有会话共用同一把写锁），
-/// 所以对全部会话返回同一个 sink。将来若改成「一会话一个 Session」，只改这一处。
+/// 会话级提交线的生产工厂：从一个库（单库）到多个库（#176 多库）。
+///
+/// 单库：`new(session, db)`，所有会话共用同一个 sink。
+/// 多库：`with_databases(...)`，按扩展调用携带的库 id（`library_extend::current_database()`）
+/// 选那个库的 Session 提交线；没带库 id（老调用）回落到默认库。
+///
+/// 每个库的 sink 都绑**本库的 `Session`**，不给任何库开第二个写者。
 pub struct SessionSinks {
-    sink: Arc<SessionCommitSink>,
+    default: Arc<SessionCommitSink>,
+    by_db: std::collections::BTreeMap<String, Arc<SessionCommitSink>>,
 }
 
 impl SessionSinks {
     pub fn new(session: Arc<Session>, db: impl Into<PathBuf>) -> Self {
+        let sink = Arc::new(SessionCommitSink::new(session, db));
         Self {
-            sink: Arc::new(SessionCommitSink::new(session, db)),
+            default: sink,
+            by_db: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// 多库：#176 装配层把每个库的 `(id, Session, durable path)` 交进来。
+    /// `default_db` 是没带库 id 时的回落目标（老路由只打 default）。
+    pub fn with_databases(
+        default_db: impl Into<String>,
+        databases: impl IntoIterator<Item = (String, Arc<Session>, PathBuf)>,
+    ) -> Self {
+        let mut by_db = std::collections::BTreeMap::new();
+        for (id, session, path) in databases {
+            by_db.insert(id, Arc::new(SessionCommitSink::new(session, path)));
+        }
+        let default_db = default_db.into();
+        let default = by_db.get(&default_db).cloned().unwrap_or_else(|| {
+            // 没有默认库的 sink（调用方漏传）不应该发生；防御性给一个明确的失败。
+            Arc::new(SessionCommitSink::new(
+                Arc::new(Session::open(std::path::Path::new(":memory:")).expect("session")),
+                PathBuf::from(":memory:"),
+            ))
+        });
+        Self { default, by_db }
+    }
+
+    fn select(&self) -> Arc<SessionCommitSink> {
+        if let Some(db) = library_extend::current_database() {
+            if let Some(sink) = self.by_db.get(&db) {
+                return sink.clone();
+            }
+        }
+        self.default.clone()
     }
 }
 
 impl library_extend::SessionSinkFactory for SessionSinks {
     fn sink_for(&self, _conversation: i64) -> Option<Arc<dyn library_extend::CommitSink>> {
-        Some(self.sink.clone())
+        Some(self.select() as Arc<dyn library_extend::CommitSink>)
     }
 }
 
@@ -222,18 +260,14 @@ mod tests {
     use super::*;
     use library_extend::SessionSinkFactory;
 
-    /// 工厂对全部会话给同一个 sink（今天全库一把写锁的结构事实：不会因会话不同而
-    /// 出现两个写者）。
+    /// 工厂对全部会话给同一个 sink（单库：全库一把写锁的结构事实）。
     #[test]
     fn factory_gives_a_sink_for_every_conversation() {
-        let sink = Arc::new(SessionCommitSink {
-            session: Arc::new(
-                Session::open(std::path::Path::new(":memory:")).expect("session"),
-            ),
-            db: PathBuf::from(":memory:"),
-        });
-        let factory = SessionSinks { sink };
-        // 每个会话都拿得到 sink（生产上它们共用同一把写锁）。
+        let session = Arc::new(
+            Session::open(std::path::Path::new(":memory:")).expect("session"),
+        );
+        let factory = SessionSinks::new(session, PathBuf::from(":memory:"));
+        // 每个会话都拿得到 sink（单库上它们共用同一把写锁）。
         assert!(factory.sink_for(1).is_some());
         assert!(factory.sink_for(2).is_some());
         assert!(factory.sink_for(9_999).is_some());

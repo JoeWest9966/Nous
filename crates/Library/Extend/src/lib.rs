@@ -20,6 +20,7 @@
 
 pub mod admin;
 pub mod audit;
+pub mod callscope;
 pub mod clock;
 pub mod config;
 pub mod error;
@@ -50,3 +51,4 @@ pub use runtime::{
 pub use hooks::{HookAsk, RuntimeGenerationHooks, RuntimeToolHooks};
 pub use sink::{CommitKey, CommitReceipt, CommitSink, SessionSinkFactory, StoredDocumentView};
 pub use state::ExtState;
+pub use callscope::{current_database, with_database};
