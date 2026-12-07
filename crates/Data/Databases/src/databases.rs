@@ -428,6 +428,11 @@ impl Databases {
 
     /// 旧单库领养：`<root>/nous.db`（连同跟着它的每库件）搬进 `databases/default/`。
     /// 只搬不改格式；归档的新路径策略归 #179。
+    ///
+    /// **侧车文件（`-wal` / `-shm` / `-journal`）跟主库一起搬**：WAL 里有已提交但未
+    /// checkpoint 的事务，漏掉一个就是丢数据。顺序是主库在前、它的侧车在后；任意一步
+    /// 被 kill -9，下次启动都还能从「根上剩的那个文件」接着搬（侧车只在主库源/目标
+    /// 至少一边在时才搬，孤立的侧车不造库）。
     fn adopt_legacy(&mut self) -> Result<bool, DatabasesError> {
         let has_legacy = LEGACY_FILES
             .iter()
@@ -442,6 +447,13 @@ impl Databases {
             let from = self.root.join(name);
             if !from.exists() {
                 continue;
+            }
+            if let Some(base) = manifest::sidecar_base(name) {
+                let base_here = self.root.join(base).exists();
+                let base_there = default_dir.join(base).exists();
+                if !base_here && !base_there {
+                    continue;
+                }
             }
             let to = default_dir.join(name);
             if to.exists() {

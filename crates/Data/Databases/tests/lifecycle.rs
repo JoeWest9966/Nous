@@ -4,11 +4,28 @@
 //! 清单半截 = 残留临时文件；改名半截 = 目录已 rename 但清单没跟上 + intent 在。
 
 use std::fs;
+use std::path::Path;
 
 use data_databases::{
     DatabaseUsage, Databases, DatabasesError, LocalStorageProvider, StorageProvider,
 };
+use pi_durable::{Storage, StorageWrite};
 use serde_json::json;
+
+/// 在根上造一份「WAL 里有已提交、未 checkpoint 的事务」的旧单库。
+///
+/// **故意不 drop** `Storage`：drop 会触发 WAL checkpoint，把事务并进主库，
+/// 就不再是测试要钉的那个窗口了。`mem::forget` = 镜像 kill -9 后留下的活连接。
+fn seed_committed_wal(root: &Path) {
+    let mut storage = Storage::open(root.join("nous.db")).expect("open legacy db");
+    storage
+        .commit(
+            &[vec![StorageWrite::Conversation(json!({ "id": 2 }))]],
+            |_, _| {},
+        )
+        .expect("commit into WAL");
+    std::mem::forget(storage);
+}
 
 fn open(dir: &tempfile::TempDir) -> Databases {
     Databases::open(dir.path()).expect("open databases")
@@ -239,4 +256,69 @@ fn storage_provider_opens_a_freshly_created_database() {
     let storage = provider.open("work").expect("open fresh database");
     drop(storage);
     assert!(dir.path().join("databases/work/nous.db").is_file());
+}
+
+/// 领养必须把 SQLite 的侧车文件一起搬：`nous.db-wal` 里有已提交但未 checkpoint 的事务。
+/// 只搬主库的话，`Storage::open(default/nous.db)` 会读不到那条会话。
+#[test]
+fn adoption_carries_the_wal_sidecar_and_committed_rows_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_committed_wal(dir.path());
+    assert!(
+        dir.path().join("nous.db-wal").is_file(),
+        "测试前提：WAL 侧车还在（没被 checkpoint 掉）"
+    );
+
+    let db = open(&dir);
+    assert!(db.get("default").is_some());
+    for name in ["nous.db", "nous.db-wal", "nous.db-shm"] {
+        assert!(!dir.path().join(name).exists(), "{name} 没从旧根搬走");
+        assert!(
+            dir.path().join("databases/default").join(name).exists(),
+            "{name} 没搬进 databases/default/"
+        );
+    }
+
+    let adopted =
+        Storage::open(dir.path().join("databases/default/nous.db")).expect("open adopted db");
+    assert!(
+        adopted.conversation(2).unwrap().is_some(),
+        "WAL 里已提交的会话必须在领养后读得到"
+    );
+}
+
+/// 「搬了一半就崩」：主库已经进了 `default/`，WAL / SHM 还留在旧根。下次 `open` 接着搬，
+/// 搬完仍要读得到 WAL 里那条已提交事务。
+#[test]
+fn a_half_moved_legacy_adoption_finishes_the_sidecars_on_next_open() {
+    let dir = tempfile::tempdir().unwrap();
+    seed_committed_wal(dir.path());
+    fs::create_dir_all(dir.path().join("databases/default")).unwrap();
+    fs::rename(
+        dir.path().join("nous.db"),
+        dir.path().join("databases/default/nous.db"),
+    )
+    .unwrap();
+    assert!(
+        dir.path().join("nous.db-wal").is_file(),
+        "测试前提：模拟崩溃后 WAL 留在了旧根"
+    );
+
+    let db = open(&dir);
+    assert!(db.get("default").is_some(), "续搬后清单里要有 default");
+    assert!(
+        !dir.path().join("nous.db-wal").exists(),
+        "WAL 在下次 open 时该被搬走"
+    );
+    assert!(
+        dir.path().join("databases/default/nous.db-wal").exists(),
+        "WAL 该落到 default/ 里"
+    );
+
+    let adopted =
+        Storage::open(dir.path().join("databases/default/nous.db")).expect("open adopted db");
+    assert!(
+        adopted.conversation(2).unwrap().is_some(),
+        "半搬续搬不能丢 WAL 里已提交的事务"
+    );
 }
