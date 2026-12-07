@@ -5,6 +5,7 @@
 //! 之后 file 来源就指到那份缓存。密钥只在内存里的请求头中过一手，不落盘、不进日志。
 
 pub mod agent;
+pub mod capabilities;
 pub mod readme;
 pub mod routes;
 pub mod toggles;

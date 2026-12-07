@@ -98,6 +98,12 @@ pub struct AppState {
     databases_engine: Option<Arc<std::sync::Mutex<data_databases::Databases>>>,
     /// 默认库 id（旧路由的别名解析目标）。多库装配后是 `default`；未装配也是 `default`。
     default_db: String,
+    /// 多库（#177）：判据注入的「库 id → 一份按库解析好的 `AppState` 视图」。
+    /// 生产路径不用它（路由从 `databases` 的 `DatabaseRuntime` 现造视图）；只有
+    /// `router()` 的等价性 / 隔离判据需要两份**轻量**的库状态（真 `durable` / 假源），
+    /// 不想为了测路由去装一套真 `AssembledRuntime`。`rebuild` 会带上它；`for_database`
+    /// 造的视图把这一栏清空（视图里不再挂库表，避免自引用）。
+    db_views: std::collections::BTreeMap<String, Arc<AppState>>,
 }
 
 impl AppState {
@@ -142,6 +148,7 @@ impl AppState {
             databases: self.databases.clone(),
             databases_engine: self.databases_engine.clone(),
             default_db: self.default_db.clone(),
+            db_views: self.db_views.clone(),
         };
         f(&mut next);
         Arc::new(next)
@@ -185,6 +192,7 @@ impl AppState {
             databases: Arc::new(std::collections::BTreeMap::new()),
             databases_engine: None,
             default_db: "default".to_string(),
+            db_views: std::collections::BTreeMap::new(),
         })
     }
 
@@ -253,6 +261,7 @@ impl AppState {
             databases: Arc::new(std::collections::BTreeMap::new()),
             databases_engine: None,
             default_db: "default".to_string(),
+            db_views: std::collections::BTreeMap::new(),
         });
         commands.attach(SessionObserver::new(state.hub.clone(), state.source.clone()));
         Ok(state)
@@ -667,6 +676,45 @@ impl AppState {
             this.databases_engine = Some(engine);
             this.default_db = default_db.into();
         })
+    }
+
+    /// 多库（#177）：从本库的 `DatabaseRuntime` 派生一份**按库解析**的 `AppState` 视图。
+    ///
+    /// 除每库字段（`source` / `commands` / `hub` / `resources` / `triggers` / `stats` /
+    /// `plugins_db` / `runtime`）取自该库之外，其余全局件（编目 / 扩展 / 私库 / 开关 / 时钟…）
+    /// 都从宿主复制。`router()` 用它给每个库建同一张 `Route` 表的实例：handler 一行不改，
+    /// 只是 `State<Arc<AppState>>` 拿到的是「这个库」的字段。
+    pub fn for_database(
+        &self,
+        runtime: &Arc<crate::databases::DatabaseRuntime>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| {
+            this.source = runtime.source.clone();
+            this.commands = runtime.commands.clone();
+            this.hub = runtime.hub.clone();
+            this.resources = Some(runtime.resources.clone());
+            this.triggers = Some(runtime.triggers.clone());
+            this.plugins_db = Some(runtime.paths.plugins_db.clone());
+            this.stats = Some(runtime.stats.clone());
+            *this.runtime.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(runtime.runtime.clone());
+            // 视图不再挂库表（避免 AppState 自引用）；路由只用它的每库字段。
+            this.db_views = std::collections::BTreeMap::new();
+        })
+    }
+
+    /// 判据缝：注入「库 id → 按库 AppState 视图」，让路由的等价性 / 隔离判据
+    /// 不必装真 `AssembledRuntime`。（与 `with_upstream_data_for_test` 同一惯例。）
+    pub fn with_database_views_for_test(
+        self: Arc<Self>,
+        views: std::collections::BTreeMap<String, Arc<AppState>>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| this.db_views = views.clone())
+    }
+
+    /// 判据缝的读口（生产为空）。
+    pub fn database_views(&self) -> &std::collections::BTreeMap<String, Arc<AppState>> {
+        &self.db_views
     }
 
     /// #82：试跑判定的装配（未装配时动作端点回 503，不假装判定过）。

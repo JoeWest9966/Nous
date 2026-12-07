@@ -5422,3 +5422,51 @@ per-db `elements` 路由时，`elements_data` 要按请求的库解析（`databa
 非默认库的凭证值仍会落到默认库。判据 `multidb_boundaries.rs::
 resources_and_credentials_are_per_database` 已把「`Store::at(dir).path() == <dir>/credentials.json`」
 钉住，per-db 路由只需换 dir 来源。
+## 2026-12 · #177：路由按库实例化 —— 同一张 Route 表喂「按库 AppState 视图」
+
+**选了什么**：不复制 handler、也不引入「按 `:db` 现场解析 Host」的中间层，而是让
+`AppState` 多一个 `for_database(&DatabaseRuntime) -> Arc<AppState>`：把每库字段
+（`source`/`commands`/`hub`/`resources`/`triggers`/`stats`/`plugins_db`/`runtime`）换成该库的，
+全局件原样复制。`router()` 把**同一张** `per_db_routing_routes()`（sessions/archive/stats/
+triggers + 留在宿主的 `messages`）对每个打开的库各挂一份，`State<Arc<AppState>>` 就是「这个库」。
+全局件端点（设备/模型/库清单 CRUD/私库/组合/扩展/仓库）只挂一次。
+
+**为什么**：
+- handler 签名零改动（`messages` 这种吃 `Arc<AppState>` 的端点自动按库拿到 commands/source/
+  driver），不用给插件开 `&AppState` 后门，也不改 161 条端点里任何一条。
+- 备选方案都更差：① 把 `{db}` 塞进 axum 路径参数会**污染** handler 的 `Path` 提取器
+  （`Path<String>` 在多参数下取错 / 报错）；② 用 task-local 传库 id 要中间件 scope，SSE 流
+  在中间件 future 结束后才被 poll，语义脆弱；③ 每库一份手抄路由表 = 第二套真相，必漂。
+- **按库视图在启动时只为「已打开的库」各建一份**：符合 #176「启动全开」的口径。
+
+**反悔点**：若未来 `databases_map` 频繁变动（运行期建库立刻可服务），每个请求现造视图会变成
+每请求克隆一份 `AppState`（含 `repos` / `models` 等全局件）—— 那时改成 `Arc<DbView>` 缓存、
+或让 `AppState` 存「全局件 `Arc` + 库表」两段，按 `dbId` 现解，而不是整份 `AppState` 克隆。
+
+## 2026-12 · #177：别名不是第二套表（同一 handler、同一库解析、逐字节等价）
+
+**选了什么**：旧 `/v1/sessions`、`/v1/stats*`、`/v1/archive*` 等由**同一张**按库 `Route` 表
+挂在原路径上实现，绑定 `default` 库（就是宿主 `AppState` 自身；生产里它等于默认库那份 runtime
+字段）。scoped 版本把同一张表按 `/v1/databases/<id>` 前缀再挂一份。等价性判据：同一请求打两个
+前缀，响应（列表 / entries / SSE 首帧）**逐字节相等**。
+
+**为什么**：别名必须是「薄别名」而不是第二套路由表，否则两套表面迟早漂移。让别名和 scoped
+default 共用**同一个 `Arc<AppState>`**，逐字节等价是结构上保证的，不靠人肉对齐。
+
+**反悔点**：若某天需要给「别名」单独加一层（比如旧路径要保留已废弃字段、scoped 路径用新形状），
+那就退化成「同一 handler + 请求级差异」，逐字节等价不再成立，这条判据要改成「字段超集」并写进
+`wire.md`。
+
+## 2026-12 · #177：`:db` 404 与 503 的分界（不假装空数据）
+
+**选了什么**：没命中任何 scoped 路由的 `/v1/databases/<db>/...` 落到一个 fallback：
+- 清单里**没有**这个 id → `404 {"error": …}`（形状与既有 404 一致）；
+- 清单里**有**这个 id、但 `databases_map` 里没有它的 runtime（还没 open / 不可用）→
+  `503 {"error": …}`，绝不用空会话 / 空统计冒充。
+
+**为什么**：`404` 和 `503` 是两种事实（「没这个库」vs「库在但此刻服务不了」）。混成一种会让
+Desk 把「暂时打不开」画成「库没了」。新库经 `POST /v1/databases` 建后要等**重启**（启动全开）
+才进 `databases_map`，窗口内打它就是 503 —— 这是如实的「还没打开」，不是丢库。
+
+**反悔点**：若 #178/#179 让「运行期建库即开即用」，503 窗口会消失，这条分界只剩 404；
+但 fallback 仍要在（防拼错 id / 防未装配的库）。

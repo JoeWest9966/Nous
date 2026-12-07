@@ -197,6 +197,15 @@ pub trait Host {
     /// 这段代码」。没有装配附件存储（只读装配 / 没有 data 根）时 `/v1/resources` 回 503，
     /// 这里报 `true` 就是假话。
     fn resources_upload(&self) -> bool;
+
+    // —— 能力自述（#177 多库） ——
+
+    /// `GET /v1/capabilities` 的 `databases` 能力位：列库 / 建库 / 改名 / 删库**各自**一个
+    /// gate。默认值（未实现的后端）= 四门全 false + 原因，绝不谎报。形状钉在 `wire.md`
+    /// 「多库」一节；Desk 的 `capability.rs` 只消费它，不从 404 猜。
+    fn databases_capability(&self) -> serde_json::Value {
+        crate::capabilities::databases_unavailable("数据库清单未装配（宿主没给 databases 根）")
+    }
 }
 
 impl<T: Host + ?Sized> Host for Arc<T> {
@@ -268,6 +277,9 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     }
     fn resources_upload(&self) -> bool {
         (**self).resources_upload()
+    }
+    fn databases_capability(&self) -> serde_json::Value {
+        (**self).databases_capability()
     }
 }
 
@@ -505,6 +517,9 @@ pub async fn capabilities<H: Host>(State(host): State<H>) -> Json<Value> {
     // #123：附件上传能力位（**加法键**，老桌面端忽略它；Desk#73 读 `extra.resources.upload`）。
     // 形状钉在 `wire.md`：`{"resources": {"upload": bool}}`。
     body["resources"] = json!({ "upload": host.resources_upload() });
+    // #177：多库能力位（**加法键**）。列库 / 建库 / 改名 / 删库各自一个 gate；
+    // 未装配库清单时四门全 false + 原因。Desk 只消费它，不从 404 猜。
+    body["databases"] = host.databases_capability();
     // #156：能力**粒度**（signals / steer / compaction / nested tools / whenBusy …）。
     // 桌面端只读这一块，不靠 404 猜。字段逐条对应 `wire.md` 的 `agent` 一节。
     body["agent"] = crate::agent::declaration();

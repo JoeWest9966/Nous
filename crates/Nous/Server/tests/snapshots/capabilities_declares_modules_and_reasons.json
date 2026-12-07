@@ -309,7 +309,7 @@
     },
     {
       "name": "Device",
-      "version": "0.15.1",
+      "version": "0.15.2",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -461,6 +461,24 @@
   "resumeOrphans": false,
   "resources": {
     "upload": false
+  },
+  "databases": {
+    "list": {
+      "enabled": false,
+      "reason": "数据库清单未装配（宿主没给 databases 根）"
+    },
+    "create": {
+      "enabled": false,
+      "reason": "数据库清单未装配（宿主没给 databases 根）"
+    },
+    "rename": {
+      "enabled": false,
+      "reason": "数据库清单未装配（宿主没给 databases 根）"
+    },
+    "delete": {
+      "enabled": false,
+      "reason": "数据库清单未装配（宿主没给 databases 根）"
+    }
   },
   "agent": {
     "contract": 2,

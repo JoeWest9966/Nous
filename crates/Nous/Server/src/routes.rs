@@ -49,25 +49,129 @@ use crate::source::SessionSource;
 
 /// 装配路由。`state` 里的 `source` 决定数据从哪来，`commands` 决定写往哪去，
 /// `hub` 决定事件往哪扇。
+///
+/// 多库（#177）：一张按库 `Route` 表（[`crate::plugins::per_db_routing_routes`]）挂两遍 ——
+/// 原 `/v1/...` 绑默认库（旧客户端的兼容别名）、`/v1/databases/<id>/...` 每库一份。全局件
+/// 端点只挂一次。`:db` 不存在 / 不可用的负向回包在 [`database_fallback`]。
 pub fn router(state: Arc<AppState>) -> Router {
-    let router = Router::new()
-        // 18 条会话端点里只有这一条留在 server：它要宿主组装根（driver / completions）
-        // 与提示词注入（`nous-prompts` / skills 库），都是 app 层的装配物。
-        .route("/v1/sessions/{id}/messages", post(messages));
-    // 设备 / 模型 / 自省（`_routes` / `capabilities` / `openapi.json`）/ 插件 README
-    // 全在 `Device` 插件里；`with_state` 之前逐条 `mount`，声明就是注册。
+    let mut app: Router<()> = Router::new();
 
-    let mut router = router;
-    for route in crate::plugins::routes() {
-        router = route.mount(router);
+    // 全局件（设备 / 模型 / 库清单 CRUD / 元素 / 私库 / 组合 / 扩展 / 仓库 / 自省）挂一次。
+    let mut global: Router<Arc<AppState>> = Router::new();
+    for route in crate::plugins::global_routing_routes() {
+        global = route.mount(global);
     }
-    // L2：middleware 只查启动期折好的归属表，不重建 router、不停后台循环。
-    router
-        .route_layer(axum::middleware::from_fn_with_state(
+    app = app.merge(global.with_state(state.clone()));
+
+    // default 兼容别名：同一张按库 Route 表、原 `/v1/...` 路径，绑默认库（就是 `state`）。
+    app = app.merge(per_db_router(state.clone(), None));
+
+    // scoped：每个打开的库一份，前缀 `/v1/databases/<id>`。
+    let default_db = state.default_db().to_string();
+    let mut saw_default = false;
+    let runtime_ids: Vec<String> = state.databases_map().keys().cloned().collect();
+    for id in runtime_ids {
+        let db_state = if id == default_db {
+            saw_default = true;
+            state.clone()
+        } else {
+            match state.database(&id) {
+                Some(runtime) => state.for_database(&runtime),
+                None => continue,
+            }
+        };
+        app = app.merge(per_db_router(db_state, Some(&format!("/v1/databases/{id}"))));
+    }
+    // 判据注入的轻量视图（生产为空；等价性/隔离判据用）。
+    for (id, view) in state.database_views() {
+        if *id == default_db {
+            saw_default = true;
+        }
+        app = app.merge(per_db_router(view.clone(), Some(&format!("/v1/databases/{id}"))));
+    }
+    // 没有任何 default 视图时，再给默认库补一份 scoped（只读 / 测试装配没有 databases 表；
+    // 生产 map 里必有 default，不会走到这里）。
+    if !saw_default {
+        app = app.merge(per_db_router(
             state.clone(),
-            crate::module_toggles::reject_disabled_modules,
-        ))
-        .with_state(state.clone())
+            Some(&format!("/v1/databases/{default_db}")),
+        ));
+    }
+
+    // `:db` 负向：没命中任何 scoped 路由的 `/v1/databases/<db>/...` 落到这里。
+    let fallback_state = state.clone();
+    app = app.fallback(move |request: axum::extract::Request| {
+        let state = fallback_state.clone();
+        async move { database_fallback(state, request).await }
+    });
+
+    // L2：middleware 只查启动期折好的归属表，不重建 router、不停后台循环。
+    app.route_layer(axum::middleware::from_fn_with_state(
+        state.clone(),
+        crate::module_toggles::reject_disabled_modules,
+    ))
+}
+
+/// 同一张按库 `Route` 表，挂到一个具体库的 `AppState` 上。
+///
+/// `prefix = None` → 原 `/v1/...`（default 兼容别名）；`Some("/v1/databases/<id>")` → 把
+/// `/v1` 换成该前缀（scoped）。handler 一行不改（`State<Arc<AppState>>` 就是这个库）。
+fn per_db_router(db_state: Arc<AppState>, prefix: Option<&str>) -> Router<()> {
+    let mut router: Router<Arc<AppState>> = Router::new();
+    for route in crate::plugins::per_db_routing_routes() {
+        let path = match prefix {
+            None => route.path().to_string(),
+            Some(prefix) => format!(
+                "{prefix}{}",
+                route.path().strip_prefix("/v1").unwrap_or(route.path())
+            ),
+        };
+        router = route.mount_at(router, &path);
+    }
+    router.with_state(db_state)
+}
+
+/// `:db` 负向回包：`/v1/databases/<db>/...` 没命中任何 scoped 路由时。
+///
+/// 清单里**有的库**（磁盘在、但还没 open 的）回 503（打开中 / 不可用，不假装空数据）；
+/// 清单里**没有的库**回 404（形状与现有 404 一致：`{error}`）。
+async fn database_fallback(
+    state: Arc<AppState>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = request.uri().path().to_string();
+    if let Some(rest) = path.strip_prefix("/v1/databases/") {
+        if let Some(db) = rest.split('/').next().filter(|segment| !segment.is_empty()) {
+            let known = state.databases_engine().is_some_and(|engine| {
+                engine
+                    .lock()
+                    .map(|guard| guard.list().iter().any(|entry| entry.id == db))
+                    .unwrap_or(false)
+            });
+            return if known {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": format!("库 {db} 打开中或不可用") })),
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": format!("库不存在: {db}") })),
+                )
+                    .into_response()
+            };
+        }
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+/// `POST /v1/sessions/{id}/messages` 的声明（留给按库路由表挂，也保持旧别名路径）。
+pub fn messages_route() -> nous_routes::Route<Arc<AppState>> {
+    nous_routes::Route::new("POST", "/v1/sessions/{id}/messages", "Sessions", || {
+        post(messages)
+    })
 }
 
 /// 起轮前把这一段系统提示词写进会话的 commit 线。

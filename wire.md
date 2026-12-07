@@ -949,6 +949,9 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
   「这个发行版有这条代码」：只读装配 / `--check` / 没装运行时（provider 与工具表）的进程回
   `false` —— 那种进程根本起不了轮，报 `true` 就是假话。宿主侧的判定是
   `Host::resume_orphans()`（= 有装配运行时），客户端不读它也不改变行为（见下一节）。
+- `#177`：顶层另带 `databases`（对象），列库 / 建库 / 改名 / 删库**各自一个 gate**
+  （`{enabled,reason?}`）。语义同 `resumeOrphans`：说的是「**本进程**能不能做」，宿主装上
+  库清单引擎才是 `true`。Desk 只消费它，不从 404 猜。形状见「多库（#177）」一节。
 
 #### 能力粒度：`agent` 块（#156）
 
@@ -1159,6 +1162,72 @@ body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名�
   （子进程不按库乘进程）；扩展工具调用的 audit / `pi.ext` 提交落到**调用方所在库**的
   `Session::commit`，不给任何库开第二写者。
 - **dispatcher 单循环**：一条常驻循环遍历各库推进 `sleeping` 任务，不按库乘常驻任务。
+
+## 多库（#177：库维度路由 `/v1/databases/:db/*` + default 兼容别名）
+
+一个引擎进程里开着多份物理库（每库一份 `Storage`/`Session`/`Hub`）。会话语义的那批端点
+现在**按库区分**：同一个请求可以打到默认库，也可以打到一个指定库。
+
+### scoped 路由：`/v1/databases/:db/...`
+
+下面这批端点各有两份落点：原路径（绑默认库，见「兼容别名」）与库维度路径
+`/v1/databases/:db/<原路径去掉 /v1>`：
+
+| 原路径（= default 别名） | 库维度路径 |
+|---|---|
+| `/v1/sessions`、`/v1/sessions/:id/{entries,events,abort,fork,rename,pin,config,purge,context/exclusions}`、`/v1/sessions/:id/messages` | `/v1/databases/:db/sessions…` |
+| `/v1/tasks/:id/signal` | `/v1/databases/:db/tasks/:id/signal` |
+| `/v1/unread`、`/v1/origins`、`/v1/read/:id`、`/v1/selection`、`/v1/search` | `/v1/databases/:db/…` |
+| `/v1/resources*` | `/v1/databases/:db/resources…` |
+| `/v1/stats/{usage,tasks,db,overview,conversations,conversation/:id,cost,health}` | `/v1/databases/:db/stats…` |
+| `/v1/archive`、`/v1/archive/*`、`POST /v1/sessions/:id/archive` | `/v1/databases/:db/archive…` |
+| `/v1/triggers*`、`/v1/trigger-projects*` | `/v1/databases/:db/triggers…` |
+
+- **路由表只写一份、按库实例化**：`nous-server` 把上面这张 `Route` 表对每个打开的库各挂
+  一份（`State` 是该库的 `AppState` 视图），handler 一行不改 —— 不是 N 份手抄路径。
+- **每库件**：`source` / `commands` / `hub`（SSE）/ `resources` / `stats` / `plugins_db`
+  /`triggers` 都取自**该库**；全局件（模型编目 / 私库 / 扩展运行时 / 模块开关）仍全局一份。
+- `POST /v1/sessions/:id/messages` 这条也按库：它拿的是**该库**的 commands/source/driver。
+
+### `:db` 负向（不假装空数据）
+
+- **库不存在**（不在清单里）→ `404 {"error": …}`（形状与现有 404 一致）。
+- **库在清单里但还没打开 / 不可用** → `503 {"error": …}`，绝不用空会话/空统计冒充。
+  例：`POST /v1/databases` 新建的库要**重启**（启动时全开）后才可被 scoped 路由服务，
+  窗口内打它就回 503（见 `docs/decisions.md` 2026-12 #177）。
+
+### 兼容别名：旧路径绑 `default`，逐字节等价
+
+- 旧 `/v1/sessions`、`/v1/stats*`、`/v1/archive*` 等继续绑 `default` 库，实现上是 scoped
+  路由的**薄别名**：同一张 `Route` 表、同一批 handler、同一套库解析（把 `db` 定成 `default`），
+  **不是第二套路由表**。
+- **等价性判据**：同一请求打 `/v1/sessions` 与 `/v1/databases/default/sessions`，响应
+  **逐字节相等**（列表 + entries + SSE 首帧都钉）。旧客户端 / 旧数据不受影响。
+
+### SSE 按库
+
+`Hub` 是**每库一份**；`/v1/databases/:db/sessions/:id/events` 只订阅该库的通道。库 A 的
+订阅者收不到库 B 的帧（`Lagged` 语义不变：慢客户端断开，绝不 `continue` 跳过）。
+
+### capabilities `databases` 能力位
+
+`GET /v1/capabilities` 顶层多一格 `databases`（**加法键**，老客户端忽略它）：
+
+```json
+"databases": {
+  "list":   { "enabled": true },
+  "create": { "enabled": true },
+  "rename": { "enabled": true },
+  "delete": { "enabled": true }
+}
+```
+
+- 列库 / 建库 / 改名 / 删库**各自一个 gate**，形状 `{"enabled": bool, "reason": string?}`：
+  `enabled:true` 不带 `reason`；`false` 带一句原因。
+- 语义与 `resumeOrphans` / `resources.upload` 同一口径：说的是「**本进程**现在能不能做」，
+  不是「这个发行版有这段代码」。宿主没装配库清单引擎（只读装配 / 测试 router）时四门
+  全 `false` + 原因。
+- **Desk 的 `capability.rs` 只消费这一块**，不从 `/v1/databases*` 的 404 反推能不能建库。
 
 ### presets：模板 / 预设（#60 · TS 内核同形）
 
