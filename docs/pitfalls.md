@@ -1469,3 +1469,14 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   当前编目，元素组明明绑好了模型却报 missing。
 - 解：组装根按「有绑定供应商 + 编目非空」给出 `provider_configured`；`/v1/device` 与
   `/v1/models` 共用 `current_catalog`。判据：`providers_elements.rs::capabilities_and_device_report_a_bound_real_provider`。
+
+## 2026-12-15 · 客户端整轮都看不到「停止范围」：快照只在订阅和 run 离场时发
+
+- 症状：Desk 里正在跑的一轮，范围摘要永远「没有可停对象」、运行台账的入口不出现、
+  排队输入（`onAbort: keep / withdraw`）看不见；按停止后「收尾中」一帧都看不到，
+  直接跳到「已停止」（而那一刻引擎其实还没跑完）。
+- 根因：`snapshot` 只在**订阅那一刻**和 **run 离场**（#170）发；`tasks[]` / `pi.inbox` /
+  轮内的 `live.run` 都没有专属事件族 —— 客户端订阅时 `run` 还是空，整轮拿不到范围。
+- 解：观察者按「基线变了但没有帧」补推快照：`run_left` / `run_written` / 每次任务提交 /
+  `pi.inbox` 文档变化（`publish_baseline_snapshots`），同一次提交同会话只补一帧。
+  判据 `nous-sessions/tests/run_exit_snapshot.rs` 四种触发 + 流式增量负向。

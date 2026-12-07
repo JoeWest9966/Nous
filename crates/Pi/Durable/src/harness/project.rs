@@ -35,6 +35,7 @@ use nous_wire::MessageChange;
 use serde_json::Value;
 
 use super::generation::LIVE_KIND;
+use super::inbox::INBOX_KIND;
 use super::HarnessError;
 use crate::session::publish::{CommitChange, DocumentCommitChange};
 
@@ -77,6 +78,66 @@ pub fn run_left(change: &CommitChange) -> Result<bool, HarnessError> {
         Op::Replace(root) => root.get("run").map(|run| run.is_null()).unwrap_or(true),
         _ => false,
     }))
+}
+
+/// 这一批 op 是否**写入 / 改写**了 `pi.live.run`（开轮、`inputs`、`afterRun`、`yield` 的现场）。
+///
+/// `#170` 只覆盖了「run 离场」；对称地，run 在轮内出现或改写时客户端也需要一份新基线 ——
+/// SSE 订阅那帧快照是发送**之前**算的（`live.run` 为空），而轮内没有别的帧会带 `run` /
+/// `tasks` / `inbox`。没有这一帧，客户端整轮都看不到「停止范围」（Desk-A5 #84 真机）。
+///
+/// 先看**批后**的 `value`：run 不在就不是「写入」。`ops` 为空 = 文档刚建（`DocumentCreate`，
+/// 内容就是这一批的完整值）；否则只认**整键**写 `run` 的那条 op —— 子路径（`run.inputs` /
+/// `run.turns` …）的变化不改变「这一轮是谁」，不值得一帧快照。
+pub fn run_written(change: &CommitChange) -> Result<bool, HarnessError> {
+    let CommitChange::Document(DocumentCommitChange::Change {
+        record,
+        value,
+        ops,
+        ..
+    }) = change
+    else {
+        return Ok(false);
+    };
+    if record.kind != LIVE_KIND {
+        return Ok(false);
+    }
+    if !value.get("run").is_some_and(|run| !run.is_null()) {
+        return Ok(false);
+    }
+    let wire = ops
+        .as_array()
+        .ok_or_else(|| HarnessError::Shape("publication ops is not an array".to_string()))?;
+    // `DocumentCreate`：op 是空数组，内容就是这份新文档的完整值（带 `run`）。
+    if wire.is_empty() {
+        return Ok(true);
+    }
+    let decoded = Decoder::new()
+        .decode(wire)
+        .map_err(|error| HarnessError::Ops(error.to_string()))?;
+    let run_path = [Seg::key("run")];
+    Ok(decoded.iter().any(|op| match op {
+        Op::Set(path, replacement) => {
+            path.as_slice() == run_path.as_slice() && !replacement.is_null()
+        }
+        // 整根替换后带着 `run`：批前不可知，多一帧快照不伤语义（快照是替换基线）。
+        Op::Replace(root) => root.get("run").is_some_and(|run| !run.is_null()),
+        _ => false,
+    }))
+}
+
+/// 这一条改动是不是 `pi.inbox`（排队输入）的文档变更。
+///
+/// inbox 没有自己的事件族（`project::of_change` 对它是 0 帧），而排队项的 `onAbort`
+/// （withdraw / keep）只有客户端拿到基线才看得见 —— 所以它和 run 一样走「补一帧快照」。
+pub fn inbox_changed(change: &CommitChange) -> bool {
+    match change {
+        CommitChange::Document(DocumentCommitChange::Change { record, .. })
+        | CommitChange::Document(DocumentCommitChange::Retire { record, .. }) => {
+            record.kind == INBOX_KIND
+        }
+        _ => false,
+    }
 }
 
 /// 一条 commit 改动的投影结果。

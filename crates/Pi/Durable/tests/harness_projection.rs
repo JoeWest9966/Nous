@@ -16,7 +16,9 @@ use pi_chord::delta::draft::Draft;
 use pi_chord::delta::{Op, Revision, Seg};
 use pi_durable::harness::generation::live_record;
 use pi_durable::harness::partial::PartialChanges;
-use pi_durable::harness::project::{message_changes, run_left, tool_changes, ToolChange};
+use pi_durable::harness::project::{
+    inbox_changed, message_changes, run_left, run_written, tool_changes, ToolChange,
+};
 use pi_durable::session::publish::{CommitChange, DocumentCommitChange};
 use pi_durable::storage::import::ImportedStore;
 use pi_durable::types::DocumentRecord;
@@ -863,4 +865,66 @@ fn run_left_is_false_outside_a_live_document_change() {
         .expect("entry 形状"),
     );
     assert!(!run_left(&entry).expect("投影"), "entry 改动不算离场");
+}
+
+// ---------------------------------------------------------------------------
+// run_written / inbox_changed（#84 真机）：轮内没有快照，客户端拿不到「停止范围」
+// ---------------------------------------------------------------------------
+
+fn run_written_of(value: Value, ops: &[Op]) -> bool {
+    run_written(&live_change(value, ops)).expect("run_written 不该失败")
+}
+
+/// 整键写 `run`（开轮 / afterRun / inputs / yield）都算「基线变了」。
+#[test]
+fn writing_the_run_key_marks_a_baseline_change() {
+    let run = json!({ "taskId": 70, "inputs": [1] });
+    assert!(run_written_of(
+        json!({ "run": run }),
+        &[Op::Set(vec![Seg::key("run")], run.clone())]
+    ));
+    // 整根替换后带 run：同样算（快照是替换基线）。
+    assert!(run_written_of(
+        json!({ "run": run }),
+        &[Op::Replace(json!({ "run": run }))]
+    ));
+    // `DocumentCreate`：ops 为空，内容就是新文档的完整值。
+    assert!(run_written_of(json!({ "run": run }), &[]));
+}
+
+/// run 没写 / 只动生成态 / run 被子路径改 —— 都不是基线变化。
+#[test]
+fn generation_only_or_absent_run_is_not_a_baseline_change() {
+    let running = json!({ "run": { "taskId": 3, "inputs": [] } });
+    // 只动 generation：流式增量，有自己的 message_update 帧。
+    assert!(!run_written_of(
+        running.clone(),
+        &[Op::Set(vec![Seg::key("generation"), Seg::key("turns")], json!(2))]
+    ));
+    // run 不在：离场归 `run_left`。
+    assert!(!run_written_of(json!({}), &[Op::Remove(vec![Seg::key("run")])]));
+    // 子路径：不改变「这一轮是谁」。
+    assert!(!run_written_of(
+        running,
+        &[Op::Set(vec![Seg::key("run"), Seg::key("turns")], json!(3))]
+    ));
+}
+
+/// `pi.inbox` 的改 / 退役都算；别的文档不算。
+#[test]
+fn inbox_document_changes_need_a_baseline() {
+    let mut record = live_document();
+    record.kind = "pi.inbox".to_string();
+    let change = CommitChange::Document(DocumentCommitChange::Change {
+        record,
+        conversation_id: Some(2),
+        version: 1,
+        value: json!({ "items": [] }),
+        ops: Value::Array(Encoder::new().encode(&[Op::Set(
+            vec![Seg::key("items")],
+            json!([]),
+        )])),
+    });
+    assert!(inbox_changed(&change));
+    assert!(!inbox_changed(&live_change(json!({}), &[])));
 }
