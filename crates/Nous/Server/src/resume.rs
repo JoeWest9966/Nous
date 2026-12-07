@@ -59,6 +59,7 @@ pub async fn resume_orphans_for(
     provider_kind: &str,
     plans: Vec<TakeoverPlan>,
     since_ms: u64,
+    db_id: &str,
 ) -> usize {
     let mut started = 0usize;
     for plan in plans {
@@ -102,6 +103,7 @@ pub async fn resume_orphans_for(
             plan,
             model,
             since_ms,
+            db_id,
         )
         .await
         {
@@ -132,6 +134,8 @@ pub async fn resume_orphans(
         return 0;
     };
     let mut started = 0usize;
+    // 旧单库入口：路由仍只服务默认库，接管按默认库的 in-flight 键登记。
+    let default_db = state.default_db().to_string();
     for plan in plans {
         let model = match turn_model(state, plan.conversation, None) {
             Ok(model) => model,
@@ -171,6 +175,7 @@ pub async fn resume_orphans(
             plan,
             model,
             since_ms,
+            &default_db,
         )
         .await
         {

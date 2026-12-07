@@ -288,6 +288,7 @@ pub(crate) struct TurnStart {
 /// 是回 503（`/messages`）还是跳过（启动续写）。
 pub(crate) async fn start_turn(
     state: &Arc<AppState>,
+    db_id: &str,
     session: i64,
     start: TurnStart,
     inject_entry: Option<i64>,
@@ -306,7 +307,9 @@ pub(crate) async fn start_turn(
             turn_context.messages.push(message);
         }
     }
-    nous_sessions::turn::mark_turn_started(session);
+    // #178：in-flight 按 `(dbId, conversation)` 记 —— 库 A / 库 B 同 id 会话不串号。
+    let db_key = db_id.to_string();
+    nous_sessions::turn::mark_turn_started(&db_key, session);
     let TurnStart {
         submission,
         entry_id,
@@ -346,7 +349,7 @@ pub(crate) async fn start_turn(
                 }
             }
         }
-        nous_sessions::turn::mark_turn_finished(session);
+        nous_sessions::turn::mark_turn_finished(&db_key, session);
     });
 }
 
@@ -446,6 +449,7 @@ async fn messages(
     if let Some(entry_id) = admission.entry_id {
         start_turn(
             &state,
+            state.default_db(),
             session,
             TurnStart {
                 submission: admission.submission_id,

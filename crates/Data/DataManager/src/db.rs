@@ -101,3 +101,14 @@ pub fn report(durable_db: &Path, plugins_db: &Path) -> Result<Value> {
         "plugins": plugins_report(plugins_db)?,
     }))
 }
+
+/// #178：**按库**报告 —— `durable` 与 `plugins` 两条路径同属一个库，回包带库维度
+/// （顶层 `db` 标出这是哪个库）。旧 `/v1/stats/db` 仍走 [`report`]（不传库 id，旧形状）；
+/// 将来 #177 的 `/v1/databases/:db/stats` 用这条按库报。
+pub fn report_for_db(db_id: &str, durable_db: &Path, plugins_db: &Path) -> Result<Value> {
+    Ok(json!({
+        "db": db_id,
+        "durable": durable_report(durable_db)?,
+        "plugins": plugins_report(plugins_db)?,
+    }))
+}

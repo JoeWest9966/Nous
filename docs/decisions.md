@@ -5344,3 +5344,81 @@ owner 会 mint 重号 ID」在装配层的硬闸，不依赖 `Storage::open` 自
 bind(session)」，driver 仍绑本库 Session，只是共享不可变部分。② 若 dispatcher 单循环在某库
 `Session` 关闭时**拖停**其它库成为问题（当前实现：任一库关闭即收敛整条循环），改成「摘掉关闭
 的库、其余继续」，但那就得按库记录关闭位、而不是 `select_all` 一把收敛。
+
+## 2026-12 · #178：边界表落实现 —— 全局件 vs 每库件（照用户 2026-12-07 确认的表，不重新发明）
+
+**选了什么**：`DatabaseRuntime`/`AppState` 的字段划分逐行照票面边界表落：
+- **每库**：`Storage`/`Session`/`Hub`、`nous-plugins.db`（triggers/fires + **模板修订表**）、
+  `resources/` 附件、凭证值文件、归档目录。都收在 `DatabaseRuntime`（`paths` / `session` /
+  `hub` / `resources` / `triggers` / `stats`）；凭证与归档的路径由 `DatabasePaths::for_id`
+  从 `<root>/databases/<id>/` 推出。
+- **全局**：模型编目（`AppState.models`）、私库（`presets/skills/prompts/extend` 的 `Sources` /
+  `repos`，路径走 `nous_env::*`）、扩展运行时（`AppState.ext` 一份子进程集）、dispatcher
+  （`run_dispatcher_multi` 一条循环）。
+
+**为什么**：库 = 一个世界。触发器烧哪个库的会话就在哪个库记账；附件、凭证、归档都是这份
+世界的产物，跟着库走才能「删库 = 目录整体下线」。而 provider 配置、共享素材、扩展进程是
+**整机**的资源，按库乘只会让配置漂移、进程翻倍。
+
+**判据**：`crates/Nous/Server/tests/multidb_boundaries.rs`（每库/全局字段逐行）、
+`multidb_private_lib.rs`（私库全局）、既有 `multidb_isolation.rs`（audit 按库）与
+`crates/Trigger/Dispatcher/tests/multi.rs`（dispatcher 单循环）。
+
+**反悔点**：若线上出现「用户希望每个库有独立模型编目 / 独立扩展集」，这两条就从全局翻成每库
+（`AppState.models` → 每库 `DatabaseRuntime.models`，`ext` → 每库一份）；翻之前先改 `wire.md`
+的 capabilities 面（编目是否带 db 维度），再动装配。
+
+## 2026-12 · #178：`presets::Sources.db` = 本库 `nous-plugins.db`（模板修订表每库）
+
+**选了什么**：模板**私库根**（`Sources.root` / skills / prompts / extensions）是**全局**，但
+**修订表**落在 `Sources.db` 指向的那一本 `nous-plugins.db` —— 按票面「模板修订每库」。生产
+`main` 把这一份设成**默认库**的 `plugins_db`（`default_runtime.paths.plugins_db`）：全局
+presets 管理面（旧路由）写修订都记在默认库这一本；将来 #177 的 per-db presets 路由各自
+用本库的 `plugins_db`。
+
+**为什么**：修订是「这份库的模板写入历史」，属于库而非私库内容；而私库内容（git 仓）是整机
+共享素材，按库复制会分叉。global admin 只有一个绑定目标，选 default 与「旧路由仍服务 default」
+一致。修订表在 `nous-plugins.db`（与 triggers/fires 同一本），不新开文件。
+
+**反悔点**：若模板修订被要求「跟私库一起跨库共享」（一个库改模板，别的库看到同一段历史），
+那就把修订表挪进私库仓或单独一本全局库，`Sources.db` 改指全局路径；那时 `presets` 的
+`PresetAdmin` 读口要按「全局 vs 每库」分成两条，`wire.md` 的回包加 `scope` 字段。
+
+## 2026-12 · #178：`INFLIGHT` 键 = `(dbId, conversation)`，不是每库一份
+
+**选了什么**：`nous_sessions::turn` 的进程级在飞登记从 `Vec<i64>`（仅会话 id）改成
+`Vec<(String, i64)>`（库 id + 会话 id）；`mark_turn_started/finished` / `has_inflight_turn`
+都多一个 `db: &str` 参数。宿主循环（每库一个 `HostHandle`）带自己的 `db_id`；旧路由 / 旧
+接管入口传默认库 id。
+
+**为什么**：两库可以有同 id 会话（各自 `next_id` 从 1 起）。只按会话 id 记时：库 A 一轮结束
+会把全局里的 id 抹掉，库 B 同 id 会话被误判成「没人在跑」→ 宿主唤醒可能再起一条去抢同一份
+`pi.generation`（双驱）；反过来 A 在飞会让 B 的到点唤醒被跳过。改成 `(dbId, id)` 最直白
+（一个静态表、一个比较键），不引入「每库一个全局变量」那种没法在单进程里安全初始化的形态。
+
+**判据**：`crates/Nous/Sessions/src/turn.rs::inflight_tests::
+stopping_database_a_does_not_touch_database_b_with_the_same_id`（库 A 停 7 不影响库 B 的 7）。
+
+**反悔点**：若将来 `dbId` 会被改名（PATCH id 物理 rename），在飞登记里存的是改名前后的哪个 id
+要统一 —— 目前 rename 前会 drain（库忙 409），进程内不该有该库的在飞轮次，所以现实现安全；
+若允许热改名，`INFLIGHT` 要跟着改写键。
+
+## 2026-12 · #178：凭证值文件按库读，实际读点是 `AppState::elements_data`
+
+**选了什么**：元素凭证值文件从全局 `NOUS_DATA/credentials.json` 改成每库
+`databases/<id>/credentials.json`。落点：`element_core::routes::Host::elements_data()` 改为
+返回 `AppState::elements_data` —— 它先取 `credentials_data`（`main` 用
+`with_credentials_data(default_runtime.paths.dir)` 接成默认库目录），没设时回落
+`upstream_data`（旧测试 / 只读装配仍按 `NOUS_DATA`）。`upstream_data`（头像 / 上游镜像）
+仍是全局 `NOUS_DATA`，与凭证值文件分家。
+
+**为什么**：#175 的领养式迁移已经把旧的 `credentials.json` 搬进 `databases/default/`；若读点
+还指 `NOUS_DATA/credentials.json`，迁移后凭证就**读不到了**（值还在库里那份，但没人读）。
+票面要求「凭证路径要真按 `<db>/credentials.json` 用，不是只算出来没人用」——这里把
+`DatabasePaths.credentials` 与 `credential_store` 的真实读点接上。
+
+**反悔点**：`elements` 路由仍是全局（旧路由），所以现在读到的是**默认库**那份；#177 出
+per-db `elements` 路由时，`elements_data` 要按请求的库解析（`database(id).paths.dir`），否则
+非默认库的凭证值仍会落到默认库。判据 `multidb_boundaries.rs::
+resources_and_credentials_are_per_database` 已把「`Store::at(dir).path() == <dir>/credentials.json`」
+钉住，per-db 路由只需换 dir 来源。

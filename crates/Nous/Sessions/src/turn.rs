@@ -517,28 +517,37 @@ pub struct AbortWatcher {
     token: tokio_util::sync::CancellationToken,
 }
 
-/// fixspec ⑤：宿主循环要知道「哪个会话现在有活轮次在驱动」，才不会在到点唤醒时
-/// 又起一条并发轮次去抢同一份 `pi.generation`。进程内登记（单进程单写者，
-/// app 层状态；跨进程的重启本来就从库里重建）。
-static INFLIGHT: std::sync::Mutex<Vec<i64>> = std::sync::Mutex::new(Vec::new());
+/// fixspec ⑤ / #178：宿主循环要知道「**哪个库的哪个会话**」现在有活轮次在驱动，
+/// 才不会在到点唤醒时又起一条并发轮次去抢同一份 `pi.generation`。
+///
+/// 键是 `(dbId, conversation)` 而不是裸 `conversation`：两库可以有同 id 的会话
+/// （各自 `next_id` 从 1 起），只按会话 id 记会串号 —— 库 A 的一轮结束会把库 B 同 id
+/// 会话从「有轮次在跑」里抹掉 / 反过来让库 B 误以为有人在跑而跳过唤醒。见
+/// `docs/decisions.md` 2026-12 #178「INFLIGHT 键」。
+static INFLIGHT: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
 
-/// 一条轮次（messages / 接管 / 宿主唤醒续跑）开始驱动这条会话。
-pub fn mark_turn_started(conversation: i64) {
+/// 一条轮次（messages / 接管 / 宿主唤醒续跑）开始驱动**某库某会话**。
+pub fn mark_turn_started(db: &str, conversation: i64) {
     let mut inflight = INFLIGHT.lock().expect("inflight poisoned");
-    if !inflight.contains(&conversation) {
-        inflight.push(conversation);
+    let key = (db.to_string(), conversation);
+    if !inflight.contains(&key) {
+        inflight.push(key);
     }
 }
 
-/// 一条轮次结束驱动这条会话（成功 / 失败 / parked 都算）。
-pub fn mark_turn_finished(conversation: i64) {
+/// 一条轮次结束驱动**某库某会话**（成功 / 失败 / parked 都算）。
+pub fn mark_turn_finished(db: &str, conversation: i64) {
     let mut inflight = INFLIGHT.lock().expect("inflight poisoned");
-    inflight.retain(|id| *id != conversation);
+    inflight.retain(|(d, id)| !(d == db && *id == conversation));
 }
 
-/// 这条会话有没有活轮次在驱动（宿主唤醒前查）。
-pub fn has_inflight_turn(conversation: i64) -> bool {
-    INFLIGHT.lock().expect("inflight poisoned").contains(&conversation)
+/// 某库某会话有没有活轮次在驱动（宿主唤醒前查）。
+pub fn has_inflight_turn(db: &str, conversation: i64) -> bool {
+    INFLIGHT
+        .lock()
+        .expect("inflight poisoned")
+        .iter()
+        .any(|(d, id)| d == db && *id == conversation)
 }
 
 impl AbortWatcher {
@@ -550,5 +559,40 @@ impl AbortWatcher {
     }
     pub fn cancelled(&self) -> impl std::future::Future<Output = ()> + '_ {
         self.token.cancelled()
+    }
+}
+
+#[cfg(test)]
+mod inflight_tests {
+    use super::{has_inflight_turn, mark_turn_finished, mark_turn_started};
+
+    /// #178 判据：库 A 停止一轮不影响库 B 同 id 会话的 in-flight 登记。
+    ///
+    /// 两库可以有同 id 会话（各自 `next_id` 从 1 起）。进程级 `Vec<i64>` 时代，
+    /// `mark_turn_finished(A=1)` 会把全局里的 1 抹掉，于是库 B 的会话 1 被误判成
+    /// 「没人在跑」—— 宿主唤醒可能再起一条去抢同一份 `pi.generation`。改成
+    /// `(dbId, id)` 后，两库的 1 互不影响。
+    #[test]
+    fn stopping_database_a_does_not_touch_database_b_with_the_same_id() {
+        // 用带前缀的库名，避免与其它并行判据在同一个静态表上撞键。
+        let db_a = "inflight-test-db-a";
+        let db_b = "inflight-test-db-b";
+        mark_turn_started(db_a, 7);
+        mark_turn_started(db_b, 7);
+
+        assert!(has_inflight_turn(db_a, 7), "A 的 7 应在飞");
+        assert!(has_inflight_turn(db_b, 7), "B 的 7 应在飞");
+
+        // 停掉库 A 的这一轮。
+        mark_turn_finished(db_a, 7);
+        assert!(!has_inflight_turn(db_a, 7), "A 停完 7 之后不该还在飞");
+        assert!(
+            has_inflight_turn(db_b, 7),
+            "库 A 停止不许抹掉库 B 同 id 会话的 in-flight 登记"
+        );
+
+        // 收尾，别在静态表里留脏。
+        mark_turn_finished(db_b, 7);
+        assert!(!has_inflight_turn(db_b, 7));
     }
 }

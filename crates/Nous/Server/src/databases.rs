@@ -233,6 +233,7 @@ impl DatabaseCore {
             assembled.provider_kind,
             orphan_scan.takeover,
             now_ms,
+            &id,
         )
         .await;
         if resumed > 0 {
@@ -245,6 +246,7 @@ impl DatabaseCore {
             assembled.driver.clone(),
             commands.clone(),
             clock,
+            id.clone(),
         )
         .await;
 

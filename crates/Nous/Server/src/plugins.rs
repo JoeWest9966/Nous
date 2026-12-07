@@ -62,9 +62,10 @@ impl element_core::routes::Host for AppState {
         self.repo(element_core::routes::REPO_KEY)
     }
 
-    /// #103：值文件的家是 `data/credentials.json` —— 与上游镜像、头像同一个 data 根。
+    /// #103 / #178：值文件的家是每库的 `databases/<id>/credentials.json`（默认库那份，
+    /// `main` 用 `with_credentials_data` 接上）；未装配时回落全局 `NOUS_DATA`。
     fn elements_data(&self) -> Option<std::path::PathBuf> {
-        AppState::upstream_data(self)
+        AppState::elements_data(self)
     }
 
     /// #103：删凭证包时读技能仓的 `sources.json` 数引用（只读，不改它）。

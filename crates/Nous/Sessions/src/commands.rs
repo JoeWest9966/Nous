@@ -698,6 +698,7 @@ pub async fn resume_orphan(
     plan: TakeoverPlan,
     model: pi_ai::Model,
     since_ms: u64,
+    db_id: &str,
 ) -> std::result::Result<(), String> {
     let conversation = plan.conversation;
     let submission = plan.submission;
@@ -714,8 +715,10 @@ pub async fn resume_orphan(
         prefill: plan.partial.clone(),
     };
     let failing = commands.clone();
+    // #178：in-flight 按 `(dbId, conversation)` 键，两库同 id 会话不串号。
+    let db_key = db_id.to_string();
     tokio::spawn(async move {
-        crate::turn::mark_turn_started(conversation);
+        crate::turn::mark_turn_started(&db_key, conversation);
         if let Err(error) = driver.run(request).await {
             eprintln!(
                 "nous-server: 续写失败（会话 {conversation}，submission {submission}）：{error}"
@@ -727,7 +730,7 @@ pub async fn resume_orphan(
                 eprintln!("nous-server: submission 收敛失败：{fail}");
             }
         }
-        crate::turn::mark_turn_finished(conversation);
+        crate::turn::mark_turn_finished(&db_key, conversation);
     });
     wait_for_first_commit(&session, live, since_ms).await
 }

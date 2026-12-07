@@ -52,7 +52,12 @@ pub struct AppState {
     /// 多库（#176）：默认库那份（`Arc`，与 `DatabaseRuntime.triggers` 同一份）。
     triggers: Option<Arc<trigger_core::TriggerRuntime>>,
     /// #77：镜像缓存根（`data/upstream/<name>/`）。`None` = 没有 data 根，上游路由如实报错。
+    /// **全局**（头像 / 上游镜像）：与凭证值文件分家（#178 边界）。
     upstream_data: Option<std::path::PathBuf>,
+    /// #103 / #178：元素凭证值文件的家（`<dir>/credentials.json`）。
+    /// 每库一份（`databases/<id>/`），`main` 设成默认库的目录；`None` = 回落 `upstream_data`
+    /// （旧测试 / 只读装配仍按 `NOUS_DATA/credentials.json`）。
+    credentials_data: Option<std::path::PathBuf>,
     /// #101：头像上游基地址。`None` = 生产的 `https://github.com`；测试注入本地假上游。
     avatar_base: Option<String>,
     /// #75：四套私库（presets / skills / prompts / extend）的读写与发布面。
@@ -119,6 +124,7 @@ impl AppState {
             origin: self.origin.clone(),
             triggers: self.triggers.clone(),
             upstream_data: self.upstream_data.clone(),
+            credentials_data: self.credentials_data.clone(),
             avatar_base: self.avatar_base.clone(),
             repos: self.repos.clone(),
             variant_tables: self.variant_tables.clone(),
@@ -161,6 +167,7 @@ impl AppState {
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
             upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            credentials_data: None,
             avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),
@@ -228,6 +235,7 @@ impl AppState {
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
             upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            credentials_data: None,
             avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),
@@ -468,6 +476,26 @@ impl AppState {
         self.upstream_data.clone()
     }
 
+    /// #103 / #178：元素凭证**值文件的家**（`<dir>/credentials.json`）。
+    ///
+    /// 每库一份（`databases/<id>/`，`main` 设成默认库目录）；未设（旧测试 / 只读装配）时
+    /// 回落全局 `upstream_data`（等价旧的 `NOUS_DATA/credentials.json`）。
+    pub fn elements_data(&self) -> Option<std::path::PathBuf> {
+        self.credentials_data
+            .clone()
+            .or_else(|| self.upstream_data.clone())
+    }
+
+    /// #178：接上每库的凭证值目录（`main` 装配一次：默认库的 `databases/<id>/`）。
+    pub fn with_credentials_data(
+        self: Arc<Self>,
+        dir: impl Into<std::path::PathBuf>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| {
+            this.credentials_data = Some(dir.into());
+        })
+    }
+
     /// #101：头像上游基地址；`None` = 生产的 `https://github.com`。
     pub fn avatar_base(&self) -> Option<String> {
         self.avatar_base.clone()
@@ -613,6 +641,18 @@ impl AppState {
             .get(db_id)
             .map(|runtime| runtime.usage())
             .unwrap_or_default()
+    }
+
+    /// #178：按库取该库的触发器运行时（`DatabaseRuntime.triggers`）。
+    /// 旧路由仍走 [`Self::triggers`]（默认库）；`#177` 的 scoped 路由与判据用它直接取本库。
+    pub fn triggers_for(&self, db_id: &str) -> Option<Arc<trigger_core::TriggerRuntime>> {
+        self.databases.get(db_id).map(|runtime| runtime.triggers.clone())
+    }
+
+    /// #178：按库取 stats 的两条只读路径（durable + plugins 同属这一库）。
+    /// 旧 `/v1/stats/db` 仍走 [`Self::stats`]（默认库）；per-db 报告在 #177 的 scoped 路由落地。
+    pub fn stats_for(&self, db_id: &str) -> Option<data_data_manager::routes::Paths> {
+        self.databases.get(db_id).map(|runtime| runtime.stats.clone())
     }
 
     /// 多库（#176）：装上库表 + 清单引擎 + 默认库 id（main 装配一次）。

@@ -41,6 +41,9 @@ pub struct HostHandle {
     driver: Arc<dyn TurnDriver>,
     commands: Arc<dyn CommandSource>,
     clock: Arc<dyn Clock>,
+    /// #178：本宿主循环服务的库 id —— in-flight 登记按 `(dbId, conversation)` 键，
+    /// 两库同 id 会话才不串号。
+    db_id: String,
 }
 
 /// 启动：`Scheduler::open` + 拉起宿主循环。返回句柄（错误 = 打开失败，进程不该装作没事）。
@@ -49,6 +52,7 @@ pub async fn spawn(
     driver: Arc<dyn TurnDriver>,
     commands: Arc<dyn CommandSource>,
     clock: Arc<dyn Clock>,
+    db_id: impl Into<String>,
 ) -> Result<Arc<HostHandle>, String> {
     // 注册表故意留空：内置任务在这里一律 **blocked**（定义缺失），宿主循环不驱动它们 ——
     // `pi.generation` 归 driver 轮次（它持有 provider backend），`pi.tool` / `pi.compaction`
@@ -67,6 +71,7 @@ pub async fn spawn(
         driver,
         commands,
         clock,
+        db_id: db_id.into(),
     });
     tokio::spawn(host_loop(handle.clone()));
     Ok(handle)
@@ -126,7 +131,7 @@ impl HostHandle {
             if record.kind != "pi.generation" {
                 continue;
             }
-            if nous_sessions::turn::has_inflight_turn(record.conversation_id) {
+            if nous_sessions::turn::has_inflight_turn(&self.db_id, record.conversation_id) {
                 continue; // 已有轮次在驱动这条会话 —— 不并发第二条（fixspec ①）。
             }
             self.resume_sleeping(record).await?;
@@ -142,7 +147,7 @@ impl HostHandle {
             if task.status != TaskStatus::Sleeping || task.kind != "pi.generation" {
                 continue;
             }
-            if nous_sessions::turn::has_inflight_turn(task.conversation_id) {
+            if nous_sessions::turn::has_inflight_turn(&self.db_id, task.conversation_id) {
                 continue;
             }
             let Some(record) = self
@@ -202,7 +207,8 @@ impl HostHandle {
         let commands = self.commands.clone();
         // 先登记再 spawn：否则循环的下一拍（在 spawn 的 future 第一次被 poll 之前）会
         // 以为没有轮次在跑，又起一条 —— 双驱同一份 `pi.generation`。
-        mark_turn_started(conversation);
+        let db_id = self.db_id.clone();
+        mark_turn_started(&db_id, conversation);
         tokio::spawn(async move {
             if let Err(error) = driver.run(request).await {
                 eprintln!(
@@ -215,7 +221,7 @@ impl HostHandle {
                     eprintln!("nous-server: submission 收敛失败：{fail}");
                 }
             }
-            mark_turn_finished(conversation);
+            mark_turn_finished(&db_id, conversation);
         });
         Ok(())
     }
