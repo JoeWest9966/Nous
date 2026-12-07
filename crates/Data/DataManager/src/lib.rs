@@ -276,6 +276,12 @@ pub fn db(durable_db: &Path, plugins_db: &Path) -> Result<Value> {
     db::report(durable_db, plugins_db)
 }
 
+/// #178：**按库**的 stats 报告（`{db, durable, plugins}`）。#177 的 `/v1/databases/:db/stats`
+/// 用这条；旧 `/v1/stats/db` 仍走 [`db`]（默认库、旧形状）。
+pub fn db_for(db_id: &str, durable_db: &Path, plugins_db: &Path) -> Result<Value> {
+    db::report_for_db(db_id, durable_db, plugins_db)
+}
+
 /// `GET /v1/stats/overview`：durable 库的 X 光片（见 [`overview`] 模块）。
 pub fn overview(durable_db: &Path) -> Result<Value> {
     overview::overview(durable_db)

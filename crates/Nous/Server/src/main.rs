@@ -409,6 +409,9 @@ async fn run() -> Result<(), RunError> {
         .with_runtime(default_runtime.runtime.clone())
         .with_triggers_arc(default_runtime.triggers.clone())
         .with_plugins_db(default_runtime.paths.plugins_db.clone())
+        // #178：凭证值文件按库落（`databases/default/credentials.json`），不再读全局
+        // `NOUS_DATA/credentials.json`（#175 已把它搬进 `databases/default/`）。
+        .with_credentials_data(default_runtime.paths.dir.clone())
         .with_stats(default_runtime.stats.clone());
     // faux 验收模式保留自己的固定编目（与单库一致）。
     let state = if faux {
