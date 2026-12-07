@@ -73,8 +73,10 @@ fn assemble_extensions_inner(
     let mut config = library_extend::RuntimeConfig::new(root.clone(), artifacts);
     tweak(&mut config);
     // #159 ②：会话级 sink 由工厂按会话给。只读装配没有写后端 Session → 不注入
-    // （扩展运行时仍可装载，只是不落提交）。
-    config.session_sinks = sinks;
+    // （扩展运行时仍可装载，只是不落提交）。多库时 sinks 是按库选提交线的 router。
+    if let Some(factory) = sinks {
+        config.session_sinks = Some(factory);
+    }
     config.handles.insert(
         "skills".to_string(),
         library_extend::HandleValue::dir(nous_env::SKILLS.resolve()),
