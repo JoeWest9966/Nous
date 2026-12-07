@@ -537,10 +537,14 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     // 收齐两样才算完：`message_end`（增量收场）+ 它之后的那帧 `snapshot`（#170：
     // run 离场补帧 —— 客户端不重连也能认「这一轮跑完了」）。
     loop {
+        // 判据是「message_end **之后**还有一帧 snapshot」——不是「第一帧 snapshot 在 end 之后」。
+        // 开轮/afterRun 的快照本来就早于 message_end（#170 只补「基线变了却没有对应事件」那一帧），
+        // 拿 `position` 找**第一个** snapshot 会把它误当补帧（2026-12-07 基线修复：CI 上 60 秒
+        // 等不到「更晚的 snapshot」才发现断言取错了位置）。
         let settled = |seen: &Vec<(String, Value)>| {
-            let end = seen.iter().position(|(kind, _)| kind == "message_end");
-            let snap = seen.iter().position(|(kind, _)| kind == "snapshot");
-            matches!((end, snap), (Some(end), Some(snap)) if snap > end)
+            seen.iter()
+                .position(|(kind, _)| kind == "message_end")
+                .is_some_and(|end| seen.iter().skip(end + 1).any(|(kind, _)| kind == "snapshot"))
         };
         if settled(&seen) || tokio::time::Instant::now() >= deadline {
             break;
@@ -564,7 +568,13 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         assert!(seen.iter().any(|(kind, _)| kind == expected), "缺 {expected}：{seen:?}");
     }
     let end_at = seen.iter().position(|(kind, _)| kind == "message_end").expect("message_end 已收");
-    let snap_at = seen.iter().position(|(kind, _)| kind == "snapshot").expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
+    let snap_at = seen
+        .iter()
+        .enumerate()
+        .skip(end_at + 1)
+        .find(|(_, (kind, _))| kind == "snapshot")
+        .map(|(at, _)| at)
+        .expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
     assert!(snap_at > end_at, "补帧必须在增量之后：{seen:?}");
     let snapshot = &seen[snap_at].1;
     assert!(
