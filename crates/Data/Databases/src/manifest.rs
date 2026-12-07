@@ -96,13 +96,33 @@ pub fn legacy_db_path(root: &Path) -> PathBuf {
 }
 
 /// 旧单库时代跟着 `nous.db` 住的每库件。迁移只搬不拆 —— 新策略归 #179。
+///
+/// **SQLite 的侧车文件必须跟着主库一起搬**：`journal_mode=WAL` 下已提交事务先落
+/// `nous.db-wal`，只搬主库会把它们丢在旧根上（重启后凭空消失）。顺序是「主库 → 它的
+/// 侧车 → 下一份主库」，崩溃在任意一条之间都能在下次启动接着搬（见 `adopt_legacy`）。
 pub const LEGACY_FILES: &[&str] = &[
     "nous.db",
+    "nous.db-wal",
+    "nous.db-shm",
+    "nous.db-journal",
     "nous-plugins.db",
+    "nous-plugins.db-wal",
+    "nous-plugins.db-shm",
+    "nous-plugins.db-journal",
     "archives",
     "resources",
     "credentials.json",
 ];
+
+/// SQLite 侧车文件名 → 主库名（`nous.db-wal` → `nous.db`）；不是侧车返回 `None`。
+pub fn sidecar_base(name: &str) -> Option<&str> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            return Some(base);
+        }
+    }
+    None
+}
 
 /// 清单里的 id 是不是合法目录名 / 路由 key。
 pub fn validate_db_id(raw: &str) -> Result<String, DatabasesError> {
@@ -320,5 +340,26 @@ mod tests {
         assert!(validate_display_name("  ").is_err());
         assert!(validate_display_name("a\nb").is_err());
         assert_eq!(validate_display_name(" 工作 ").unwrap(), "工作");
+    }
+
+    /// 主库与它的 SQLite 侧车（`-wal` / `-shm` / `-journal`）一份都不能漏。
+    #[test]
+    fn legacy_sidecars_are_all_covered_by_the_adoption_list() {
+        for name in [
+            "nous.db-wal",
+            "nous.db-shm",
+            "nous.db-journal",
+            "nous-plugins.db-wal",
+            "nous-plugins.db-shm",
+            "nous-plugins.db-journal",
+        ] {
+            assert!(LEGACY_FILES.contains(&name), "领养清单没写 {name}");
+            let base = sidecar_base(name).expect("sidecar_base 应认得侧车");
+            assert!(
+                LEGACY_FILES.contains(&base),
+                "侧车 {name} 的主库 {base} 不在清单里"
+            );
+        }
+        assert_eq!(sidecar_base("nous.db"), None);
     }
 }

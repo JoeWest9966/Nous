@@ -1487,3 +1487,8 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   非合并提交（包括 merge 进来的基线修复）都会让某个模块的计数前进。
   解：merge 完 `origin/<集成分支>`、push 前跑 `python3 scripts/plugin-versions.py --write-doc
   --write-json` 再提交；0d/0e 是生成物 treadmill，不是功能代码的红。
+
+- 症状：旧单库升级到多库后，最近一两个会话/任务在重启后消失，主库看起来还是「干净的旧库」。
+  根因：`journal_mode=WAL` 下提交先落 `nous.db-wal`；领养只 `rename` 了 `nous.db`，WAL/SHM 留在旧根。
+  解：`LEGACY_FILES` 覆盖 `nous.db-wal/-shm/-journal` 与 `nous-plugins.db-*`，主库→侧车顺序搬；
+  测试用 `mem::forget(Storage)` 造「已提交未 checkpoint」的 WAL 并断言重开后读得到。
