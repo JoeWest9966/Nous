@@ -94,7 +94,7 @@ fi
 CODE=$(curl -sS --max-time 5 -o "$TMP/combos.json" -w '%{http_code}' \
 	"http://$ADDR/v1/combos/Ultimate-Template")
 check 'GET /v1/combos/Ultimate-Template' "$CODE" '200'
-CODES_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1]))["combos"], list) else "false")' "$TMP/combos.json")
+COMBOS_OK=$(python3 -c 'import json,sys; print("true" if isinstance(json.load(open(sys.argv[1]))["combos"], list) else "false")' "$TMP/combos.json")
 check 'combos 是数组' "$COMBOS_OK" 'true'
 
 # ── 库生命周期（#175）：模块自带 4 条 /v1/databases*，handler 在
