@@ -1,6 +1,6 @@
 name = "Element_Core"
 vendor = "Element"
-version = "0.5.0"  # #103 凭证包（kind:"credential"）：值走 data/credentials.json、回包打码、保存前试探 —— 既有端点的行为扩展，minor；前两档：0.4.0 = 模块全名 elements → Element_Core（身份变更）
+version = "0.6.0"  # 规则 8：新增两条只读端点（media 清单 / 取一张素材）→ minor。前档 0.5.0 = #103 凭证包（kind:"credential"）：值走 data/credentials.json、回包打码、保存前试探 —— 既有端点的行为扩展，minor；前两档：0.4.0 = 模块全名 elements → Element_Core（身份变更）
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "element-core"
 
