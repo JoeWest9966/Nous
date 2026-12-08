@@ -7,7 +7,7 @@
   "modules": [
     {
       "name": "Sessions",
-      "version": "0.15.0",
+      "version": "0.16.0",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -423,7 +423,7 @@
     },
     {
       "name": "Data_Databases",
-      "version": "0.1.2",
+      "version": "0.1.3",
       "kind": "编译期",
       "layer": "app",
       "required": false,
