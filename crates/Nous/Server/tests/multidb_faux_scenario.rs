@@ -20,7 +20,7 @@ use axum::Router;
 use data_databases::Databases;
 use futures::StreamExt;
 use nous_server::{router, AppState};
-use nous_sessions::source::ImportedSource;
+use nous_sessions::source::{ImportedSource, SessionSource};
 use nous_wire::RemoteEvent;
 use pi_durable::session::Session;
 use serde_json::Value;
@@ -61,8 +61,7 @@ fn two_database_router(root: &std::path::Path) -> (Router, Arc<AppState>, Arc<Ap
     let mut states = Vec::new();
     for db_id in ["default", "work"] {
         let durable = root.join("databases").join(db_id).join("nous.db");
-        let source: Arc<dyn nous_sessions::source::SessionSource> =
-            Arc::new(ImportedSource::open(&durable).expect("open source"));
+        let source: Arc<dyn SessionSource> = ImportedSource::open(&durable).expect("open source");
         let state = AppState::with_source(source);
         views.insert(db_id.to_string(), state.clone());
         states.push(state);
