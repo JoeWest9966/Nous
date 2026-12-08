@@ -434,8 +434,12 @@ mod draft_tests {
         git(&root, &["commit", "-qm", "publish"]);
         std::fs::write(root.join("alpha/README.md"), "new").unwrap();
         assert_eq!(draft(&root, "alpha"), 1);
-        std::fs::remove_file(root.join("alpha/nous.json")).unwrap();
-        assert_eq!(draft(&root, "alpha"), 2);
+        std::fs::write(root.join("alpha/second.md"), "new2").unwrap();
+        assert_eq!(draft(&root, "alpha"), 2, "再来一个新文件 = 又一处");
+        // 删掉新加的那个（**保留 nous.json**：目录得有清单或主文件才认得出是条目；
+        // 只剩 README 的目录与「空类别目录」在盘上无法区分）。
+        std::fs::remove_file(root.join("alpha/second.md")).unwrap();
+        assert_eq!(draft(&root, "alpha"), 1, "删一个已发布过的文件 = 一处");
         let _ = std::fs::remove_dir_all(&root);
     }
 
