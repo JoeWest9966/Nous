@@ -2084,12 +2084,11 @@ impl Upstream {
             return Err(RepoError::BadRequest("compare 的 path 不能空".into()));
         }
         // 本地这条住在哪个相对目录（类别化后不再等于条目名）。
-        let adopted = self.find_adopted(source, home);
-        let local_name = adopted.unwrap_or_else(|| {
-            Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
+        // `adopt` 写 foot 标记，按 foot 找到它；没 adopt 过的按 kind 根下的同名目录比。
+        let local_dir: String = self.find_adopted(source, home).unwrap_or_else(|| {
+            let name = Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            crate::entries::entry_rel(&self.root, name).unwrap_or_else(|| name.to_string())
         });
-        let local_dir = crate::entries::entry_rel(&self.root, &local_name)
-            .unwrap_or(local_name.clone());
         let mut out = Vec::new();
         for item in upstream_items.iter() {
             let rel = item.path.strip_prefix(&format!("{home}/")).unwrap_or(&item.path);
@@ -2110,18 +2109,15 @@ impl Upstream {
         Ok(out)
     }
 
-    fn find_adopted(&self, source: &str, home: &str) -> Option<PathBuf> {
-        let entries = fs::read_dir(&self.root).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || path.file_name().and_then(|n| n.to_str()) == Some(".git") {
-                continue;
-            }
-            let foot = fs::read_to_string(path.join("nous.json")).ok().and_then(|text| {
+    /// 已经 adopt 过这条上游内容的本地目录（**相对** kind 根，类别化后可能是 `工程/x`）。
+    fn find_adopted(&self, source: &str, home: &str) -> Option<String> {
+        let wanted = format!("{source}/{home}@");
+        for (rel, _) in crate::entries::entry_rels(&self.root) {
+            let foot = fs::read_to_string(self.root.join(&rel).join("nous.json")).ok().and_then(|text| {
                 serde_json::from_str::<serde_json::Value>(&text).ok()
             }).and_then(|v| v.get("upstream").and_then(|s| s.as_str()).map(str::to_string));
-            if foot.as_deref().is_some_and(|f| f.starts_with(&format!("{source}/{home}@"))) {
-                return Some(path);
+            if foot.is_some_and(|f| f.starts_with(&wanted)) {
+                return Some(rel);
             }
         }
         None

@@ -168,6 +168,40 @@ pub fn entry_rel(root: &Path, name: &str) -> Option<String> {
     walk(root, "", 0, nous_env::max_category_depth(), name)
 }
 
+/// 仓里所有条目的 `(相对目录, 名字)`，最长 rel 在前。
+///
+/// 路径 → 条目的映射（pending 分组、上游对比、归档）都靠它：合仓后路径第一段是类别，
+/// 只按第一段切会把一个类别当成一条条目。与 [`entry_rel`] 同一个遍历口径。
+pub fn entry_rels(root: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Vec<(String, String)>) {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+        let mut dirs: Vec<_> = read_dir.flatten().collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" || name == "test" {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let path = entry.path();
+            if is_entry_dir(&path) {
+                out.push((rel, name));
+            } else if depth < max {
+                walk(root, &rel, depth + 1, max, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", 0, nous_env::max_category_depth(), &mut out);
+    // 最长前缀优先：类别名与条目名重名时也不会认错。
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
 /// 一个目录「是一条条目」的盘上证据：有清单，或有任一主文件。
 pub(crate) fn is_entry_dir(dir: &Path) -> bool {
     ["nous.json", "SKILL.md", "PROMPT.md", "index.js"]
