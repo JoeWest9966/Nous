@@ -45,7 +45,12 @@ pub fn assemble_extensions_with(
     tweak: impl FnOnce(&mut library_extend::RuntimeConfig),
 ) -> Arc<AppState> {
     let root = root.as_ref().to_path_buf();
-    let artifacts = artifacts_for(&root);
+    // 合仓后源码根是 `<NOUS_LIBRARY>/Extension`（名字不是 `exts`），旧的「兄弟 artifacts」
+    // 推导会把**编译产物落回内容仓**。有数据根就放 `NOUS_DATA/extensions-artifacts/`，
+    // 没有才退回旧推导（测试 / 简单布局）。
+    let artifacts = nous_env::data_root()
+        .map(|data| data.join("extensions-artifacts"))
+        .unwrap_or_else(|| artifacts_for(&root));
     // #84：管理面的垃圾站住在**数据根**下（`NOUS_DATA/extend-trash`），不在内容仓里 ——
     // 卸载是这台机器做过的事，不该被 git pull 带回来；内容仓只放内容。
     // 没配 `NOUS_DATA` 时保持旧行为（进程 workdir 的 `data/extend-trash`）：
