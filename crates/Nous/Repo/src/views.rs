@@ -49,7 +49,7 @@ fn ahead_count(root: &Path) -> usize {
 
 fn unpushed_names(root: &Path) -> String {
     for range in ["@{upstream}..HEAD", "refs/remotes/origin/main..HEAD", "refs/remotes/origin/master..HEAD"] {
-        if let Ok(out) = git::git_ok(root, &["log", "--relative", "--name-only", "--pretty=format:", range]) {
+        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range]) {
             if !out.trim().is_empty() { return out; }
         }
     }
@@ -82,25 +82,29 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 
 /// tracked 未提交 / 未跟踪 / 已提交没推（`aheadCommits`）三种状态，按单元（顶层目录）分组。
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
-    let porcelain = git::git_ok(root, &["status", "--porcelain", "--relative"])?;
+    let porcelain = git::git_ok(root, &["status", "--porcelain"])?;
     let ahead = ahead_count(root);
     let rels = crate::entries::entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
     for line in porcelain.lines() {
         // 行解析只留一份（`git::porcelain_entry`）：重命名取新路径、空路径跳过。
         let Some((code, path)) = git::porcelain_entry(line) else { continue };
-        let name = unit_of(&rels, path);
+        // `status --porcelain` 的路径是**仓库根**相对的（`Skill/工程/x`）：去掉 kind 前缀，
+        // 再按条目分组，回给客户端的才是仓根相对路径。
+        let path = git::strip_prefix(root, path);
+        let name = unit_of(&rels, &path);
         let state = if code.starts_with("??") { "untracked" } else { "tracked" };
         let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
             name: name.clone(), state: state.to_string(), ahead_commits: 0, paths: Vec::new(),
         });
         if entry.state == "untracked" && state == "tracked" { entry.state = state.to_string(); }
-        entry.paths.push(path.to_string());
+        entry.paths.push(path.clone());
     }
     if ahead > 0 {
         let names = unpushed_names(root);
         let mut seen = std::collections::BTreeSet::new();
         for line in names.lines() {
+            let line = &git::strip_prefix(root, line);
             let name = unit_of(&rels, line);
             if name.is_empty() { continue; }
             seen.insert(name.clone());
@@ -109,7 +113,7 @@ pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
             });
             entry.state = "unpushed".into();
             entry.ahead_commits = ahead;
-            entry.paths.push(line.to_string());
+            entry.paths.push(line.clone());
         }
         if seen.is_empty() {
             units.insert("<repo>".into(), PendingUnit {
