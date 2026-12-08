@@ -82,7 +82,9 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 
 /// tracked 未提交 / 未跟踪 / 已提交没推（`aheadCommits`）三种状态，按单元（顶层目录）分组。
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
-    let porcelain = git::git_ok(root, &["status", "--porcelain"])?;
+    // `--untracked-files=all`：默认会把未跟踪目录折叠成 `工程/`，按条目分组就只剩
+    // 一个类别名；publish 也会把整类目录当成一条提交。要每个文件都列出来。
+    let porcelain = git::git_ok(root, &["status", "--porcelain", "--untracked-files=all"])?;
     let ahead = ahead_count(root);
     let rels = crate::entries::entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
