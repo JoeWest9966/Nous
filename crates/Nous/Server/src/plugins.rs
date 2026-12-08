@@ -269,10 +269,14 @@ impl data_data_manager::routes::Host for AppState {
     }
 }
 
-/// `Data_Databases` 插件要的两件事：库清单引擎 + 每库真实用量。
+/// `Data_Databases` 插件要的三件事：库清单引擎 + 每库真实用量 + 运行期库表。
 ///
 /// 引擎由宿主装配（`Databases::open(<data root>)`）；`database_usage` 从每库的
 /// `DatabaseRuntime` 现读（会话 / 任务 / 活会话 / 活任务），库没打开就报零（不猜）。
+///
+/// #180：建库 / 删库 / 改名之后宿主必须把库表跟上（不要求重启），否则「建完等重启」
+/// 那段 503 窗口又回来了。开库失败只记日志：清单已经落盘、请求仍是 201，随后 scoped
+/// 路由回 503（如实报「库在但没服务起来」，不假装空数据）。
 impl data_databases::routes::Host for AppState {
     fn databases(&self) -> Option<Arc<std::sync::Mutex<data_databases::Databases>>> {
         AppState::databases_engine(self)
@@ -280,6 +284,39 @@ impl data_databases::routes::Host for AppState {
 
     fn database_usage(&self, db_id: &str) -> data_databases::DatabaseUsage {
         AppState::database_usage(self, db_id)
+    }
+
+    fn database_created<'a>(
+        &'a self,
+        db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Err(error) = AppState::open_database(self, db_id).await {
+                eprintln!("nous-server: 建库 {db_id} 后打开失败：{error}");
+            }
+        })
+    }
+
+    fn database_removed<'a>(
+        &'a self,
+        db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            AppState::close_database(self, db_id);
+        })
+    }
+
+    fn database_renamed<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            AppState::close_database(self, from);
+            if let Err(error) = AppState::open_database(self, to).await {
+                eprintln!("nous-server: 改名 {from} → {to} 后打开失败：{error}");
+            }
+        })
     }
 }
 

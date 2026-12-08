@@ -258,7 +258,8 @@ impl AppState {
             signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            databases: Arc::new(std::collections::BTreeMap::new()),
+            databases: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            opener: None,
             databases_engine: None,
             default_db: "default".to_string(),
             db_views: std::collections::BTreeMap::new(),
@@ -622,16 +623,36 @@ impl AppState {
         self.triggers.as_deref()
     }
 
-    /// 多库（#176）：`dbId → DatabaseRuntime`（本票只备命，路由仍走 default）。
+    /// 多库（#176/#180）：`dbId → DatabaseRuntime` 的**现快照**。
+    ///
+    /// 运行期建库 / 删库会改库表，所以回的是副本（只用于列 id / 诊断）；路由请用
+    /// [`Self::database`] 现取，别拿一份旧快照。
     pub fn databases_map(
         &self,
-    ) -> &std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>> {
-        &self.databases
+    ) -> std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>> {
+        self.databases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// 已打开的库 id（升序）。
+    pub fn database_ids(&self) -> Vec<String> {
+        self.databases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// 某个库的运行时束（没打开就是 `None`）。
     pub fn database(&self, db_id: &str) -> Option<Arc<crate::databases::DatabaseRuntime>> {
-        self.databases.get(db_id).cloned()
+        self.databases
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(db_id)
+            .cloned()
     }
 
     /// 默认库 id（旧路由的别名解析目标）。
@@ -646,8 +667,7 @@ impl AppState {
 
     /// 某库的真实用量（`Data_Databases::Host::database_usage`）。没打开的库 = 零。
     pub fn database_usage(&self, db_id: &str) -> data_databases::DatabaseUsage {
-        self.databases
-            .get(db_id)
+        self.database(db_id)
             .map(|runtime| runtime.usage())
             .unwrap_or_default()
     }
@@ -655,13 +675,57 @@ impl AppState {
     /// #178：按库取该库的触发器运行时（`DatabaseRuntime.triggers`）。
     /// 旧路由仍走 [`Self::triggers`]（默认库）；`#177` 的 scoped 路由与判据用它直接取本库。
     pub fn triggers_for(&self, db_id: &str) -> Option<Arc<trigger_core::TriggerRuntime>> {
-        self.databases.get(db_id).map(|runtime| runtime.triggers.clone())
+        self.database(db_id).map(|runtime| runtime.triggers.clone())
     }
 
     /// #178：按库取 stats 的两条只读路径（durable + plugins 同属这一库）。
     /// 旧 `/v1/stats/db` 仍走 [`Self::stats`]（默认库）；per-db 报告在 #177 的 scoped 路由落地。
     pub fn stats_for(&self, db_id: &str) -> Option<data_data_manager::routes::Paths> {
-        self.databases.get(db_id).map(|runtime| runtime.stats.clone())
+        self.database(db_id).map(|runtime| runtime.stats.clone())
+    }
+
+    /// #180：装运行期开库器（`main` 装配一次）。不装 = 建库只进清单，scoped 路由如实 503。
+    pub fn with_opener(
+        self: Arc<Self>,
+        opener: Arc<crate::databases::DatabaseOpener>,
+    ) -> Arc<Self> {
+        self.rebuild(|this| this.opener = Some(opener))
+    }
+
+    pub fn opener(&self) -> Option<&Arc<crate::databases::DatabaseOpener>> {
+        self.opener.as_ref()
+    }
+
+    /// #180：**建库即开即用** —— 把一份库接进库表，不要求重启。
+    ///
+    /// 已在表里 = 什么都不做（幂等）。没装开库器 = 明确报错（调用方如实记日志，
+    /// scoped 路由随后回 503，不假装空数据）。
+    pub async fn open_database(&self, db_id: &str) -> Result<(), String> {
+        if self.database(db_id).is_some() {
+            return Ok(());
+        }
+        let Some(opener) = self.opener.clone() else {
+            return Err(format!(
+                "宿主没装配开库器：{db_id} 只进了清单，scoped 路由会回 503"
+            ));
+        };
+        let runtime = opener.open(db_id).await.map_err(|error| error.to_string())?;
+        self.databases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(db_id.to_string(), runtime);
+        Ok(())
+    }
+
+    /// #180：把一份库从库表下线（删库 / 改名后的旧 id）。
+    ///
+    /// **不**停本库的宿主循环：`host::spawn` 的循环持有自己的 `Arc<Session>`，句柄丢了它也
+    /// 活着（见 `docs/decisions.md` 2026-12 #180 的反悔点）。这里只保证**路由层**不再服务它。
+    pub fn close_database(&self, db_id: &str) {
+        self.databases
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(db_id);
     }
 
     /// 多库（#176）：装上库表 + 清单引擎 + 默认库 id（main 装配一次）。
@@ -672,7 +736,7 @@ impl AppState {
         default_db: impl Into<String>,
     ) -> Arc<Self> {
         self.rebuild(|this| {
-            this.databases = Arc::new(databases);
+            this.databases = Arc::new(std::sync::RwLock::new(databases));
             this.databases_engine = Some(engine);
             this.default_db = default_db.into();
         })

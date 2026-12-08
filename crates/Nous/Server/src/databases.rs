@@ -110,6 +110,110 @@ impl From<String> for DatabaseOpenError {
     }
 }
 
+impl std::fmt::Display for DatabaseOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SchemaTooNew(message) => write!(f, "库 schema 比代码新：{message}"),
+            Self::UpstreamV2 => write!(f, "上游 v2 库（写入端拒绝，见 docs/storage.md §12.3）"),
+            Self::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+/// 组装根工厂：`(本库 Session, 库 id) → AssembledRuntime`。
+///
+/// 生产是 [`crate::runtime::assemble_for_database`]（driver 绑本库 Session）；判据缝注入
+/// faux provider（`tests/multidb_open_on_create.rs`），不为测路由去解析真凭证。
+pub type RuntimeFactory =
+    Arc<dyn Fn(Arc<Session>, &str) -> Result<AssembledRuntime, String> + Send + Sync>;
+
+/// #180：**运行期开库**（建库即开即用 / 改名后的新 id）。
+///
+/// 主启动走两阶段装配（先开所有 `Storage`，再建全局扩展运行时）；运行期只有**一个**库要开，
+/// 所以这里直接「开核心 → finish」一趟做完。`Storage` 单 owner 的语义不变：`AppState`
+/// 在把新库插进库表前先查表（已开 = 什么都不做）。
+pub struct DatabaseOpener {
+    provider: LocalStorageProvider,
+    data_root: PathBuf,
+    clock: Arc<dyn Clock>,
+    takeover: TakeoverLimits,
+    faux: bool,
+    factory: RuntimeFactory,
+}
+
+impl DatabaseOpener {
+    pub fn new(
+        provider: LocalStorageProvider,
+        data_root: impl Into<PathBuf>,
+        clock: Arc<dyn Clock>,
+        takeover: TakeoverLimits,
+        faux: bool,
+        factory: RuntimeFactory,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            provider,
+            data_root: data_root.into(),
+            clock,
+            takeover,
+            faux,
+            factory,
+        })
+    }
+
+    /// 开一份库（`nous.db` + `nous-plugins.db` + `resources/` + 本库宿主循环）。
+    pub async fn open(&self, id: &str) -> Result<Arc<DatabaseRuntime>, DatabaseOpenError> {
+        let entry = DatabaseEntry {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            created_at: 0,
+            version: 0,
+            request_id: None,
+        };
+        let now_ms = self.clock.now_ms();
+        let core = open_core(
+            &self.provider,
+            &entry,
+            &self.data_root,
+            now_ms,
+            self.takeover,
+        )
+        .await?;
+        core.finish(
+            id.to_string(),
+            self.faux,
+            self.clock.clone(),
+            now_ms,
+            &self.factory,
+        )
+        .await
+        .map_err(DatabaseOpenError::Other)
+    }
+}
+
+/// 装配层判重：两个库 id 指向**同一物理目录** → 拒绝（上游 #11497 的重号死法）。
+///
+/// 比的是规范化后的目录（符号链接 / 相对路径都归一）。目录不存在时退回落原路径 ——
+/// 两支同样的相对路径也照样判出来；「目录不在」不是这里的错（对账会把幽灵库摘除）。
+pub fn reject_duplicate_directories<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    data_root: &Path,
+) -> Result<(), String> {
+    let mut seen: std::collections::BTreeMap<PathBuf, String> = std::collections::BTreeMap::new();
+    for id in ids {
+        let dir = DatabasePaths::for_id(data_root, id).dir;
+        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        if let Some(first) = seen.insert(canonical.clone(), id.to_string()) {
+            return Err(format!(
+                "两个库指向同一物理目录：{}（{} 与 {}；同一文件不许被 open 两次）",
+                canonical.display(),
+                first,
+                id
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// 第一阶段：开一个库的 `Storage`/`Session`/命令/投影/Hub/资源，接观察者，扫孤儿。
 ///
 /// **单 owner**：同一份物理文件只能有一个 `Storage::open`（装配层的重号哨兵见 `main`）。
@@ -175,12 +279,10 @@ impl DatabaseCore {
     pub async fn finish(
         self,
         id: String,
-        cwd: &Path,
-        values: &dyn nous_runtime::ValueSource,
-        ext: Option<Arc<library_extend::Runtime>>,
         faux: bool,
         clock: Arc<dyn Clock>,
         now_ms: u64,
+        factory: &RuntimeFactory,
     ) -> Result<Arc<DatabaseRuntime>, String> {
         let DatabaseCore {
             paths,
@@ -193,15 +295,10 @@ impl DatabaseCore {
         } = self;
 
         // 组装根：driver 绑本库 Session（`assemble_for_database` 把库 id 带进 driver，
-        // 扩展工具调用据此把 audit 写回本库）。
-        let assembled = crate::runtime::assemble_for_database(
-            cwd,
-            values,
-            session.clone(),
-            ext.clone(),
-            &id,
-        )
-        .map_err(|error| format!("assemble runtime {id}: {error}"))?;
+        // 扩展工具调用据此把 audit 写回本库）。工厂由装配根给（生产 = `assemble_for_database`，
+        // 判据 = faux provider），这样「运行期开库」与启动全开走同一段。
+        let assembled = factory(session.clone(), &id)
+            .map_err(|error| format!("assemble runtime {id}: {error}"))?;
         let assembled = Arc::new(assembled);
 
         // #57：本库 `nous-plugins.db` → 触发器。模板读取走本库 durable 的只读连接。

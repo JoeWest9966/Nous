@@ -596,6 +596,22 @@ async fn fork<H: Host>(
         serde_json::from_slice(&body)
             .map_err(|error| SessionError::BadRequest(format!("fork body: {error}")))?
     };
+    // #180：跨库 parent 拒绝 —— 显式 `entryId` 必须是**本库这条会话**里的 entry。
+    //
+    // 两个库的 entry id 各自从 1 起（每库一份 `next_id`），只把数字交给 durable 就会把
+    // 「库 A 的 11」写成「库 B 会话 1 的 parent 11」—— 那种 parent 在任何一边都解析不出来，
+    // 子会话的分叉点/文档复制会静默取错点。所以在这里按本库的读投影判一次（400）。
+    if let Some(at) = body.entry_id {
+        let entries = host.source().entries(session)?;
+        let known = entries
+            .iter()
+            .any(|entry| entry.get("id").and_then(serde_json::Value::as_i64) == Some(at));
+        if !known {
+            return Err(SessionError::BadRequest(format!(
+                "entryId {at} 不在本库这条会话里（跨库 parent 一律拒；见 wire.md `/fork`）"
+            )));
+        }
+    }
     let result = host
         .commands()
         .fork(session, body.entry_id, body.name)

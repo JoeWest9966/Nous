@@ -882,6 +882,10 @@ body `{ entryId?, name? }`。`entryId` 省略 = **从最后一条分叉**。回 
 
 - 分出来的会话在列表里带 `parent: {id, at}`。
 - 名字不给就是空串 `""`（本库不生成默认名，见上面 `GET /v1/sessions` 的 `name` 那条），要区分就自己带 `name`。
+- **`entryId` 必须是本库这条会话里的 entry**（`#180`）：给一个不在里面的 id → 400
+  `{error}`。两个库的 entry id 各自从 1 起（每库一份 `next_id`），不校验就会把库 A 的 id
+  写成库 B 的 parent —— 那种 parent 在任一边都解析不出来（「跨库 parent」一律拒）。
+  `entryId` 省略（= 从最后一条分叉）不做这个检查。
 
 ### POST /v1/sessions/:id/rename
 
@@ -1150,12 +1154,19 @@ body `{id?, displayName, requestId}`（`id` 缺省由引擎铸，形如 `db-1`�
 `{database:{…同 GET 的行…}, created:true, replay:false}`；同 `requestId` 重放回 200、
 `replay:true`，不建第二份。同名库（大小写不敏感）409；同一 `requestId` 指向另一个库 409。
 
+**建库即开即用**（`#180`）：清单落盘之后引擎**当场**打开这份库（`nous.db` / `nous-plugins.db`
+/ 触发器 / 宿主循环）并接进库表。返回 201 之后**立即**可以打 `/v1/databases/:db/*`，
+**不需要重启**。若这份库打不开（例如 schema 比代码新），清单已经落盘、HTTP 仍是 201，
+但那个库的 scoped 请求回 503（如实报「库在但没服务起来」，不假装空数据）。
+
 #### PATCH /v1/databases/:db
 
 body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名；带 `id` 且与原 id
 不同 = **库迁移**（drain/关闭 → intent → 目录原子 `rename` → 更新清单 → reopen）。
 回 `{database, renamed, replay}`。
 
+- **reopen 是当场做的**（`#180`）：改名成功后旧 id 立即从库表下线（打它 404）、新 id
+  立即接上（不用重启）。
 - 幂等与 pin 同口径：先看 `requestId`（同 id 重放原样回，`replay:true`），再看 `version`
   （与清单当前修订号不符 = 409）。改成功一次 `version` +1。
 - 有活会话 / 活任务时物理改名 409（`renamed` 不会为 true）；库不在 404。
@@ -1165,6 +1176,8 @@ body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名�
 
 删库 = **目录整体下线**（直接删，不先归档），回 200 `{id, deleted:true}`。
 
+- **删完即下线**（`#180`）：同一 id 立即从库表移除，接下来打 `/v1/databases/:db/*` 回 404
+  （不用重启，也不拿空数据冒充）。
 - 活会话 / 活任务一律 409，`force` 也不放行。非空库（`sessions` / `tasks` 非 0）要显式
   `force=true`，否则 409。库不在 404；第二次删同一 id 也是 404（没有第二次变更）。
 - 崩溃窗口（目录已删、清单还没写）由重启对账按「清单有、目录没有」摘除。
@@ -1204,8 +1217,9 @@ body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名�
 | `/v1/archive`、`/v1/archive/*`、`POST /v1/sessions/:id/archive` | `/v1/databases/:db/archive…` |
 | `/v1/triggers*`、`/v1/trigger-projects*` | `/v1/databases/:db/triggers…` |
 
-- **路由表只写一份、按库实例化**：`nous-server` 把上面这张 `Route` 表对每个打开的库各挂
-  一份（`State` 是该库的 `AppState` 视图），handler 一行不改 —— 不是 N 份手抄路径。
+- **路由表只写一份、按库实例化**：`nous-server` 拿上面这张 `Route` 表，在请求期把
+  `:db` 解成那一份库的 `State`（`#180` 起库集合是运行期可变的，不在启动时枚举），
+  handler 一行不改 —— 不是 N 份手抄路径。
 - **每库件**：`source` / `commands` / `hub`（SSE）/ `resources` / `stats` / `plugins_db`
   /`triggers` 都取自**该库**；全局件（模型编目 / 私库 / 扩展运行时 / 模块开关）仍全局一份。
 - `POST /v1/sessions/:id/messages` 这条也按库：它拿的是**该库**的 commands/source/driver。
@@ -1213,9 +1227,9 @@ body `{version, requestId, displayName?, id?}`。`displayName` 只改显示名�
 ### `:db` 负向（不假装空数据）
 
 - **库不存在**（不在清单里）→ `404 {"error": …}`（形状与现有 404 一致）。
-- **库在清单里但还没打开 / 不可用** → `503 {"error": …}`，绝不用空会话/空统计冒充。
-  例：`POST /v1/databases` 新建的库要**重启**（启动时全开）后才可被 scoped 路由服务，
-  窗口内打它就回 503（见 `docs/decisions.md` 2026-12 #177）。
+- **库在清单里但还没打开 / 打开失败** → `503 {"error": …}`，绝不用空会话/空统计冒充。
+  这是「库在但此刻服务不了」，不是「建库要等重启」：`POST /v1/databases` 建完的库
+  **当场就打开**（`#180`），只有打开失败时才会看到这个 503。
 
 ### 兼容别名：旧路径绑 `default`，逐字节等价
 

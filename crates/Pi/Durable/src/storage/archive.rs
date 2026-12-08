@@ -467,6 +467,28 @@ pub(crate) fn read_generation_closure(db: &Path, id: i64, gen: &str) -> ArchiveR
     closure_from(&from, &ancestor_ids(&from, id)?)
 }
 
+/// 清掉归档复印的**半截临时件**（`archives/gen-*.db.tmp`）。
+///
+/// `write_generation` 是临时文件 + `rename` 就位；kill -9 落在「临时文件写好、`rename`
+/// 之前」留下的就是它。它不会被 `list()` 看见（扩展名不是 `.db`），但会是下次同日归档
+/// 开始前的一块脏底 —— 所以在**拿到单写者**（`Storage::open`）时先清掉。
+/// 不是活库，删它不丢任何已就位的世代。
+pub fn purge_temps(db: &Path) {
+    let dir = archive_dir(db);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("gen-") && name.ends_with(".db.tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// 把闭包写进活库（调用方持有写锁 + 事务）。
 pub(crate) fn restore_into(storage: &mut Storage, closure: &Closure) -> ArchiveResult<()> {
     let schema = storage.store().schema().clone();

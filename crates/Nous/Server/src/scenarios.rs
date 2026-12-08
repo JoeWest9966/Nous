@@ -76,27 +76,53 @@ pub struct Scenario {
     pub source: Source,
     /// 这条场景能证明到哪一层（`#160` F5）。
     pub evidence: Evidence,
+    /// #180：这条场景**声明要哪几个库**（空 = 只要 `default`）。
+    /// 启动装配先按这里建清单 / 目录、再 `open_all` —— 场景不需要「重启一次才多出库」。
+    pub databases: &'static [&'static str],
 }
 
-/// 11 条场景（`#156` §6）+ `#168` 追加的一条（`context-edit`，`covers: 0` = 不在那份编号里）。
-/// 顺序就是票面第 6 节的顺序，追加项排最后。
+/// 11 条场景（`#156` §6）+ `#168` 追加的 `context-edit`（`covers: 0`）+ `#180` 的 `multi-db`
+/// （`covers: 12`，多库场景不在 §6 的两张表里）。顺序就是票面第 6 节的顺序，追加项排最后。
 pub const CATALOG: &[Scenario] = &[
-    Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider, evidence: Evidence::Driven },
-    Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "retry-poll-limit", title: "retry / deferred poll / turn_limit", covers: 3, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "park", title: "sleeping / waiting / park / interrupted", covers: 4, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "approval", title: "审批 allow / deny / expire / duplicate / closed", covers: 5, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "nested", title: "nested tools 与输出 append / set", covers: 6, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "steer-followup", title: "steer / followUp + abort keep/withdraw", covers: 7, source: Source::Both, evidence: Evidence::Mixed },
-    Scenario { name: "reset-handoff", title: "reset / handoff", covers: 8, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State, evidence: Evidence::Fixture },
-    Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider, evidence: Evidence::Driven },
+    Scenario { name: "multi-message", title: "多 assistant message / onYield 续跑", covers: 1, source: Source::Provider, evidence: Evidence::Driven, databases: &[] },
+    Scenario { name: "afterrun", title: "afterRun 任务成功与失败", covers: 2, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "retry-poll-limit", title: "retry / deferred poll / turn_limit", covers: 3, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "park", title: "sleeping / waiting / park / interrupted", covers: 4, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "approval", title: "审批 allow / deny / expire / duplicate / closed", covers: 5, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "nested", title: "nested tools 与输出 append / set", covers: 6, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "steer-followup", title: "steer / followUp + abort keep/withdraw", covers: 7, source: Source::Both, evidence: Evidence::Mixed, databases: &[] },
+    Scenario { name: "reset-handoff", title: "reset / handoff", covers: 8, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "compaction", title: "compaction 成功 / 失败 / overflow / stale", covers: 9, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "recovered", title: "引擎与扩展 kill -9 后恢复", covers: 10, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    Scenario { name: "slow-stream", title: "慢消费者 Lagged / resync", covers: 11, source: Source::Provider, evidence: Evidence::Driven, databases: &[] },
     // #168：上下文排除 / 恢复的**可写**现场（会话空闲、三段带 `model` 的历史）。
     // 判据在 `tests/faux_scenarios.rs` + `tests/context_edit_sse.rs`：客户端自己 POST
     // `/context/exclusions`，看 `entry_appended` 与重连 `snapshot` 的灰态。
-    Scenario { name: "context-edit", title: "上下文排除 / 恢复（exclude / restore）", covers: 0, source: Source::State, evidence: Evidence::Fixture },
+    Scenario { name: "context-edit", title: "上下文排除 / 恢复（exclude / restore）", covers: 0, source: Source::State, evidence: Evidence::Fixture, databases: &[] },
+    // #180：多库 faux 场景 —— 启动就有 **两** 个库（`default` / `work`），各有一份会话 / entries /
+    // 首帧基线，库维度路由全通。起法：`NOUS_FAUX_SCENARIO=multi-db`（无需先建库、无需重启）。
+    // 判据：`tests/multidb_faux_scenario.rs`；HTTP 段在 `scripts/check-desk.sh`。
+    Scenario { name: "multi-db", title: "多库：两库各有会话 / entries / SSE 基线", covers: 12, source: Source::Both, evidence: Evidence::Mixed, databases: &["default", "work"] },
 ];
+
+/// 多库场景的名字（声明了 ≥2 个库的那个）。
+const MULTI_DB: &str = "multi-db";
+
+/// 场景声明的库（含 `default`）：空声明 = 只要 `default`。
+///
+/// 未知名字回 `Err` —— 启动方拿它**拒绝启动**，绝不静默跑空场景。
+pub fn databases_for(name: &str) -> Result<Vec<String>, String> {
+    let Some(scenario) = lookup(name) else {
+        return Err(format!(
+            "unknown NOUS_FAUX_SCENARIO={name}（可选：{}）",
+            CATALOG.iter().map(|s| s.name).collect::<Vec<_>>().join(", ")
+        ));
+    };
+    if scenario.databases.is_empty() {
+        return Ok(vec!["default".to_string()]);
+    }
+    Ok(scenario.databases.iter().map(|id| id.to_string()).collect())
+}
 
 /// `NOUS_FAUX_SCENARIO` 的读取口（空串 = 没设）。只给组装根用。
 pub fn from_env() -> Option<String> {
@@ -187,7 +213,15 @@ fn placed_submission(id: i64, entry: i64, request_id: &str) -> StorageWrite {
 ///
 /// 幂等：`pi.live` 已经在库里的库（同一个 `NOUS_DB` 重启）直接跳过，不重复建。
 /// 返回 `true` = 这次真写了。
+/// 单库场景种到 `default`；多库场景用 [`seed_in`]。
 pub async fn seed(session: &Session, name: &str) -> Result<bool, String> {
+    seed_in(session, name, "default").await
+}
+
+/// #180：把场景种到**指定的库**。多库场景每份声明的库各调一次。
+///
+/// 幂等是按库的（每库自己的 `pi.live` 文档）：同一个库重启不重复写，另一个库不受影响。
+pub async fn seed_in(session: &Session, name: &str, db_id: &str) -> Result<bool, String> {
     let Some(scenario) = lookup(name) else {
         return Err(format!(
             "unknown NOUS_FAUX_SCENARIO={name}（可选：{}）",
@@ -202,16 +236,15 @@ pub async fn seed(session: &Session, name: &str) -> Result<bool, String> {
     {
         return Ok(false);
     }
-    let mut writes = vec![StorageWrite::Conversation(json!({ "id": SESSION }))];
-    writes.extend(state_writes(scenario.name));
+    let writes = writes_for(scenario.name, db_id);
     let outcome = session
         .commit(writes, CommitOptions::default())
         .await
-        .map_err(|error| format!("seed {}: {error}", scenario.name))?;
+        .map_err(|error| format!("seed {} in {db_id}: {error}", scenario.name))?;
     // 拒绝是**安静的**（`CommitOutcome::refused`，不是 `Err`）：漏掉这一条，一条被拒的种子
     // 会留下一个空场景 —— 那正是「空跑的绿」。
     if let Some(refusal) = outcome.refused {
-        return Err(format!("seed {}: {refusal:?}", scenario.name));
+        return Err(format!("seed {} in {db_id}: {refusal:?}", scenario.name));
     }
     // `#160` F3：`pi.inbox` **由生产准入路径写出来**（`harness::submissions::admit`，与
     // `POST /messages` 同一条路），不是启动时手写一张目标状态。
@@ -219,6 +252,92 @@ pub async fn seed(session: &Session, name: &str) -> Result<bool, String> {
         seed_steer_followup(session).await?;
     }
     Ok(true)
+}
+
+/// 一条场景的整批写：`default` 以外的场景自带一条 `Conversation`。
+fn writes_for(name: &str, db_id: &str) -> Vec<StorageWrite> {
+    if name == MULTI_DB {
+        // 多库场景的会话写在夹具里（每库不同的会话 id / 名字 / 正文）。
+        return multi_db_writes(db_id);
+    }
+    let mut writes = vec![StorageWrite::Conversation(json!({ "id": SESSION }))];
+    writes.extend(state_writes(name));
+    writes
+}
+
+/// #180：多库场景的每库夹具：**自己的一条会话**（`default` = 1，`work` = 2）+ 两条 entry
+/// + 一份 `pi.live` 基线。
+///
+/// 会话 id 特意不同（不是两库都 1）：隔离判据要能说「库 A 的 id 在库 B 的路由下 404」，
+/// 同 id 的话「串库」根本看不出来。
+fn multi_db_writes(db_id: &str) -> Vec<StorageWrite> {
+    let now = NOW_MS;
+    let conversation = multi_db_conversation(db_id);
+    // entry id 也逐库不同（`default` 10/11，`work` 20/21）：跨库 parent 的负向哨兵需要一个
+    // 「另一个库的 entry id」，否则两库同 id 就根本分不出串不串库。
+    let first = multi_db_entry_base(db_id);
+    let second = first + 1;
+    // 会话名住在 `qrd3wh.sessions` 单例文档的 `names` 键里（`GET /v1/sessions` 的 `name`
+    // 就是从这份文档读的；conversation 记录上的 `name` 不算数）。两库各写一份。
+    let mut names = serde_json::Map::new();
+    names.insert(conversation.to_string(), Value::String(db_id.to_string()));
+    vec![
+        StorageWrite::Conversation(json!({ "id": conversation, "name": db_id })),
+        StorageWrite::DocumentCreate {
+            id: 90,
+            record: json!({
+                "id": 90,
+                "kind": pi_durable::storage::sessions::LEGACY_NAMES_DOCUMENT_KIND,
+                "scope": { "kind": "session" },
+            }),
+            content: DocumentContent::Base {
+                version: 0,
+                value: json!({ "names": names }),
+            },
+        },
+        StorageWrite::Entry(json!({
+            "id": first,
+            "conversationId": conversation,
+            "kind": "pi.user",
+            "model": [{ "role": "user", "content": format!("hello from {db_id}"), "timestamp": now }],
+        })),
+        StorageWrite::Entry(json!({
+            "id": second,
+            "conversationId": conversation,
+            "kind": "pi.assistant",
+            "model": [{ "role": "assistant", "timestamp": now + 1,
+                        "content": [{ "type": "text", "text": format!("reply from {db_id}") }] }],
+            "reason": "done",
+        })),
+        StorageWrite::DocumentCreate {
+            id: LIVE,
+            record: pi_durable::harness::generation::live_record(LIVE, conversation),
+            content: DocumentContent::Base {
+                version: 0,
+                value: json!({
+                    "run": { "taskId": 70, "inputs": [first], "turns": 1 }
+                }),
+            },
+        },
+    ]
+}
+
+/// 多库场景的主 entry 基号：`default` = 10，其余库从 20 起（与会话 id 同一口径）。
+pub fn multi_db_entry_base(db_id: &str) -> i64 {
+    if db_id == "default" {
+        10
+    } else {
+        20
+    }
+}
+
+/// 多库场景里的会话 id：`default` 是 1，其余库从 2 起（声明的库很少，两库够用）。
+pub fn multi_db_conversation(db_id: &str) -> i64 {
+    if db_id == "default" {
+        SESSION
+    } else {
+        SESSION + 1
+    }
 }
 
 /// 场景 7 的 inbox 由**真准入**写：会话先是一轮在跑的 run（`pi.live.run` 指着 70），
@@ -464,6 +583,9 @@ fn state_writes(name: &str) -> Vec<StorageWrite> {
             user_entry(12, "three", now + 2),
         ],
 
+        // #180：多库场景（`default` 那份；`work` 由 `seed_in` 逐库写）。
+        "multi-db" => multi_db_writes("default"),
+
         other => {
             // 目录与分支必须一一对应：漏一条就是判据空转。
             debug_assert!(false, "scenario {other} has no state fixture");
@@ -487,7 +609,7 @@ mod tests {
         let mut covers: Vec<_> = CATALOG
             .iter()
             .map(|scenario| scenario.covers)
-            .filter(|covers| *covers != 0)
+            .filter(|covers| *covers != 0 && *covers <= 11)
             .collect();
         covers.sort_unstable();
         assert_eq!(covers, (1..=11).collect::<Vec<u8>>(), "票面 11 条一条不少");
@@ -497,6 +619,30 @@ mod tests {
             .map(|scenario| scenario.name)
             .collect();
         assert_eq!(appended, ["context-edit"], "追加场景要显式列在这里");
+        // #180：声明多库的场景只能有一个（它自己的库由 `databases_for` 给）。
+        let multi: Vec<_> = CATALOG
+            .iter()
+            .filter(|scenario| !scenario.databases.is_empty())
+            .map(|scenario| scenario.name)
+            .collect();
+        assert_eq!(multi, [MULTI_DB], "多库场景要显式列在这里");
+        assert_eq!(lookup(MULTI_DB).unwrap().covers, 12, "多库场景不在 §6 的编号表里");
+    }
+
+    /// #180：多库场景声明两库；其余场景只写 `default`；未知名字 → 拒绝启动的理由。
+    #[test]
+    fn databases_for_declares_the_scenario_databases_and_rejects_unknown_names() {
+        assert_eq!(
+            databases_for(MULTI_DB).unwrap(),
+            vec!["default".to_string(), "work".to_string()]
+        );
+        assert_eq!(databases_for("park").unwrap(), vec!["default".to_string()]);
+        assert!(databases_for("nope").is_err(), "未知场景名不许静默放过");
+        // 两库的会话 id 不同（隔离判据靠它区分「串库」）。
+        assert_ne!(
+            multi_db_conversation("default"),
+            multi_db_conversation("work")
+        );
     }
 
     #[test]

@@ -341,10 +341,12 @@ fn check(scenario: &str, snapshot: &Value) {
 
 #[test]
 fn every_state_scenario_serves_its_shape_over_real_sse() {
-    for scenario in nous_server::scenarios::CATALOG
-        .iter()
-        .filter(|scenario| scenario.source != nous_server::scenarios::Source::Provider)
-    {
+    for scenario in nous_server::scenarios::CATALOG.iter().filter(|scenario| {
+        scenario.source != nous_server::scenarios::Source::Provider
+            // #180：声明了多库的场景不在这条**单库**形状判据里 —— 它有两份库，
+            // 每库各自的会话 / entries / 首帧在 `tests/multidb_faux_scenario.rs`。
+            && scenario.databases.is_empty()
+    }) {
         let server = Server::start(scenario.name);
         let session = session_of(&server);
         let (first, _) = snapshot(&server, session);
@@ -542,7 +544,11 @@ fn object_keys(value: &Value) -> Vec<String> {
 /// 夹具本身必须是**真快照基线**：信封 + 稳定身份 + `entries` 唯一且新的在前。
 #[test]
 fn every_desk_fixture_is_a_snapshot_baseline_with_stable_identities() {
-    for scenario in nous_server::scenarios::CATALOG {
+    for scenario in nous_server::scenarios::CATALOG.iter().filter(|scenario| {
+        // #180：多库场景的首帧是「某一份库」的，不是单库快照；它的基线在
+        // `tests/multidb_faux_scenario.rs` 逐库验。
+        scenario.databases.is_empty()
+    }) {
         let name = scenario.name;
         let frame = desk_first_frame(name);
         assert_eq!(frame["type"], json!("snapshot"), "{name}: 首帧是 snapshot");

@@ -108,6 +108,10 @@ struct ConversationWorlds {
 
 impl Storage {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        // #180：清掉杀在归档复印中途留下的半截临时件（`archives/gen-*.db.tmp`）。
+        // 放在单写者拿到手之后、读元数据之前：此刻不可能还有人在写这一库。
+        super::archive::purge_temps(path);
         let store = SqliteStore::open_writer(path)?;
         let (next_id, next_seq) = store.metadata()?;
         let next_id = next_id.parse::<i64>().map_err(|_| {
