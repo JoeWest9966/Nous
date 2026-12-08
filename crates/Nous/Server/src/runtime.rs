@@ -254,6 +254,12 @@ fn assemble_in(
         eprintln!("nous-server: model catalog: {note}");
     }
     let base_cwd = cwd.as_ref().to_path_buf();
+    // #172：会话级执行面（`machine` / `cwd`）从 durable 读；组装根只需要元素库根与
+    // data 根（元素里的 `privateKeyRef` → `credentials.json`）。
+    let data_root = values
+        .env("NOUS_DATA")
+        .filter(|root| !root.trim().is_empty())
+        .map(PathBuf::from);
     let env = Arc::new(OsExecutionEnv::with_cwd(base_cwd.clone()));
     let tool_ctx = ToolsExecutionToolContext::new(
         env.clone(),
@@ -398,7 +404,12 @@ fn assemble_in(
     let driver_clock = crate::clock::system_clock();
     // B5 #142：工具任务每次执行前用 `CallMaterials` 现造环境（`HarnessOptions.env` 的接缝）。
     // 默认 agent cwd 就是装配时的 cwd（行为不变）；换成「每会话一个目录 / 容器」只改这一处。
-    let materials: Arc<dyn CallMaterials> = Arc::new(LocalMaterials { cwd: base_cwd.clone() });
+    let materials: Arc<dyn CallMaterials> = Arc::new(SessionMaterials {
+        session: session.clone(),
+        cwd: base_cwd.clone(),
+        elements: elements.clone(),
+        data: data_root,
+    });
     let make_driver = Arc::new({
         let providers = faux_or_offline.clone();
         let clock = driver_clock.clone();
@@ -459,38 +470,73 @@ impl WithExt for HarnessTurnDriver {
     }
 }
 
-/// 默认的每调用环境工厂：本地执行环境 + 内置工具，cwd 固定为装配时的 cwd。
+/// 每调用环境工厂（#172）：会话在 `pi.agent` 里选了哪台机器，工具就在哪台机器上跑。
 ///
-/// 「每会话一个目录 / 容器」= 换掉这个 `build` 里 `dir` 的来源（按 `conversation` 派生），
-/// 其余（每次现造、`id` 串行化、env 抛错成错误结果）在轮次驱动器里已固定。
-struct LocalMaterials {
+/// 以前这里只有装配时的本地 cwd —— `POST /v1/sessions {machine}` 回包正确、会话行也带
+/// 机器名，但 `read/bash` 仍然在本机跑。现在每次执行前读 durable 的 `machine`：
+///
+/// - `None` = 本机（`LocalExecutionEnv`，行为同接线前）；
+/// - `Some(machine)` = `element-ssh` 编目里的机器（`SshExecutionEnv`，私钥引用解成内存
+///   PEM）。解析失败 / 编目里没有 → 返回 `Err`，这次调用结算成工具错误；**绝不静默
+///   回退本机**。
+struct SessionMaterials {
+    session: Arc<pi_durable::session::Session>,
     cwd: PathBuf,
+    elements: PathBuf,
+    data: Option<PathBuf>,
 }
 
-impl CallMaterials for LocalMaterials {
-    fn build(
+#[async_trait::async_trait]
+impl CallMaterials for SessionMaterials {
+    async fn build(
         &self,
-        _conversation: i64,
+        conversation: i64,
         cwd: Option<&str>,
     ) -> std::result::Result<Option<ToolCallEnv>, String> {
-        let dir = match cwd {
-            Some(agent_cwd) => PathBuf::from(agent_cwd),
-            None => self.cwd.clone(),
+        let spec = pi_durable::session::commands::session_environment(&self.session, conversation)
+            .await
+            .map_err(|error| format!("读会话执行面失败：{error}"))?;
+        let requested_cwd = cwd.map(str::to_string).or(spec.cwd);
+        let env: Arc<dyn nous_env::ExecutionEnv> = match spec.machine {
+            None => {
+                let dir = requested_cwd
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.cwd.clone());
+                std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+                Arc::new(nous_env_local::LocalExecutionEnv::new(dir))
+            }
+            Some(machine) => {
+                let resolved = crate::machines::resolve_in(
+                    Some(self.elements.as_path()),
+                    self.data.as_deref(),
+                    &machine,
+                )
+                .map_err(|error| error.message())?;
+                let mut connection = resolved.machine;
+                if let Some(cwd) = requested_cwd.as_deref() {
+                    connection.cwd = cwd.to_string();
+                }
+                Arc::new(
+                    nous_env_ssh::SshExecutionEnv::new(connection, resolved.pem.as_deref())
+                        .map_err(|error| format!("SSH 执行环境起不来：{error}"))?,
+                )
+            }
         };
-        // 会话目录可能还不存在（每会话一个目录时）；环境只在它存在时才能跑命令。
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let env: Arc<dyn nous_env::ExecutionEnv> =
-            Arc::new(nous_env_local::LocalExecutionEnv::new(dir));
-        let bridge = Arc::new(EnvBridge::new(env.clone()));
-        let tool_ctx = ToolsExecutionToolContext::new(bridge.clone(), Some(bridge.clone()));
-        let mut tools: BTreeMap<String, Arc<dyn AgentTool>> = BTreeMap::new();
-        tools.insert("read".into(), nous_tools::tools::create_read_tool(&tool_ctx, None));
-        tools.insert("bash".into(), nous_tools::tools::create_bash_tool(&tool_ctx, None));
-        tools.insert("grep".into(), nous_tools::tools::create_grep_tool(&tool_ctx, None));
-        tools.insert("find".into(), nous_tools::tools::create_find_tool(&tool_ctx, None));
-        tools.insert("ls".into(), nous_tools::tools::create_ls_tool(&tool_ctx, None));
-        Ok(Some(ToolCallEnv { env, tools }))
+        Ok(Some(bound_tools(env)))
     }
+}
+
+/// 把内置工具绑定到一份 `ExecutionEnv`（本机 / SSH 同一条装配）。
+fn bound_tools(env: Arc<dyn nous_env::ExecutionEnv>) -> ToolCallEnv {
+    let bridge = Arc::new(EnvBridge::new(env.clone()));
+    let tool_ctx = ToolsExecutionToolContext::new(bridge.clone(), Some(bridge.clone()));
+    let mut tools: BTreeMap<String, Arc<dyn AgentTool>> = BTreeMap::new();
+    tools.insert("read".into(), nous_tools::tools::create_read_tool(&tool_ctx, None));
+    tools.insert("bash".into(), nous_tools::tools::create_bash_tool(&tool_ctx, None));
+    tools.insert("grep".into(), nous_tools::tools::create_grep_tool(&tool_ctx, None));
+    tools.insert("find".into(), nous_tools::tools::create_find_tool(&tool_ctx, None));
+    tools.insert("ls".into(), nous_tools::tools::create_ls_tool(&tool_ctx, None));
+    ToolCallEnv { env, tools }
 }
 
 /// 用一个 faux provider 组装一套可跑的轮次（测试/离线用）。

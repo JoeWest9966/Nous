@@ -175,6 +175,14 @@ pub trait Host {
     /// 清单里这个模块是不是 `required: true`。关 required 模块一律 422。
     fn manifest_required(&self, name: &str) -> bool;
 
+    /// #172 §3.2：宿主装配好的机器编目（`element-ssh` 优先 → `NOUS_MACHINES_FILE` → 内置）。
+    ///
+    /// `None` = 宿主没装配（只读夹具 / 精简装配）：handler 自己读兼容文件、再兜底内置表，
+    /// 与搬家前一字不差。装配了就是**唯一**那份（`/v1/fs/dirs?machine=` 也从它取）。
+    fn machine_catalog(&self) -> Option<Value> {
+        None
+    }
+
     /// 当前注册表里属于该模块的端点数（开/关两态ilter），只从 host 注册表算一次。
     fn module_route_counts(&self, name: &str) -> (usize, usize);
 
@@ -269,15 +277,22 @@ impl<T: Host + ?Sized> Host for Arc<T> {
     fn resources_upload(&self) -> bool {
         (**self).resources_upload()
     }
+
+    fn machine_catalog(&self) -> Option<Value> {
+        (**self).machine_catalog()
+    }
 }
 
 // ── 九条 handler ────────────────────────────────────────────────────
 
 /// `GET /v1/machines`：机器编目（机器 + 注解 + 能力字段 + 兼容 target 列表）。
 ///
+/// 装配了宿主编目就用它（元素组优先、同名冲突在 `diagnostics[]` 里点名）；没装配走老路：
 /// `NOUS_MACHINES_FILE` 给了就用它（读不出来退回内置表），没给就是内置表。
-/// 路径解析归宿主，这里只认一个「已经解好的文件路径」。
-pub async fn machines() -> Json<Value> {
+pub async fn machines<H: Host>(State(host): State<H>) -> Json<Value> {
+    if let Some(catalog) = host.machine_catalog() {
+        return Json(catalog);
+    }
     let file = std::env::var("NOUS_MACHINES_FILE")
         .ok()
         .filter(|text| !text.trim().is_empty())
@@ -797,7 +812,7 @@ where
     H: Host + Clone + Send + Sync + 'static,
 {
     vec![
-        nous_routes::Route::new("GET", "/v1/machines", MODULE, || get(machines)),
+        nous_routes::Route::new("GET", "/v1/machines", MODULE, || get(machines::<H>)),
         nous_routes::Route::new("GET", "/v1/models", MODULE, || get(models::<H>)),
         nous_routes::Route::new("PUT", "/v1/default", MODULE, || put(put_default::<H>)),
         nous_routes::Route::new("POST", "/v1/catalog/refresh", MODULE, || {

@@ -1,6 +1,6 @@
 name = "env-ssh"
 vendor = "Nous"
-version = "0.2.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.2.3"  # #172 §3：机器条目解析接受元素投影的 host / defaultCwd，并拆出 remote_subdirs_on(machine, pem)（连接参数与私钥由宿主解好）—— 加法 patch；0.2.2 = #78 远端目录浏览
 layer = "platform"         # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-env-ssh"
 

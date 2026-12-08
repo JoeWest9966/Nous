@@ -5214,3 +5214,52 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 （行为退回现状，不会更糟）；真嫌大就把 ②（`run_end` 瘦帧）捡起来，`wire.md` 事件表
 加一行即可。② 如果以后快照组装变贵（会话树扫描改流式），把补帧挪到 tokio 任务时要
 重新论证帧序 —— 现在的「同步读 = 落库顺序」就不成立了。
+
+## 2026-12-07 · #172 §3：SSH 机器的真相落元素库（`element-ssh` 组），`NOUS_MACHINES_FILE` 降为只读兼容
+
+**选了什么**：机器是**元素包**（组 id `element-ssh`、包 `kind:"machine"`），机器键 = 包 id；
+`GET /v1/machines` 的优先级是 **元素组 → `NOUS_MACHINES_FILE` → 内置两台**，同名冲突按元素为准
+但**显式**写进 `diagnostics[]`（`code:"machine_name_conflict"`）。私钥只存 `credential://<id>`
+引用（值在 `data/credentials.json`，#103 的家），元素正文出现私钥/密钥路径一律 400。
+`/v1/machines` 与 `GET /v1/fs/dirs?machine=` 走**同一份解析**（`server/src/machines.rs`），
+`env-ssh` 不再自己摸 `NOUS_MACHINES_FILE`（`remote_subdirs_on` 收已解好的连接参数）。
+
+**为什么**：票面 §3 要求「不新增一套 SSH 元素端点」，而机器表今天有两份（设备编目文件 +
+`env-ssh` 自己读文件）—— 同一个名字在两处解析，迟早一处连得上、一处连不上。把机器做成元素包后，
+`lock` / `base` 指纹 / `requestId` 幂等 / git 版本 / 引用计数全部复用现成的 CRUD，Desk 不用第二套
+写面；私钥引用与凭证包同一个键空间，删凭证时 `references` 能点名谁会 401。
+`NOUS_MACHINES_FILE` 不删，是因为**部署方**（j1900 的 unit）今天还在用它给机器编目；删了等于
+让线上编目凭空消失。冲突不静默（`diagnostics[]`）是因为「随机挑一份」正是这次要消灭的毛病。
+
+**反悔点**：① 若运维需要「机器地址本身也不能进 git」（元素库是私库、会提交），就把元素组降为可选、
+`NOUS_MACHINES_FILE` 回到首选，`wire.md` 的 `source` 优先级同步改 —— 判据是 `machines.rs::merge`
+的单元测试与 `wire.md` 那一节，改一处得改全部。② 若出现「同一台机器要按用途分多条连接参数」，
+那说明包 id 不够当机器键，此时引入 `alias` 键而不是允许同 id 两条（后者会破坏会话/模板的绑定稳定性）。
+
+## 2026-12-08 · #172 收口第一刀：会话 `machine/cwd` 真正落库并驱动工具执行；环境探测说真话
+
+**选了什么**：
+
+1. **建会话的 `machine` / `cwd` 落进 `pi.agent`**（以前只在 201 回包里，`GET /v1/sessions`
+   也没有这两个字段）。`configure_session` 原本就写这份文档，建会话只是没写。
+2. **生产 `CallMaterials` 改成异步**，每次工具调用前从 durable 读会话执行面：
+   `machine: null` 用本机；`Some` 用 `element-ssh` 编目解出的 SSH 机器。解析失败 /
+   编目里没有 → 这次调用结算成工具错误，**绝不静默回退本机**。
+3. **`GET /v1/environments` / `POST /v1/environments/probe`** 归 `env` 插件；宿主只注入
+   「这台引擎有哪些环境 / 怎么探测」。SSH probe 真跑一次远端 `true`；Gondolin 只查
+   Node / QEMU / `/dev/kvm` / 宿主脚本，**桥未接线就写 `gondolin_bridge_unwired`**，
+   不把前置条件满足当成可执行。
+
+**为什么**：服务器页上选了机器、会话行也显示机器名，但 `read/bash` 仍然在本机跑 ——
+这是 #172 前最坏的一种「假实现」：回包正确、副作用在错的地方。`CallMaterials::build`
+同步签名是根因：它拿不到 durable 的会话配置，只能读装配时的 cwd。改成异步后，
+执行面与请求面终于同源。
+
+**代价**：`CallMaterials` 是 `nous-sessions` 的公共 trait，改签名动了两个实现（server 与
+测试）；`SessionItem` 多两个字段，`GET /v1/sessions` 的夹具要跟着长。可接受 —— 这是把
+「会话配置」从回包装饰变成执行真相的必要一步。
+
+**反悔点**：① 如果以后工具执行频率高到每次读一遍 sqlite 成为热点，按 `conversation`
+缓存执行面，并在 `configure_session` 的提交观察者里失效；缓存未命中必须报错，不能退回本机。
+② Gondolin 执行桥接线后，把 `gondolin_bridge_unwired` 去掉、probe 增加真实 VM 启动检查；
+在那之前不能把 `status` 写成 `available`。

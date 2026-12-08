@@ -307,6 +307,9 @@
   fixture 的 `names` 覆盖全部 189 条活会话，`""` 只出现在建了没命名那一段。
 - `skills` / `template` / `thinkingLevels` / `extensions` 是**生效值**，不是请求值 —— 拿来画勾，
   别自己猜。引擎改这些字段，列表预览不受影响，只有详情面板受影响。
+- #172：`machine` / `cwd` 也是**生效值**，来自会话作用域的 `pi.agent` 文档（建会话时落库，
+  `POST /v1/sessions/:id/config` 可改）。`null` = 本机 / 装配根。工具执行面在**每次调用前**
+  读这一份；它不再只看装配时的默认 cwd（那是 #172 前的空实现）。
 
 ### GET /v1/stats/usage?from=&to=&group_by=day|model|conversation
 
@@ -1556,14 +1559,40 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 
 ### GET /v1/machines
 
-`{ at, machines: [{ name, user, port, ips: [{addr,label}], addr, note, tags }] }`。
+`{ at, source, machines: [...], items: [...], diagnostics, problems }`（`machines` 与 `items` 是同一份）。
 
-- #65：机器编目优先读 `NOUS_MACHINES_FILE` 给的 JSON；没有就用内置两台（形状不变）。
-
+- #172：来源优先级是 **`element-ssh` 元素组 → `NOUS_MACHINES_FILE`（只读兼容）→ 内置两台**。
+  内置表只在两个来源都空时出现。每条带 `source: "elements" | "file" | "builtin"`。
+- 元素来源的条目另有 `sourceElement`（`element-ssh/machine/<id>`）、`label`、`defaultCwd`、
+  `privateKeyRef`、`state`（`ok | problem`）；`name` 是**包 id**（机器键），不是显示名。
+- **同名冲突显式报**：元素与文件都有这个名字时按元素为准，冲突进
+  `diagnostics[]`（`code:"machine_name_conflict"`、`sources:["elements","file"]`）—— 不随机挑一份。
+- 组 / 包读不出来：`problems[]` 点名 `{element, field, problem}`，`missing[]` 列缺的引用；
+  同一组里读得出来的机器照列。文件坏是 `diagnostics[]`（`machine_file_unreadable`），不是静默退回。
+- `GET /v1/fs/dirs?machine=` 与这张表**同一份解析**（`element-ssh` 优先；私钥按
+  `privateKeyRef` 现解，不回显、不进日志）。
 - 没有 `machine` 字段 = **本机**。名字要和创建请求里的 `machine` 对得上。
 - 本库的静态编目不知道具体 `user` / `port` / `ips` / `addr`，就回 `null` / `[]` / `""` ——
   不编造地址。旧字段（`hostname` / `os` / `arch` / `triples` / `rustc` / `roles` /
   `annotations` / `items`）保留一版，客户端按任一套都能读到。
+
+### GET /v1/environments · POST /v1/environments/probe（#172）
+
+`GET` 回 `{ items: [...], diagnostics: [...] }`：**这一台** Nous 能提供的执行环境。
+Desk 不跨服务器汇总 —— 每台引擎各自一份。
+
+- 一条 `{ id, kind, machine, label, status, reasons }`；`kind` 只认 `local | ssh | gondolin`。
+- `id` 稳定（`local` / `ssh:<machine>` / `gondolin:<machine>`），不是数组下标。
+- `status` 只认 `available | unavailable | unknown`；`unknown` = 还没 probe（不是可用）。
+- `reasons[]` 是 `{code, message}`；SSH 机器来自机器编目（`element-ssh` 优先）。
+- Gondolin 条目逐项报**本机能验证的**前置条件（Node / QEMU / `/dev/kvm` / 宿主脚本路径）；
+  **执行桥未接线时 `gondolin_bridge_unwired` 在 reasons 里，绝不把「能探测」当成「能执行」**。
+
+`POST /v1/environments/probe`：body `{kind, machine?}`，**只读**探测（不装包、不拉镜像、
+不启动持久 VM、不改配置）。`ssh` 必须给 `machine`，`local` 不接受 `machine`（400）。
+回 `{kind, machine, status, checks: [{name, ok, detail}], reasons, probedAt}`。
+`ssh` 会真跑一次远端 `true`（5s 超时）；失败是 200 + `status:"unavailable"` + 原因，
+不是 404 / 500。机器不在编目 → 404；配置解不出来 → 409。
 
 ## 私库读写与发布（#75）
 
@@ -1837,6 +1866,27 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   （值只从 env 读，**不进 argv**），ssh-key 走临时 key 文件 + `GIT_SSH_COMMAND`，
   用完即删；`insecure_tls` 翻成 `-c http.<host>/.sslVerify=false`（按域，不是全局关 TLS）。
   引用的包**缺值 / 不存在 / ckind 读不出来** 一律 `kind:"auth-failed"`（不是 `unreachable`）。
+
+#### SSH 机器组（#172 §3）：`kind:"machine"`
+
+机器是**元素包**，不是新端点：组 id 固定 `element-ssh`，组里 `packages[]` 引用
+`kind:"machine"` 的包。
+
+```jsonc
+{ "id": "build-host", "name": "构建机", "kind": "machine",
+  "user": "builder", "host": "…", "port": 22, "defaultCwd": "/workspace",
+  "privateKeyRef": "credential://ssh-build-host" }
+```
+
+- **机器键是包 id**（`build-host`）：会话 / 模板 / `?machine=` 里写的就是它；显示名 `name`
+  只给人看，改它不动机器键（没有数组下标那种会漂的键）。
+- 必填 `user` / `host`；`port` 缺省 22；`defaultCwd` 必须绝对路径（缺省远端 `~`）。
+- **`privateKeyRef` 只认 `credential://<id>`**：值在 `data/credentials.json`（#103 的家）。
+  元素正文里出现 `privateKey` / `keyPath` 或 `PRIVATE KEY` 一律 **400** —— 私钥进 git
+  一次就擦不掉。
+- 未知字段原样透传；写面就是上一条的通用 CRUD（`lock` / `base` / `requestId` 全复用），
+  没有 `/v1/machines` 写端点、也没有 `/v1/machines/{id}`。
+- `host` 是地址，不带协议 / 路径 / 用户（`user` 有单独的键）。
 
 ### GET /v1/models/elements —— 模型入口组 → 编目
 

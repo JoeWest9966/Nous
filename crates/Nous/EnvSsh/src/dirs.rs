@@ -5,7 +5,7 @@
 
 use nous_env::{Context, FileErrorCode, FileSystem, FileKind};
 
-use crate::config::{machine, MachineError};
+use crate::config::{machine, Machine, MachineError};
 use crate::env::SshExecutionEnv;
 
 /// 远端目录浏览的失败分类，交给 server 映射 HTTP 状态。
@@ -23,9 +23,32 @@ pub enum RemoteDirsError {
     Other,
 }
 
-/// 按机器名浏览一个远端绝对目录。`path` 为空 = 远端 `cwd`（通常 `~`）。
+/// 按机器名浏览一个远端绝对目录（`NOUS_MACHINES_FILE` 那份编目）。
+///
+/// 宿主装配了元素库 / 凭证之后走 [`remote_subdirs_on`]：连接参数与私钥都由宿主解析好，
+/// 这条只剩「文件里有什么」的老路径。
 pub async fn remote_subdirs(
     machine_name: &str,
+    path: &str,
+    include_hidden: bool,
+    limit: usize,
+) -> Result<nous_env::BrowseDirs, RemoteDirsError> {
+    let config = machine(machine_name).map_err(|error| match error {
+        MachineError::Unknown => RemoteDirsError::MachineNotFound,
+        MachineError::Invalid => RemoteDirsError::Other,
+    })?;
+    // 密钥内容只从环境读，不进机器编目/日志/库；这里只在内存里过一手。
+    let pem = std::env::var("NOUS_SSH_KEY").ok().filter(|text| !text.trim().is_empty());
+    remote_subdirs_on(config, pem.as_deref(), path, include_hidden, limit).await
+}
+
+/// 用已经解好的连接参数浏览一个远端绝对目录。
+///
+/// `pem` 是 `credential://` 引用解出来的私钥（或 `NOUS_SSH_KEY` 兜底）；`None` = 走
+/// `keyPath` / agent。私钥只在这条调用里的内存中过一手，不落编目、不进日志。
+pub async fn remote_subdirs_on(
+    config: Machine,
+    pem: Option<&str>,
     path: &str,
     include_hidden: bool,
     limit: usize,
@@ -33,14 +56,7 @@ pub async fn remote_subdirs(
     if !path.is_empty() && !path.starts_with('/') {
         return Err(RemoteDirsError::RelativePath);
     }
-    let config = machine(machine_name).map_err(|error| match error {
-        MachineError::Unknown => RemoteDirsError::MachineNotFound,
-        MachineError::Invalid => RemoteDirsError::Other,
-    })?;
-
-    // 密钥内容只从环境读，不进机器编目/日志/库；这里只在内存里过一手。
-    let pem = std::env::var("NOUS_SSH_KEY").ok().filter(|text| !text.trim().is_empty());
-    let env = SshExecutionEnv::new(config, pem.as_deref())
+    let env = SshExecutionEnv::new(config, pem)
         .map_err(|error| RemoteDirsError::Unreachable(format!("ssh 环境不可用：{error}")))?;
     let address = if path.is_empty() { env.cwd().to_string_lossy().into_owned() } else { path.to_string() };
     let context = Context::new();

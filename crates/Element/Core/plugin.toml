@@ -1,6 +1,6 @@
 name = "Element_Core"
 vendor = "Element"
-version = "0.5.0"  # #103 凭证包（kind:"credential"）：值走 data/credentials.json、回包打码、保存前试探 —— 既有端点的行为扩展，minor；前两档：0.4.0 = 模块全名 elements → Element_Core（身份变更）
+version = "0.6.0"  # #172 §3：`element-ssh` 机器组（`kind:"machine"`）——写入内容闸（私钥只收 `credential://` 引用、host/user/port/cwd 校验）+ 只读投影；既有端点多一个 400 分支 → minor。前几档：0.5.0 = #103 凭证包（值走 data/credentials.json、回包打码、保存前试探）；0.4.0 = 模块全名 elements → Element_Core（身份变更）
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "element-core"
 

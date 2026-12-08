@@ -61,6 +61,10 @@ pub struct SessionItem {
     pub thinking_levels: Vec<String>,
     pub skills: Vec<String>,
     pub template: Option<String>,
+    /// 会话执行在哪台机器上（`pi.agent.machine`）；`None` = 本机。
+    pub machine: Option<String>,
+    /// 会话工作目录（`pi.agent.cwd`）；`None` = 装配根。
+    pub cwd: Option<String>,
     pub read_only: bool,
     pub busy: Option<String>,
     pub updated_at: Option<i64>,
@@ -142,8 +146,10 @@ pub fn render_sessions_with_levels(
                 .and_then(|model| model_levels.get(model))
                 .cloned()
                 .unwrap_or_default(),
-            skills: Vec::new(),
+            skills: agent.skills.clone(),
             template: templates.get(&id).cloned(),
+            machine: agent.machine.clone(),
+            cwd: agent.cwd.clone(),
             read_only: false,
             busy: busy(store, id)?,
             updated_at: latest_entry_timestamp(store, id)?,
@@ -366,8 +372,10 @@ pub fn render_sessions_query(
                 .and_then(|model| model_levels.get(model))
                 .cloned()
                 .unwrap_or_default(),
-            skills: Vec::new(),
+            skills: agent.skills.clone(),
             template: templates.get(id).cloned(),
+            machine: agent.machine.clone(),
+            cwd: agent.cwd.clone(),
             read_only: false,
             busy: busy_query(db, schema, *id)?,
             updated_at: latest_entry_timestamp_query(db, schema, *id)?,
@@ -479,9 +487,30 @@ fn agent_state_query(
             .get("thinkingLevel")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let machine = content
+            .get("machine")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|machine| !machine.is_empty())
+            .map(str::to_string);
+        let cwd = content
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let skills = content
+            .get("skills")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
         return Ok(AgentState {
             model,
             thinking_level,
+            machine,
+            cwd,
+            skills,
         });
     }
     Ok(AgentState::default())
@@ -962,11 +991,14 @@ pub(crate) fn legacy_session_state(
     Ok((names, pins, archived, templates))
 }
 
-/// 一份会话的 `pi.agent` 快照：模型与思考档位。
+/// 一份会话的 `pi.agent` 快照：模型、思考档位、执行环境与选中的技能。
 #[derive(Default)]
 struct AgentState {
     model: Option<String>,
     thinking_level: Option<String>,
+    machine: Option<String>,
+    cwd: Option<String>,
+    skills: Vec<String>,
 }
 
 fn agent_state(store: &ImportedStore, conversation_id: i64) -> Result<AgentState> {
@@ -987,9 +1019,30 @@ fn agent_state(store: &ImportedStore, conversation_id: i64) -> Result<AgentState
             .get("thinkingLevel")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let machine = content
+            .get("machine")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|machine| !machine.is_empty())
+            .map(str::to_string);
+        let cwd = content
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let skills = content
+            .get("skills")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
         return Ok(AgentState {
             model,
             thinking_level,
+            machine,
+            cwd,
+            skills,
         });
     }
     Ok(AgentState::default())

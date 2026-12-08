@@ -107,6 +107,8 @@ pub fn item(id: i64, name: &str) -> SessionItem {
         thinking_levels: vec![],
         skills: vec![],
         template: None,
+        machine: None,
+        cwd: None,
         read_only: false,
         busy: None,
         updated_at: None,

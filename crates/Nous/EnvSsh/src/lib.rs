@@ -16,8 +16,8 @@ pub mod key;
 pub mod mux;
 pub mod remote;
 
-pub use config::{machine, Machine, MachineError, MACHINES_FILE_ENV};
-pub use dirs::{remote_subdirs, RemoteDirsError};
+pub use config::{machine, machine_from_value, Machine, MachineError, MACHINES_FILE_ENV};
+pub use dirs::{remote_subdirs, remote_subdirs_on, RemoteDirsError};
 pub use env::SshExecutionEnv;
 pub use key::TemporaryKey;
 pub use mux::Mux;

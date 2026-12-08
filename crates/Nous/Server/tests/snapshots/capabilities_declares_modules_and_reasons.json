@@ -7,7 +7,7 @@
   "modules": [
     {
       "name": "Sessions",
-      "version": "0.15.0",
+      "version": "0.15.1",
       "kind": "编译期",
       "layer": "app",
       "required": true,
@@ -43,7 +43,7 @@
     },
     {
       "name": "env",
-      "version": "0.3.4",
+      "version": "0.4.0",
       "kind": "编译期",
       "layer": "platform",
       "required": true,
@@ -53,7 +53,9 @@
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
-        "GET /v1/fs/dirs"
+        "GET /v1/fs/dirs",
+        "GET /v1/environments",
+        "POST /v1/environments/probe"
       ]
     },
     {
@@ -309,13 +311,13 @@
     },
     {
       "name": "Device",
-      "version": "0.15.1",
+      "version": "0.15.2",
       "kind": "编译期",
       "layer": "app",
       "required": true,
       "crate": "`nous-device`",
       "vendor": "Nous",
-      "description": "#65：从 server 提成独立插件；自带 10 条端点（机器 / 模型三件套 / `device` / `POST /v1/modules/:name/enabled` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**；模块开关只挡新请求，不停后台循环（L2）",
+      "description": "#65：从 server 提成独立插件；自带 10 条端点（机器 / 模型三件套 / `device` / `POST /v1/modules/:name/enabled` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**；模块开关只挡新请求，不停后台循环（L2）。#172 §3.2：`/v1/machines` 的编目（`element-ssh` → `NOUS_MACHINES_FILE` → 内置）由宿主装配，插件只投影；同名冲突进 `diagnostics[]`",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
@@ -401,13 +403,13 @@
     },
     {
       "name": "Element_Core",
-      "version": "0.5.0",
+      "version": "0.6.0",
       "kind": "编译期",
       "layer": "app",
       "required": false,
       "crate": "`element-core`",
       "vendor": "Element",
-      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素；8 条端点自带 handler（`crates/Element/Core/src/routes.rs`）",
+      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素；8 条端点自带 handler（`crates/Element/Core/src/routes.rs`）；#172 §3：`element-ssh` 机器组约定（`kind:\"machine\"`）与只读投影在同一 crate（`src/machines.rs`），私钥只收 `credential://` 引用",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [

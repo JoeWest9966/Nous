@@ -10,3 +10,10 @@
 
 **不负责**：不做模型编目投影（那在 element-models），也不做 git 发布（那在 repo）；
 凭证值的存取、试探与 git 注入都在 `nous_repo::credentials`（这里只管元素库那一半）。
+
+包里还有一种 `kind: "machine"`（#172 §3）：SSH 机器。约定组 id 是 `element-ssh`，
+组里 `packages[]` 引用机器包；**机器键是包 id**（`name` 只给人看），`host` / `user` /
+`port` / `defaultCwd` 是连接参数，`privateKeyRef` **只收 `credential://<id>`** ——
+私钥值在 data 根的 `credentials.json`，元素正文里出现私钥或密钥路径一律 400。
+机器包不在本 crate 里另开端点：写面走通用 CRUD，读面由 `GET /v1/machines` 投影
+（`src/machines.rs` 只做投影与内容闸，不联网、不连 SSH）。

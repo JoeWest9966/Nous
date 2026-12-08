@@ -27,6 +27,7 @@ pub mod error;
 pub mod extensions;
 pub mod host;
 pub mod meta;
+pub mod machines;
 pub mod models;
 pub mod plugins;
 pub mod plugin_versions;
