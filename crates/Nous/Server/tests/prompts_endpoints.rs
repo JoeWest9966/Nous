@@ -35,8 +35,10 @@ async fn prompts_lists_real_directories_and_names_an_unconfigured_default() {
     fs::create_dir_all(root.join("写作/alpha")).unwrap();
     fs::write(root.join("写作/alpha/PROMPT.md"), "alpha body").unwrap();
     fs::write(root.join("写作/alpha/nous.json"), json!({"description": "A", "category": ["别的"]}).to_string()).unwrap();
-    // kind 根直下 = 未分类（缺 PROMPT.md → problem 里点名缺什么）。
+    // kind 根直下 = 未分类；有清单、缺 PROMPT.md → problem 里点名缺什么
+    // （空目录在合仓后是「类别目录」，不算条目）。
     fs::create_dir_all(root.join("beta")).unwrap();
+    fs::write(root.join("beta/nous.json"), json!({"summary": "缺正文"}).to_string()).unwrap();
     fs::write(root.join("settings.json"), json!({"default": "alpha"}).to_string()).unwrap();
 
     let body = get_prompts(&root).await;
