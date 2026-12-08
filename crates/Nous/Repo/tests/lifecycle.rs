@@ -109,7 +109,7 @@ fn archive_records_the_category_origin_and_restore_puts_the_entry_back() {
         "工程/x/SKILL.md",
         b"---\nname: x\ndescription: t\n---\nbody\n",
     );
-    write_and_publish(&repo, "工程/x/nous.json", br#"{"name":"x","category":["工程"]}"#);
+    write_and_publish(&repo, "工程/x/nous.json", r#"{"name":"x","category":["工程"]}"#.as_bytes());
 
     repo.archive("x", None).unwrap();
     assert!(!f.root.join("工程/x").exists(), "归档要把条目搬出类别目录");
