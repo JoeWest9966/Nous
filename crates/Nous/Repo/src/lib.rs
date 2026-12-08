@@ -19,9 +19,9 @@ mod views;
 
 pub use credentials::{CredentialKind, ProbeFailure, Spec, Store, MASK};
 pub use entries::{
-    check_name, check_path, create_entry, duplicate_entry, list_entry_files, publish_entry,
-    read_text, require_entry, write_text, Duplicate, EntryFile, Published, Skeleton, MAX_FILES,
-    MAX_NAME, RESERVED,
+    check_category, check_name, check_path, create_entry, duplicate_entry, entry_category,
+    entry_rel, entry_rels, list_entry_files, publish_entry, read_text, require_entry, write_text,
+    Duplicate, EntryFile, Published, Skeleton, MAX_FILES, MAX_NAME, RESERVED,
 };
 pub use error::{Refusal, RepoError, Result, PATH_GONE_KIND, PATH_GONE_MESSAGE};
 pub use git::materialize_head_dir;
