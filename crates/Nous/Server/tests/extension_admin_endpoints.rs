@@ -97,6 +97,9 @@ fn install_runnable(root: &Path, name: &str, binary: &Path) -> std::sync::Arc<li
     std::fs::create_dir_all(&prompts).unwrap();
     let mut config = library_extend::RuntimeConfig::new(root, artifacts);
     config.isolation.enabled = false;
+    // 与生产同一套装配：删除名单在数据根（`<base>/data/extend/deleted.json`），
+    // 由垃圾站的父目录推导；不设的话 runtime 只读旧位置，卸载后就看不见 absent。
+    config.deleted_file = library_extend::deleted_file(&root.parent().unwrap().join("data/extend-trash"));
     config.handles.insert("prompts".into(), library_extend::HandleValue::dir(prompts));
     let runtime = library_extend::Runtime::new(config);
     runtime.start_all();
@@ -119,6 +122,9 @@ fn install_runnable_artifacts_only(root: &Path, binary: &Path) -> std::sync::Arc
     std::fs::create_dir_all(&prompts).unwrap();
     let mut config = library_extend::RuntimeConfig::new(root, artifacts);
     config.isolation.enabled = false;
+    // 与生产同一套装配：删除名单在数据根（`<base>/data/extend/deleted.json`），
+    // 由垃圾站的父目录推导；不设的话 runtime 只读旧位置，卸载后就看不见 absent。
+    config.deleted_file = library_extend::deleted_file(&root.parent().unwrap().join("data/extend-trash"));
     config.handles.insert("prompts".into(), library_extend::HandleValue::dir(prompts));
     let runtime = library_extend::Runtime::new(config);
     runtime.start_all();
