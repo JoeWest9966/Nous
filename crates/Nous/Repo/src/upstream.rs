@@ -2084,6 +2084,7 @@ impl Upstream {
             return Err(RepoError::BadRequest("compare 的 path 不能空".into()));
         }
         // 本地这条住在哪个相对目录（类别化后不再等于条目名）。
+        let adopted = self.find_adopted(source, home);
         let local_name = adopted.unwrap_or_else(|| {
             Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
         });
