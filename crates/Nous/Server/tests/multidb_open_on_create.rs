@@ -25,16 +25,20 @@ use tower::ServiceExt;
 
 /// 判据用的组装根工厂：faux provider（不解析真凭证）+ 空工具表。
 fn faux_factory() -> RuntimeFactory {
-    Arc::new(|session: Arc<Session>, _id: &str| {
-        let provider = pi_ai::providers::faux::FauxProvider::new(
-            pi_ai::providers::faux::FauxScript::new(),
-        );
-        let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> =
-            Arc::new(BTreeMap::new());
-        Ok(nous_server::runtime::assemble_with_provider(
-            provider, tools, session,
-        ))
-    })
+    Arc::new(
+        |session: Arc<Session>,
+         _id: &str|
+         -> std::result::Result<nous_server::runtime::AssembledRuntime, String> {
+            let provider = pi_ai::providers::faux::FauxProvider::new(
+                pi_ai::providers::faux::FauxScript::new(),
+            );
+            let tools: Arc<BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>> =
+                Arc::new(BTreeMap::new());
+            Ok(nous_server::runtime::assemble_with_provider(
+                provider, tools, session,
+            ))
+        },
+    )
 }
 
 async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {

@@ -90,9 +90,14 @@ pub struct AppState {
     module_toggles: Arc<nous_device::toggles::ModuleToggles>,
     /// 启动期折好的 (method, path) → module 表，middleware 请求期只查它。
     route_owners: Arc<crate::module_toggles::RouteOwners>,
-    /// 多库（#176）：`dbId → DatabaseRuntime`。**本票不动路由语义**，旧路由仍只服务
-    /// `default`（其余库的 runtime 在这里备命，等 #177 长 scoped 路由）。
-    databases: Arc<std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>>>,
+    /// 多库（#176/#180）：`dbId → DatabaseRuntime`。**运行期可变**（建库即开即用 / 删库
+    /// 下线）：用 `RwLock` 而不是整份换 `Arc<BTreeMap>`，因为 `for_database` 造的按库视图只
+    /// `clone` 这一个 `Arc` 就与宿主共享同一张库表。
+    databases:
+        Arc<std::sync::RwLock<std::collections::BTreeMap<String, Arc<crate::databases::DatabaseRuntime>>>>,
+    /// #180：运行期开库器（建库 / 改名后的新 id 要在**不重启**的情况下接进库表）。
+    /// `None` = 只读装配 / 测试 router：那时建库只进清单，scoped 路由如实回 503。
+    opener: Option<Arc<crate::databases::DatabaseOpener>>,
     /// 库清单引擎（`data-databases`，一份进程一份）。`GET/POST/PATCH/DELETE /v1/databases`
     /// 的宿主句柄；`None` = 未装配（测试 router / 只读装配）。
     databases_engine: Option<Arc<std::sync::Mutex<data_databases::Databases>>>,
@@ -146,6 +151,7 @@ impl AppState {
             module_toggles: self.module_toggles.clone(),
             route_owners: self.route_owners.clone(),
             databases: self.databases.clone(),
+            opener: self.opener.clone(),
             databases_engine: self.databases_engine.clone(),
             default_db: self.default_db.clone(),
             db_views: self.db_views.clone(),
@@ -189,7 +195,8 @@ impl AppState {
             signals: Arc::new(pi_durable::tasks::signals::StaticSignalRegistry::empty()),
             module_toggles: Arc::new(nous_device::toggles::ModuleToggles::default()),
             route_owners: Arc::new(crate::module_toggles::RouteOwners::from_declarations(&crate::plugins::declarations())),
-            databases: Arc::new(std::collections::BTreeMap::new()),
+            databases: Arc::new(std::sync::RwLock::new(std::collections::BTreeMap::new())),
+            opener: None,
             databases_engine: None,
             default_db: "default".to_string(),
             db_views: std::collections::BTreeMap::new(),
@@ -700,7 +707,7 @@ impl AppState {
     ///
     /// 已在表里 = 什么都不做（幂等）。没装开库器 = 明确报错（调用方如实记日志，
     /// scoped 路由随后回 503，不假装空数据）。
-    pub async fn open_database(&self, db_id: &str) -> Result<(), String> {
+    pub async fn open_database(&self, db_id: &str) -> std::result::Result<(), String> {
         if self.database(db_id).is_some() {
             return Ok(());
         }
