@@ -545,11 +545,18 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         // 3s 在 CI 上会偶发：这个 binary 里 13 个判据并行跑，每个都起自己的
         // tokio runtime + sqlite，2026-12-08 在 2 核 runner 上连挂三次（同一提交
         // 另一次却全绿）。外层 8s 截止仍然在，这里只放宽单帧等待，不改判据语义。
-        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
-            .await
-            .expect("帧 10 秒内到")
-            .expect("流不该先关")
-            .expect("块可读");
+        let chunk = match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+            Ok(chunk) => chunk.expect("流不该先关").expect("块可读"),
+            Err(_) => {
+                // 失败时把已到的帧打出来：这个判据在 CI 上偶发挂，光看「超时」分不清
+                // 是缺 message_end 还是缺 #170 那帧 snapshot。
+                eprintln!(
+                    "帧超时：已到 {:?}",
+                    seen.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>()
+                );
+                panic!("帧 10 秒内到: Elapsed(())");
+            }
+        };
         for line in String::from_utf8(chunk.to_vec()).unwrap().lines() {
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(frame) = serde_json::from_str::<Value>(data) {
