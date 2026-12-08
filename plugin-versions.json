@@ -1,6 +1,6 @@
 {
  "release": "0.1.52",
- "generatedAt": "2026-12-07T10:19:14Z",
+ "generatedAt": "2026-12-08T04:44:19Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -95,12 +95,12 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.7.3"
+   "version": "0.7.4"
   },
   {
    "name": "Sessions",
    "crate": "nous-sessions",
-   "version": "0.15.0"
+   "version": "0.15.1"
   },
   {
    "name": "Skill",
@@ -150,7 +150,7 @@
   {
    "name": "durable",
    "crate": "pi-durable",
-   "version": "0.7.2"
+   "version": "0.7.3"
   },
   {
    "name": "env",

@@ -1,6 +1,6 @@
 name = "Server"
 vendor = "Nous"
-version = "0.7.3"  # #172 §3：装配机器编目（element-ssh → NOUS_MACHINES_FILE → 内置）并把 /v1/fs/dirs?machine= 改成同一份解析（#172 第一刀：无新端点，patch）； 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8；#117 装配 trigger-core 的第三条宿主能力 combo_roots；#116 评审修复只动 tests/ext_rollback_endpoints.rs（大写 hex → 400、404 文案逐字、filesChanged 四条、空串带键），无契约变更 → patch；#113 评审收口：续写起轮归位 sessions（resume_orphan）、接管屏障与时钟去重（都动实现）；0.6.0 = #116 扩展回滚端点的判据落进来（新端点归 Repo，Server 侧只多测试与端点登记）；0.5.1 只动测试（root 死字段的断言）；0.5.0 合并两条 minor：Element_Core 模块改名（manifest 身份行变了）+ 装配 AboutME_ModuleRelationshipNetwork 的端点；0.3.30 含 Library vendor 迁移 + Models 改名；0.5.2 只接 readme 白名单到盘上全集（#97 任务 A））；0.6.2 = #122 装配根读 `NOUS_TAKEOVER_WINDOW_MS` / `NOUS_TAKEOVER_MAX_ATTEMPTS`（没有新端点，patch）；0.6.3 = #123 装配附件库（`with_resources`）+ capabilities 加法键 `resources`（无新端点，patch；规则 8 的 minor 是「端点契约新增 / 改形状 / 改状态码 / 改字段名、capability 或 layer 改名、删端点」；加法键没动既有端点形状也没改名，按 patch）；0.7.0 = #129 真装配的 `GET /v1/models` 从**已绑定供应商运行时**投影（不再是空编目）：`items[]` 带 `input` 能力位、解不出密钥的供应商不在清单里、`default` 必须在 `items` 里否则回 null（wire 形状加一个字段 + 行为变更 → minor；0.7.2 = #168 追加 faux 场景 `context-edit`（上下文排除 / 恢复的可写现场）+ `tests/faux_scenarios.rs` / `tests/context_edit_sse.rs` 判据；场景不是产品功能、端点与 wire 形状不变 → patch）
+version = "0.7.4"  # 0.7.4 = #172 收口：会话 machine/cwd 落 pi.agent + 生产 CallMaterials 按会话选 SSH/本机 + 环境探测（行为修正，patch）
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-server"
 

@@ -1,6 +1,6 @@
 name = "Sessions"
 vendor = "Nous"
-version = "0.15.0"  # 0.15.0 = #167 新增 `POST /v1/sessions/{id}/context/exclusions`（context-edit 的 HTTP 面：200/幂等/400+`gaps`/404/忙时 409），端点契约新增 → minor；0.14.0 = #159 ②：宿主侧 CommitSink（写走 Session::commit；新增公开模块 ext_store → minor）；0.13.0 = #139 B2 新增 `POST /v1/tasks/:id/signal`（signal 投递端点，新端点 → minor）；0.12.2 = #142 B5 工具任务每调用环境接缝（CallMaterials / HarnessOptions.env）；0.12.1 = #130 `POST /v1/sessions/:id/config` 的回包带上 `id`（`ConfigResult.id` 一直带着它，搬端点时丢了；加法键不改既有字段 → patch）；0.12.0 = #99 全名 sessions → Sessions、十七端点搬进本插件（minor）；#113 起轮先建 pi.live、partial 节拍 100ms（开始发 message_update 帧）、trait 加 takeover_orphans（minor）；0.11.0 #113 评审收口：resume_orphan 起轮入口（新公开面 minor）、TurnRuntime.clock 必填、续写基线；0.11.1 = #122 `reclaim_orphans` / `takeover_orphans` 收 `TakeoverLimits` 参数（实现改动，patch）；0.12.0 = #123 附件三条端点（新端点 → minor）
+version = "0.15.1"  # 0.15.1 = #172：CallMaterials::build 异步化（每次工具调用前读会话执行面）；无端点形状变化 → patch
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "nous-sessions"
 
