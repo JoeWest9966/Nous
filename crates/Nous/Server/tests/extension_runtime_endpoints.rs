@@ -167,8 +167,8 @@ fn start_server(root: &Path, port: u16) -> Server {
         .spawn()
         .expect("spawn nous-app");
     // 起不来的时候必须能看见它为什么死：stderr 攒在管道里，panic 时一次性打出来。
-    // （不读管道还有一个隐患：写满 64KB 会把子进程阻塞在 write 上。）
-    let mut stderr = child.stderr.take();
+    // **不 take**：take 走再 return 会让管道句柄 drop，子进程下一次写 stderr 就 EPIPE 死掉
+    // （真撞过：服务器起来了，第一个请求就连不上）。
     let base = format!("http://127.0.0.1:{port}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
@@ -181,7 +181,7 @@ fn start_server(root: &Path, port: u16) -> Server {
     }
     let _ = child.kill();
     let mut why = String::new();
-    if let Some(pipe) = stderr.as_mut() {
+    if let Some(pipe) = child.stderr.as_mut() {
         use std::io::Read;
         let _ = pipe.read_to_string(&mut why);
     }
