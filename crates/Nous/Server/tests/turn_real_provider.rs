@@ -572,7 +572,11 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         assert!(seen.iter().any(|(kind, _)| kind == expected), "缺 {expected}：{seen:?}");
     }
     let end_at = seen.iter().position(|(kind, _)| kind == "message_end").expect("message_end 已收");
-    let snap_at = seen.iter().position(|(kind, _)| kind == "snapshot").expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
+    // 同 settled：要的是**最后一帧** snapshot（run 离场补的那帧），不是中途那些。
+    let snap_at = seen
+        .iter()
+        .rposition(|(kind, _)| kind == "snapshot")
+        .expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
     assert!(snap_at > end_at, "补帧必须在增量之后：{seen:?}");
     let snapshot = &seen[snap_at].1;
     assert!(
