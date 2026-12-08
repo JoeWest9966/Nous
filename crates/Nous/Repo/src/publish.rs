@@ -670,6 +670,8 @@ pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     let names = git::git_ok(root, &["show", "--pretty=format:", "--name-only", hash])?;
     let mut files = Vec::new();
     for path in lines(&names) {
+        // `show --name-only` 是仓库根相对的：去掉 kind 前缀，回执才是仓根相对。
+        let path = git::strip_prefix(root, &path);
         let parent = format!("{hash}^:{path}");
         let blob = format!("{hash}:{path}");
         let before = git::git_ok(root, &[&parent]).unwrap_or_default();
@@ -712,7 +714,7 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
 /// 某个提交里的 `<rel>/nous.json`（`rel` 是仓内相对目录；读不到 / 不是 JSON /
 /// 已删除 → `None`）。触发器的调用方直接传条目目录名。
 fn manifest_at(root: &Path, hash: &str, rel: &str) -> Option<serde_json::Value> {
-    git::git(root, &["show", &format!("{hash}:{rel}/nous.json")])
+    git::git(root, &["show", &format!("{hash}:{}", git::repo_path(root, &format!("{rel}/nous.json")))])
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
@@ -784,7 +786,7 @@ pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackRe
 
     let prefix = format!("{rel}/");
     // 第 1 步：checkout **之前**的工作树 vs 目标提交（含回滚前就脏、且会被覆盖的那些）。
-    let diff_before = git::git_ok(root, &["diff", "--name-only", hash, "--", &prefix])?;
+    let diff_before = git::git_ok(root, &["diff", "--name-only", "--relative", hash, "--", &prefix])?;
     let mut files_changed: Vec<String> = diff_before
         .lines()
         .map(str::trim)
@@ -799,7 +801,12 @@ pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackRe
     // 那些已经被 checkout 写成旧版，删掉就把回滚做成了删除。
     let tracked_at = |rev: &str| -> Result<std::collections::BTreeSet<String>> {
         let out = git::git_ok(root, &["ls-tree", "-r", "--name-only", rev, "--", &prefix])?;
-        Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| git::strip_prefix(root, line))
+            .collect())
     };
     let in_target = tracked_at(hash)?;
     let in_head = tracked_at("HEAD")?;
@@ -827,7 +834,7 @@ fn commit_exists(root: &Path, hash: &str) -> bool {
 
 /// 这条提交的树里有没有 `<name>/`（没有 = 「该扩展的那一版」不存在，不是空目录）。
 fn path_in_commit(root: &Path, hash: &str, name: &str) -> bool {
-    git::git(root, &["cat-file", "-e", &format!("{hash}:{name}")])
+    git::git(root, &["cat-file", "-e", &format!("{hash}:{}", git::repo_path(root, name))])
         .is_ok_and(|output| output.status.success())
 }
 

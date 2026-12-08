@@ -50,6 +50,35 @@ pub(crate) fn git_with(root: &Path, args: &[&str], extra: &[(String, String)]) -
     Ok(output)
 }
 
+/// 这个仓根在它所属 git 工作树里的前缀（`Skill/` / `Prompt/`；仓根就是工作树根时是空串）。
+///
+/// 合仓后三种内容共用一个 git 仓：`Repo::root` 是 kind 目录，而 git 的输出路径
+/// （`status --porcelain` / `ls-tree` / `show --name-only`）默认是**仓库根**相对的，
+/// `git show <rev>:<path>` 的 path 也必须是仓库根相对。这两类地方都要过这一层，
+/// 否则会写出 `Skill/Skill/工程/...` 这种不存在的路径（真撞过）。
+pub(crate) fn prefix(root: &Path) -> String {
+    git_ok(root, &["rev-parse", "--show-prefix"])
+        .map(|out| out.trim_end_matches('\n').to_string())
+        .unwrap_or_default()
+}
+
+/// 把仓根相对的路径换成**仓库根**相对的路径（`工程/x` → `Skill/工程/x`）。
+/// 已经带前缀（老调用点传全路径）时原样返回。
+pub(crate) fn repo_path(root: &Path, rel: &str) -> String {
+    let prefix = prefix(root);
+    if prefix.is_empty() || rel.starts_with(&prefix) {
+        rel.to_string()
+    } else {
+        format!("{prefix}{rel}")
+    }
+}
+
+/// 把 git 输出的仓库根相对路径换成仓根相对路径（`Skill/工程/x` → `工程/x`）。
+pub(crate) fn strip_prefix(root: &Path, path: &str) -> String {
+    let prefix = prefix(root);
+    path.strip_prefix(&prefix).unwrap_or(path).to_string()
+}
+
 pub(crate) fn git_ok(root: &Path, args: &[&str]) -> Result<String> {
     git_ok_with(root, args, &[])
 }

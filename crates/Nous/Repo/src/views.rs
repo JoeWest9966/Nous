@@ -49,7 +49,7 @@ fn ahead_count(root: &Path) -> usize {
 
 fn unpushed_names(root: &Path) -> String {
     for range in ["@{upstream}..HEAD", "refs/remotes/origin/main..HEAD", "refs/remotes/origin/master..HEAD"] {
-        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range]) {
+        if let Ok(out) = git::git_ok(root, &["log", "--relative", "--name-only", "--pretty=format:", range]) {
             if !out.trim().is_empty() { return out; }
         }
     }
@@ -82,7 +82,7 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 
 /// tracked 未提交 / 未跟踪 / 已提交没推（`aheadCommits`）三种状态，按单元（顶层目录）分组。
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
-    let porcelain = git::git_ok(root, &["status", "--porcelain"])?;
+    let porcelain = git::git_ok(root, &["status", "--porcelain", "--relative"])?;
     let ahead = ahead_count(root);
     let rels = crate::entries::entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
@@ -206,6 +206,7 @@ pub fn entry_draft_counts(
                 let Some(_mode) = fields.next() else { continue };
                 let Some(_kind) = fields.next() else { continue };
                 let Some(sha) = fields.next() else { continue };
+                let path = &git::strip_prefix(root, path);
                 if rels.values().any(|rel| path == rel || path.starts_with(&format!("{rel}/"))) {
                     published.insert(path.to_string(), sha.to_string());
                 }
@@ -269,7 +270,7 @@ pub fn remote_url(root: &Path) -> Result<Option<String>> {
 pub fn pending_diff(root: &Path, path: &str) -> Result<Diff> {
     let safe = crate::files::safe_path(root, path)?;
     // 契约里 `before` 是字符串（`wire.md`：`{before, after}` 全文）：HEAD 里没有就是空串。
-    let before = git::content_at(root, "HEAD", path).unwrap_or_default();
+    let before = git::content_at(root, "HEAD", &git::repo_path(root, path)).unwrap_or_default();
     let after = std::fs::read_to_string(safe).unwrap_or_default();
     Ok(Diff { before, after })
 }
@@ -286,7 +287,7 @@ pub fn history_diff(root: &Path, name: &str, hash: &str, path: &str) -> Result<D
     }
     let rel = crate::entries::entry_rel(root, name.trim().trim_matches('/'))
         .ok_or_else(|| crate::RepoError::NotFound(format!("仓库里没有这个条目：{name}")))?;
-    let full = format!("{rel}/{path}");
+    let full = git::repo_path(root, &format!("{rel}/{path}"));
     let before = git::content_at(root, &format!("{hash}^"), &full).unwrap_or_default();
     let after = git::content_at(root, hash, &full).unwrap_or_default();
     Ok(Diff { before, after })
