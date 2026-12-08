@@ -1779,6 +1779,8 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 | `DELETE /v1/elements/{kind}/{id}` | `?base=&requestId=` → 删掉并提交；锁着 423 |
 | `POST /v1/elements/{kind}/{id}/lock` | `{ locked, base?, requestId? }` → 上锁 / 解锁 |
 | `POST /v1/elements/push` | 手动补推 → `{ kind:"elements", pushed, repo }` |
+| `GET /v1/elements/{kind}/{id}/media` | 包素材清单 → `{ kind:"media", id, declaredCount, format, consistent, items[], pick }` |
+| `GET /v1/elements/{kind}/{id}/media/{name}` | 一张素材的字节（二进制 + `etag` / `content-type` / `cache-control`） |
 
 - `{kind}` 只认 `groups` / `packages`（单数 `group` / `package` 也收）；别的 400，不猜。
 - 一条元素：`{ kind, id, fields, etag, state, detail }`。`fields` 是整份 JSON（含未知字段）；
@@ -1862,6 +1864,52 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   （值只从 env 读，**不进 argv**），ssh-key 走临时 key 文件 + `GIT_SSH_COMMAND`，
   用完即删；`insecure_tls` 翻成 `-c http.<host>/.sslVerify=false`（按域，不是全局关 TLS）。
   引用的包**缺值 / 不存在 / ckind 读不出来** 一律 `kind:"auth-failed"`（不是 `unreachable`）。
+
+#### 包素材（`media/`）与挑图公式（v1）
+
+素材是包的附带数据：`{NOUS_ELEMENTS}/media/<包 id>/<文件名>`，二进制，跟那份包 JSON
+同仓、同一次 git 提交。**只读** —— 没有上传端点（素材只经 git 提交；`Repo::write_file`
+的 `check_text` 本来就拒二进制）。组没有素材：组的 JSON 只是一份引用清单。
+
+| 端点 | 回包 |
+|---|---|
+| `GET /v1/elements/{kind}/{id}/media` | `{ kind:"media", id, declaredCount, format, consistent, items[{name,bytes,etag}], pick:{version,available} }` |
+| `GET /v1/elements/{kind}/{id}/media/{name}` | 二进制 + `content-type`（按扩展名）/ `etag`（sha256 hex，带引号）/ `cache-control: public, max-age=60` / `x-content-type-options: nosniff` |
+
+- `{kind}` 只认 `packages`；`groups` → 404 `{error:"组没有素材…"}`。
+- 包不存在 → 404（「没有这份包」）；包在但还没拷素材 → 200 + `items:[]`（不是错误）。
+- `declaredCount` / `format` 来自包 JSON 的 `media` 块 `{count, format}`；`consistent` =
+  声明数 == 实际文件数。**不改写声明** —— 少拷一张就该被看见，不是静默对齐。
+- 清单只收 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` 的文件名；`.` 开头的临时文件不列。
+- 名字出格（`..` / 以 `.` 开头 / 非法字符）→ 400；路径再经 `nous_repo::files::safe_path`
+  （符号链接也逃不出仓根）。
+- 素材文件名是 `{index:04}.{format}`（四位零填充）。
+- 认不出的扩展名回 `application/octet-stream` —— 不猜 `image/*`。
+
+**挑图公式 v1（两端必须逐字节一致）**：
+
+```text
+h     = sha256(bytes(包 id) ‖ 0x00 ‖ bytes(seed))   # 单个 0x00 作分隔，两者都非空
+index = u64::from_be_bytes(h[0..8]) % declaredCount  # 大端
+name  = format!("{index:04}.{format}")
+```
+
+- `declaredCount == 0` / 包 id 空 / `media` 块缺失 → 挑不出图（客户端显示占位符，
+  **不猜第一张**）。
+- `seed` 由消费方给：会话用 `sessionId`，模板 / 触发器 / 扩展用各自的稳定 id。
+  同一个 `(包 id, seed)` 在任何一端都得挑出同一张图 —— 客户端复刻公式时拿下面这组金矢量
+  做单测（`crates/Element/Core/src/media.rs` 的 `pick::GOLDEN`，改了公式 = 新版本，
+  **不原地改**）：
+
+```text
+["robohash-robots","sess-1",120]      = 77    -> 0077.png
+["robohash-robots","sess-2",120]      = 20    -> 0020.png
+["robohash-robots","",120]            = 83    -> 0083.png
+["robohash-robots","sess-1",1]        = 0     -> 0000.png
+["robohash-cats","sess-1",64]         = 52    -> 0052.png
+["robohash-robots","会话-中文",120]    = 97    -> 0097.png
+["robohash-robots","sess-1",999]      = 995   -> 0995.png
+```
 
 ### GET /v1/models/elements —— 模型入口组 → 编目
 

@@ -1,4 +1,4 @@
-//! 本插件自己的 8 条端点：`/v1/elements*`（组 / 包的读写与锁）。
+//! 本插件自己的 10 条端点：`/v1/elements*`（组 / 包的读写与锁，外加包的素材只读两条）。
 //!
 //! Magento 2 那种「模块自带 controller」：handler 住在插件里，插件不认识 `server` 的
 //! `AppState`，只声明它需要什么（[`Host`]：元素库私库），由宿主实现并注入。
@@ -14,12 +14,18 @@
 //! - **写一次提交一次**：落盘 → 提交 → 尽力推，全在 [`crate::put`] / [`crate::remove`] /
 //!   [`crate::set_lock`] 里；这一层只做 HTTP ↔ 领域类型的翻译。
 //!
-//! 时钟：本插件的 8 条端点一条都不看时钟（没有 `at` 参数，git 提交时间由 `nous-repo` 取）。
+//! 时钟：本插件的端点一条都不看时钟（没有 `at` 参数，git 提交时间由 `nous-repo` 取）。
+//!
+//! 素材那两条（`/media`、`/media/{name}`）是**只读**的：素材只能走 git 提交，
+//! 不开上传（见 `crate::media` 开头）。回包是二进制，不是 JSON —— 这两条不复用
+//! [`EndpointResult`]。
 
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::Response;
 use axum::routing::{get, post, put as put_route};
 use axum::Json;
 use nous_repo::{Pushed, Repo};
@@ -543,6 +549,78 @@ async fn push<H: Host + Clone + Send + Sync + 'static>(
     })))
 }
 
+/// 素材只挂在包下：组里只有一份引用清单，没有二进制。
+fn require_packages(kind: Kind) -> std::result::Result<(), HttpRefusal> {
+    match kind {
+        Kind::Packages => Ok(()),
+        Kind::Groups => Err(HttpRefusal::not_found(
+            "组没有素材：media/ 只挂在包下（组的 JSON 只是一份引用清单）",
+        )),
+    }
+}
+
+/// `GET /v1/elements/{kind}/{id}/media`：一个包的素材清单（详情页预览用）。
+///
+/// 包不存在 = 404（**不是**空清单）；包在但还没拷素材 = 200 + `items: []`。
+/// `consistent:false` = 包 JSON 声明的 `media.count` 跟实际文件数不符 —— 如实报，不改。
+async fn media_list<H: Host + Clone + Send + Sync + 'static>(
+    State(host): State<H>,
+    Path((kind, id)): Path<(String, String)>,
+) -> EndpointResult {
+    let kind = parse_kind(&kind)?;
+    require_packages(kind)?;
+    let repo = repo(&host)?;
+    let item = crate::get(&repo, kind, &id).map_err(http)?;
+    let declared = crate::media::Declared::from_fields(&item.fields);
+    let available = declared.as_ref().is_some_and(|d| d.count > 0 && !d.format.is_empty());
+    let listing = crate::media::list(&repo, &id, declared.as_ref()).map_err(http)?;
+    Ok(Json(json!({
+        "kind": "media",
+        "id": item.id,
+        "declaredCount": listing.declared_count,
+        "format": listing.format,
+        "consistent": listing.consistent,
+        "items": listing.items,
+        "pick": { "version": crate::media::PICK_VERSION, "available": available },
+    })))
+}
+
+/// `GET /v1/elements/{kind}/{id}/media/{name}`：一张素材的字节。
+///
+/// `ETag` 是内容指纹（`nous-repo` 的 sha256），客户端拿它做条件请求；
+/// `Cache-Control` 只给 60 秒 —— 素材改了要让头像在下一屏退到新版，不做长缓存。
+async fn media_read<H: Host + Clone + Send + Sync + 'static>(
+    State(host): State<H>,
+    Path((kind, id, name)): Path<(String, String, String)>,
+    incoming: axum::http::HeaderMap,
+) -> std::result::Result<Response, HttpRefusal> {
+    let kind = parse_kind(&kind)?;
+    require_packages(kind)?;
+    let repo = repo(&host)?;
+    // 包先读一遍：包不存在时回「没有这份包」的 404，而不是「没有这张素材」。
+    crate::get(&repo, kind, &id).map_err(http)?;
+    let (file, bytes) = crate::media::read(&repo, &id, &name).map_err(http)?;
+    let etag = format!("\"{}\"", file.etag);
+    // 条件请求：客户端带着上次的 ETag 来，且内容没变 → 304，不重复发一张图。
+    // 只认强比较的逐字相等（不做 `W/` 弱标签归一）：我们自己发的一定是强标签。
+    let unchanged = incoming
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.split(',').any(|tag| tag.trim() == etag));
+    let mut builder = Response::builder()
+        .status(if unchanged { StatusCode::NOT_MODIFIED } else { StatusCode::OK })
+        .header(header::CONTENT_TYPE, crate::media::mime(&file.name))
+        .header(header::ETAG, etag)
+        .header(header::CACHE_CONTROL, "public, max-age=60")
+        .header("x-content-type-options", "nosniff");
+    if !unchanged {
+        builder = builder.header(header::CONTENT_LENGTH, bytes.len().to_string());
+    }
+    builder
+        .body(if unchanged { Body::empty() } else { Body::from(bytes) })
+        .map_err(|error| HttpRefusal::internal(format!("回包构造失败：{error}")))
+}
+
 /// 本插件的端点表。路径与搬家前逐字一致（`wire.md` 与 Desk 都不动）。
 pub fn routes<H>() -> Vec<Route<H>>
 where
@@ -561,6 +639,12 @@ where
         }),
         Route::new("POST", "/v1/elements/{kind}/{id}/lock", MODULE, || {
             post(lock::<H>)
+        }),
+        Route::new("GET", "/v1/elements/{kind}/{id}/media", MODULE, || {
+            get(media_list::<H>)
+        }),
+        Route::new("GET", "/v1/elements/{kind}/{id}/media/{name}", MODULE, || {
+            get(media_read::<H>)
         }),
         Route::new("POST", "/v1/elements/push", MODULE, || post(push::<H>)),
     ]
