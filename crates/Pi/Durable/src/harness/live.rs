@@ -231,9 +231,48 @@ pub struct CompactionFailure {
     pub error: String,
 }
 
+/// 当前上下文的占用与生效阈值（`pi.live.contextUsage`，加法键；Desk-A7 / #86 的用量条）。
+///
+/// 这个对象回答的是「**现在**占了窗口多少」，**不是**「花了多少」：
+///
+/// - `usedTokens` 是活动上下文的规模，与阈值判定用**同一个**
+///   [`estimate_context`](super::compaction::estimate_context)；
+/// - `pi.usage` 是只增不减的累计花费账本（含已被压缩掉的内容），拿它当占用会永远停在
+///   「已到点」，两者不可互换；
+/// - 窗口未知（`model_window` 返回 `None` / 0）时**整项不写** —— 没有分母就不编百分比。
+///
+/// 三档阈值都写出来，是因为客户端只该「读引擎算好的数」：`thresholdTokens` 是阻塞阈值
+/// （`window - reserveTokens`），`backgroundThresholdTokens` 是后台阈值
+/// （再降 `backgroundTokens`，`backgroundTokens == 0` 时等于关闭）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveContext {
+    /// 当前活动上下文估算出的 token 数（与阈值判定同一条算法）。
+    pub used_tokens: i64,
+    /// 模型窗口（`contextWindow`）。
+    pub window_tokens: i64,
+    /// 给回答留的空间（生效值）。
+    pub reserve_tokens: i64,
+    /// 最近多少 token 原样保留（生效值）。
+    pub keep_recent_tokens: i64,
+    /// 阻塞阈值：`windowTokens - reserveTokens`。
+    pub threshold_tokens: i64,
+    /// 后台压缩的提前量（`0` = 后台压缩关闭）。
+    pub background_tokens: i64,
+    /// 后台阈值：`thresholdTokens - backgroundTokens`。
+    pub background_threshold_tokens: i64,
+    /// `thresholdTokens - usedTokens`；可以为负（已越线、在等压缩）。
+    pub remaining_tokens: i64,
+    /// 自动压缩开着没有（会话值胜过全局 override 的规则已在引擎里算完）。
+    pub enabled: bool,
+    /// 这份窗口 / 阈值属于哪个模型（`provider/modelId`，与 `pi.usage` 的桶键同一套身份）。
+    pub model: String,
+    /// 观测时刻（epoch ms）。
+    pub at: i64,
+}
+
 /// 一轮运行是怎么结束的：答上了，还是没答上（并说明为什么）。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "lowercase")]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]#[serde(tag = "status", rename_all = "lowercase")]
 pub enum RunEnd {
     /// 答上了，`answer` 是那条 entry。
     Done {

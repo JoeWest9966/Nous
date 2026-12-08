@@ -641,7 +641,7 @@ cacheWrite / reasoning 分项和 cost。
 | `session` | `GET /v1/sessions` 里那一条 | 同前 |
 | `generation.message` | 正在生成的半截消息（= `live.generation.message`） | 同前 |
 | `entries` | entry 历史，**新的在前**；唯一的时间源。每条带 `contextExcluded` / `contextExcludedBy`（与 `/v1/entries` 同一份投影，`#166`） | 同前（加法键） |
-| `live` | **完整 `pi.live`**：`run`（`taskId` / `inputs` / `turns` / `first` / `afterRun` / `yield`）、`generation`（`attempt` / `startedAt` / `message` / `retry` / `deferred`）、`tools`、`nestedTools`、`compactions`、`compactionFailure`、`runFailure` | 加法键 |
+| `live` | **完整 `pi.live`**：`run`（`taskId` / `inputs` / `turns` / `first` / `afterRun` / `yield`）、`generation`（`attempt` / `startedAt` / `message` / `retry` / `deferred`）、`tools`、`nestedTools`、`compactions`、`compactionFailure`、`contextUsage`（见「压缩」一节）、`runFailure` | 加法键 |
 | `tasks` | 活的 `tasks` 记录（`status != "terminal"`），id 升序 | 加法键 |
 | `submissions` | 还没收场的提交（`queued` / `placed` / `unanswered`），按 id 升序（**只是稳定顺序**：队列顺序不看这个数组，见下） | 加法键 |
 | `documents` | 会话作用域文档的当前值 `[{documentId, kind, key, value}]`（`pi.inbox` / `pi.agent` …） | 加法键 |
@@ -838,6 +838,31 @@ cacheWrite / reasoning 分项和 cost。
   (manual|threshold|overflow), blocking, attempt, retry? }`，`retry` 是 `{ at, error }`。
 - **`pi.live.compactionFailure`**（对象，缺席 = 没有失败）：`{ taskId, trigger, error }`，保留最近
   一次失败直到有一次压缩产出摘要。
+- **`pi.live.contextUsage`**（对象，缺席 = 窗口未知 / 这一轮还没起过）：**当前活动上下文**的
+  规模与生效阈值，Desk 的用量条只读这一份（`#186`）：
+
+  ```jsonc
+  { "usedTokens": 96400, "windowTokens": 200000, "reserveTokens": 16384,
+    "keepRecentTokens": 20000, "thresholdTokens": 183616,
+    "backgroundTokens": 32768, "backgroundThresholdTokens": 150848,
+    "remainingTokens": 87216, "enabled": true, "model": "anthropic/claude-sonnet-4.5",
+    "at": 1794212000000 }
+  ```
+
+  - `usedTokens` 与阈值判定用**同一个** `estimate_context`（活动视图上「最近一条 usage 非零的
+    assistant 的 `context_tokens` + 其后逐条估算」），所以「还差多少」和引擎什么时候真压是同一个数。
+  - **不是 `pi.usage`**：那份是只增不减的累计花费账本（含已被压缩掉的内容），拿它当占用会永远停在
+    「已到点」。两份文档回答两个问题，别互相替代。
+  - `thresholdTokens = windowTokens - reserveTokens`（阻塞阈值）；
+    `backgroundThresholdTokens = thresholdTokens - backgroundTokens`（后台阈值，`backgroundTokens == 0`
+    时等于关闭）；`remainingTokens = thresholdTokens - usedTokens`，**可以为负**（已越线、在等压缩）。
+  - 写入点只有两处：每轮生成进 `prepare`（与阈值判定同一次提交）和压缩摘要落地的那次提交。
+    长工具轮中间不会刷新（不按 token 每 delta 写盘）；`at` 就是最后一次观测时刻，客户端要显示
+    「几秒前」用它，不拿本地墙钟猜。
+  - `enabled` / 三档阈值都是**四层取值之后**的生效值：客户端要显示「当前生效的设置」就读这里，
+    不要自己按 modelOverrides 再算一遍（会话设置没有读端点，这是唯一的读面）。
+  - 窗口未知（编目没写 `contextWindow`）时**整项不写**：没有分母就不编百分比，客户端按「不显示
+    用量条」处理。
 
 客户端对这三样都**只显示不解释**：老客户端读到未知键 / 未知 kind 不会坏（`pi.compaction` 按
 「其余 kind 降级显示」处理）。

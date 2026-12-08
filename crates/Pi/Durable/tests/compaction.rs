@@ -1590,3 +1590,169 @@ async fn g160_kill9_at_summarize_places_exactly_one_summary_and_keeps_the_submis
     assert_eq!(entries_after.len(), entries.len(), "② entry 不再涨");
     drop(session);
 }
+
+// ── 判据：`pi.live.contextUsage` 的占用与阈值（Desk-A7 / #86 的用量条） ──────
+//
+// 三件事：① 占用是**活动上下文**的规模，与阈值判定同一个 `estimate_context`；
+// ② 三档阈值 = 生效策略（window / reserve / background），客户端不用自己算；
+// ③ 窗口未知（`model_window` 给 0）时整项不写 —— 没有分母就不编百分比。
+
+/// 读 `pi.live` 的原始值（`LiveState` 不认 `context` 这个加法键，判据要看原样）。
+async fn live_value(path: &PathBuf) -> Value {
+    let session = Session::open(path).unwrap();
+    session.snapshot(LIVE).await.unwrap().unwrap().value
+}
+
+/// 一条带 usage 的 assistant（`totalTokens` 就是引擎认的 `context_tokens`）。
+fn assistant_with_usage(id: i64, text: &str, total_tokens: i64) -> Value {
+    json!({ "id": id, "conversationId": CONVERSATION, "kind": "pi.assistant",
+        "model": [{
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "timestamp": 0,
+            "usage": { "totalTokens": total_tokens, "input": total_tokens, "output": 0,
+                       "cacheRead": 0, "cacheWrite": 0, "cost": { "total": 0 } },
+        }] })
+}
+
+#[tokio::test]
+async fn d2_live_context_projects_active_usage_and_effective_thresholds() {
+    let path = temp_db("live-context");
+    seed(
+        &path,
+        vec![
+            user_entry(5, "hello there"),
+            assistant_with_usage(6, "hi", 1_000),
+            user_entry(7, "ok"),
+        ],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    // 默认策略：reserve 16384 / keepRecent 20000 / background 32768。
+    let backend = FakeBackend::new(vec![ChatStep::Text("answered".into())], vec![])
+        .window(200_000, 10_000);
+    generation::run_generation(
+        Arc::new(Session::open(&path).unwrap()),
+        clock,
+        backend as Arc<dyn GenerationBackend>,
+        input(300),
+    )
+    .await
+    .unwrap();
+
+    let live = live_value(&path).await;
+    let context = live
+        .get("context")
+        .unwrap_or_else(|| panic!("live.contextUsage 应当写上：{live}"));
+    // ① 与阈值判定同一个口径：`estimate_context` 在活动上下文上的值。
+    let entries = read_entries(&path).await;
+    let view = pi_durable::harness::compaction::context_view(&entries);
+    let expected = pi_durable::harness::compaction::estimate_context(&view, &[]);
+    assert_eq!(context["usedTokens"], json!(expected), "占用 = 活动上下文估算");
+    assert!(
+        context["usedTokens"].as_i64().unwrap() >= 1_000,
+        "至少含那条 assistant 的 usage：{context}"
+    );
+    // ② 三档阈值全是生效策略算出来的。
+    assert_eq!(context["windowTokens"], json!(200_000));
+    assert_eq!(context["reserveTokens"], json!(16_384));
+    assert_eq!(context["keepRecentTokens"], json!(20_000));
+    assert_eq!(context["thresholdTokens"], json!(200_000 - 16_384));
+    assert_eq!(context["backgroundTokens"], json!(32_768));
+    assert_eq!(
+        context["backgroundThresholdTokens"],
+        json!(200_000 - 16_384 - 32_768)
+    );
+    assert_eq!(
+        context["remainingTokens"],
+        json!(200_000 - 16_384 - expected)
+    );
+    assert_eq!(context["enabled"], json!(true));
+    assert_eq!(context["model"], json!("fake/m"));
+    assert!(context["at"].as_i64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn d2_live_context_refreshes_after_compaction_lands() {
+    let path = temp_db("live-context-compact");
+    let long = "x".repeat(4_000);
+    seed(
+        &path,
+        vec![
+            user_entry(5, &long),
+            assistant_with_usage(6, &long, 40_000),
+            user_entry(7, "next"),
+        ],
+        7,
+    )
+    .await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    let backend = FakeBackend::new(
+        vec![ChatStep::Text("first".into())],
+        vec![SummaryStep::Ok { text: "the summary".into(), usage: None }],
+    )
+    .window(200_000, 10_000)
+    .settings(small_keep_recent());
+    let outcome = generation::run_generation(
+        Arc::new(Session::open(&path).unwrap()),
+        clock.clone(),
+        backend.clone() as Arc<dyn GenerationBackend>,
+        input(300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.outcome["status"], json!("completed"));
+    let before = live_value(&path)
+        .await
+        .get("contextUsage")
+        .and_then(|context| context["usedTokens"].as_i64())
+        .expect("起轮时写过 context");
+
+    // 手动压缩（会话自有任务），压完之后同一次提交里刷新 context。
+    let (_session, scheduler) = scheduler_for(&path, clock.clone(), backend.clone()).await;
+    let id = compaction::compact(
+        &scheduler,
+        CONVERSATION,
+        LIVE,
+        json!({ "provider": "fake", "modelId": "m" }),
+        None,
+    )
+    .await
+    .unwrap();
+    let record = pump(&scheduler, &clock, id).await;
+    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+
+    let after = live_value(&path)
+        .await
+        .get("contextUsage")
+        .and_then(|context| context["usedTokens"].as_i64())
+        .expect("压完仍然有 context");
+    assert!(
+        after < before,
+        "摘要落地后占用必须回落（before={before} after={after}）"
+    );
+    // 阈值不动：窗口与 reserve 还是同一份策略。
+    let live = live_value(&path).await;
+    assert_eq!(live["contextUsage"]["thresholdTokens"], json!(200_000 - 16_384));
+    drop(_session);
+}
+
+#[tokio::test]
+async fn d2_live_context_absent_when_window_unknown() {
+    let path = temp_db("live-context-no-window");
+    seed(&path, vec![user_entry(5, "hello")], 5).await;
+    let clock = Arc::new(ManualClock::new(1_000));
+    // 编目没写窗口：没有分母，不写这一项（也不拿 0 冒充窗口）。
+    let backend = FakeBackend::new(vec![ChatStep::Text("answered".into())], vec![]).window(0, 0);
+    generation::run_generation(
+        Arc::new(Session::open(&path).unwrap()),
+        clock,
+        backend as Arc<dyn GenerationBackend>,
+        input(300),
+    )
+    .await
+    .unwrap();
+    let live = live_value(&path).await;
+    assert!(live.get("contextUsage").is_none(), "窗口未知时不写 contextUsage：{live}");
+}

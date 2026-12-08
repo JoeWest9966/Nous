@@ -1804,61 +1804,72 @@ async fn phase_prepare(
             return Ok(());
         }
     }
-    // 阻塞 / 后台阈值检查（spec §8.3 / §8.7）：只在 `compacted` 缺席、策略开启、窗口 > 0 时。
-    if carried_compacted.is_none() {
-        if let Some((context_window, _)) = backend.model_window(&input.model) {
-            if context_window > 0 {
-                let harness = backend.compaction_settings();
-                let conversation = conversation_compaction_settings(rt).await?;
-                let policy = compaction::compaction_policy(&harness, &input.model, conversation.as_ref());
-                if policy.enabled {
-                    let entries = rt
-                        .entries(input.conversation, TRANSCRIPT_ENTRY_LIMIT)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    let view = compaction::context_view(&entries);
-                    if compaction::select_cut(&view, policy.keep_recent_tokens).is_some() {
-                        let estimate = compaction::estimate_context(&view, &[]);
-                        let blocking_threshold = context_window as i64 - policy.reserve_tokens;
-                        if estimate > blocking_threshold {
-                            // 子任务与 `waiting` 同一次提交：`compacted` 与 `on` 都用铸出来的 id。
-                            crate::tasks::compaction::spawn_blocking(
-                                rt,
-                                input.conversation,
-                                input.live,
-                                input.model.clone(),
-                                crate::harness::live::CompactionReason::Threshold,
-                                None,
-                                task.id,
-                                |child| {
-                                    json!({
-                                        "phase": PHASE_PREPARE,
-                                        "attempt": attempt,
-                                        "compacted": child,
-                                        "threshold": true,
-                                    })
-                                },
-                            )
-                            .await?;
-                            return Ok(());
-                        }
-                        let background_threshold = blocking_threshold - policy.background_tokens;
-                        if policy.background_tokens > 0
-                            && estimate > background_threshold
-                            && !has_live_compaction(rt, input.live).await?
-                        {
-                            crate::tasks::compaction::create_for_task(
-                                rt,
-                                input.conversation,
-                                input.live,
-                                input.model.clone(),
-                                crate::harness::live::CompactionReason::Threshold,
-                                None,
-                                None,
-                            )
-                            .await?;
-                        }
-                    }
+    // 上下文占用（`pi.live.contextUsage`，Desk-A7 / #86 的用量条）+ 阻塞 / 后台阈值检查
+    // （spec §8.3 / §8.7）。
+    //
+    // 占用与阈值判定走**同一个** `estimate_context`：卡上的「还差 Xk」和引擎什么时候真压
+    // 必须是同一个数，否则客户端会显示一个引擎不同意的进度。窗口未知（`model_window` 返回
+    // `None` / 0）时不写这一项 —— 没有分母就没有百分比，不编。
+    let mut context_usage: Option<Value> = None;
+    if let Some((context_window, _)) = backend.model_window(&input.model) {
+        if context_window > 0 {
+            let harness = backend.compaction_settings();
+            let conversation = conversation_compaction_settings(rt).await?;
+            let policy = compaction::compaction_policy(&harness, &input.model, conversation.as_ref());
+            let view = compaction::context_view(&entries);
+            let usage = compaction::context_usage(
+                &view,
+                context_window as i64,
+                &policy,
+                &compaction::model_identity(&input.model),
+                rt.now_ms(),
+            );
+            let estimate = usage.used_tokens;
+            let blocking_threshold = usage.threshold_tokens;
+            context_usage = Some(
+                serde_json::to_value(&usage).map_err(|error| error.to_string())?,
+            );
+            // 阈值 / 后台压缩只在 `compacted` 缺席、策略开启、且真切得出范围时。
+            if carried_compacted.is_none()
+                && policy.enabled
+                && compaction::select_cut(&view, policy.keep_recent_tokens).is_some()
+            {
+                if estimate > blocking_threshold {
+                    // 子任务与 `waiting` 同一次提交：`compacted` 与 `on` 都用铸出来的 id。
+                    crate::tasks::compaction::spawn_blocking(
+                        rt,
+                        input.conversation,
+                        input.live,
+                        input.model.clone(),
+                        crate::harness::live::CompactionReason::Threshold,
+                        None,
+                        task.id,
+                        |child| {
+                            json!({
+                                "phase": PHASE_PREPARE,
+                                "attempt": attempt,
+                                "compacted": child,
+                                "threshold": true,
+                            })
+                        },
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                if policy.background_tokens > 0
+                    && estimate > usage.background_threshold_tokens
+                    && !has_live_compaction(rt, input.live).await?
+                {
+                    crate::tasks::compaction::create_for_task(
+                        rt,
+                        input.conversation,
+                        input.live,
+                        input.model.clone(),
+                        crate::harness::live::CompactionReason::Threshold,
+                        None,
+                        None,
+                    )
+                    .await?;
                 }
             }
         }
@@ -1923,10 +1934,14 @@ async fn phase_prepare(
     let extra = live_write(
         rt,
         input.live,
-        &[(
-            "generation",
-            Some(serde_json::to_value(generation).map_err(|error| error.to_string())?),
-        )],
+        &[
+            (
+                "generation",
+                Some(serde_json::to_value(generation).map_err(|error| error.to_string())?),
+            ),
+            // 窗口未知时写 `None` = 删掉这一项，别把上一轮的旧数留在盘上冒充现状。
+            ("contextUsage", context_usage),
+        ],
     )
     .await?;
     rt.commit(Some(NextState::Running { checkpoint }), extra)

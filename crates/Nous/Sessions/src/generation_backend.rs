@@ -184,6 +184,15 @@ impl GenerationBackend for ProviderBackend {
         Some(json!({ "provider": self.model.provider, "modelId": self.model.id }))
     }
 
+    /// 模型窗口 `(contextWindow, maxTokens)`，从编目里带来的 [`Model`] 读。
+    ///
+    /// 这条接上之后自动压缩的阈值判定才真有分母（库层默认 `None` = 「这个 backend 不参与
+    /// 自动压缩」，见 [`GenerationBackend::model_window`]）。`contextWindow == 0`（编目没写
+    /// 窗口）仍然不参与：生成侧只认 `> 0`。
+    fn model_window(&self, _model: &Value) -> Option<(u64, u64)> {
+        Some((self.model.context_window, self.model.max_tokens))
+    }
+
     async fn stream(
         &self,
         _model: &Value,
