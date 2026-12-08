@@ -118,13 +118,17 @@ fn faux_provider() -> Arc<dyn pi_ai::Provider> {
     use pi_ai::providers::faux::{
         faux_assistant_message, FauxProvider, FauxScript, FauxStep,
     };
-    let model = Model::new(
+    let mut model = Model::new(
         FAUX_MODEL_ID,
         "Faux Echo",
         Api::Faux,
         "faux",
         "http://localhost:0",
     );
+    // 与 `faux_catalog` 声明的一致：`Model::new` 默认窗口是 0，而 `ProviderBackend::model_window`
+    // 读的就是这个对象 —— 不补的话 faux 下 `live.contextUsage` 永远缺席（Desk 的用量条没法验）。
+    model.context_window = 128_000;
+    model.max_tokens = 16_384;
     let script = FauxScript::new();
     match crate::scenarios::from_env().as_deref() {
         // 两条各答一次：客户端要能画「多 assistant message」的先后。
