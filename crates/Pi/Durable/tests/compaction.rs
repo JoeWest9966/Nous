@@ -1643,7 +1643,7 @@ async fn d2_live_context_projects_active_usage_and_effective_thresholds() {
 
     let live = live_value(&path).await;
     let context = live
-        .get("context")
+        .get("contextUsage")
         .unwrap_or_else(|| panic!("live.contextUsage 应当写上：{live}"));
     // ① 与阈值判定同一个口径：`estimate_context` 在活动上下文上的值。
     let entries = read_entries(&path).await;
@@ -1721,7 +1721,12 @@ async fn d2_live_context_refreshes_after_compaction_lands() {
     .await
     .unwrap();
     let record = pump(&scheduler, &clock, id).await;
-    assert_eq!(record.state["outcome"]["status"], json!("completed"));
+    assert_eq!(
+        record.state["outcome"]["status"],
+        json!("completed"),
+        "压缩任务的结局：{}",
+        record.state
+    );
 
     let after = live_value(&path)
         .await
