@@ -672,8 +672,10 @@ pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     for path in lines(&names) {
         // `show --name-only` 是仓库根相对的：去掉 kind 前缀，回执才是仓根相对。
         let path = git::strip_prefix(root, &path);
-        let parent = format!("{hash}^:{path}");
-        let blob = format!("{hash}:{path}");
+        // 回执里的 `path` 是仓根相对；`rev:path` 必须用仓库根相对。
+        let git_path = git::repo_path(root, &path);
+        let parent = format!("{hash}^:{git_path}");
+        let blob = format!("{hash}:{git_path}");
         let before = git::git_ok(root, &[&parent]).unwrap_or_default();
         let after = git::git_ok(root, &["cat-file", "-p", &blob]).unwrap_or_default();
         files.push(CommitFile { path, before, after });
