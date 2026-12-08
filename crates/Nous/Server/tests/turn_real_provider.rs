@@ -542,9 +542,12 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         if settled(&seen) || tokio::time::Instant::now() >= deadline {
             break;
         }
-        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        // 3s 在 CI 上会偶发：这个 binary 里 13 个判据并行跑，每个都起自己的
+        // tokio runtime + sqlite，2026-12-08 在 2 核 runner 上连挂三次（同一提交
+        // 另一次却全绿）。外层 8s 截止仍然在，这里只放宽单帧等待，不改判据语义。
+        let chunk = tokio::time::timeout(Duration::from_secs(10), stream.next())
             .await
-            .expect("帧 3 秒内到")
+            .expect("帧 10 秒内到")
             .expect("流不该先关")
             .expect("块可读");
         for line in String::from_utf8(chunk.to_vec()).unwrap().lines() {
