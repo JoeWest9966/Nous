@@ -80,7 +80,9 @@ fn walk_catalog(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut V
         }
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         let path = entry.path();
-        if path.join("PROMPT.md").is_file() {
+        // 条目 = 有主文件，或有一份 `nous.json`（缺 `PROMPT.md` 要报 problem，
+        // 不能静默当类别目录）。
+        if path.join("PROMPT.md").is_file() || path.join("nous.json").is_file() {
             let manifest = path.join("nous.json");
             let metadata: Option<NousJson> = std::fs::read_to_string(&manifest)
                 .ok()

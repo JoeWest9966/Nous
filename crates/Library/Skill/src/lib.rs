@@ -127,7 +127,9 @@ fn walk_skills(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Ve
         }
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         let path = entry.path();
-        if path.join("SKILL.md").is_file() {
+        // 条目 = 有主文件，或有一份 `nous.json`（只写了清单、忘了 SKILL.md 的那种
+        // 要报 problem，不能静默当成类别目录 —— 那正是「忘了写正文」最常见的形状）。
+        if path.join("SKILL.md").is_file() || path.join("nous.json").is_file() {
             out.push(scan_skill(&path, &name, &rel));
         } else if depth < max {
             walk_skills(root, &rel, depth + 1, max, out);

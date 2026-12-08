@@ -23,7 +23,9 @@ fn listing_reports_the_missing_prompt_file_on_the_second_template() {
     fs::write(root.join("写作/complete/PROMPT.md"), "你是一名助手").unwrap();
     // 清单里的 `category` 故意写别的：目录才是唯一真相。
     fs::write(root.join("写作/complete/nous.json"), json!({"description": "完整模板", "category": ["别的"]}).to_string()).unwrap();
+    // 有清单、缺正文：这是条目（problem），不是类别目录 —— 空目录才会被当类别跳过。
     fs::create_dir_all(root.join("broken")).unwrap();
+    fs::write(root.join("broken/nous.json"), json!({"summary": "缺正文"}).to_string()).unwrap();
 
     let body = catalog_value(&root);
     let items = body["prompts"].as_array().expect("prompts 是数组");
