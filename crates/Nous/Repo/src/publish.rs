@@ -211,9 +211,21 @@ fn validate(root: &Path, paths: &[String]) -> Result<()> {
                         if declared != dir_name {
                             Some(("name".into(), format!("name 必须等于目录名 {dir_name}")))
                         } else {
+                            // `entry` 只有**源码入口**（`index.js` / `src/x.js`）才要求在
+                            // 条目目录里存在；原生扩展的 entry 是产物二进制名（`exts-nous`），
+                            // 它在数据根的 artifacts 里，不在源码目录 —— 拿它当源码文件查
+                            // 会把每一条原生扩展的发布都挡成 400（合仓后 -uall 把这条旧闸
+                            // 从「未跟踪目录折叠」的遮蔽里露了出来）。
                             let entry = v.get("entry").and_then(|e| e.as_str()).unwrap_or("index.js");
-                            if full.parent().unwrap().join(entry).is_file() { None }
-                            else { Some(("entry".into(), format!("入口文件不存在：{entry}"))) }
+                            let source_entry = entry.ends_with(".js")
+                                || entry.ends_with(".ts")
+                                || entry.ends_with(".mjs")
+                                || entry.contains('/');
+                            if !source_entry || full.parent().unwrap().join(entry).is_file() {
+                                None
+                            } else {
+                                Some(("entry".into(), format!("入口文件不存在：{entry}")))
+                            }
                         }
                     }
                 }
