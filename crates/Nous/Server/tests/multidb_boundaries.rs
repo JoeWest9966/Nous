@@ -191,6 +191,41 @@ async fn plugins_db_and_triggers_are_per_database() {
     );
 }
 
+/// #180 隔离负向（定义面）：触发器定义只在本库的 `nous-plugins.db` 里 —— 另一个库的
+/// 定义表里**根本查不到**它。上面那条验的是「点火报未找到」，这条把根因也钉住：
+/// 「B 里没有定义」不是「B 的 fire 碰巧失败」。
+#[tokio::test]
+async fn a_trigger_defined_in_one_database_is_absent_from_the_other_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = build_state(dir.path());
+    let work = state.database("work").unwrap();
+    let default = state.database("default").unwrap();
+
+    define_trigger(work.as_ref(), "work_only").await;
+
+    let codes = |runtime: &DatabaseRuntime| {
+        let store = runtime.triggers.store.clone();
+        async move {
+            let store = store.lock().await;
+            TriggerRuntime::open_definitions_only(&store)
+                .expect("definitions")
+                .iter()
+                .map(|definition| definition.code().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let work_codes = codes(work.as_ref()).await;
+    let default_codes = codes(default.as_ref()).await;
+    assert!(
+        work_codes.iter().any(|code| code == "work_only"),
+        "work 的定义表里应有 work_only：{work_codes:?}"
+    );
+    assert!(
+        !default_codes.iter().any(|code| code == "work_only"),
+        "default 的定义表里不许出现 work 的触发器：{default_codes:?}"
+    );
+}
+
 #[tokio::test]
 async fn resources_and_credentials_are_per_database() {
     let dir = tempfile::tempdir().unwrap();

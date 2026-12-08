@@ -11,7 +11,7 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 - 场景只写一次库（幂等）：同一个 `NOUS_DB` 重启不会重复 seed。
 - `NOUS_FAUX_SCENARIO` 只给验收；不设 = 零行为变化。
 
-## 目录（票面第 6 节的 11 条 + `#168` 追加的 1 条）
+## 目录（票面第 6 节的 11 条 + `#168` / `#180` 追加的 2 条）
 
 | # | 名字 | 来源 | 证据 | 能画什么 |
 |---|---|---|---|---|
@@ -27,6 +27,7 @@ NOUS_PROVIDER=faux NOUS_FAUX_SCENARIO=<name> NOUS_DB=/tmp/nous-demo.db nous-app
 | 10 | `recovered` | 状态 | 静态状态布景 | kill -9 之后**收尾的**现场：历史里只有一个 assistant 气泡，`generation` 已清（扩展那一半看 `pi.ext` 文档 / `/v1/extensions`，本场景不伪造扩展进程） |
 | 11 | `slow-stream` | provider | 真行为驱动 | 40 token/s 的长回答：多帧 `message_update`，客户端可自己验慢消费者 |
 | 0 | `context-edit` | 状态 | 静态状态布景 | `#168` 追加（不在 §6 编号里，`covers: 0`）：**空闲**会话 + 三段带 `model` 的历史（10 / 11 / 12），**起点没有任何排除**。客户端自己 POST `/v1/sessions/1/context/exclusions`（`exclude` / `restore`），看 `entry_appended`（`kind: pi.context-edit`，全量 `edits`）与重连 `snapshot` 的 `contextExcluded` / `contextExcludedBy` |
+| 12 | `multi-db` | 状态 + provider | 布景 + 真行为驱动 | `#180` 追加（不在 §6 编号里，`covers: 12`）：**启动就有两库**（`default` / `work`，场景自己声明，不需要先建库、不需要重启）。每库各有自己的一条会话（id 1 / 2，名字 = 库 id）+ 两条 entry + 一份 `pi.live` 基线，所以 `GET /v1/databases/<db>/sessions`、`…/entries`、`…/events` 三个面逐库不同。faux provider 在这条场景下连答两次（与 `multi-message` 同脚本），脚本 `check-desk.sh` 用它收 SSE 多帧 |
 
 **证据那一列怎么读（`#160` F5）**：只有「真行为驱动」能当**功能本体 / 恢复语义通过**的证据；
 「静态状态布景」只证明「客户端要画的那个形状存在」，转移动本身由 #133–#155 各自的判据与

@@ -5535,3 +5535,97 @@ deploy 的 `backup_and_manifest` 不再认单 `NOUS_DB`，改按 `<数据根>/da
 
 **反悔点**：若某天把 `databases/` 挪到别处（例如独立挂载盘），要新增一个**显式**数据根变量
 （`NOUS_DATA_ROOT`）并让 deploy 跟着改，而不是再借 `NOUS_DB` / `NOUS_DATA` 的父目录推。
+
+## 2026-12 · #180：建库即开即用 —— 库表 `RwLock` + 请求期派发（scoped 路由不再启动期枚举）
+
+**选了什么**：
+- `AppState.databases` 从 `Arc<BTreeMap<…>>` 改成 `Arc<RwLock<BTreeMap<…>>>`（整份换 `Arc`
+  也能用，但 `for_database` 造的按库视图只 `clone` 一个 `Arc` 就共享同一张库表 —— 换 `Arc`
+  会让每个视图抱一份旧快照）。
+- `router()` **不再**对每个打开的库各挂一份 `/v1/databases/<id>/...`，改成**一条真路由**
+  `/v1/databases/{db}/{*rest}`（`axum::routing::any`）：请求期解 `:db` → 该库的 `AppState`
+  视图 → 把路径还原成 `/v1/<rest>` 交给**同一张**按库 `Route` 表（`Router::oneshot`）。
+  `nous-server` 因此多一个 `tower` 依赖，只借 `ServiceExt::oneshot`。
+- `Data_Databases::Host` 新增三条钩子 `database_created` / `database_removed` /
+  `database_renamed`（默认空实现）。宿主实现 = `AppState::open_database` /
+  `close_database`，开库器 `DatabaseOpener`（`nous-server/src/databases.rs`）与启动全开
+  共用 `open_core` + `finish` 和**同一份**组装根工厂（`RuntimeFactory`）。
+
+**为什么**：
+- #177 留的 503 窗口（建库后要等重启）是缺口：库集合在运行期可变，启动期枚举必然过时。
+- 为什么不把 `{db}` 塞进每条路由：那会污染 handler 的 `Path` 提取器（`Path<String>` 在多参数
+  下取错/报错），#177 已论证过。
+- 为什么用**真路由**而不是 `fallback` 派发：`route_layer` 的认证 / 模块开关只裹匹配到的
+  路由；走 `fallback` 就等于把新库的数据面变成未认证入口。
+
+**判据**：`tests/multidb_open_on_create.rs::a_database_created_over_http_is_immediately_routable_and_deletion_unroutes_it`
+（建库 201 → 立刻 200；删库 200 → 立刻 404）；`tests/multidb_routing.rs` 的等价性 / 404 / 503
+三条照旧（`:db` 负向的分界没变：清单里没有 = 404，清单里有但没打开 = 503）。
+
+**反悔点**：
+- 每请求现造一份 `AppState` 视图（clone 全局件）**并**现造一次按库 Route 表（~60 条）。
+  scoped 请求量上来时改成缓存 `Arc<AppState>` 视图 + `Router<()>`（库表变更时失效），
+  这正是 #177 那条反悔点说的形态。
+- `open_database` 开库失败只记日志（清单已落盘，`POST` 仍是 201，随后 scoped 请求 503）。
+  若要求「开不起来就不许建」，得给 `Databases::create` 加回滚（删清单行 + 目录），
+  那是另一条写路径，别在没有第二写者签字的现在做。
+- `close_database` 只把库从**路由表**下线，**不**停本库宿主循环：`host::spawn` 的循环持有
+  自己的 `Arc<Session>`，句柄丢了它也活着。删库是「目录整体下线」，旧写者指向的文件已
+  unlink。若将来要求「删库即释放写者 / 文件句柄」，要给 `HostHandle` 加取消令牌。
+
+## 2026-12 · #180：kill -9 矩阵按库 —— 归档复印临时件在 `Storage::open` 清掉
+
+**选了什么**：`write_generation` 本来就是「临时文件 `gen-*.db.tmp` → rename 就位」；本票补上
+**启动时清残留**：新增 `pi_durable::storage::archive::purge_temps(db)`，在 `Storage::open`
+里（拿到单写者之后、读元数据之前）调用，只删 `archives/gen-*.db.tmp`。kill -9 矩阵
+（提交中 / SSE 推送中 / 归档复印中 / 清单写入中 / 改名 rename 中）由
+`crates/Nous/Server/tests/multidb_kill9.rs` **逐库**跑，手法照 `g160_chaos_*`：崩溃 =
+不 `close()` 直接丢内存态。
+
+**为什么**：半截 `gen-*.db.tmp` 不会被 `list()` 看见（扩展名不是 `.db`），所以它不会被当成
+一个世代显示；但它会留在盘上，下一次同日归档开始前就是一块脏底。`Storage::open` 是单写者
+入口，此刻不可能还有人在写这一库 —— 这是最安全、也最省一条新路径的清理点。
+
+**判据**：`tests/multidb_kill9.rs::kill9_during_archive_copy_leaves_no_half_generation`
+（两库各留一个临时件 → 重开后临时件没了、已就位世代还在）。
+
+**反悔点**：若将来归档改成「多进程 / 多写者并发写同一 `archives/`」，按扩展名扫临时件会误删
+别人正在写的文件 —— 那时按 pid / 租约挑文件名，而不是按后缀扫。
+
+## 2026-12 · #180：跨库 parent 拒绝在**路由层**判（fork 的 `entryId`）
+
+**选了什么**：`POST /v1/sessions/:id/fork` 带显式 `entryId` 时，handler 先在**本库**的读投影里
+确认这条 entry 属于本会话；不在 → 400 `{error}`。`entryId` 省略（= 从最后一条分叉）不做这个
+检查。
+
+**为什么**：每库 `next_id` 各自从 1 起，entry id 会重号。durable 的 `fork` 不校验 `at` 存在，
+只把数字写进 `parent.at` —— 跨库的 id 会生成一个**两边都解析不出来**的 parent（子会话的
+分叉点 / `fork_document_writes` 会静默取错点）。在路由层判一次，durable 的语义
+（`fork` 只负责写）不变，也不需要动 kernel 的接口。
+
+**判据**：`tests/multidb_open_on_create.rs::fork_refuses_a_parent_entry_that_does_not_belong_to_this_database`
+（本库 entry 10 → 201；本库没有的 4242 → 400）；`tests/multidb_faux_scenario.rs` 里两库的
+会话 id / entry id 都不同，才验得出「串库」。
+
+**反悔点**：若将来允许「从已归档 / 已 purge 的旧 entry 分叉」或需要跨库迁移血缘，这条会挡路；
+那时把判据改成「本库或本库归档世代里存在」，并把无法解析的父指针显式报错，而不是退回 400。
+
+## 2026-12 · #180：faux 多库场景 —— 场景声明库，先建清单/目录再 open_all
+
+**选了什么**：`scenarios::Scenario` 多一列 `databases: &[&str]`；新增 `multi-db`（`covers: 12`，
+不在 §6 的编号表里）声明 `["default", "work"]`。`main` 在 `open_all` **之前**读场景、按声明
+建清单 / 目录（`requestId = scenario-<name>-<id>`，幂等：重启重放 200 不建第二份），再逐库
+`seed_in(&session, name, db_id)`。每库的会话 id（1 / 2）与 entry id（10-11 / 20-21）都不同。
+
+**为什么**：`scenarios::seed` 只写一条 `Session`；多库场景要 seed 到非 default 库，而
+「先建库再开」不能靠重启 —— 场景声明 + 启动期建库是同一件事的两半。会话 id / entry id 逐库
+不同是**判据的前提**：两库同 id 的话，「库 A 的会话在库 B 下 404」「跨库 parent 拒绝」根本
+分不出串不串库。
+
+**判据**：`tests/multidb_faux_scenario.rs`（场景声明、逐库会话 / entries / SSE 首帧、跨库 404、
+SSE 不串库）；`scripts/check-desk.sh` 的多库段用真进程 `NOUS_FAUX_SCENARIO=multi-db` 跑
+「建库即开即用 → 非 default 库建会话 → SSE 三帧 → 归档 → 删库」。
+
+**反悔点**：`databases` 这一列是**场景数据**，不是产品配置。若将来要 `NOUS_FAUX_SCENARIO`
+支持外部清单（如 `multi-db:work,team`），把这一列换成解析出来的 `Vec<String>`，别在 env 里
+再开第二套语法。

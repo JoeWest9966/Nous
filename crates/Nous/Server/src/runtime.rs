@@ -132,6 +132,11 @@ fn faux_provider() -> Arc<dyn pi_ai::Provider> {
             FauxStep::text("first reply（场景一：第一条 assistant message）"),
             FauxStep::text("second reply（场景一：第二条 assistant message）"),
         ]),
+        // #180：多库场景也要能真跑一轮 —— 每库一份脚本，客户端在两库上都收得到多帧。
+        Some("multi-db") => script.append_responses(vec![
+            FauxStep::text("first reply（多库场景：第一条 assistant message）"),
+            FauxStep::text("second reply（多库场景：第二条 assistant message）"),
+        ]),
         // 慢流：让「只连不读的客户端」在可观察的时间里把广播缓冲顶满。
         Some("slow-stream") => {
             script.append_responses(vec![FauxStep::factory(|_| {

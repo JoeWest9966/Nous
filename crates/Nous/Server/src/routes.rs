@@ -37,6 +37,8 @@ use nous_wire::{Generation, RemoteEvent};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
+// #180：scoped 派发把请求交给同一张按库 `Route` 表（`Router::oneshot`）。
+use tower::ServiceExt;
 
 use crate::app::AppState;
 use crate::coalesce::{self, Framing};
@@ -50,9 +52,11 @@ use crate::source::SessionSource;
 /// 装配路由。`state` 里的 `source` 决定数据从哪来，`commands` 决定写往哪去，
 /// `hub` 决定事件往哪扇。
 ///
-/// 多库（#177）：一张按库 `Route` 表（[`crate::plugins::per_db_routing_routes`]）挂两遍 ——
-/// 原 `/v1/...` 绑默认库（旧客户端的兼容别名）、`/v1/databases/<id>/...` 每库一份。全局件
-/// 端点只挂一次。`:db` 不存在 / 不可用的负向回包在 [`database_fallback`]。
+/// 多库（#177/#180）：一张按库 `Route` 表（[`crate::plugins::per_db_routing_routes`]）挂两遍 ——
+/// 原 `/v1/...` 绑默认库（旧客户端的兼容别名）、`/v1/databases/<id>/...` 走**一条**派发
+/// 路由（`#180` 把「启动时按库枚举」换成「请求时现解析」：库表运行期可变 ——
+/// `POST /v1/databases` 建完就能路由，`DELETE` 立即下线，都不要求重启）。
+/// 全局件端点只挂一次。`:db` 不存在 / 不可用的负向回包在 [`database_refusal`]。
 pub fn router(state: Arc<AppState>) -> Router {
     let mut app: Router<()> = Router::new();
 
@@ -66,39 +70,22 @@ pub fn router(state: Arc<AppState>) -> Router {
     // default 兼容别名：同一张按库 Route 表、原 `/v1/...` 路径，绑默认库（就是 `state`）。
     app = app.merge(per_db_router(state.clone(), None));
 
-    // scoped：每个打开的库一份，前缀 `/v1/databases/<id>`。
-    let default_db = state.default_db().to_string();
-    let mut saw_default = false;
-    let runtime_ids: Vec<String> = state.databases_map().keys().cloned().collect();
-    for id in runtime_ids {
-        let db_state = if id == default_db {
-            saw_default = true;
-            state.clone()
-        } else {
-            match state.database(&id) {
-                Some(runtime) => state.for_database(&runtime),
-                None => continue,
-            }
-        };
-        app = app.merge(per_db_router(db_state, Some(&format!("/v1/databases/{id}"))));
-    }
-    // 判据注入的轻量视图（生产为空；等价性/隔离判据用）。
-    for (id, view) in state.database_views() {
-        if *id == default_db {
-            saw_default = true;
-        }
-        app = app.merge(per_db_router(view.clone(), Some(&format!("/v1/databases/{id}"))));
-    }
-    // 没有任何 default 视图时，再给默认库补一份 scoped（只读 / 测试装配没有 databases 表；
-    // 生产 map 里必有 default，不会走到这里）。
-    if !saw_default {
-        app = app.merge(per_db_router(
-            state.clone(),
-            Some(&format!("/v1/databases/{default_db}")),
-        ));
-    }
+    // scoped：一条通配派发路由。
+    //
+    // 为什么不是启动时对每个库各挂一份：#180 建库即开即用 / 删库即下线，库集合是**运行期
+    // 可变的**；在启动时枚举会在新库上留一段 503 窗口（#177 的缺口）。这里 `:db` 现场解成
+    // 该库的 `AppState` 视图，再把路径还原成 `/v1/...` 交给**同一张**按库 Route 表 ——
+    // handler 一行不改，也不是第二套真相。
+    //
+    // 它是**一条真路由**（不是 fallback）：`route_layer` 的认证 / 模块开关对它照常生效。
+    let mut scoped: Router<Arc<AppState>> = Router::new();
+    scoped = scoped.route(
+        "/v1/databases/{db}/{*rest}",
+        axum::routing::any(scoped_dispatch),
+    );
+    app = app.merge(scoped.with_state(state.clone()));
 
-    // `:db` 负向：没命中任何 scoped 路由的 `/v1/databases/<db>/...` 落到这里。
+    // 没有 rest 段的 `/v1/databases/<db>` 落到这里（与既有 404 / 503 形状一致）。
     let fallback_state = state.clone();
     app = app.fallback(move |request: axum::extract::Request| {
         let state = fallback_state.clone();
@@ -112,10 +99,91 @@ pub fn router(state: Arc<AppState>) -> Router {
     ))
 }
 
+/// `/v1/databases/{db}/{*rest}` 的派发：解库 → 还原路径 → 交给同一张按库 Route 表。
+///
+/// 失败两种（与 `wire.md` 一致）：清单里**没有**这个库 → 404；清单里**有**但没打开 /
+/// 打开失败 → 503（不拿空会话保住 200）。
+async fn scoped_dispatch(
+    State(state): State<Arc<AppState>>,
+    Path((db, rest)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    let Some(db_state) = database_state(&state, &db) else {
+        return database_refusal(&state, &db);
+    };
+
+    // `/v1/databases/<db>sessions/1` → `/v1/sessions/1`（query 原样带过去）。
+    let query = request
+        .uri()
+        .query()
+        .map(|query| format!("?{query}"))
+        .unwrap_or_default();
+    let target = format!("/v1/{rest}{query}");
+    let Ok(uri) = target.parse::<axum::http::Uri>() else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("非法路径: {target}") })),
+        )
+            .into_response();
+    };
+
+    // 换一个新请求：**丢掉外层路径参数**（`db` / `rest` 不该污染 handler 的 `Path` 提取器），
+    // 只搬 method / uri / version / headers 与同一个 body。
+    let (parts, body) = request.into_parts();
+    let mut inner = axum::extract::Request::new(body);
+    *inner.method_mut() = parts.method;
+    *inner.uri_mut() = uri;
+    *inner.version_mut() = parts.version;
+    *inner.headers_mut() = parts.headers;
+
+    match per_db_router(db_state, None).oneshot(inner).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    }
+}
+
+/// `:db` → 该库的 `AppState` 视图（`default` 就是宿主自身，保证别名逐字节等价）。
+fn database_state(state: &Arc<AppState>, db: &str) -> Option<Arc<AppState>> {
+    if db == state.default_db() {
+        return Some(state.clone());
+    }
+    if let Some(view) = state.database_views().get(db) {
+        return Some(view.clone());
+    }
+    state.database(db).map(|runtime| state.for_database(&runtime))
+}
+
+/// `:db` 负向回包：清单里有的库（还没 open）→ 503；没有 → 404。两者形状都是 `{error}`。
+fn database_refusal(state: &Arc<AppState>, db: &str) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let known = state.databases_engine().is_some_and(|engine| {
+        engine
+            .lock()
+            .map(|guard| guard.list().iter().any(|entry| entry.id == db))
+            .unwrap_or(false)
+    });
+    if known {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": format!("库 {db} 打开中或不可用") })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("库不存在: {db}") })),
+        )
+            .into_response()
+    }
+}
+
 /// 同一张按库 `Route` 表，挂到一个具体库的 `AppState` 上。
 ///
 /// `prefix = None` → 原 `/v1/...`（default 兼容别名）；`Some("/v1/databases/<id>")` → 把
-/// `/v1` 换成该前缀（scoped）。handler 一行不改（`State<Arc<AppState>>` 就是这个库）。
+/// `/v1` 换成该前缀（scoped，判据 / 兼容用）。生产 scoped 路径走 [`scoped_dispatch`]，
+/// 不让库集合在 router 构建期定死。
 fn per_db_router(db_state: Arc<AppState>, prefix: Option<&str>) -> Router<()> {
     let mut router: Router<Arc<AppState>> = Router::new();
     for route in crate::plugins::per_db_routing_routes() {
@@ -131,10 +199,10 @@ fn per_db_router(db_state: Arc<AppState>, prefix: Option<&str>) -> Router<()> {
     router.with_state(db_state)
 }
 
-/// `:db` 负向回包：`/v1/databases/<db>/...` 没命中任何 scoped 路由时。
+/// `:db` 负向回包：既没有 rest 段的 `/v1/databases/<db>`，以及任何其他没命中的路径。
 ///
-/// 清单里**有的库**（磁盘在、但还没 open 的）回 503（打开中 / 不可用，不假装空数据）；
-/// 清单里**没有的库**回 404（形状与现有 404 一致：`{error}`）。
+/// 清单里**有的库**回 503（打开中 / 不可用，不假装空数据）；清单里**没有的库**回 404
+/// （形状与现有 404 一致：`{error}`）。
 async fn database_fallback(
     state: Arc<AppState>,
     request: axum::extract::Request,
@@ -143,25 +211,7 @@ async fn database_fallback(
     let path = request.uri().path().to_string();
     if let Some(rest) = path.strip_prefix("/v1/databases/") {
         if let Some(db) = rest.split('/').next().filter(|segment| !segment.is_empty()) {
-            let known = state.databases_engine().is_some_and(|engine| {
-                engine
-                    .lock()
-                    .map(|guard| guard.list().iter().any(|entry| entry.id == db))
-                    .unwrap_or(false)
-            });
-            return if known {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json!({ "error": format!("库 {db} 打开中或不可用") })),
-                )
-                    .into_response()
-            } else {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "error": format!("库不存在: {db}") })),
-                )
-                    .into_response()
-            };
+            return database_refusal(&state, db);
         }
     }
     StatusCode::NOT_FOUND.into_response()

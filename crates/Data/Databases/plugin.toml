@@ -1,6 +1,6 @@
 name = "Data_Databases"
 vendor = "Data"
-version = "0.1.2"  # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.1.3"  # 0.1.3 = #180 建库 / 删库 / 改名之后宿主把库表跟上（Host 新增 database_created / database_removed / database_renamed 三条钩子，默认空实现）；端点形状 / 状态码不变 → patch
 layer = "app"          # 必须 == docs/plugins.md 的 layer 列
 crate = "data-databases"
 

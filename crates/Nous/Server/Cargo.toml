@@ -58,13 +58,16 @@ serde_json = { workspace = true }
 # `Sse` 认的是 `futures_core::Stream`，不为这一件事自己手写 `poll_next`。
 futures = { workspace = true }
 base64 = { workspace = true }
+# #180：scoped 路由在**请求期**把路径交给同一张按库 Route 表（`Router::oneshot`）——
+# 库集合运行期可变（建库即开即用 / 删库下线），不能在启动时枚举。`tower` 只借 `ServiceExt`。
+tower = { version = "0.5", features = ["util"] }
 
 # 端点判据直接打 Router（`ServiceExt::oneshot`），不起真监听端口 —— 不绑 127.0.0.1，
-# 也就没有端口冲突和防火墙那类假红。`tower` 只进测试。
+# 也就没有端口冲突和防火墙那类假红。`tower` 已经在 `[dependencies]`（#180 的 scoped 派发），
+# 测试直接用，不再重复声明。
 [dev-dependencies]
 libc = "0.2"
 nous-device = { workspace = true }
-tower = { version = "0.5", features = ["util"] }
 # 判据 `refusal_schema_too_new` / `presets_endpoints`：测试自己开独立连接读真库做正向哨兵；生产代码零 rusqlite。
 rusqlite = { workspace = true }
 # 判据 1/3 的进程级哨兵：临时 HOME 下的 token 文件权限与读取。

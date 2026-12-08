@@ -39,6 +39,34 @@ pub trait Host {
     fn database_usage(&self, _db_id: &str) -> DatabaseUsage {
         DatabaseUsage::default()
     }
+
+    /// #180：建库之后把新库接进宿主库表（`databases_map`），让 scoped 路由**立刻**可服务。
+    ///
+    /// 默认是空实现：只读装配 / 测试 router 没有开库器，那时 scoped 路由按 503 如实报
+    /// 「库在清单里但没打开」，不假装空数据。
+    fn database_created<'a>(
+        &'a self,
+        _db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    /// #180：删库之后把它从宿主库表下线 —— 紧接着打它会 404，而不是继续拿空数据冒充。
+    fn database_removed<'a>(
+        &'a self,
+        _db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
+
+    /// #180：物理改名之后旧 id 下线、新 id 接上（`PATCH` 带 `id` 的那条路）。
+    fn database_renamed<'a>(
+        &'a self,
+        _from: &'a str,
+        _to: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async {})
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -49,6 +77,28 @@ impl<T: Host + ?Sized> Host for Arc<T> {
 
     fn database_usage(&self, db_id: &str) -> DatabaseUsage {
         (**self).database_usage(db_id)
+    }
+
+    fn database_created<'a>(
+        &'a self,
+        db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        (**self).database_created(db_id)
+    }
+
+    fn database_removed<'a>(
+        &'a self,
+        db_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        (**self).database_removed(db_id)
+    }
+
+    fn database_renamed<'a>(
+        &'a self,
+        from: &'a str,
+        to: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        (**self).database_renamed(from, to)
     }
 }
 
@@ -139,15 +189,20 @@ async fn create<H: Host + Clone + Send + Sync + 'static>(
     Json(body): Json<CreateBody>,
 ) -> CreatedResult {
     let engine = engine(&host)?;
-    let mut guard = lock(&engine)?;
-    let outcome = guard
-        .create(
-            body.id.as_deref(),
-            &body.display_name,
-            &body.request_id,
-            now_ms(),
-        )
-        .map_err(http)?;
+    let outcome = {
+        let mut guard = lock(&engine)?;
+        guard
+            .create(
+                body.id.as_deref(),
+                &body.display_name,
+                &body.request_id,
+                now_ms(),
+            )
+            .map_err(http)?
+    };
+    // #180：**建库即开即用** —— 清单落盘之后立刻把库接进宿主库表（不要求重启）。
+    host.database_created(&outcome.entry.id).await;
+    let guard = lock(&engine)?;
     let usage = host.database_usage(&outcome.entry.id);
     let row = row_value(&outcome.entry, &usage, guard.size(&outcome.entry.id));
     let status = if outcome.replay {
@@ -183,19 +238,26 @@ async fn patch<H: Host + Clone + Send + Sync + 'static>(
     Json(body): Json<PatchBody>,
 ) -> EndpointResult {
     let engine = engine(&host)?;
-    let mut guard = lock(&engine)?;
     let usage = host.database_usage(&db);
-    let outcome = guard
-        .patch(
-            &db,
-            body.display_name.as_deref(),
-            body.id.as_deref(),
-            body.version,
-            &body.request_id,
-            usage,
-            now_ms(),
-        )
-        .map_err(http)?;
+    let outcome = {
+        let mut guard = lock(&engine)?;
+        guard
+            .patch(
+                &db,
+                body.display_name.as_deref(),
+                body.id.as_deref(),
+                body.version,
+                &body.request_id,
+                usage,
+                now_ms(),
+            )
+            .map_err(http)?
+    };
+    // #180：物理改名（`id` 变了）之后旧 id 下线、新 id 接上 —— 与建库同一条「不重启」口径。
+    if outcome.renamed {
+        host.database_renamed(&db, &outcome.entry.id).await;
+    }
+    let guard = lock(&engine)?;
     let row = row_value(&outcome.entry, &usage, guard.size(&outcome.entry.id));
     Ok(Json(json!({
         "database": row,
@@ -218,11 +280,15 @@ async fn remove<H: Host + Clone + Send + Sync + 'static>(
     Query(query): Query<RemoveQuery>,
 ) -> EndpointResult {
     let engine = engine(&host)?;
-    let mut guard = lock(&engine)?;
     let usage = host.database_usage(&db);
-    let outcome = guard
-        .remove(&db, usage, query.force.unwrap_or(false))
-        .map_err(http)?;
+    let outcome = {
+        let mut guard = lock(&engine)?;
+        guard
+            .remove(&db, usage, query.force.unwrap_or(false))
+            .map_err(http)?
+    };
+    // #180：删库即下线 —— 之后打这个库的 scoped 路由回 404（不拿空数据冒充）。
+    host.database_removed(&outcome.id).await;
     Ok(Json(
         json!({ "id": outcome.id, "deleted": outcome.deleted }),
     ))

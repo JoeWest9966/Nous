@@ -31,7 +31,7 @@
 use std::io::Write;
 use std::sync::Arc;
 use std::process::ExitCode;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use axum::Router;
 use pi_durable::storage::adopt_legacy_copy;
@@ -364,6 +364,36 @@ async fn run() -> Result<(), RunError> {
             RunError::Failed(format!("open databases {}: {error}", data_root.display()).into())
         })?,
     ));
+
+    // #180：`NOUS_FAUX_SCENARIO` 必须在 **open_all 之前**读一次 —— 多库场景声明自己要哪几个
+    // 库，启动先把清单 / 目录立起来，再一起打开（场景不要求重启才能跑）。
+    let scenario = nous_server::scenarios::from_env();
+    let scenario_databases = match scenario.as_deref() {
+        Some(name) => nous_server::scenarios::databases_for(name)
+            .map_err(|error| RunError::Failed(error.into()))?,
+        None => Vec::new(),
+    };
+    if let Some(name) = scenario.as_deref() {
+        let mut guard = engine
+            .lock()
+            .map_err(|_| RunError::Failed("databases 清单锁中毒".to_string().into()))?;
+        for id in scenario_databases.iter().filter(|id| *id != "default") {
+            // 幂等：同一个 `requestId` 重放不建第二份（恢复后的第二次启动也走这条）。
+            match guard.create(
+                Some(id.as_str()),
+                id.as_str(),
+                &format!("scenario-{name}-{id}"),
+                now_ms(),
+            ) {
+                Ok(_) => {}
+                Err(data_databases::DatabasesError::AlreadyExists(_)) => {}
+                Err(error) => {
+                    return Err(format!("scenario {name}: 建库 {id} 失败: {error}").into());
+                }
+            }
+        }
+    }
+
     let entries = engine
         .lock()
         .map_err(|_| RunError::Failed("databases 清单锁中毒".to_string().into()))?
@@ -379,20 +409,15 @@ async fn run() -> Result<(), RunError> {
 
     // 同一物理文件被两个 runtime open = 负向哨兵（上游 #11497：第二个 owner 会 mint 重号 ID）。
     // 先按规范化目录判重，再开 Storage —— 在真正 open（mint 重号）之前就挡住。
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Err(detail) = nous_server::databases::reject_duplicate_directories(
+        entries.iter().map(|entry| entry.id.as_str()),
+        &data_root,
+    ) {
+        return Err(RunError::Refused("duplicate-database", detail));
+    }
+
     let mut cores: BTreeMap<String, nous_server::databases::DatabaseCore> = BTreeMap::new();
     for entry in &entries {
-        let dir = nous_server::databases::DatabasePaths::for_id(&data_root, &entry.id).dir;
-        let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
-        if !seen_dirs.insert(canonical.clone()) {
-            return Err(RunError::Refused(
-                "duplicate-database",
-                format!(
-                    "两个库指向同一物理目录：{}（同一文件不许被 open 两次；改清单/目录后重试）",
-                    canonical.display()
-                ),
-            ));
-        }
         let core = match nous_server::databases::open_core(
             &provider,
             entry,
@@ -430,17 +455,18 @@ async fn run() -> Result<(), RunError> {
         cores.insert(entry.id.clone(), core);
     }
 
-    // #156：`NOUS_FAUX_SCENARIO` 在装配根读一次。场景**只写一次库**（幂等），种到默认库；
-    // 多库场景归 #180。名字不在目录里就拒绝启动（别静默跑空场景）。
-    let scenario = nous_server::scenarios::from_env();
+    // #156/#180：场景**只写一次库**（幂等）。库由目录声明（多库场景声明 ≥2 个），每个
+    // 声明的库各自种一份 —— 不是「全部倒进 default」。
     if let Some(name) = scenario.as_deref() {
-        let default = cores
-            .get("default")
-            .ok_or_else(|| RunError::Failed("清单缺 default 库".to_string().into()))?;
-        match nous_server::scenarios::seed(&default.session, name).await {
-            Ok(true) => eprintln!("nous-server: faux scenario {name} seeded"),
-            Ok(false) => eprintln!("nous-server: faux scenario {name} already seeded"),
-            Err(detail) => return Err(detail.into()),
+        for db_id in &scenario_databases {
+            let core = cores.get(db_id).ok_or_else(|| {
+                RunError::Failed(format!("scenario {name}: 声明的库 {db_id} 没打开").into())
+            })?;
+            match nous_server::scenarios::seed_in(&core.session, name, db_id).await {
+                Ok(true) => eprintln!("nous-server: faux scenario {name} seeded into {db_id}"),
+                Ok(false) => eprintln!("nous-server: faux scenario {name} already seeded in {db_id}"),
+                Err(detail) => return Err(detail.into()),
+            }
         }
     }
 
@@ -483,19 +509,45 @@ async fn run() -> Result<(), RunError> {
     let ext = state.ext().cloned();
 
     // 逐库第二段：本库 AssembledRuntime（driver 绑本库 Session）+ 触发器 + 接管断点 + 宿主循环。
+    //
+    // 组装根工厂：生产 = `assemble_for_database`（带库 id，扩展 audit 写回本库）；
+    // 「运行期建库」的 `DatabaseOpener` 用**同一份**工厂，不另开一条装配路。
     let cwd = std::env::current_dir()?;
     let clock = nous_server::clock::system_clock();
+    let values: Arc<dyn nous_runtime::ValueSource> =
+        Arc::new(nous_server::runtime::ProcessEnvValues);
+    let factory: nous_server::databases::RuntimeFactory = {
+        let cwd = cwd.clone();
+        let ext = ext.clone();
+        let values = values.clone();
+        Arc::new(move |session, id| {
+            nous_server::runtime::assemble_for_database(
+                &cwd,
+                &*values,
+                session,
+                ext.clone(),
+                id,
+            )
+            .map_err(|error| error.to_string())
+        })
+    };
+    let opener = nous_server::databases::DatabaseOpener::new(
+        provider.clone(),
+        data_root.clone(),
+        clock.clone(),
+        takeover_limits,
+        faux,
+        factory.clone(),
+    );
     let mut runtimes: BTreeMap<String, Arc<nous_server::databases::DatabaseRuntime>> = BTreeMap::new();
     for (id, core) in cores {
         let runtime = core
             .finish(
                 id.clone(),
-                &cwd,
-                &nous_server::runtime::ProcessEnvValues,
-                ext.clone(),
                 faux,
                 clock.clone(),
                 scan_now_ms,
+                &factory,
             )
             .await?;
         runtimes.insert(id, runtime);
@@ -565,7 +617,10 @@ async fn run() -> Result<(), RunError> {
     ));
 
     // 库表 + 清单引擎交给 `AppState`（`GET/POST/PATCH/DELETE /v1/databases` 用真数字）。
-    let state = state.with_databases(runtimes.clone(), engine.clone(), "default");
+    // #180：开库器也交进去 —— `POST /v1/databases` 建完当场把库接进库表（不要求重启）。
+    let state = state
+        .with_databases(runtimes.clone(), engine.clone(), "default")
+        .with_opener(opener);
 
     // 认证：token 文件存在就启用，不存在时只有绑回环才放行（且不启用中间件，
     // 判据 4「无 token 照常可用」）。绑非回环必须有 token，否则拒绝启动。
