@@ -91,6 +91,9 @@ fn walk_catalog(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut V
             if metadata.is_none() {
                 problems.push("缺少 nous.json".to_string());
             }
+            if !path.join("PROMPT.md").is_file() {
+                problems.push("缺少 PROMPT.md".to_string());
+            }
             let category = match rel.rsplit_once('/') {
                 Some((category, _)) => vec![category.to_string()],
                 None => Vec::new(),
