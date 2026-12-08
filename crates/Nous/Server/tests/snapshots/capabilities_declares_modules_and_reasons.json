@@ -418,6 +418,8 @@
         "PUT /v1/elements/:kind/:id",
         "DELETE /v1/elements/:kind/:id",
         "POST /v1/elements/:kind/:id/lock",
+        "GET /v1/elements/:kind/:id/media",
+        "GET /v1/elements/:kind/:id/media/:name",
         "POST /v1/elements/push"
       ]
     }
