@@ -401,6 +401,22 @@ mod draft_tests {
             .files
     }
 
+    /// 合仓后类别是中文目录：`git status --porcelain` 默认会把路径写成
+    /// `"\345\267\245\347\250\213/"`（带引号 + 八进制）。这条钉住「路径是原样的 UTF-8」，
+    /// 否则 pending 会报一条不存在的 `"工程/`，publish 的 `git add` 直接失败。
+    #[test]
+    fn 中文类别路径不会被_git_转义() {
+        let root = scratch("cjk");
+        std::fs::create_dir_all(root.join("工程/事故")).unwrap();
+        std::fs::write(root.join("工程/事故/nous.json"), "{}").unwrap();
+        let units = pending(&root).expect("pending");
+        assert!(
+            units.iter().any(|unit| unit.paths.iter().any(|path| path == "工程/事故/nous.json")),
+            "pending 的路径必须是原样中文：{units:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn 未发布的新建条目所有文件都算草稿() {
         let root = scratch("new");

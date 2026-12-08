@@ -34,7 +34,13 @@ pub(crate) fn git_with(root: &Path, args: &[&str], extra: &[(String, String)]) -
         .env("GIT_AUTHOR_NAME", "nous")
         .env("GIT_AUTHOR_EMAIL", "nous@nous.local")
         .env("GIT_COMMITTER_NAME", "nous")
-        .env("GIT_COMMITTER_EMAIL", "nous@nous.local");
+        .env("GIT_COMMITTER_EMAIL", "nous@nous.local")
+        // 路径原样输出：默认 `core.quotepath=true` 会把中文类别目录写成
+        // `"\345\267\245\347\250\213/"`（带引号 + 八进制），`porcelain_entry`
+        // 解出来就是一条不存在的路径 —— 合仓后类别全是中文，pending / publish 必踩。
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.quotepath")
+        .env("GIT_CONFIG_VALUE_0", "false");
     for (key, value) in extra {
         command.env(key, value);
     }
