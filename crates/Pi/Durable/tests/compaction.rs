@@ -1645,15 +1645,20 @@ async fn d2_live_context_projects_active_usage_and_effective_thresholds() {
     let context = live
         .get("contextUsage")
         .unwrap_or_else(|| panic!("live.contextUsage 应当写上：{live}"));
-    // ① 与阈值判定同一个口径：`estimate_context` 在活动上下文上的值。
+    // ① 与阈值判定同一个口径：`estimate_context` 在**发请求前**那份活动上下文上的值。
+    //
+    // 1000（assistant 的 `context_tokens`）+ 尾随「ok」的估算 1；答完之后引擎又落了一条
+    // assistant entry，所以「现在的 entry 再估一遍」只会更大 —— 投影不是事后重算的。
+    let used = context["usedTokens"].as_i64().unwrap();
+    assert_eq!(used, 1_001, "占用 = 发请求前那份活动上下文的估算：{context}");
     let entries = read_entries(&path).await;
     let view = pi_durable::harness::compaction::context_view(&entries);
-    let expected = pi_durable::harness::compaction::estimate_context(&view, &[]);
-    assert_eq!(context["usedTokens"], json!(expected), "占用 = 活动上下文估算");
+    let after_answer = pi_durable::harness::compaction::estimate_context(&view, &[]);
     assert!(
-        context["usedTokens"].as_i64().unwrap() >= 1_000,
-        "至少含那条 assistant 的 usage：{context}"
+        used <= after_answer,
+        "投影是发请求前的数（{used}），不该比答完之后重算的 {after_answer} 还大"
     );
+    assert!(used >= 1_000, "至少含那条 assistant 的 usage：{context}");
     // ② 三档阈值全是生效策略算出来的。
     assert_eq!(context["windowTokens"], json!(200_000));
     assert_eq!(context["reserveTokens"], json!(16_384));
