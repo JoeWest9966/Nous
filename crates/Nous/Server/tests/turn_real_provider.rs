@@ -534,18 +534,19 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
     // 收齐两样才算完：`message_end`（增量收场）+ 它之后的那帧 `snapshot`（#170：
     // run 离场补帧 —— 客户端不重连也能认「这一轮跑完了」）。
     loop {
+        // 判据是「message_end 之后**还有**一帧 snapshot」，所以取**最后一个** snapshot
+        // 的位置（`rposition`）。早先这里用 `position`（第一个）：只要中途先到过
+        // 一帧 snapshot（提交本来就推），`snap > end` 就永远不成立，循环空等到超时 ——
+        // 2026-12-08 在 CI 上连挂三次，main 的 8fb2d94f 也挂过同一条（同一个原因）。
         let settled = |seen: &Vec<(String, Value)>| {
             let end = seen.iter().position(|(kind, _)| kind == "message_end");
-            let snap = seen.iter().position(|(kind, _)| kind == "snapshot");
+            let snap = seen.iter().rposition(|(kind, _)| kind == "snapshot");
             matches!((end, snap), (Some(end), Some(snap)) if snap > end)
         };
         if settled(&seen) || tokio::time::Instant::now() >= deadline {
             break;
         }
-        // 3s 在 CI 上会偶发：这个 binary 里 13 个判据并行跑，每个都起自己的
-        // tokio runtime + sqlite，2026-12-08 在 2 核 runner 上连挂三次（同一提交
-        // 另一次却全绿）。外层 8s 截止仍然在，这里只放宽单帧等待，不改判据语义。
-        let chunk = match tokio::time::timeout(Duration::from_secs(10), stream.next()).await {
+        let chunk = match tokio::time::timeout(Duration::from_secs(3), stream.next()).await {
             Ok(chunk) => chunk.expect("流不该先关").expect("块可读"),
             Err(_) => {
                 // 失败时把已到的帧打出来：这个判据在 CI 上偶发挂，光看「超时」分不清
@@ -554,7 +555,7 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
                     "帧超时：已到 {:?}",
                     seen.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>()
                 );
-                panic!("帧 10 秒内到: Elapsed(())");
+                panic!("帧 3 秒内到: Elapsed(())");
             }
         };
         for line in String::from_utf8(chunk.to_vec()).unwrap().lines() {
