@@ -40,6 +40,8 @@ impl SessionSource for SettledSource {
             thinking_levels: Vec::new(),
             skills: Vec::new(),
             template: None,
+            machine: None,
+            cwd: None,
             read_only: false,
             busy: None,
             updated_at: None,

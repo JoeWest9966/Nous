@@ -105,8 +105,17 @@ pub struct ToolCallEnv {
 /// **每次工具执行前**（fresh per call 是允许的）`build` 一次：拿到 env 与绑定它的工具。
 /// 返回 `Err` → 这次调用收敛成**错误结果**（模型收到），run 不崩；`Ok(None)` = 没有环境，
 /// 内置工具同样按错误结果失败。
+///
+/// #172：`build` 是异步的 —— 执行面要从 durable 的 `pi.agent` 读 `machine` / `cwd`
+/// （会话级真相在库里，不在装配时的内存快照里）。同步签名会逼调用方在 async 上下文
+/// 里阻塞读库（或读一份会跟配置漂移的缓存）。
+#[async_trait]
 pub trait CallMaterials: Send + Sync {
-    fn build(&self, conversation: i64, cwd: Option<&str>) -> Result<Option<ToolCallEnv>, String>;
+    async fn build(
+        &self,
+        conversation: i64,
+        cwd: Option<&str>,
+    ) -> Result<Option<ToolCallEnv>, String>;
 }
 
 /// 客户端 abort 走同一个 token：cancellation 停 provider，落库终态仍由 `cancel` 做。

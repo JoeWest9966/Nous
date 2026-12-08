@@ -552,10 +552,34 @@ impl Session {
         document["templates"] = templates;
         let mut document_writes = session_document::upsert_session_document(storage, "qrd3wh.sessions", document_id, document)?;
         let mut writes = vec![StorageWrite::Conversation(json!({ "id": id }))];
-        // #83：建会话选的 skills 落在 conversation 作用域的 pi.agent 文档，
-        // 和 #64 的 config 同源；没有选就不造文档（未选 = 不挂技能）。
-        let skills = config.get("skills").cloned().unwrap_or(json!([]));
-        if skills.as_array().is_some_and(|items| !items.is_empty()) {
+        // #83 / #172：建会话时的配置落在 conversation 作用域的 `pi.agent` 文档。
+        // `machine` / `cwd` 必须在这里落库 —— 工具执行面（`SessionMaterials`）与
+        // `GET /v1/sessions` 都从这一份读；只回在 201 响应里等于没保存。
+        let mut agent_content = serde_json::Map::new();
+        for key in [
+            "model",
+            "thinkingLevel",
+            "thinkingLevels",
+            "skills",
+            "extensions",
+            "readOnly",
+            "instructions",
+            "compaction",
+            "machine",
+            "cwd",
+        ] {
+            let Some(value) = config.get(key).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            if value.as_array().is_some_and(|items| items.is_empty()) {
+                continue;
+            }
+            if value.as_str().is_some_and(str::is_empty) {
+                continue;
+            }
+            agent_content.insert(key.to_string(), value.clone());
+        }
+        if !agent_content.is_empty() {
             let agent_id = storage.mint_id()?;
             writes.push(StorageWrite::DocumentCreate {
                 id: agent_id,
@@ -567,7 +591,7 @@ impl Session {
                 }),
                 content: crate::DocumentContent::Base {
                     version: 1,
-                    value: json!({ "skills": skills }),
+                    value: Value::Object(agent_content),
                 },
             });
         }

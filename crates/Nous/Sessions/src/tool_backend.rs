@@ -75,9 +75,11 @@ impl SessionToolBackend {
     }
 
     /// 这次调用要用的内置工具表：装了 `CallMaterials` 就每次执行前现造环境；否则固定表。
-    fn call_tools(&self) -> Result<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>, String> {
+    async fn call_tools(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Arc<dyn pi_ai::tool::AgentTool>>, String> {
         match &self.materials {
-            Some(materials) => match materials.build(self.conversation, None)? {
+            Some(materials) => match materials.build(self.conversation, None).await? {
                 Some(setup) => Ok(setup.tools),
                 None => Err("没有执行环境（HarnessOptions.env 返回 None）".to_string()),
             },
@@ -176,7 +178,7 @@ impl ToolBackend for SessionToolBackend {
             return self.execute_extension(&ext, &request);
         }
         // 内置工具：每调用环境（B5 #142）+ 进度发布器（D4 #153 的节流纪律）。
-        let tools = self.call_tools()?;
+        let tools = self.call_tools().await?;
         let Some(tool) = tools.get(&request.tool) else {
             return Err(format!("unknown tool: {}", request.tool));
         };

@@ -5235,3 +5235,31 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 `NOUS_MACHINES_FILE` 回到首选，`wire.md` 的 `source` 优先级同步改 —— 判据是 `machines.rs::merge`
 的单元测试与 `wire.md` 那一节，改一处得改全部。② 若出现「同一台机器要按用途分多条连接参数」，
 那说明包 id 不够当机器键，此时引入 `alias` 键而不是允许同 id 两条（后者会破坏会话/模板的绑定稳定性）。
+
+## 2026-12-08 · #172 收口第一刀：会话 `machine/cwd` 真正落库并驱动工具执行；环境探测说真话
+
+**选了什么**：
+
+1. **建会话的 `machine` / `cwd` 落进 `pi.agent`**（以前只在 201 回包里，`GET /v1/sessions`
+   也没有这两个字段）。`configure_session` 原本就写这份文档，建会话只是没写。
+2. **生产 `CallMaterials` 改成异步**，每次工具调用前从 durable 读会话执行面：
+   `machine: null` 用本机；`Some` 用 `element-ssh` 编目解出的 SSH 机器。解析失败 /
+   编目里没有 → 这次调用结算成工具错误，**绝不静默回退本机**。
+3. **`GET /v1/environments` / `POST /v1/environments/probe`** 归 `env` 插件；宿主只注入
+   「这台引擎有哪些环境 / 怎么探测」。SSH probe 真跑一次远端 `true`；Gondolin 只查
+   Node / QEMU / `/dev/kvm` / 宿主脚本，**桥未接线就写 `gondolin_bridge_unwired`**，
+   不把前置条件满足当成可执行。
+
+**为什么**：服务器页上选了机器、会话行也显示机器名，但 `read/bash` 仍然在本机跑 ——
+这是 #172 前最坏的一种「假实现」：回包正确、副作用在错的地方。`CallMaterials::build`
+同步签名是根因：它拿不到 durable 的会话配置，只能读装配时的 cwd。改成异步后，
+执行面与请求面终于同源。
+
+**代价**：`CallMaterials` 是 `nous-sessions` 的公共 trait，改签名动了两个实现（server 与
+测试）；`SessionItem` 多两个字段，`GET /v1/sessions` 的夹具要跟着长。可接受 —— 这是把
+「会话配置」从回包装饰变成执行真相的必要一步。
+
+**反悔点**：① 如果以后工具执行频率高到每次读一遍 sqlite 成为热点，按 `conversation`
+缓存执行面，并在 `configure_session` 的提交观察者里失效；缓存未命中必须报错，不能退回本机。
+② Gondolin 执行桥接线后，把 `gondolin_bridge_unwired` 去掉、probe 增加真实 VM 启动检查；
+在那之前不能把 `status` 写成 `available`。

@@ -435,6 +435,215 @@ impl nous_env::routes::Host for AppState {
                 RemoteDirsError::Other => refused(500, "远端目录读不出来".into()),
             })
     }
+
+    /// #172：环境目录。SSH 机器来自机器编目（element-ssh 优先）；Gondolin 逐台机器
+    /// 报**本机可验证的**前置条件，不把「包装了扩展」当成「VM 已经能起」。
+    fn environment_catalog(&self) -> serde_json::Value {
+        use serde_json::json;
+        let machines = crate::machines::catalog(self);
+        let mut items = vec![json!({
+            "id": "local",
+            "kind": "local",
+            "machine": null,
+            "label": "本机",
+            "status": "available",
+            "reasons": [],
+        })];
+        let prerequisites = gondolin_prerequisites();
+        for machine in machines
+            .get("items")
+            .or_else(|| machines.get("machines"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if machine.get("state").and_then(serde_json::Value::as_str) == Some("problem") {
+                continue;
+            }
+            let Some(name) = machine.get("name").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let label = machine
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(name);
+            items.push(json!({
+                "id": format!("ssh:{name}"),
+                "kind": "ssh",
+                "machine": name,
+                "label": label,
+                "status": "unknown",
+                "reasons": [],
+            }));
+            items.push(json!({
+                "id": format!("gondolin:{name}"),
+                "kind": "gondolin",
+                "machine": name,
+                "label": format!("{label} 上的 Gondolin"),
+                "status": if prerequisites.iter().all(|check| check["ok"] == json!(true)) {
+                    "unknown"
+                } else {
+                    "unavailable"
+                },
+                "reasons": prerequisites
+                    .iter()
+                    .filter(|check| check["ok"] != json!(true))
+                    .map(|check| json!({
+                        "code": check["name"],
+                        "message": check["detail"],
+                    }))
+                    .chain(std::iter::once(json!({
+                        "code": "gondolin_bridge_unwired",
+                        "message": "Gondolin 执行桥尚未接线；探测只读，不启动 VM",
+                    })))
+                    .collect::<Vec<_>>(),
+            }));
+        }
+        json!({
+            "items": items,
+            "diagnostics": machines.get("diagnostics").cloned().unwrap_or(json!([])),
+        })
+    }
+
+    /// #172：只读探测。`ssh` 真连一次；`gondolin` 只查宿主前置条件并明确报告桥未接线。
+    async fn probe_environment(
+        &self,
+        kind: &str,
+        machine: Option<&str>,
+    ) -> Result<serde_json::Value, nous_routes::HttpRefusal> {
+        use serde_json::json;
+        let refused = |status: u16, message: &str| {
+            nous_routes::HttpRefusal::new(status, json!({"error": message}))
+        };
+        let probed_at = crate::clock::system_clock().now_ms();
+        match kind {
+            "local" => Ok(json!({
+                "kind": "local",
+                "machine": null,
+                "status": "available",
+                "checks": [{
+                    "name": "cwd",
+                    "ok": true,
+                    "detail": std::env::current_dir()
+                        .map(|dir| dir.display().to_string())
+                        .unwrap_or_default(),
+                }],
+                "reasons": [],
+                "probedAt": probed_at,
+            })),
+            "ssh" => {
+                let machine = machine.unwrap_or_default();
+                let resolved = match crate::machines::resolve(self, machine) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        let message = error.message();
+                        return Err(match error {
+                            crate::machines::ResolveError::Unknown => refused(404, &message),
+                            _ => refused(409, &message),
+                        });
+                    }
+                };
+                let env = nous_env_ssh::SshExecutionEnv::new(
+                    resolved.machine,
+                    resolved.pem.as_deref(),
+                )
+                .map_err(|error| refused(502, &format!("SSH 环境起不来：{error}")))?;
+                let mut options = nous_env::ShellExecOptions::default();
+                options.timeout = Some(std::time::Duration::from_secs(5));
+                let command = nous_env::types::Command::from("true");
+                let outcome = nous_env::Shell::exec(
+                    &env,
+                    &command,
+                    &options,
+                    &nous_env::Context::new(),
+                )
+                .await;
+                match outcome {
+                    Ok(result) if result.exit_code == 0 => Ok(json!({
+                        "kind": "ssh",
+                        "machine": machine,
+                        "status": "available",
+                        "checks": [{"name": "ssh", "ok": true, "detail": "远端命令退出码 0"}],
+                        "reasons": [],
+                        "probedAt": probed_at,
+                    })),
+                    Ok(result) => Ok(json!({
+                        "kind": "ssh",
+                        "machine": machine,
+                        "status": "unavailable",
+                        "checks": [{"name": "ssh", "ok": false, "detail": format!("退出码 {}", result.exit_code)}],
+                        "reasons": [{"code": "ssh_command_failed", "message": format!("远端 true 退出码 {}", result.exit_code)}],
+                        "probedAt": probed_at,
+                    })),
+                    Err(error) => Ok(json!({
+                        "kind": "ssh",
+                        "machine": machine,
+                        "status": "unavailable",
+                        "checks": [{"name": "ssh", "ok": false, "detail": error.to_string()}],
+                        "reasons": [{"code": "ssh_unreachable", "message": error.to_string()}],
+                        "probedAt": probed_at,
+                    })),
+                }
+            }
+            "gondolin" => {
+                let machine = machine.unwrap_or_default();
+                let checks = gondolin_prerequisites();
+                let ready = checks.iter().all(|check| check["ok"] == json!(true));
+                let mut reasons: Vec<serde_json::Value> = checks
+                    .iter()
+                    .filter(|check| check["ok"] != json!(true))
+                    .map(|check| json!({
+                        "code": check["name"],
+                        "message": check["detail"],
+                    }))
+                    .collect();
+                reasons.push(json!({
+                    "code": "gondolin_bridge_unwired",
+                    "message": "Gondolin 执行桥尚未接线；本探测器不启动 VM、不伪造可用",
+                }));
+                Ok(json!({
+                    "kind": "gondolin",
+                    "machine": machine,
+                    "status": if ready { "unknown" } else { "unavailable" },
+                    "checks": checks,
+                    "reasons": reasons,
+                    "probedAt": probed_at,
+                }))
+            }
+            _ => Err(refused(400, "kind 只认 local / ssh / gondolin")),
+        }
+    }
+}
+
+/// #172：Gondolin 的宿主前置条件。**只读** —— 不装包、不拉镜像、不启动 VM。
+fn gondolin_prerequisites() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    let node = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            "const [a,b]=process.versions.node.split('.').map(Number); \
+             process.exit(a>22||(a===22&&b>=19)?0:1)",
+        )
+        .status();
+    let node_ok = node.map(|status| status.success()).unwrap_or(false);
+    let qemu = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("command -v qemu-system-x86_64 || command -v qemu-system-aarch64")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    let kvm = std::path::Path::new("/dev/kvm").exists();
+    let host = std::env::var("NOUS_GONDOLIN_HOST")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+        .map(std::path::PathBuf::from);
+    let host_ok = host.as_ref().map(|path| path.is_file()).unwrap_or(false);
+    vec![
+        json!({"name": "node", "ok": node_ok, "detail": if node_ok { "Node >= 22.19" } else { "需要 Node >= 22.19" }}),
+        json!({"name": "qemu", "ok": qemu, "detail": if qemu { "QEMU 在 PATH 里" } else { "没找到 qemu-system-x86_64 / aarch64" }}),
+        json!({"name": "kvm", "ok": kvm, "detail": if kvm { "/dev/kvm 在" } else { "没有 /dev/kvm（microVM 起不来）" }}),
+        json!({"name": "gondolin_host", "ok": host_ok, "detail": host.map(|path| path.display().to_string()).unwrap_or_else(|| "NOUS_GONDOLIN_HOST 未设置（宿主脚本路径）".into())}),
+    ]
 }
 
 /// `combos` 插件要的四件事：两个盘面根、触发器判定视图、注入时钟、起会话 + 写血缘。

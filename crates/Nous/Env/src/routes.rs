@@ -21,7 +21,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
 use axum::routing::get;
 use axum::Json;
 use serde::Deserialize;
@@ -50,6 +49,24 @@ pub trait Host: Send + Sync {
         include_hidden: bool,
         limit: usize,
     ) -> Result<BrowseDirs, HttpRefusal>;
+
+    /// #172：这台 Nous 能提供的执行环境（本机 / SSH / Gondolin）。
+    /// 默认空表 —— 注入本方法之前的老 impl 不因新端点编译不过。
+    fn environment_catalog(&self) -> Value {
+        json!({"items": [], "diagnostics": []})
+    }
+
+    /// #172：只读探测一个环境。默认说「这个宿主没接探测」，不伪造可用。
+    async fn probe_environment(
+        &self,
+        _kind: &str,
+        _machine: Option<&str>,
+    ) -> Result<Value, HttpRefusal> {
+        Err(HttpRefusal::new(
+            501,
+            json!({"error": "this host does not implement environment probing"}),
+        ))
+    }
 }
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
@@ -65,6 +82,18 @@ impl<T: Host + ?Sized> Host for Arc<T> {
         (**self)
             .remote_subdirs(machine, path, include_hidden, limit)
             .await
+    }
+
+    fn environment_catalog(&self) -> Value {
+        (**self).environment_catalog()
+    }
+
+    async fn probe_environment(
+        &self,
+        kind: &str,
+        machine: Option<&str>,
+    ) -> Result<Value, HttpRefusal> {
+        (**self).probe_environment(kind, machine).await
     }
 }
 
@@ -91,12 +120,23 @@ pub fn routes<H>() -> Vec<nous_routes::Route<H>>
 where
     H: Host + Clone + Send + Sync + 'static,
 {
-    vec![nous_routes::Route::new(
-        "GET",
-        "/v1/fs/dirs",
-        MODULE,
-        || get(browse::<H>),
-    )]
+    vec![
+        nous_routes::Route::new("GET", "/v1/fs/dirs", MODULE, || get(browse::<H>)),
+        // #172：执行环境目录与只读探测。两个端点都归 `env`（执行环境契约层）：
+        // 它不知道机器怎么连，也不知道 Gondolin 怎么起 —— 宿主注入。
+        nous_routes::Route::new(
+            "GET",
+            "/v1/environments",
+            MODULE,
+            || get(environments::<H>),
+        ),
+        nous_routes::Route::new(
+            "POST",
+            "/v1/environments/probe",
+            MODULE,
+            || axum::routing::post(probe::<H>),
+        ),
+    ]
 }
 
 /// `GET /v1/fs/dirs` 的查询参数。未知字段由 axum 忽略，协议保持哑的。
@@ -131,4 +171,141 @@ where
     }
     let result = list_subdirs(query.path.as_deref().unwrap_or(""), hidden, FS_DIRS_LIMIT)?;
     Ok(Json(serde_json::to_value(result).unwrap_or(Value::Null)))
+}
+
+/// `GET /v1/environments`：本机 / SSH / Gondolin 的目录。
+///
+/// 只列「这台 Nous 知道的」：不跨服务器、不集中管理别的 Nous。未知字段原样透传。
+async fn environments<H>(State(host): State<H>) -> EndpointResult
+where
+    H: Host + Clone + Send + Sync + 'static,
+{
+    Ok(Json(host.environment_catalog()))
+}
+
+/// `POST /v1/environments/probe` 的请求体。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeBody {
+    pub kind: String,
+    pub machine: Option<String>,
+}
+
+/// `POST /v1/environments/probe`：**只读**探测。不装包、不启动持久 VM、不改配置。
+async fn probe<H>(
+    State(host): State<H>,
+    Json(body): Json<ProbeBody>,
+) -> EndpointResult
+where
+    H: Host + Clone + Send + Sync + 'static,
+{
+    let kind = body.kind.trim();
+    if !matches!(kind, "local" | "ssh" | "gondolin") {
+        return Err(HttpRefusal::new(
+            400,
+            json!({"error": "kind 只认 local / ssh / gondolin"}),
+        ));
+    }
+    let machine = body
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if kind == "ssh" && machine.is_none() {
+        return Err(HttpRefusal::new(
+            400,
+            json!({"error": "ssh 探测必须给 machine"}),
+        ));
+    }
+    if kind == "local" && machine.is_some() {
+        return Err(HttpRefusal::new(
+            400,
+            json!({"error": "local 探测不接受 machine"}),
+        ));
+    }
+    Ok(Json(host.probe_environment(kind, machine).await?))
+}
+
+#[cfg(test)]
+mod environment_tests {
+    use super::*;
+
+    /// 只实现环境两件事；远端浏览不该被这两个判据碰到。
+    #[derive(Clone)]
+    struct FakeHost;
+
+    #[async_trait]
+    impl Host for FakeHost {
+        async fn remote_subdirs(
+            &self,
+            _: &str,
+            _: &str,
+            _: bool,
+            _: usize,
+        ) -> Result<BrowseDirs, HttpRefusal> {
+            panic!("环境端点不该调远端目录浏览")
+        }
+
+        fn environment_catalog(&self) -> Value {
+            json!({
+                "items": [
+                    {"id": "local", "kind": "local", "machine": null,
+                     "status": "available", "reasons": []},
+                    {"id": "gondolin:build", "kind": "gondolin", "machine": "build",
+                     "status": "unavailable",
+                     "reasons": [{"code": "gondolin_bridge_unwired", "message": "x"}]}
+                ],
+                "diagnostics": []
+            })
+        }
+
+        async fn probe_environment(
+            &self,
+            kind: &str,
+            machine: Option<&str>,
+        ) -> Result<Value, HttpRefusal> {
+            Ok(json!({
+                "kind": kind,
+                "machine": machine,
+                "status": "unknown",
+                "checks": [],
+                "reasons": [],
+                "probedAt": 1
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_and_probe_pass_through_without_faking_availability() {
+        let catalog = environments(State(FakeHost)).await.unwrap().0;
+        assert_eq!(catalog["items"][0]["status"], json!("available"));
+        assert_eq!(catalog["items"][1]["status"], json!("unavailable"));
+        assert_eq!(
+            catalog["items"][1]["reasons"][0]["code"],
+            json!("gondolin_bridge_unwired")
+        );
+
+        let probed = probe(
+            State(FakeHost),
+            Json(ProbeBody { kind: "ssh".into(), machine: Some("build".into()) }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(probed["kind"], json!("ssh"));
+        assert_eq!(probed["machine"], json!("build"));
+        assert_eq!(probed["status"], json!("unknown"), "probe 不会替宿主改成 available");
+    }
+
+    #[tokio::test]
+    async fn invalid_probe_requests_are_400_before_the_host_is_asked() {
+        for body in [
+            ProbeBody { kind: "docker".into(), machine: None },
+            ProbeBody { kind: "ssh".into(), machine: None },
+            ProbeBody { kind: "local".into(), machine: Some("build".into()) },
+        ] {
+            let refused = probe(State(FakeHost), Json(body)).await.err().unwrap();
+            assert_eq!(refused.status, 400);
+        }
+    }
 }

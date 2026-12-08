@@ -47,8 +47,13 @@ struct PerConversationMaterials {
     fail: bool,
 }
 
+#[async_trait::async_trait]
 impl CallMaterials for PerConversationMaterials {
-    fn build(&self, conversation: i64, _cwd: Option<&str>) -> Result<Option<ToolCallEnv>, String> {
+    async fn build(
+        &self,
+        conversation: i64,
+        _cwd: Option<&str>,
+    ) -> Result<Option<ToolCallEnv>, String> {
         if self.fail {
             return Err("环境构建失败（判据注入）".to_string());
         }
@@ -82,7 +87,7 @@ async fn same_tool_sees_different_directories_per_conversation() {
     };
 
     // 会话 1：写一个文件到自己的目录。
-    let setup1 = materials.build(1, None).unwrap().unwrap();
+    let setup1 = materials.build(1, None).await.unwrap().unwrap();
     run_tool(
         setup1.tools.get("write").unwrap().clone(),
         json!({ "path": "note.txt", "content": "hello from 1" }),
@@ -91,7 +96,7 @@ async fn same_tool_sees_different_directories_per_conversation() {
     .unwrap();
 
     // 同一套「工具工厂」给会话 2 的是另一个目录：同一路径读不到会话 1 的文件。
-    let setup2 = materials.build(2, None).unwrap().unwrap();
+    let setup2 = materials.build(2, None).await.unwrap().unwrap();
     let cross = run_tool(
         setup2.tools.get("read").unwrap().clone(),
         json!({ "path": "note.txt" }),
@@ -184,7 +189,7 @@ async fn bash_tool_runs_over_the_local_environment() {
         base: dir.path().to_path_buf(),
         fail: false,
     };
-    let setup = materials.build(7, None).unwrap().unwrap();
+    let setup = materials.build(7, None).await.unwrap().unwrap();
     let result = run_tool(
         setup.tools.get("bash").unwrap().clone(),
         json!({ "command": "printf hello-env" }),

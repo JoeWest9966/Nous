@@ -307,6 +307,9 @@
   fixture 的 `names` 覆盖全部 189 条活会话，`""` 只出现在建了没命名那一段。
 - `skills` / `template` / `thinkingLevels` / `extensions` 是**生效值**，不是请求值 —— 拿来画勾，
   别自己猜。引擎改这些字段，列表预览不受影响，只有详情面板受影响。
+- #172：`machine` / `cwd` 也是**生效值**，来自会话作用域的 `pi.agent` 文档（建会话时落库，
+  `POST /v1/sessions/:id/config` 可改）。`null` = 本机 / 装配根。工具执行面在**每次调用前**
+  读这一份；它不再只看装配时的默认 cwd（那是 #172 前的空实现）。
 
 ### GET /v1/stats/usage?from=&to=&group_by=day|model|conversation
 
@@ -1563,6 +1566,24 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 - 本库的静态编目不知道具体 `user` / `port` / `ips` / `addr`，就回 `null` / `[]` / `""` ——
   不编造地址。旧字段（`hostname` / `os` / `arch` / `triples` / `rustc` / `roles` /
   `annotations` / `items`）保留一版，客户端按任一套都能读到。
+
+### GET /v1/environments · POST /v1/environments/probe（#172）
+
+`GET` 回 `{ items: [...], diagnostics: [...] }`：**这一台** Nous 能提供的执行环境。
+Desk 不跨服务器汇总 —— 每台引擎各自一份。
+
+- 一条 `{ id, kind, machine, label, status, reasons }`；`kind` 只认 `local | ssh | gondolin`。
+- `id` 稳定（`local` / `ssh:<machine>` / `gondolin:<machine>`），不是数组下标。
+- `status` 只认 `available | unavailable | unknown`；`unknown` = 还没 probe（不是可用）。
+- `reasons[]` 是 `{code, message}`；SSH 机器来自机器编目（`element-ssh` 优先）。
+- Gondolin 条目逐项报**本机能验证的**前置条件（Node / QEMU / `/dev/kvm` / 宿主脚本路径）；
+  **执行桥未接线时 `gondolin_bridge_unwired` 在 reasons 里，绝不把「能探测」当成「能执行」**。
+
+`POST /v1/environments/probe`：body `{kind, machine?}`，**只读**探测（不装包、不拉镜像、
+不启动持久 VM、不改配置）。`ssh` 必须给 `machine`，`local` 不接受 `machine`（400）。
+回 `{kind, machine, status, checks: [{name, ok, detail}], reasons, probedAt}`。
+`ssh` 会真跑一次远端 `true`（5s 超时）；失败是 200 + `status:"unavailable"` + 原因，
+不是 404 / 500。机器不在编目 → 404；配置解不出来 → 409。
 
 ## 私库读写与发布（#75）
 

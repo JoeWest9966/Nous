@@ -241,9 +241,45 @@ fn find_item<'a>(catalog: &'a Value, name: &str) -> Option<&'a Value> {
         .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
 }
 
-/// 按名字解出连接参数与私钥。`?machine=` 与（#172 后续）会话执行都走这一条。
+/// 按名字解出连接参数与私钥。`?machine=` 与（#172）会话执行都走这一条。
 pub fn resolve(state: &AppState, name: &str) -> std::result::Result<Resolved, ResolveError> {
-    let catalog = catalog(state);
+    let elements = state
+        .repo(element_core::routes::REPO_KEY)
+        .map(|repo| repo.root().to_path_buf());
+    resolve_in(elements.as_deref(), state.upstream_data().as_deref(), name)
+}
+
+/// 不持有 `AppState` 的解析入口（#172：组装根造 `SessionMaterials` 时只有元素库根
+/// 与 data 根，没有整个 server state）。
+///
+pub fn resolve_in(
+    elements: Option<&std::path::Path>,
+    data: Option<&std::path::Path>,
+    name: &str,
+) -> std::result::Result<Resolved, ResolveError> {
+    let mut diagnostics = Vec::new();
+    let elements_value = elements.and_then(|root| {
+        match nous_repo::Repo::open(root) {
+            Ok(repo) => match element_core::machines::projection(&repo) {
+                Ok(view) => Some(view),
+                Err(problem) => {
+                    diagnostics.push(json!({
+                        "kind": "machine_elements_unreadable",
+                        "message": problem,
+                    }));
+                    None
+                }
+            },
+            Err(problem) => {
+                diagnostics.push(json!({
+                    "kind": "machine_elements_unreadable",
+                    "message": problem.to_string(),
+                }));
+                None
+            }
+        }
+    });
+    let catalog = merge(elements_value, file_catalog(&mut diagnostics), diagnostics);
     let item = find_item(&catalog, name).ok_or(ResolveError::Unknown)?;
     if item.get("state").and_then(Value::as_str) == Some("problem") {
         let detail = item
@@ -259,17 +295,18 @@ pub fn resolve(state: &AppState, name: &str) -> std::result::Result<Resolved, Re
             let id = reference
                 .strip_prefix(KEY_REF_SCHEME)
                 .ok_or_else(|| ResolveError::Unreadable("privateKeyRef 不是 credential:// 引用".into()))?;
-            Some(credential_pem(state, id)?)
+            Some(credential_pem_in(data, id)?)
         }
         None => std::env::var(SSH_KEY_ENV).ok().filter(|text| !text.trim().is_empty()),
     };
     Ok(Resolved { machine, pem })
 }
 
-fn credential_pem(state: &AppState, id: &str) -> std::result::Result<String, ResolveError> {
-    let data = state
-        .upstream_data()
-        .ok_or_else(|| ResolveError::CredentialMissing(id.to_string()))?;
+fn credential_pem_in(
+    data: Option<&std::path::Path>,
+    id: &str,
+) -> std::result::Result<String, ResolveError> {
+    let data = data.ok_or_else(|| ResolveError::CredentialMissing(id.to_string()))?;
     let value = nous_repo::credentials::Store::at(data)
         .get(id)
         .ok_or_else(|| ResolveError::CredentialMissing(id.to_string()))?;

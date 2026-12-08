@@ -43,7 +43,7 @@
     },
     {
       "name": "env",
-      "version": "0.3.4",
+      "version": "0.4.0",
       "kind": "编译期",
       "layer": "platform",
       "required": true,
@@ -53,7 +53,9 @@
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
-        "GET /v1/fs/dirs"
+        "GET /v1/fs/dirs",
+        "GET /v1/environments",
+        "POST /v1/environments/probe"
       ]
     },
     {

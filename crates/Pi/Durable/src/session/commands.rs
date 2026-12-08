@@ -1599,6 +1599,52 @@ pub async fn session_skills(session: &Session, id: Id) -> Result<Vec<String>, Co
         .collect())
 }
 
+/// 一条会话的执行面（#172）：建会话 / PATCH 时落的 `machine` 与 `cwd`。
+///
+/// 工具执行面（`CallMaterials`）必须在**每次调用前**读这一份，而不是读装配时的
+/// 默认 cwd —— 否则界面上选了远端机器，命令仍然在本机跑（线上一直如此）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionEnvironment {
+    /// `None` = 本机。
+    pub machine: Option<String>,
+    /// `None` = 装配根的 cwd。
+    pub cwd: Option<String>,
+}
+
+pub async fn session_environment(
+    session: &Session,
+    id: Id,
+) -> Result<SessionEnvironment, CommandError> {
+    let guard = session.storage.lock().await;
+    let storage = guard.as_ref().ok_or(CommandError::Session(SessionError::Closed))?;
+    let Some(document_id) = storage.find_document(
+        &json!({
+            "kind": "pi.agent",
+            "scope": { "kind": "conversation", "conversationId": id },
+        }),
+        DocumentPoint::Current,
+    )?.and_then(|record| record.get("id").and_then(Value::as_i64)) else {
+        return Ok(SessionEnvironment::default());
+    };
+    let Some(document) = storage.materialize(document_id, DocumentPoint::Current)? else {
+        return Ok(SessionEnvironment::default());
+    };
+    let machine = document
+        .value
+        .get("machine")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|machine| !machine.is_empty())
+        .map(str::to_string);
+    let cwd = document
+        .value
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|cwd| !cwd.trim().is_empty())
+        .map(str::to_string);
+    Ok(SessionEnvironment { machine, cwd })
+}
+
 /// 血缘反查：`{items: [...]}`，按 `trigger` 过滤（`None` = 不过滤）。只读扫描，不另开写者。
 pub async fn origins_map(session: &Session, trigger: Option<&str>) -> Result<Value, CommandError> {
     let guard = session.storage.lock().await;
