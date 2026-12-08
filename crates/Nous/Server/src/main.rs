@@ -5,10 +5,16 @@
 //! | 变量 | 默认 | 说明 |
 //! |---|---|---|
 //! | `NOUS_LISTEN` | `127.0.0.1:4789` | 监听地址。端口给 0 时由内核选，实际地址打到 stdout |
-//! | `NOUS_DB` | `./nous.db` | 库路径（**本库自己写的 v1 库**） |
+//! | `NOUS_DB` | `./nous.db` | 旧单库口径的库路径；**它的父目录就是数据根**（含 `databases/`）。多库后它只用来推数据根 / 领养旧单库 |
+//! | `NOUS_DATA` | 不设 | 上游镜像 / 头像 / 凭证根。**`NOUS_DB` 没显式给时**，也用它当数据根（验收 / 测试只设它） |
 //! | `NOUS_START_DIRS` | 进程 cwd | `GET /v1/fs/dirs` 的默认起点（冒号分隔，取第一条） |
 //! | `NOUS_EXTEND` | `/opt/Nous-extend` | 扩展源码根（#63）；产物在根下 `artifacts/` |
 //! | `NOUS_ADOPT_LEGACY` | 不设 | `1` = 把一份**上游 v2 副本**领养成本库可写库（见下） |
+//!
+//! ## 运维 CLI（不启服务、不碰 Session）
+//!
+//! `--backup <file>`（旧单库）/ `--backup <dir> --database <id>` / `--backup-all <dir>`（整库，按清单逐库）；
+//! `--check <file>`（旧单库两行）/ `--check --database <id>` / `--check-all`（按库）；`--active-tasks` / `--triggers`。
 //!
 //! ## 启动行是给脚本抓的
 //!
@@ -57,6 +63,68 @@ fn triggers_root() -> std::path::PathBuf {
     std::env::var_os("NOUS_TRIGGER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/opt/Nous-Trigger"))
+}
+
+/// #179：数据根（含 `databases/` 与 `databases/manifest.json` 的那一级）。
+///
+/// **`NOUS_DB` 显式给了就以它的父目录为准**（旧单库语义，`NOUS_DB=/var/lib/nous/nous.db`
+/// → 数据根 `/var/lib/nous`，旧库就在数据根上被 #175 领养进 `databases/default/`）；
+/// 没给 `NOUS_DB` 时退回 `NOUS_DATA`（验收 / 测试只设 `NOUS_DATA` 就能把 `databases/`
+/// 落到临时目录，不污染 cwd）；两者都没有 → `.`。
+fn resolve_data_root() -> PathBuf {
+    if let Some(db) = std::env::var_os("NOUS_DB") {
+        let path = PathBuf::from(db);
+        return path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+    }
+    match std::env::var_os("NOUS_DATA") {
+        Some(root) if !root.is_empty() => PathBuf::from(root),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// 取 `--flag <值>` 的值（手写 args 分发用，不引 clap）。
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == flag)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
+/// 取第一个位置参数（跳过 `--flag` 和它的值）。
+fn positional_arg(args: &[String], flag: &str) -> Option<String> {
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == flag {
+            skip_next = true;
+            continue;
+        }
+        if !arg.starts_with("--") {
+            return Some(arg.clone());
+        }
+    }
+    None
+}
+
+/// `--check` / `--check-all` 的一行人读输出。durable 段与旧的两行契约同形。
+fn print_check_report(report: &nous_server::backup::CheckReport) {
+    match report.durable_schema {
+        Some(schema) => println!("{} quick_check=ok schema={schema}", report.id),
+        None => println!("{} durable=absent", report.id),
+    }
+    if let Some(plugins) = report.plugins_schema {
+        println!(
+            "{} plugins quick_check=ok schema_plugins={plugins}",
+            report.id
+        );
+    }
 }
 
 
@@ -189,13 +257,44 @@ async fn run() -> Result<(), RunError> {
             return Ok(());
         }
         Some("--backup") => {
-            let path = args.get(1).ok_or("--backup 需要 <path>")?;
+            let rest = &args[1..];
+            if let Some(id) = flag_value(rest, "--database") {
+                // #179：按库整库备份到 `<dir>/<id>/`。
+                let dest = positional_arg(rest, "--database")
+                    .ok_or("--backup --database <id> 需要 <dir>")?;
+                let root = resolve_data_root();
+                let outcome = nous_server::backup::backup_database(&root, &id, Path::new(&dest))?;
+                println!(
+                    "{} durable_bytes={} plugins_bytes={}",
+                    outcome.id, outcome.durable_bytes, outcome.plugins_bytes
+                );
+                return Ok(());
+            }
+            // 旧单库口径保留（deploy 的 `--check <file>` 与判据都用它）。
+            let path = rest.first().ok_or("--backup 需要 <path>")?;
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
             pi_durable::ops::backup(&db, std::path::Path::new(path))?;
             return Ok(());
         }
+        Some("--backup-all") => {
+            // #179：按清单逐库整库备份，逐行打 `<id>`（deploy 拿它循环 --check）。
+            let dest = args.get(1).ok_or("--backup-all 需要 <dir>")?;
+            let root = resolve_data_root();
+            let outcomes = nous_server::backup::backup_all(&root, Path::new(dest))?;
+            for outcome in outcomes {
+                println!("{}", outcome.id);
+            }
+            return Ok(());
+        }
         Some("--check") => {
-            let path = args.get(1).ok_or("--check 需要 <path>")?;
+            let rest = &args[1..];
+            if let Some(id) = flag_value(rest, "--database") {
+                let root = resolve_data_root();
+                let report = nous_server::backup::check_database(&root, &id)?;
+                print_check_report(&report);
+                return Ok(());
+            }
+            let path = rest.first().ok_or("--check 需要 <path>")?;
             match pi_durable::ops::check(std::path::Path::new(path)) {
                 Ok(schema) => {
                     println!("quick_check=ok");
@@ -207,6 +306,14 @@ async fn run() -> Result<(), RunError> {
                     return Err(RunError::Failed("quick_check 未通过".into()));
                 }
             }
+        }
+        Some("--check-all") => {
+            let root = resolve_data_root();
+            let reports = nous_server::backup::check_all(&root)?;
+            for report in &reports {
+                print_check_report(report);
+            }
+            return Ok(());
         }
         Some("--active-tasks") => {
             let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
@@ -235,17 +342,11 @@ async fn run() -> Result<(), RunError> {
     }
 
     let token_path = auth::token_path();
-    // #176：`NOUS_DB` 是旧单库语义（默认 ./nous.db）。数据根推导（写进 decisions）：
-    // `NOUS_DATA` 优先；否则取 `NOUS_DB` 的父目录（默认 ./nous.db → "."）。旧单库由 #175 的
-    // 领养式迁移搬进 `databases/default/`。
+    // #179：数据根（含 `databases/` 与 `manifest.json` 的那一级）统一走 `resolve_data_root`：
+    // `NOUS_DB` 显式给了就取它的父目录（旧单库被 #175 领养进 `databases/default/`），
+    // 没给才退回 `NOUS_DATA`。`NOUS_DATA` 仍是上游镜像 / 头像 / 凭证根的锚点。
     let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
-    let data_root: PathBuf = match std::env::var_os("NOUS_DATA") {
-        Some(root) if !root.is_empty() => PathBuf::from(root),
-        _ => {
-            let parent = Path::new(&db).parent().filter(|p| !p.as_os_str().is_empty());
-            parent.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
-        }
-    };
+    let data_root: PathBuf = resolve_data_root();
     // 上游 v2 副本的显式领养（只针对 `NOUS_DB` 那份文件；#175 的领养式迁移把它搬进
     // `databases/default/`）。放在 `Databases::open` 之前：先让它成为本库可写，再搬。
     if std::env::var("NOUS_ADOPT_LEGACY").is_ok_and(|value| value == "1") && Path::new(&db).exists() {

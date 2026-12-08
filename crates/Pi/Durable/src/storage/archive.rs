@@ -30,7 +30,11 @@ use super::SqliteStore;
 use crate::error::StorageError;
 use crate::{DocumentContent, DocumentPoint, Storage, StorageWrite};
 
-/// 归档目录名（相对 `NOUS_DB` 的父目录）；归位制登记在 `docs/plugins.md`。
+/// 归档目录名（相对**活库所在目录**）；归位制登记在 `docs/plugins.md`。
+///
+/// 多库（#179）：活库是 `<data root>/databases/<dbId>/nous.db`，所以归档落在
+/// `<data root>/databases/<dbId>/archives/` —— **每库一份**，`gen-YYYYMMDD.db` 不跨库撞名。
+/// 不再把 `archives/` 挂在数据根上跨库共用（#175 已把旧 `archives/` 搬进 `default/`）。
 pub const ARCHIVE_DIR: &str = "archives";
 
 pub type ArchiveResult<T> = std::result::Result<T, ArchiveError>;
@@ -118,8 +122,14 @@ impl From<pi_chord::sqlite::SqliteError> for ArchiveError {
     fn from(error: pi_chord::sqlite::SqliteError) -> Self { Self::Storage(error.into()) }
 }
 
+/// #179：一份库的归档目录 = 活库所在目录的同级 `archives/`。
+///
+/// 活库是 `<data root>/databases/<dbId>/nous.db`，于是这里得到
+/// `<data root>/databases/<dbId>/archives/`（= `databases/<dbId>/archives`）。
+/// **每库一份**：两个库同日归档各落各自目录，`gen-YYYYMMDD.db` 不会撞名。
 pub fn archive_dir(db: &Path) -> PathBuf {
-    db.parent().unwrap_or_else(|| Path::new(".")).join(ARCHIVE_DIR)
+    let database_dir = db.parent().unwrap_or_else(|| Path::new("."));
+    database_dir.join(ARCHIVE_DIR)
 }
 
 fn gen_path(db: &Path, gen: &str) -> PathBuf {

@@ -14,10 +14,13 @@ Environment=HOME=/var/lib/nous
 # 代价是「局域网可达」——所以这一行和下一行是**一对**：没有 token 文件，
 # 进程会 `refuse: no-token-on-non-loopback` 退出 78（不是裸奔启动）。
 Environment=NOUS_LISTEN=0.0.0.0:4789
+# #179：多库后 `NOUS_DB` 只作「数据根锚点」——它的父目录 `/var/lib/nous` 就是数据根，
+# 各库实际住在 `/var/lib/nous/databases/<dbId>/`，清单在 `/var/lib/nous/databases/manifest.json`
+# （deploy 按清单逐库备份；旧单库 `nous.db` 首次启动被 #175 领养进 `databases/default/`）。
 Environment=NOUS_DB=/var/lib/nous/nous.db
-# data 根：上游镜像（data/upstream/）、头像缓存（data/avatars/）、凭证值
-# （data/credentials.json，0600）都在这里。**不配这一条上游与凭证都用不了**（端点回 409），
-# 它不在仓里、也不进 git。
+# 上游镜像（upstream/）、头像缓存（avatars/）、凭证值（credentials.json，0600）的根。
+# **不配这一条上游与凭证都用不了**（端点回 409），它不在仓里、也不进 git。
+# 注意：它不是数据库根（数据库根由上面的 `NOUS_DB` 父目录推）。
 Environment=NOUS_DATA=/var/lib/nous/data
 Environment=NOUS_TOKEN_FILE=/etc/nous/token
 # 供应商密钥：元素包里只存 `$ENV` 引用（`$WB2API_API_KEY` …），值放这个文件，

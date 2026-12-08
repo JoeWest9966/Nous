@@ -5470,3 +5470,68 @@ Desk 把「暂时打不开」画成「库没了」。新库经 `POST /v1/databas
 
 **反悔点**：若 #178/#179 让「运行期建库即开即用」，503 窗口会消失，这条分界只剩 404；
 但 fallback 仍要在（防拼错 id / 防未装配的库）。
+## 2026-12 · #179：归档目录按库 —— `databases/<dbId>/archives/`（不跨库共用）
+
+**选了什么**：`archive_dir(db)` 仍按活库路径的父目录推，但口径钉死为
+**「活库所在目录的同级 `archives/`」**。多库布局下活库是
+`<data root>/databases/<dbId>/nous.db`，于是归档落 `<data root>/databases/<dbId>/archives/`
+（= `databases/<dbId>/archives`）。`gen-YYYYMMDD.db` 两个库同日各落各自目录，**不再跨库撞名**。
+#175 已把旧数据根上的 `archives/` 整体 `rename` 进 `databases/default/`；本票不改归档格式
+（仍是每代一份 `gen-YYYYMMDD.db`），只钉路径策略与清理口径（删库 = 目录整体下线，archives 随之）。
+
+**为什么**：多库若共用一个 `archives/`，`gen-YYYYMMDD.db` 就是同一文件名，次日归档会互相覆盖 /
+串库；而且 `GET /v1/archive` 只该看到本库的世代。
+
+**反悔点**：若将来要求「归档可跨库统一浏览 / 跨库打捞」，需要一份**全局**归档索引（而不是
+把 archives 搬回数据根）；那时先加索引表/清单，再改 `archive_dir` 的读者，不要退回复用一个目录。
+
+## 2026-12 · #179：`--backup` / `--check` 按库 —— `--database <id>` + `--backup-all` / `--check-all`
+
+**选了什么**：
+- CLI 形状二选一取 **`--backup-all`**（而不是让旧 `--backup` 自己猜是文件还是目录）：
+  - `--backup <file>`：**旧单库口径不变**（SQLite backup API 写单个 durable 文件；判据与老
+    deploy 快照都靠它）。
+  - `--backup <dir> --database <id>`：按库整库备份到 `<dir>/<id>/`。
+  - `--backup-all <dir>`：按 `<data root>/databases/manifest.json` 逐库整库备份，stdout 每行一个库 id。
+  - `--check <file>`：旧单库两行（`quick_check=ok` / `schema=<n>`）不变。
+  - `--check --database <id>` / `--check-all`：按库跑，durable 走 `pi_durable::ops::check`、
+    plugins 走 `nous_store::presets::quick_check`。
+- **整库覆盖**：每库备份 `nous.db` + `nous-plugins.db` + `archives/` + `resources/` +
+  `credentials.json`（`resources/`、`archives/`、`credentials.json` 递归原样拷；两份 SQLite
+  用各自的原子快照读口，WAL 已提交事务一并带走）。
+- **崩溃语义**：每库先写 `dest/.<id>.tmp-<pid>/`，全部写完再 `rename` 成 `dest/<id>/`；
+  「写完临时、rename 之前」被 kill -9 只会得到「上一份完整备份」或「不存在」，**绝无半份**。
+
+**为什么**：旧 `--backup` 只备 durable 一个文件，恢复出来没有 plugins（触发器/fires/模板修订）、
+没有 archives、没有附件 —— 那不是「整库可恢复」。`--backup-all` 是显式命令，不会让旧
+`--backup <file>` 的语义随环境漂移（旧调用/判据一个字不改）。
+
+**反悔点**：若备份要在线（服务不停）跑：现路径对 durable 用 SQLite backup API、对 plugins 用
+`VACUUM INTO` 只读快照，本可在线；但 `resources/` 的普通文件复制与在线写有竞态，届时改成
+「每库短暂 drain / 快照目录一致点」，或在应用内做带屏障的备份。
+
+## 2026-12 · #179：systemd `NOUS_DB` 语义 —— 父目录=数据根；deploy 按清单备份
+
+**选了什么**：`NOUS_DB` 仍是「**旧单库 durable 文件路径**」（默认 `./nous.db`），但多库后它只
+承担两件事：① **它的父目录就是数据根**（含 `databases/` 与 `databases/manifest.json` 的那一级）；
+② 首次启动把数据根上的旧 `nous.db` 族领养进 `databases/default/`（#175）。生产 unit 因此保持
+`NOUS_DB=/var/lib/nous/nous.db` → 数据根 `/var/lib/nous` → 各库 `/var/lib/nous/databases/<id>/`。
+`NOUS_DATA` **不再是数据库根**，只作上游镜像 / 头像 / 凭证根的锚点（值与语义都不动）。
+
+`main.rs` 的数据根推导随之钉为：**`NOUS_DB` 显式给了取它的父目录**；没给则退回 `NOUS_DATA`
+（验收 / 测试只设 `NOUS_DATA` 就能把 `databases/` 落到临时目录，不污染 cwd）；都没有 → `.`。
+（这修了 #176「`NOUS_DATA` 优先」与 #175「数据根 = `NOUS_DB` 上一级」两处口径打架：线上
+unit 同时给了 `NOUS_DB=/var/lib/nous/nous.db` 与 `NOUS_DATA=/var/lib/nous/data`，若按 `NOUS_DATA`
+优先，旧库 `/var/lib/nous/nous.db` 会被漏掉、数据库还会落进 `data/` 下。）
+
+deploy 的 `backup_and_manifest` 不再认单 `NOUS_DB`，改按 `<数据根>/databases/manifest.json`
+逐库 `--backup-all` + 每库 `--check`；manifest 记 `databases[]`（每库 `durable_sha8/bytes`、
+`plugins_sha8/bytes`）。`remote_state` 的「库在不在」也改看清单 / `databases/default/`
+（兼容升级前旧 `nous.db`），active-tasks 闸门逐库跑。备份目录从 `nous-<ts>.db` 变成
+`nous-<ts>/<id>/…` + `nous-<ts>.json`（prune 按 `nous-*.json` 与 `nous-*Z` 各留两份）。
+
+**为什么**：数据根必须是「旧库所在、`databases/` 所在」的那一级，才能让 #175 的领养式迁移找得到
+旧库、让 deploy 的备份/回退按同一份清单走；`NOUS_DATA` 单独管上游/凭证，职责不再混。
+
+**反悔点**：若某天把 `databases/` 挪到别处（例如独立挂载盘），要新增一个**显式**数据根变量
+（`NOUS_DATA_ROOT`）并让 deploy 跟着改，而不是再借 `NOUS_DB` / `NOUS_DATA` 的父目录推。
