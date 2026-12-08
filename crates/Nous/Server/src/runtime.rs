@@ -72,13 +72,20 @@ pub fn model_from_ref(reference: &nous_device::ModelRef) -> pi_ai::Model {
     } else {
         (pi_ai::Api::OpenaiCompletions, "http://localhost:1")
     };
-    pi_ai::Model::new(
+    let mut model = pi_ai::Model::new(
         &reference.model_id,
         &reference.model_id,
         api,
         &reference.provider,
         base_url,
-    )
+    );
+    // faux 的编目声明了 128k / 16k（`faux_catalog`），模型对象也要一致：`ProviderBackend::
+    // model_window` 读的是这个对象，窗口 0 会让 `live.contextUsage` 整项缺席（用量条没法验）。
+    if reference.provider == "faux" {
+        model.context_window = 128_000;
+        model.max_tokens = 16_384;
+    }
+    model
 }
 
 /// 只给 faux 用的编目：一个 `faux/echo` 模型，没有凭证要求。
