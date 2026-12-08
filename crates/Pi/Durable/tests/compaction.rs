@@ -1671,7 +1671,8 @@ async fn d2_live_context_projects_active_usage_and_effective_thresholds() {
     );
     assert_eq!(
         context["remainingTokens"],
-        json!(200_000 - 16_384 - expected)
+        json!(200_000 - 16_384 - used),
+        "remaining = 阈值 - 占用（同一次观测里的两个数）"
     );
     assert_eq!(context["enabled"], json!(true));
     assert_eq!(context["model"], json!("fake/m"));
