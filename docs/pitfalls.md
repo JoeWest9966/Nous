@@ -394,7 +394,7 @@ worktree 新建的 `skill/<id>` 分支没有 upstream，push 直接失败。
 **症状**：扩展清单里冒出一条名字叫 `data` 的「坏插件」，错误是读不到 `nous.json`；去查那条
 扩展本身永远查不出问题（因为它根本不是扩展）。
 
-**根因**：变体绑定表住在 `<NOUS_EXTEND>/data/extensions.local.json`（`repos::variant_tables_from_env`），
+**根因**：变体绑定表住在 `<NOUS_EXTEND>/data/extensions.local.json`（`repos::variant_tables_from_env`；2026-12-08 合仓后已搬到 `NOUS_DATA/variants/`），
 而 `manifest::scan` 把扩展根下的**每个目录**都当成候选扩展。运行时的数据目录被当成坏插件上报。
 
 **怎么防**：`manifest::RESERVED_DIRS = ["data", "artifacts", "trash"]` 在扫描时跳过（点开头照旧跳过）；
