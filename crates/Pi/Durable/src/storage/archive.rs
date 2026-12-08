@@ -471,8 +471,12 @@ pub(crate) fn read_generation_closure(db: &Path, id: i64, gen: &str) -> ArchiveR
 ///
 /// `write_generation` 是临时文件 + `rename` 就位；kill -9 落在「临时文件写好、`rename`
 /// 之前」留下的就是它。它不会被 `list()` 看见（扩展名不是 `.db`），但会是下次同日归档
-/// 开始前的一块脏底 —— 所以在**拿到单写者**（`Storage::open`）时先清掉。
-/// 不是活库，删它不丢任何已就位的世代。
+/// 开始前的一块脏底 —— 所以**每库装配时**（`nous-server` 的 `open_core`，拿到本库单写者
+/// 之前）先清一次。不是活库，删它不丢任何已就位的世代。
+///
+/// **不在 `Storage::open` 里调**：`archive_dir` 从活库的**父目录**推，pi-durable 自己的
+/// 测试把一堆临时库都落在 `/tmp`，于是它们共用 `/tmp/archives/` —— 在那里清临时件会删掉
+/// 另一个并行判据正在写的 `gen-*.db.tmp`（SQLite 报 `SQLITE_READONLY_DBMOVED`）。
 pub fn purge_temps(db: &Path) {
     let dir = archive_dir(db);
     let Ok(entries) = std::fs::read_dir(&dir) else {

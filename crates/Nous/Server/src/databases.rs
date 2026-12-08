@@ -225,6 +225,10 @@ pub async fn open_core(
     takeover: TakeoverLimits,
 ) -> Result<DatabaseCore, DatabaseOpenError> {
     let paths = DatabasePaths::for_id(data_root, &entry.id);
+    // #180：本库归档复印的半截临时件（`archives/gen-*.db.tmp`）在**本库装配点**清掉。
+    // kill -9 落在「临时文件写好、rename 之前」留下的就是它；它不会被 `list()` 看见，
+    // 但会是下次同日归档开始前的一块脏底。放在拿到本库写者之前：此刻不会有别的写者。
+    pi_durable::storage::archive::purge_temps(&paths.durable);
     let storage = match provider.open(&entry.id) {
         Ok(storage) => storage,
         Err(data_databases::DatabasesError::SchemaTooNew(message)) => {

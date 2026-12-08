@@ -247,9 +247,25 @@ async fn kill9_during_archive_copy_leaves_no_half_generation() {
         // kill -9：不 close 直接丢内存态。
         drop(session);
 
-        // 重开（`Storage::open` 是单写者入口，顺手清半截临时件）。
-        let storage = Storage::open(&path).expect("reopen storage");
-        drop(storage);
+        // 重开：装配点（`open_core`）顺手清半截临时件 —— 生产的每库装配走的就是这条。
+        let provider = data_databases::LocalStorageProvider::new(root);
+        let entry = DatabaseEntry {
+            id: id.to_string(),
+            display_name: id.to_string(),
+            created_at: 0,
+            version: 0,
+            request_id: None,
+        };
+        let core = nous_server::databases::open_core(
+            &provider,
+            &entry,
+            root,
+            1_000,
+            pi_durable::session::commands::TakeoverLimits::default(),
+        )
+        .await
+        .expect("reopen core");
+        drop(core);
 
         assert!(
             !archives.join("gen-20240102.db.tmp").exists(),
