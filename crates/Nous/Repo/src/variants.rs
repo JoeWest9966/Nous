@@ -167,12 +167,13 @@ fn checkout(root: &Path, branch: &str) -> Result<()> {
 /// 把未发布的工作区改动拷进变体 worktree，并在变体分支提交。
 fn carry_unpublished(root: &Path, variant_root: &Path, paths: &[&str], id: &str) -> Result<()> {
     let mut copied = Vec::new();
-    // 变体 worktree 是**整棵库仓**的检出：kind 目录名要带上，路径才是 worktree 里真实的位置
+    // 变体 worktree 是**整棵库仓**的检出：kind 前缀要带上，路径才是 worktree 里真实的位置
     // （`工程/x` → `Skill/工程/x`）。commit 的 pathspec 也用它。
-    let kind = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // 仓根就是工作树根时（测试 / 老的单库仓）前缀是空串。
+    let prefix = git::prefix(root);
     for rel in paths {
         let from = crate::files::safe_path(root, rel)?;
-        let in_worktree = if kind.is_empty() { (*rel).to_string() } else { format!("{kind}/{rel}") };
+        let in_worktree = format!("{prefix}{rel}");
         let to = crate::files::safe_path(variant_root, &in_worktree)?;
         if !from.exists() {
             continue;
