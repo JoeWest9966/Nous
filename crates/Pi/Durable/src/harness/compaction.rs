@@ -539,8 +539,7 @@ pub fn summarized_messages(view: &ContextView, cut: usize) -> Vec<Value> {
 
 /// 一次请求的规模（`estimateContext`）：最新一条 head 之后、usage 非零的 assistant 的
 /// `context_tokens`，加上其后每条消息与 `extra` 的估算；没有这样的 assistant 就全量估算。
-pub fn estimate_context(view: &ContextView, extra: &[Value]) -> i64 {
-    let after = view
+pub fn estimate_context(view: &ContextView, extra: &[Value]) -> i64 {    let after = view
         .head
         .as_ref()
         .and_then(head_start)
@@ -570,6 +569,51 @@ pub fn estimate_context(view: &ContextView, extra: &[Value]) -> i64 {
         tokens += estimate_message_tokens(message);
     }
     tokens
+}
+
+// ── 上下文占用投影（`pi.live.contextUsage`，Desk-A7 / #86） ─────────────────
+
+/// 模型的身份：`provider/modelId`（与 `pi.usage` 的桶键同一套，不另造一套名字）。
+///
+/// 认不出的形状不猜：只给认得出的那一截，两边都认不出就给空串。
+pub fn model_identity(model: &Value) -> String {
+    let provider = model.get("provider").and_then(Value::as_str).unwrap_or("");
+    let id = model.get("modelId").and_then(Value::as_str).unwrap_or("");
+    match (provider.is_empty(), id.is_empty()) {
+        (false, false) => format!("{provider}/{id}"),
+        (false, true) => provider.to_string(),
+        (true, false) => id.to_string(),
+        (true, true) => String::new(),
+    }
+}
+
+/// 把一次观测折成 `pi.live.contextUsage`（加法键）。
+///
+/// **只搬运，不再算**：`usedTokens` 与阈值判定用同一个 [`estimate_context`]，三档阈值全从
+/// 已经生效的 [`CompactionPolicy`] 里取。客户端拿到的是引擎算好的数，不需要（也不应该）
+/// 自己再拿 entry 的 `usage` 估一遍——那会变成第二套算法，卡上的进度和引擎的判定就会分家。
+pub fn context_usage(
+    view: &ContextView,
+    window_tokens: i64,
+    policy: &CompactionPolicy,
+    model: &str,
+    at: i64,
+) -> super::live::LiveContext {
+    let used_tokens = estimate_context(view, &[]);
+    let threshold_tokens = window_tokens - policy.reserve_tokens;
+    super::live::LiveContext {
+        used_tokens,
+        window_tokens,
+        reserve_tokens: policy.reserve_tokens,
+        keep_recent_tokens: policy.keep_recent_tokens,
+        threshold_tokens,
+        background_tokens: policy.background_tokens,
+        background_threshold_tokens: threshold_tokens - policy.background_tokens,
+        remaining_tokens: threshold_tokens - used_tokens,
+        enabled: policy.enabled,
+        model: model.to_string(),
+        at,
+    }
 }
 
 // ── 摘要序列化与提示 ──────────────────────────────────────────────────
@@ -930,5 +974,59 @@ mod tests {
         // 120（已测）+ u3 的估算。
         assert!(estimate >= 120);
         assert!(estimate < 120 + 100);
+    }
+
+    #[test]
+    fn d2_context_usage_carries_effective_policy_and_remaining() {
+        let entries = vec![
+            entry(1, vec![user("u1")]),
+            entry(
+                2,
+                vec![json!({
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "a2" }],
+                    "usage": { "input": 5_000, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 5_000 },
+                })],
+            ),
+        ];
+        let view = context_view(&entries);
+        let policy = CompactionPolicy {
+            enabled: true,
+            reserve_tokens: 16_384,
+            keep_recent_tokens: 20_000,
+            background_tokens: 32_768,
+        };
+        let usage = context_usage(&view, 200_000, &policy, "fake/m", 42);
+        assert_eq!(usage.used_tokens, estimate_context(&view, &[]), "占用与阈值判定同一个口径");
+        assert_eq!(usage.threshold_tokens, 200_000 - 16_384);
+        assert_eq!(usage.background_threshold_tokens, 200_000 - 16_384 - 32_768);
+        assert_eq!(usage.remaining_tokens, 200_000 - 16_384 - usage.used_tokens);
+        assert_eq!(usage.model, "fake/m");
+        assert_eq!(usage.at, 42);
+        assert!(usage.enabled);
+    }
+
+    #[test]
+    fn d2_context_usage_remaining_goes_negative_past_the_threshold() {
+        let policy = CompactionPolicy {
+            enabled: false,
+            reserve_tokens: 1_000,
+            keep_recent_tokens: 20_000,
+            background_tokens: 0,
+        };
+        // 空上下文：占用 0，但阈值照样写出来（客户端要画「还差多少」）。
+        let usage = context_usage(&context_view(&[]), 2_000, &policy, "", 0);
+        assert_eq!(usage.used_tokens, 0);
+        assert_eq!(usage.threshold_tokens, 1_000);
+        assert_eq!(usage.remaining_tokens, 1_000);
+        assert!(!usage.enabled, "自动压缩关着也照样投影占用");
+    }
+
+    #[test]
+    fn d2_model_identity_is_provider_slash_id() {
+        assert_eq!(model_identity(&json!({ "provider": "anthropic", "modelId": "claude" })), "anthropic/claude");
+        assert_eq!(model_identity(&json!({ "provider": "anthropic" })), "anthropic");
+        assert_eq!(model_identity(&json!({ "modelId": "claude" })), "claude");
+        assert_eq!(model_identity(&json!(null)), "");
     }
 }

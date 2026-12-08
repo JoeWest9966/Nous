@@ -241,13 +241,10 @@ pub(crate) fn turn_model(
         .ok_or_else(|| ServerError::ServiceUnavailable("没有可用模型".to_string()))?;
     // #51：faux 验收模式没显式指定模型时仍用固定 echo 模型；否则用解析出的引用构造。
     if state.provider_kind() == "faux" && request.is_none() {
-        return Ok(pi_ai::Model::new(
-            crate::runtime::FAUX_MODEL_ID,
-            "Faux Echo",
-            pi_ai::Api::Faux,
-            "faux",
-            "http://localhost:0",
-        ));
+        return Ok(crate::runtime::model_from_ref(&nous_device::ModelRef {
+            provider: "faux".into(),
+            model_id: crate::runtime::FAUX_MODEL_ID.into(),
+        }));
     }
     Ok(crate::runtime::model_from_ref(&reference))
 }

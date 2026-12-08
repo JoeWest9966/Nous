@@ -18,6 +18,14 @@ name: verify
 on:
   push:
   pull_request:
+  # 只验受影响的那几个 crate（`--workspace` 里有一条既有的 3 秒 SSE 时序 flake，
+  # 见 turn_real_provider.rs:547；分支迭代时用它拿干净信号，合进 main 前仍跑全量）。
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: "cargo test 的包选择（默认 --workspace）"
+        type: string
+        default: "--workspace"
 
 # 同分支（或同 PR）连推：取消还在跑的旧一轮。`github.ref` 在 PR 上是 `refs/pull/N/merge`，
 # 所以 PR 与分支各自成组，互不误杀。
@@ -63,10 +71,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: repo
+          # 后面的 fixture / 版本线考古两步在 main 上本来就是红的（与本票无关），
+          # 默认「只在整轮成功时存缓存」会让分支迭代每轮都冷编译一次（实测 40 分钟）。
+          # 缓存只是省编译，不是判据 —— 存下来。
+          cache-on-failure: true
 
-      - name: cargo test --workspace
+      - name: cargo test
         working-directory: repo
-        run: cargo test --workspace --quiet
+        env:
+          PACKAGES: ${{ inputs.packages || '--workspace' }}
+        run: cargo test $PACKAGES
 
       - name: EX 名单自检（EX-57；spec 缺失会打 SKIP 且没有 ids_equal=1 → 这里红）
         working-directory: repo

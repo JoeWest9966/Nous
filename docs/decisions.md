@@ -5214,3 +5214,40 @@ sqlite 提交之后（`session/mod.rs`「在释放锁之前发布」），`Impor
 （行为退回现状，不会更糟）；真嫌大就把 ②（`run_end` 瘦帧）捡起来，`wire.md` 事件表
 加一行即可。② 如果以后快照组装变贵（会话树扫描改流式），把补帧挪到 tokio 任务时要
 重新论证帧序 —— 现在的「同步读 = 落库顺序」就不成立了。
+
+## 2026-12 · #186：上下文占用投影进 `pi.live.contextUsage`，并把 `model_window` 接到真编目
+
+**选了什么**：
+
+1. **投影放 `pi.live.contextUsage`（加法键），不新开文档、不新开端点**。值 =
+   `{usedTokens, windowTokens, reserveTokens, keepRecentTokens, thresholdTokens,
+   backgroundTokens, backgroundThresholdTokens, remainingTokens, enabled, model, at}`。
+2. **`usedTokens` 与阈值判定调同一个 `estimate_context`**（`tasks/generation.rs` 的
+   prepare 处一次算、两处用），所以「还差多少」和「什么时候真压」永远是同一个数。
+3. **写盘点只有两处**：生成进 `prepare`（与阈值检查同一次提交）、压缩摘要落地
+   （`tasks/compaction.rs::context_after_compaction`，同一次提交里刷成压缩后的规模）。
+   不按 token 每 delta 写盘。
+4. **窗口未知就整项不写**（`model_window` 返回 `None` / `0`）：没有分母不编百分比。
+5. **`ProviderBackend::model_window` 接上编目的 `Model::context_window` / `max_tokens`**。
+
+**为什么不是复用 `pi.usage`**：`pi.usage` 是只增不减的累计花费账本（含已被压缩掉的内容，
+fork 从零起算），回答「这台机器花了多少」；`contextUsage` 回答「**现在**占了多少」。
+用累计账本当占用，压完不会回落，卡上的「已到点」永远清不掉 —— 两个问题不能共用一份数。
+
+**为什么 `enabled` / 三档阈值也写进这份投影**：会话级压缩设置只有写端点（`POST
+/v1/sessions/:id/config`），没有读端点，客户端今天只能显示「引擎默认」。投影顺手把
+**四层取值之后的生效值**带出来，客户端就有唯一的读面，不用自己按 modelOverrides 再算一遍。
+
+**反悔点**：
+
+1. **这条同时把自动压缩打开了**：`ProviderBackend` 之前没实现 `model_window`，库层默认
+   `None` 等于「这个 backend 不参与自动压缩」——阈值 / 后台压缩在生产里从来没触发过。
+   接上之后，编目里写了 `contextWindow` 的模型会在 `window - reserveTokens` 处真的阻塞压一次。
+   要退回「只投影、不触发」，把 `ProviderBackend::model_window` 删掉即可（投影会跟着整项消失，
+   因为两者共用同一个窗口来源）；要「投影在、触发不在」，就得拆成两个 trait 方法 —— 那等于
+   让卡上的进度条承诺一件引擎不做的事，不建议。
+2. `contextUsage` 只在两处刷新。若以后要求「长工具轮中途也实时走」，要新增写盘点，先量
+   `estimate_context` 在 1000 条 entry 上的耗时（它已经是每轮一次的固定成本），别顺手按
+   token 写盘。
+3. `model` 字段是 `provider/modelId`（与 `pi.usage` 桶键同一套）。若将来模型身份改走 id
+   （`#158` 的 `modelOverrides` 键形态变了），这里跟着改，客户端只做字符串展示、不做解析。

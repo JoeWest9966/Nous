@@ -120,6 +120,21 @@ async fn write_live(
     live: Id,
     state: &LiveState,
 ) -> Result<Vec<StorageWrite>, String> {
+    write_live_with(rt, conversation, live, state, None).await
+}
+
+/// 同 [`write_live`]，但可以顺手把 `contextUsage` 写进**同一次** `pi.live` 变更。
+///
+/// 为什么要「顺手」：一批提交里对同一个文档只能有一条 content command
+/// （否则 `Document 100 has more than one content command`）。压缩落地那次提交
+/// 本来就要删 `compactions` / 清失败，占用必须跟它并进同一条 delta。
+async fn write_live_with(
+    rt: &crate::tasks::runtime::TaskRuntime,
+    conversation: Id,
+    live: Id,
+    state: &LiveState,
+    context: Option<Value>,
+) -> Result<Vec<StorageWrite>, String> {
     let compactions = state
         .compactions
         .as_ref()
@@ -140,6 +155,7 @@ async fn write_live(
                 &[
                     ("compactions", compactions),
                     ("compactionFailure", failure),
+                    ("contextUsage", context),
                 ],
             )
             .map_err(|error| error.to_string())?,
@@ -151,6 +167,9 @@ async fn write_live(
             }
             if let Some(failure) = &failure {
                 value.insert("compactionFailure".to_string(), failure.clone());
+            }
+            if let Some(context) = context {
+                value.insert("contextUsage".to_string(), context);
             }
             Ok(vec![StorageWrite::DocumentCreate {
                 id: live,
@@ -182,11 +201,12 @@ async fn clear_status_and_failure(
     conversation: Id,
     live: Id,
     task_id: Id,
+    context: Option<Value>,
 ) -> Result<Vec<StorageWrite>, String> {
     let mut state = read_live(rt, live).await?;
     crate::harness::live::remove_compaction_status(&mut state, task_id);
     state.compaction_failure = None;
-    write_live(rt, conversation, live, &state).await
+    write_live_with(rt, conversation, live, &state, context).await
 }
 
 /// 删状态并记下失败。
@@ -322,7 +342,7 @@ async fn phase_select(
         }
         Some(compaction::CompactionDecision::Summary { summary }) => {
             let extra =
-                clear_status_and_failure(rt, input.conversation, input.live, task.id).await?;
+                clear_status_and_failure(rt, input.conversation, input.live, task.id, None).await?;
             return place(rt, task, &input, first_kept, &summary, extra).await;
         }
         None => {}
@@ -497,7 +517,15 @@ async fn phase_summarize(
 
     let mut extra = record_usage(rt, &response).await?;
     if let Some(summary) = compaction::summary_text(&response) {
-        extra.extend(clear_status_and_failure(rt, input.conversation, input.live, task.id).await?);
+        // 摘要落地那一刻把 `pi.live.contextUsage` 刷成**压缩之后**的规模（Desk-A7 / #86）：
+        // 等下一轮生成再刷的话，卡上的「已到点」会在摘要刚落地时变成一句谎话。
+        // 它必须跟「删状态 / 清失败」并进**同一条** `pi.live` delta（一批提交里同一个文档
+        // 只能有一条 content command）。
+        let context =
+            context_after_compaction(rt, &backend, &input, &entries_at_tail, cut, &summary).await?;
+        extra.extend(
+            clear_status_and_failure(rt, input.conversation, input.live, task.id, context).await?,
+        );
         return place(rt, task, &input, first_kept, &summary, extra).await;
     }
 
@@ -597,6 +625,56 @@ async fn phase_retry(
 }
 
 // ── 放置 ──────────────────────────────────────────────────────────────
+
+/// 压缩落地那一刻的 `pi.live.contextUsage`（加法键，Desk-A7 / #86）。
+///
+/// 按落地后的形状重建一次视图：一条 head 标记（`head = firstKept`，正文就是刚拿到的摘要）
+/// + 保留下来的 entry，再跑同一个 [`compaction::estimate_context`]。这样卡上的「还差 Xk」
+/// 在摘要落地的同一次提交里就回到压缩后的值，不会停在上一次的「已到点」。
+async fn context_after_compaction(
+    rt: &crate::tasks::runtime::TaskRuntime,
+    backend: &Arc<dyn GenerationBackend>,
+    input: &CompactionInput,
+    entries: &[Value],
+    cut: usize,
+    summary: &str,
+) -> Result<Option<Value>, String> {
+    let Some((context_window, _)) = backend.model_window(&input.model) else {
+        return Ok(None);
+    };
+    if context_window == 0 {
+        return Ok(None);
+    }
+    let Some(first_kept) = entries.get(cut).map(entry_id) else {
+        return Ok(None);
+    };
+    // 标记的 id 只要排在所有活动 entry 之后就行（真实落地时由 commit 铸 id）。
+    let marker_id = entries.iter().map(entry_id).max().unwrap_or(0) + 1;
+    let mut after: Vec<Value> = vec![json!({
+        "id": marker_id,
+        "kind": "pi.compaction",
+        "head": first_kept,
+        "model": [{
+            "role": "user",
+            "content": [{ "type": "text", "text": compaction::wrapped_summary(summary) }],
+        }],
+    })];
+    after.extend(entries[cut..].iter().cloned());
+    let view = compaction::context_view(&after);
+    let harness = backend.compaction_settings();
+    let conversation = conversation_settings(rt).await?;
+    let policy = compaction::compaction_policy(&harness, &input.model, conversation.as_ref());
+    let usage = compaction::context_usage(
+        &view,
+        context_window as i64,
+        &policy,
+        &compaction::model_identity(&input.model),
+        rt.now_ms(),
+    );
+    serde_json::to_value(&usage)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
 
 /// 当前上下文的起点：最新 head 标记的 `head`（没有就是 `i64::MIN`）。
 /// 摘要入口：算 entry，按归属放置。`extra` 是已备好的写（记账 + 清状态）。
