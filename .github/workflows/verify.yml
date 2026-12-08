@@ -71,6 +71,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: repo
+          # 后面的 fixture / 版本线考古两步在 main 上本来就是红的（与本票无关），
+          # 默认「只在整轮成功时存缓存」会让分支迭代每轮都冷编译一次（实测 40 分钟）。
+          # 缓存只是省编译，不是判据 —— 存下来。
+          cache-on-failure: true
 
       - name: cargo test
         working-directory: repo
