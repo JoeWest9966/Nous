@@ -631,7 +631,11 @@ fn all_present_no_hint() {
         "---\nname: demo\ndescription: d\n---\n先看 grill 的流程，再回来。\n",
     );
     f.seed_skill("grill");
+    // 本地也有一条 grill（真目录 + 清单）：`present` 只认盘上认得出的条目，
+    // 空壳目录和「类别目录」在合仓后无法区分。
     fs::create_dir_all(f.root.join("grill")).unwrap();
+    fs::write(f.root.join("grill/SKILL.md"), "---\nname: grill\ndescription: 本地\n---\n").unwrap();
+    fs::write(f.root.join("grill/nous.json"), r#"{"name":"grill","summary":"","category":[]}"#).unwrap();
     let up = f.subscribe();
     up.refresh("skills").unwrap();
 
