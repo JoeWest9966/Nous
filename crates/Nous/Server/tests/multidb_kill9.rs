@@ -335,7 +335,7 @@ async fn kill9_during_rename_is_reconciled_by_the_intent() {
     assert!(ids.contains(&"team".to_string()), "改名要补完：{ids:?}");
     assert!(!ids.contains(&"work".to_string()), "旧 id 不许留着：{ids:?}");
     assert!(
-        !data_databases::manifest::intent_file(root).exists(),
+        !data_databases::databases::intent_file(root).exists(),
         "对账完 intent 要清掉"
     );
     drop(engine);
@@ -356,7 +356,7 @@ async fn kill9_during_rename_is_reconciled_by_the_intent() {
     assert!(ids.contains(&"team".to_string()), "目录没搬 → 当作没改过：{ids:?}");
     assert!(!ids.contains(&"team2".to_string()), "{ids:?}");
     assert!(
-        !data_databases::manifest::intent_file(root).exists(),
+        !data_databases::databases::intent_file(root).exists(),
         "对账完 intent 要清掉"
     );
     drop(engine);
