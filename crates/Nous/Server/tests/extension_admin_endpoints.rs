@@ -183,10 +183,10 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
 #[tokio::test]
 async fn create_writes_scaffold_and_shows_up_as_uncommitted_pending() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     let (status, body) = call(&app, Method::POST, "/v1/extensions/create", Some(json!({"name":"alpha"}))).await;
@@ -222,10 +222,10 @@ async fn create_writes_scaffold_and_shows_up_as_uncommitted_pending() {
 #[tokio::test]
 async fn duplicate_renames_manifest_and_keeps_every_other_file_byte_identical() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     let (status, _) = call(&app, Method::POST, "/v1/extensions/create", Some(json!({"name":"alpha"}))).await;
@@ -248,10 +248,10 @@ async fn duplicate_renames_manifest_and_keeps_every_other_file_byte_identical() 
 #[tokio::test]
 async fn category_rename_rewrites_every_extension_that_uses_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     for name in ["alpha", "beta"] {
@@ -281,10 +281,10 @@ async fn category_rename_rewrites_every_extension_that_uses_it() {
 #[tokio::test]
 async fn core_extensions_cannot_be_uninstalled() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     for name in ["nous", "skills", "prompts"] {
@@ -302,9 +302,9 @@ async fn core_extensions_cannot_be_uninstalled() {
 async fn refs_lists_trigger_and_active_session_then_drops_finished_session() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("base");
-    let root = base.join("exts");
+    let root = base.join("Extension");
     std::fs::create_dir_all(&root).unwrap();
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     // 注册表里要有这个名字：refs 的名字合法性按注册表判断（含 core / 归档项）。
     let alpha = root.join("alpha");
     std::fs::create_dir_all(&alpha).unwrap();
@@ -418,13 +418,13 @@ async fn refs_lists_trigger_and_active_session_then_drops_finished_session() {
 async fn refs_empty_is_not_404_but_unknown_name_is() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("base");
-    let root = base.join("exts");
+    let root = base.join("Extension");
     std::fs::create_dir_all(root.join("alpha")).unwrap();
     std::fs::write(root.join("alpha/nous.json"), json!({
         "name": "alpha", "version": "0.1.0", "protocol": 3,
         "file": "alpha", "entry": "alpha", "sections": []
     }).to_string()).unwrap();
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let state = AppState::durable(&base.join("durable.db")).unwrap()
         .with_plugins_db(base.join("plugins.db"))
         .with_ext_admin(&root, base.join("data/extend-trash"));
@@ -465,11 +465,11 @@ async fn usage_lists_the_session_that_uses_an_extension() {
 async fn uninstall_trashes_source_and_install_restores_a_running_extension() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("base");
-    let root = base.join("exts");
+    let root = base.join("Extension");
     let trash = base.join("data/extend-trash");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let runtime = install_runnable(&root, "alpha", &sample_ext_bin());
     assert_eq!(runtime.state_of("alpha").map(|s| s.as_str()), Some("normal"), "先真装载 alpha");
     let app = router(AppState::with_source(common::FakeSource::two_sessions())
@@ -492,7 +492,11 @@ async fn uninstall_trashes_source_and_install_restores_a_running_extension() {
     let alpha = list["items"].as_array().unwrap().iter().find(|i| i["name"] == json!("alpha")).cloned();
     assert_eq!(alpha.as_ref().map(|i| i["kind"].clone()), Some(json!("absent")), "卸载后清单里是 absent：{list}");
     assert_eq!(alpha.as_ref().map(|i| i["state"].clone()), Some(json!("absent")), "{list}");
-    let deleted: Value = serde_json::from_str(&std::fs::read_to_string(root.join("deleted-extensions.json")).unwrap()).unwrap();
+    // 名单落在数据根（`<data>/extend/deleted.json`），内容仓只放内容。
+    let deleted: Value = serde_json::from_str(
+        &std::fs::read_to_string(trash.parent().unwrap().join("extend/deleted.json")).unwrap(),
+    )
+    .unwrap();
     assert_eq!(deleted, json!(["alpha"]), "删除名单记下来，防 git pull 复活：{deleted}");
 
     // 模拟 git pull 把删掉的目录带回来：删除名单必须继续压住它。
@@ -519,11 +523,11 @@ async fn uninstall_trashes_source_and_install_restores_a_running_extension() {
 async fn install_falls_back_to_head_when_trash_is_empty() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("base");
-    let root = base.join("exts");
+    let root = base.join("Extension");
     let trash = base.join("data/extend-trash");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
 
     // 先把 alpha 提交进 HEAD，再从工作树移走（模拟干净 checkout + 卸载后垃圾站也清了）。
     std::fs::create_dir_all(root.join("alpha")).unwrap();
@@ -543,6 +547,7 @@ async fn install_falls_back_to_head_when_trash_is_empty() {
     };
     git(&["add", "alpha"]);
     git(&["commit", "-qm", "seed alpha"]);
+    // 旧位置（升级前的部署）：名单还留在私库根，读取要照读 —— 否则升级后它复活。
     std::fs::write(root.join("deleted-extensions.json"), json!(["alpha"]).to_string()).unwrap();
     // 工作树里没有 alpha，垃圾站也是空的。
     std::fs::remove_dir_all(root.join("alpha")).unwrap();
@@ -573,10 +578,10 @@ async fn install_falls_back_to_head_when_trash_is_empty() {
 #[tokio::test]
 async fn categories_remove_also_clears_manifests() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     call(&app, Method::POST, "/v1/extensions/create", Some(json!({"name":"alpha"}))).await;
@@ -601,10 +606,10 @@ async fn categories_remove_also_clears_manifests() {
 #[tokio::test]
 async fn categories_unknown_name_and_op_are_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("extend-trash"));
 
     let (status, body) = call(&app, Method::POST, "/v1/extensions/categories", Some(json!({"op":"rename","name":"不存在","to":"新"}))).await;
@@ -621,15 +626,16 @@ async fn categories_unknown_name_and_op_are_errors() {
 }
 
 /// 判据：垃圾站能看见 + 能按条目彻底删。
-/// 卸载不是删除 —— 目录还在 `data/extend-trash/` 里，界面得能列出来，也得能真的扔掉。
+/// 卸载不是删除 —— 目录还在 `NOUS_DATA/extend-trash/` 里（垃圾站归数据根），界面得能列出来，
+/// 也得能真的扔掉。
 #[tokio::test]
 async fn trash_lists_uninstalled_entries_and_purge_removes_one() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
     let trash = tmp.path().join("data/extend-trash");
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &trash);
 
     let (_, empty) = call(&app, Method::GET, "/v1/extensions/trash", None).await;
@@ -666,10 +672,10 @@ async fn trash_lists_uninstalled_entries_and_purge_removes_one() {
 #[tokio::test]
 async fn trash_purge_rejects_path_traversal() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("extends");
+    let root = tmp.path().join("Extension");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let app = app_with(&root, &tmp.path().join("data/extend-trash"));
 
     for entry in ["../extends", "..", "a/b"] {
@@ -685,11 +691,11 @@ async fn trash_purge_rejects_path_traversal() {
 async fn draft_counts_file_differences_against_head_and_resets_after_publish() {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().join("base");
-    let root = base.join("exts");
+    let root = base.join("Extension");
     let trash = base.join("data/extend-trash");
     std::fs::create_dir_all(&root).unwrap();
     init_repo(&root);
-    let _env = EnvGuard::new(&[("NOUS_EXTEND", root.clone())]);
+    let _env = EnvGuard::new(&[("NOUS_LIBRARY", root.parent().unwrap().to_path_buf())]);
     let runtime = install_runnable(&root, "alpha", &sample_ext_bin());
     let app = router(
         AppState::with_source(common::FakeSource::two_sessions())
@@ -719,6 +725,7 @@ async fn draft_counts_file_differences_against_head_and_resets_after_publish() {
     // 非 on 档位不给 draft：invalid 的清单坏掉、absent 是删除名单里的名字。
     std::fs::create_dir_all(root.join("broken")).unwrap();
     std::fs::write(root.join("broken/nous.json"), "not json").unwrap();
+    // 旧位置的名单（升级兜底）：照样压住 `gone`。
     std::fs::write(root.join("deleted-extensions.json"), r#"["gone"]"#).unwrap();
     let (_, list) = call(&app, Method::GET, "/v1/extensions", None).await;
     let items = list["items"].as_array().unwrap();

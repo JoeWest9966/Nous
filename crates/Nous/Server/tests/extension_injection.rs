@@ -150,9 +150,9 @@ async fn fixture(tag: &str, with_extension: bool) -> (axum::Router, i64) {
     ));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    // 模板/技能各指一个空目录：本票只验扩展那一段，别让 #72/#83 的段混进来。
-    std::env::set_var("NOUS_SKILLS", base.join("no-skills"));
-    std::env::set_var("NOUS_PROMPTS", base.join("no-prompts"));
+    // 内容仓指到临时空库：没有 `Skill/` / `Prompt/` 目录就等于空段 —— 本票只验扩展的那
+    // 一段，别让这台机器上的真内容仓混进来。
+    std::env::set_var("NOUS_LIBRARY", base.join("library"));
 
     let session = Arc::new(Session::open(&db).unwrap());
     let provider = pi_ai::providers::faux::FauxProvider::new(

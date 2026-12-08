@@ -41,15 +41,16 @@ async fn call(app: &axum::Router, method: &str, uri: &str, body: Option<Value>) 
 /// 两条技能 + 一份 faux 装配的真 Router。技能的正文是独立字符串，重复时用名字数不出来。
 async fn fixture(tag: &str, skills: &[&str]) -> (axum::Router, std::path::PathBuf, i64) {
     let db = temp_db(tag);
-    let root = std::env::temp_dir().join(format!("nous-skill-inject-root-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
-    let _ = fs::remove_dir_all(&root);
+    // 合仓后只有一个内容根：技能住在 `<库根>/Skill`（未分类 = kind 根直下）。
+    let library = std::env::temp_dir().join(format!("nous-skill-inject-lib-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = fs::remove_dir_all(&library);
+    let root = library.join("Skill");
     for (dir, body) in [("alpha", BODY_A), ("beta", BODY_B)] {
         fs::create_dir_all(root.join(dir)).unwrap();
         fs::write(root.join(dir).join("SKILL.md"), format!("---\nname: {dir}\ndescription: {dir}\n---\n\n{body}\n")).unwrap();
     }
-    std::env::set_var("NOUS_SKILLS", &root);
-    // 不挂 template：本票只验技能；#72 的模板注入已另有判据。
-    std::env::set_var("NOUS_PROMPTS", root.join("no-prompts"));
+    std::env::set_var("NOUS_LIBRARY", &library);
+    // 不挂 template：`Prompt/` 目录不建 —— 本票只验技能（#72 的模板注入已另有判据）。
 
     let session = Arc::new(Session::open(&db).unwrap());
     let provider = pi_ai::providers::faux::FauxProvider::new(

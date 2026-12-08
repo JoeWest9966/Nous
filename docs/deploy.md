@@ -14,9 +14,11 @@
 旧面板 `nous-panel`（4790）已于 2026-11-18 停用并 disable，`content/` 已归档到 j1900 的
 `/var/backups/nous-panel/` 并从仓里移除。
 
-**四条私库路径不进 unit**（#63）：`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` /
-`NOUS_EXTEND` 的默认值分别是 `/opt/Nous-skills` / `/opt/Nous-prompts` /
-`/opt/Nous-Template` / `/opt/Nous-extend`，在 `crates/Nous/Env/src/content.rs` 一处解析。
+**内容仓与模板路径不进 unit**（#63，2026-12-08 合仓后）：`NOUS_LIBRARY` 默认
+`/opt/Nous-Library`（技能 `Skill/`、提示词 `Prompt/`、扩展 `Extension/` 三个目录），
+`NOUS_PRESETS` 默认 `/opt/Nous-Template`（模板，**不并入内容仓**），在
+`crates/Nous/Env/src/content.rs` 一处解析。`NOUS_SKILLS` / `NOUS_PROMPTS` /
+`NOUS_EXTEND` 已删除，不做双名兼容。
 unit 里写这四个变量就会变成两份真相 —— 要换路径只在环境里改一处；缺目录是正常状态，
 `/v1/skills` / `/v1/prompts` 仍回 `root` 字符串 + `present=false`，不会回 `null`。
 

@@ -1690,7 +1690,10 @@ impl Upstream {
             .iter()
             .map(|i| i.path.strip_prefix(&prefix).unwrap_or(&i.path).to_string())
             .collect();
-        let root = self.root.join(dir_name);
+        // 合仓后条目可能住在类别目录里（`工程/code-review`）：从真实相对目录开始走。
+        let local_rel = crate::entries::entry_rel(&self.root, dir_name)
+            .unwrap_or_else(|| dir_name.to_string());
+        let root = self.root.join(local_rel);
         let mut stack = vec![(root.clone(), String::new())];
         while let Some((dir, rel_base)) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else { continue };
@@ -2080,8 +2083,12 @@ impl Upstream {
         if home.is_empty() {
             return Err(RepoError::BadRequest("compare 的 path 不能空".into()));
         }
-        let adopted = self.find_adopted(source, home);
-        let local_dir = adopted.unwrap_or_else(|| PathBuf::from(Path::new(home).file_name().unwrap_or_default()));
+        // 本地这条住在哪个相对目录（类别化后不再等于条目名）。
+        let local_name = adopted.unwrap_or_else(|| {
+            Path::new(home).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string()
+        });
+        let local_dir = crate::entries::entry_rel(&self.root, &local_name)
+            .unwrap_or(local_name.clone());
         let mut out = Vec::new();
         for item in upstream_items.iter() {
             let rel = item.path.strip_prefix(&format!("{home}/")).unwrap_or(&item.path);
@@ -2134,7 +2141,8 @@ impl Upstream {
             return Err(RepoError::BadRequest("目标技能名不能空".into()));
         }
         let target = self.root.join(&target_name);
-        if target.exists() {
+        // 合仓后同名条目可能在某个类别目录里 —— 只查根下会放过重名。
+        if target.exists() || crate::entries::entry_rel(&self.root, &target_name).is_some() {
             return Err(RepoError::Conflict {
                 message: format!("{target_name}/ 已经在了 —— 换个名字或先归档本地这条"),
                 current: None,
@@ -2333,7 +2341,7 @@ impl Upstream {
         Ok(known
             .into_iter()
             .filter(|name| name != self_name && mentions_word(&text, name))
-            .map(|skill| AdoptNeighbor { present: self.root.join(&skill).is_dir(), skill })
+            .map(|skill| AdoptNeighbor { present: crate::entries::entry_rel(&self.root, &skill).is_some(), skill })
             .collect())
     }
 }

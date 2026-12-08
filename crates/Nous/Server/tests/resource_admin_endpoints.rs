@@ -228,24 +228,47 @@ async fn create_skill_lands_skill_md_and_manifests_and_never_half_writes() {
         &app,
         "POST",
         "/v1/skills/create",
-        Some(json!({ "name": "weekly-digest", "description": "每周汇总", "category": ["复盘"] })),
+        Some(json!({ "name": "weekly-digest", "description": "每周汇总", "category": ["工程"] })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["name"], json!("weekly-digest"));
-    let skill = std::fs::read_to_string(root.join("weekly-digest/SKILL.md")).unwrap();
+    // 合仓后 category 是**目录**：条目落在 `Skill/工程/weekly-digest`，
+    // 回执的 `path` 是相对 kind 根的目录（客户端拿它开文件）。
+    assert_eq!(body["path"], json!("工程/weekly-digest"), "回执 path = 类别目录 + 名字：{body}");
+    let skill = std::fs::read_to_string(root.join("工程/weekly-digest/SKILL.md")).unwrap();
     assert!(
         skill.starts_with("---\nname: weekly-digest\ndescription:"),
         "{skill}"
     );
     assert!(skill.contains("每周汇总"), "{skill}");
     let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(root.join("weekly-digest/nous.json")).unwrap(),
+        &std::fs::read_to_string(root.join("工程/weekly-digest/nous.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(manifest["name"], json!("weekly-digest"));
     assert_eq!(manifest["summary"], json!(""));
-    assert_eq!(manifest["category"], json!(["复盘"]));
+    assert_eq!(
+        manifest["category"],
+        json!(["工程"]),
+        "清单里的类别是单值且等于目录：{manifest}"
+    );
+
+    // 未分类（不给 category）：落 kind 根，回执 `path` 只是名字。
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/skills/create",
+        Some(json!({ "name": "loose", "description": "未分类" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["path"], json!("loose"), "未分类的 path 就是名字：{body}");
+    assert!(root.join("loose/SKILL.md").is_file(), "未分类落 kind 根下");
+    assert!(
+        !root.join("未分类").exists(),
+        "未分类不许造目录（类别: [] 就是根直下）"
+    );
 
     let (status, body) = call(
         &app,
@@ -254,7 +277,7 @@ async fn create_skill_lands_skill_md_and_manifests_and_never_half_writes() {
         Some(json!({ "name": "weekly-digest", "description": "重名" })),
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT, "重名 409：{body}");
+    assert_eq!(status, StatusCode::CONFLICT, "重名 409（换个类别也算重名）：{body}");
 
     let (status, body) = call(
         &app,
@@ -289,13 +312,18 @@ async fn create_prompt_lands_prompt_md_and_summary() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["path"],
+        json!("工程/strict-review"),
+        "回执 path = 类别目录 + 名字：{body}"
+    );
     // 不给正文就落一个标题 —— 新建模板唯一「先有个能用的东西、但不是空壳」的落点。
     assert_eq!(
-        std::fs::read_to_string(root.join("strict-review/PROMPT.md")).unwrap(),
+        std::fs::read_to_string(root.join("工程/strict-review/PROMPT.md")).unwrap(),
         "# strict-review\n"
     );
     let manifest: Value = serde_json::from_str(
-        &std::fs::read_to_string(root.join("strict-review/nous.json")).unwrap(),
+        &std::fs::read_to_string(root.join("工程/strict-review/nous.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(manifest["name"], json!("strict-review"));

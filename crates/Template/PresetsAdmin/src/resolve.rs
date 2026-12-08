@@ -225,7 +225,7 @@ pub fn reference_problems(spec: &Value, ctx: &Ctx) -> (Vec<String>, Vec<String>)
     if let Some(skills) = spec.get("skills").and_then(Value::as_array) {
         for name in skills.iter().filter_map(Value::as_str) {
             if !ctx.skills.contains(name) {
-                errors.push(format!("技能「{name}」没装（NOUS_SKILLS 里没有它）"));
+                errors.push(format!("技能「{name}」没装（<NOUS_LIBRARY>/Skill 里没有它）"));
             }
         }
     }
@@ -240,7 +240,7 @@ pub fn reference_problems(spec: &Value, ctx: &Ctx) -> (Vec<String>, Vec<String>)
     }
     if let Some(template) = spec.get("template").and_then(Value::as_str) {
         if template != "auto" && !ctx.prompts.contains(template) {
-            errors.push(format!("模板「{template}」不在 NOUS_PROMPTS 里"));
+            errors.push(format!("模板「{template}」不在 <NOUS_LIBRARY>/Prompt 里"));
         }
     }
 

@@ -7,7 +7,8 @@
 //! | `NOUS_LISTEN` | `127.0.0.1:4789` | 监听地址。端口给 0 时由内核选，实际地址打到 stdout |
 //! | `NOUS_DB` | `./nous.db` | 库路径（**本库自己写的 v1 库**） |
 //! | `NOUS_START_DIRS` | 进程 cwd | `GET /v1/fs/dirs` 的默认起点（冒号分隔，取第一条） |
-//! | `NOUS_EXTEND` | `/opt/Nous-extend` | 扩展源码根（#63）；产物在根下 `artifacts/` |
+//! | `NOUS_LIBRARY` | `/opt/Nous-Library` | 内容仓根（一个仓装三种内容）；扩展源码在 `<根>/Extension`，产物在它旁边 `artifacts/`（#63） |
+//! | `NOUS_DATA` | 不设 | 内核状态根（上游镜像 / 头像 / 凭证 / 变体表 / 扩展垃圾站与删除名单）；不设就只跑内存 |
 //! | `NOUS_ADOPT_LEGACY` | 不设 | `1` = 把一份**上游 v2 副本**领养成本库可写库（见下） |
 //!
 //! ## 启动行是给脚本抓的
@@ -297,7 +298,8 @@ async fn run() -> Result<(), RunError> {
         commands.clone(),
     );
     // L2：模块运行时覆盖集在启动时读一次盘；NOUS_DATA 未设就只在内存里。
-    let data_root = std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from);
+    // 数据根只有一个入口（`nous_env::data_root`）：附件库 / 覆盖集 / 扩展状态都从它派生。
+    let data_root = nous_env::data_root();
     // #123：附件库落在数据目录下（`<data>/resources/`），不进 `nous.db`（见 `resources.rs`）。
     // 没有 data 根就**不装**：那时 `/v1/resources` 回 503、`capabilities.resources.upload`
     // 是 false —— 「这个进程能不能收附件」不许靠猜。

@@ -144,7 +144,7 @@ fn conflict(error: crate::ExtError) -> HttpRefusal {
 /// 私库没装配时那句熟话（三个仓共用同一个形状，只换标签）。
 fn repo<H: Host>(host: &H) -> std::result::Result<Arc<nous_repo::Repo>, HttpRefusal> {
     host.ext_repo().ok_or_else(|| {
-        HttpRefusal::conflict("扩展私库未装配（NOUS_EXTEND 指向的目录不存在？）")
+        HttpRefusal::conflict("扩展私库未装配（NOUS_LIBRARY/Extension 目录不存在？）")
     })
 }
 
@@ -447,7 +447,7 @@ async fn duplicate<H: Host>(
     }
 }
 
-/// `POST /v1/extensions/uninstall`：源码进垃圾站（`data/extend-trash/`），不是删掉。
+/// `POST /v1/extensions/uninstall`：源码进垃圾站（`NOUS_DATA/extend-trash/`），不是删掉。
 /// 运行时在装配了就顺带停掉它 —— 停止失败不改回执（源码已经挪走了）。
 async fn uninstall<H: Host>(State(host): State<H>, Json(body): Json<NameBody>) -> EndpointResult {
     let store = admin(&host)?;
@@ -502,7 +502,7 @@ async fn category<H: Host>(State(host): State<H>, Json(body): Json<CategoryBody>
 }
 
 /// `GET /v1/extensions/trash`：垃圾站。卸载不是删除 —— 这些目录还在
-/// `data/extend-trash/` 里，界面上得能看见。
+/// `NOUS_DATA/extend-trash/` 里，界面上得能看见。
 async fn get_trash<H: Host>(State(host): State<H>) -> EndpointResult {
     Ok(Json(json!({ "items": admin(&host)?.trash_items() })))
 }

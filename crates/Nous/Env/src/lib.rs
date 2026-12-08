@@ -67,7 +67,10 @@ pub mod fs;
 pub mod shell;
 pub mod types;
 
-pub use content::{ContentPath, ALL, ELEMENTS, EXTEND, PRESETS, PROMPTS, SKILLS, TRIGGERS};
+pub use content::{
+    data_root, library, max_category_depth, ContentPath, ELEMENTS, EXTEND, LIBRARY_KINDS,
+    LibKind, OTHER_PATHS, PRESETS, PROMPTS, SKILLS, TRIGGERS,
+};
 pub use context::{
     Context, ContextExt, ContextKey, Progress, ProgressSink, PROGRESS_KEY,
 };

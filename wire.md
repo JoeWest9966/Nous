@@ -23,18 +23,21 @@
 
 ### 配置：四条私库路径（#63）
 
-服务端按 TS 版 `server.js:77-83` 解析下面四个变量，变量名与默认值**只有这一份真相**
-（代码落在 `crates/Nous/Env/src/content.rs`，别在各端点里自己 `std::env::var`）：
+路径解析只有一处真相（`crates/Nous/Env/src/content.rs`），别在各端点里自己
+`std::env::var`。**2026-12-08 合仓**：技能 / 提示词 / 扩展不再是三个仓、三个变量，
+而是一个内容仓下的三个目录：
 
 | 变量 | 默认值 | 指向 |
 |---|---|---|
-| `NOUS_SKILLS` | `/opt/Nous-skills` | 技能条目 |
-| `NOUS_PROMPTS` | `/opt/Nous-prompts` | 提示词条目 |
-| `NOUS_PRESETS` | `/opt/Nous-Template` | 模板条目（#60 的数据根；不得写死别的目录） |
-| `NOUS_EXTEND` | `/opt/Nous-extend` | 自研扩展源码（`ext` 仍 `frozen`，只登记路径） |
+| `NOUS_LIBRARY` | `/opt/Nous-Library` | 内容仓根（一个 git 仓） |
+| ↳ `Skill/` | | 技能条目（`SKILL.md` + `nous.json`；上游订阅表 `Skill/sources.json`） |
+| ↳ `Prompt/` | | 提示词条目（`PROMPT.md` + `nous.json` + `settings.json`） |
+| ↳ `Extension/` | | 自研扩展源码（`index.js` + `nous.json`） |
+| `NOUS_PRESETS` | `/opt/Nous-Template` | 模板条目（#60 的数据根；不得写死别的目录，**不并入内容仓**） |
 
-**部署时 unit 里不写这四个变量**：默认值就够，写了就成了两份真相。旧的
-移植期的旧变量名已删除，不做双名兼容。
+- 三个旧变量 `NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_EXTEND` **已删除**，不做双名兼容。
+- 目录名可被内容仓根的 `library.json`（`kinds.<key>.dir`）覆盖；读不到就用内置默认。
+- 内部数据（上游镜像 / 头像 / 凭证 / 变体表 / 扩展垃圾站）在 `NOUS_DATA`，**不进内容仓**。
 
 - 会话 id 是 **数字**（不是字符串）。`GET /v1/sessions/:id/...` 里的 `:id` 是数字。
 - 列表里 `busy` 是 `"queued" | "running" | <task state kind> | null`，不是布尔。
@@ -1340,6 +1343,10 @@ body `{ provider, modelId }`，写回同一份编目的 `default` 字段，回 `
 { name, path, description, dir, file, hidden, category: string[], tracked, load: { state } }
 ```
 
+- `path` 是条目在 `Skill/` 根下的**相对目录**（`工程/事故/incident-postmortem`
+  或 `ask-matt`）；`name` 永远只是最后一段，也是会话里的键（`skill:<name>`）。
+- `category` 是**单值**、从目录推导（`[]` = 未分类，住在 `Skill/` 直下）。`SKILL.md`
+  frontmatter 里的 `category` 不再是真相；不一致由内容仓的 lint 报错。
 - **只列 `load.state == "ok" && !hidden`**。`hidden` 是 `disable-model-invocation`，
   勾上也不会动；`state != ok` 的加载不出来。
 - `categories` 只是词表，和技能身上挂的 `category` 取并集才是栏里该有的那些。
@@ -1357,17 +1364,17 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 | `GET /v1/{kind}/files?name=` | 回 `{name, files:[{path, size}]}`。`path` 是**条目目录内**的相对路径，递归到底（不截层数），跳过点开头与 `node_modules`，单次最多 200 个、单文件 >512KB 的不列。条目不存在 404。 |
 | `GET /v1/{kind}/file?name=&path=` | 回 `{name, path, text, etag}`。`etag` 是内容 sha256（写回时当 `base`）。二进制（含 NUL）/ 非 UTF-8 → 400，路径含 `..` / 绝对路径 → 400。 |
 | `PUT /v1/{kind}/file` | body `{name, path, text, base?}`。`base` 给上就是 If-Match：与磁盘现状不符回 409（不静默覆盖）；省掉 = 新建/硬写。回 `{name, path, etag, created}`。 |
-| `POST /v1/prompts/create` | body `{name, summary, category?, body?}`。落 `<name>/PROMPT.md`（不给正文就写 `# <name>`）+ `<name>/nous.json`（`summary` 在这里）。201 回 `{name, path, files}`；重名 409，`summary` 空 400。 |
-| `POST /v1/skills/create` | body `{name, description, category?}`。落 `<name>/SKILL.md`（frontmatter 带 `name`/`description`）+ `<name>/nous.json`（`summary` 是空串）。201 回 `{name, path, files}`；重名 409，`description` 空 400。 |
+| `POST /v1/prompts/create` | body `{name, summary, category?, body?}`。落 `<category>/<name>/PROMPT.md`（不给正文就写 `# <name>`）+ `<category>/<name>/nous.json`（`summary` 在这里）。`category` 是**一个**路径（数组取首个；空 = 未分类落根）。201 回 `{name, path, files}`，`path` 是相对目录；重名 409，`summary` 空 400。 |
+| `POST /v1/skills/create` | body `{name, description, category?}`。落 `<category>/<name>/SKILL.md`（frontmatter 带 `name`/`description`）+ `<name>/nous.json`（`summary` 是空串）。`category` 是**一个**路径（数组取首个；空 = 未分类落根）。201 回 `{name, path, files}`，`path` 是相对目录；重名 409，`description` 空 400。 |
 | `POST /v1/{kind}/duplicate` | body `{name, to}`（`{kind}` 目前是 `skills` / `prompts`）。整目录复制一条（含子目录 / 附件，跳过点开头与 `node_modules`），把 `nous.json` 的 `name`（技能另改 `SKILL.md` frontmatter 的 `name:`）改成 `to`，**不提交**。201 回 `{name, to, files}`；源不存在 404，目标已存在 409，名字不合法 400。 |
 | `POST /v1/{kind}/publish` | body `{message?}`（可省）。把私库里 dirty 的路径交给 `nous_repo::commit`（内容闸 + pathspec 防搭车 + push 都在那层）。回 `{commit, pushed, refs}`；只有「已提交没推」时只 push（`commit:null`）；没有改动回 400。默认文案随仓：`skill: 更新技能仓库` / `prompt: 更新模板仓库` / `extend: 更新扩展仓库`。 |
 
-- `{kind}` 三值：`skills`（私库 `NOUS_SKILLS`）/ `prompts`（`NOUS_PROMPTS`）/
-  `extensions`（私库键是 `extend`，根 `NOUS_EXTEND`）。扩展的 `create` 不在这里 ——
+- `{kind}` 三值：`skills`（`NOUS_LIBRARY/Skill`）/ `prompts`（`NOUS_LIBRARY/Prompt`）/
+  `extensions`（私库键是 `extend`，根 `NOUS_LIBRARY/Extension`）。扩展的 `create` 不在这里 ——
   它在 `/v1/extensions/create`（#84，带骨架与运行时），`files` / `file` / `publish` 共用本表。
 - 名字规矩沿用旧面板 `checkName`：`^[a-z0-9][a-z0-9._-]*$`、≤64 字，且不许撞仓库根
   的保留名（`index.json` / `nous.json` / `SKILL.md` / `PROMPT.md` / `sources.json` / `node_modules` …）。
-- 私库没装配（对应的 `NOUS_*` 目录不存在）→ 409，不退回空 200。
+- 私库没装配（`NOUS_LIBRARY` 下对应 kind 目录不存在）→ 409，不退回空 200。
 - 判据见 `crates/Nous/Server/tests/resource_admin_endpoints.rs`。
 
 ### GET /v1/extensions
@@ -1390,7 +1397,8 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
   遍历、同一个 200 文件上限（超过时 `draft` 是下限，按该上限截断）。
   **非 on 档位**（没装运行时、`legacy-js` / `invalid` / 装载失败 / `absent`）不给这个字段，
   客户端当 `0` 渲染。
-- 源码根走 `NOUS_EXTEND`（默认 `/opt/Nous-extend`），产物在根下 `artifacts/`。
+- 源码根走 `<NOUS_LIBRARY>/Extension`（默认 `/opt/Nous-Library/Extension`；目录名来自内容仓的
+  `library.json`，读不到就用内置默认），产物在源码根旁 `artifacts/`。
   没装配运行时（测试路由）仍回 `{ items: [] }`，不伪造内容。
 - `?usage=1`（#85）回 `{ <扩展名>: [<会话 id>, ...] }` —— 扫会话记录里的 `extensions` 字段；
   没人用回 `{}`，不因为一个可选参数把端点判死。
@@ -1499,24 +1507,25 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 
 ### 扩展管理面（#84）：create / duplicate / install / uninstall / 类别 / usage / pending
 
-人手动作都写在 `NOUS_EXTEND` 这份私库里，git 发布与 pending 一律复用 #75 的
+人手动作都写在 `<NOUS_LIBRARY>/Extension` 这份内容仓目录里，git 发布与 pending 一律复用 #75 的
 `/v1/repos/extend/*`，这里不重复实现。写端点都不自动 commit。
 
 | 方法 + 路径 | 语义 |
 |---|---|
 | `POST /v1/extensions/create` | body `{name, category?}`。生成 `<name>/` 下三个文件：`nous.json` / `README.md` / `main.rs`。201 回 `{name, dir, files}`。名字已存在 409，非法名字 400。 |
 | `POST /v1/extensions/duplicate` | body `{name, to, unbind?}`。整目录复制，只改 `nous.json` 的 `name`（`unbind=true` 时连 `file`/`entry` 一起改成 `to`）。其余文件字节不变。201 回 `{name, to, files}`。 |
-| `POST /v1/extensions/uninstall` | body `{name}`。源码移到 `<data>/extend-trash/<name>-<epochms>/`，并把名字写进私库根的 `deleted-extensions.json`（防 git pull 复活）。运行时同步卸载。核心扩展 `nous`/`skills`/`prompts` → 400。回 `{name, trashed, deleted}`。 |
+| `POST /v1/extensions/uninstall` | body `{name}`。源码移到 `<NOUS_DATA>/extend-trash/<name>-<epochms>/`，并把名字写进 `<NOUS_DATA>/extend/deleted.json`（防 git pull 复活；名单是机器状态，不进内容仓）。运行时同步卸载。核心扩展 `nous`/`skills`/`prompts` → 400。回 `{name, trashed, deleted}`。 |
 | `POST /v1/extensions/install` | body `{name}`。从垃圾站最新一份（没有就从 HEAD）装回 `<name>/`，经 #81 的装载入口起进程。回 `{name, state, from}`，`state` 是装载后的真状态。 |
 | `GET /v1/extensions/categories` | 回 `{categories:[...]}`，读私库根的 `categories.json`（在私库里，随发布进历史）。文件不存在回空表。 |
 | `POST /v1/extensions/categories` | body `{op:"add"\|"rename"\|"remove", name, to?}`。`rename` 同时改写所有挂它的扩展的 `nous.json.category`。回 `{categories, affected}`。 |
 | `POST /v1/extensions/category` | body `{name, category}`。给一个扩展挂/改单值类别（`null` 清除），写 `nous.json`。回 `{name, category}`。 |
-| `GET /v1/extensions/trash` | 回 `{items:[{name, entry, trashed_at, has_manifest, dir}]}`，读 `<data>/extend-trash/`。`entry` 是目录名 `<name>-<epochms>`，`name` 从它切出来。新的在前。垃圾站不在私库里、不随发布走。 |
+| `GET /v1/extensions/trash` | 回 `{items:[{name, entry, trashed_at, has_manifest, dir}]}`，读 `<NOUS_DATA>/extend-trash/`。`entry` 是目录名 `<name>-<epochms>`，`name` 从它切出来。新的在前。垃圾站不在内容仓里、不随发布走。 |
 | `POST /v1/extensions/trash/purge` | body `{entry}`。**按条目删**（不按名字：同一扩展卸载过几次就有几份）。回 `{entry, removed}`，没有这份 400。不可逆。 |
 | pending 三件 | **没有** `/v1/extensions/pending` 端点：**直接复用** `/v1/repos/extend/pending` / `/pending/diff` / `/pending/commit`，不另开实现。 |
 
-- `deleted-extensions.json` 是删除名单而不是墓碑表：名字在里面，扫描就跳过这个扩展，
-  即使 `git pull` 把目录带回来也不会复活。名单随私库发布，重启后仍生效。
+- `<NOUS_DATA>/extend/deleted.json` 是删除名单而不是墓碑表：名字在里面，扫描就跳过这个扩展，
+  即使 `git pull` 把目录带回来也不会复活。名单随机器状态走，重启后仍生效；升级前的
+  `<Extension>/deleted-extensions.json` 照读一次（兜底不复活），写入一律走新位置。
 - `categories.json` 是字符串数组；`nous.json` 的 `category` 是单值字符串（见 SDK 清单），
   不是 skills 那种数组。词表与扩展字段共用同一套字符串，不另造 id。
 - 判据见 `crates/Nous/Server/tests/extension_admin_endpoints.rs`。
@@ -1555,7 +1564,7 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 ### /v1/documents —— v1 不提供（#90 下线）
 
 `documents` 的数据库文档与 12 条泛型端点已下线：内容真相只有四个私库的文件
-（`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` / `NOUS_EXTEND`）。
+（内容仓 `<NOUS_LIBRARY>/Skill` + `/Prompt`，以及模板私库 `NOUS_PRESETS`）。
 本服务不注册任何 `/v1/documents/*` 路径，`/v1/_routes` 与 `/v1/capabilities` 不声明
 `documents`；请求这些路径得到 404。判据见 `crates/Nous/Server/tests/documents_off.rs`。
 
@@ -1567,7 +1576,7 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 `{ name, description?, category?, load: { state } }`。
 字段形状以 `crates/Nous/Server/tests/prompts_endpoints.rs::prompts_lists_real_directories_and_names_an_unconfigured_default` 为准。
 
-- 真读 `NOUS_PROMPTS`：每个子目录一条 `path`，至少要有 `PROMPT.md` + `nous.json`；
+- 真读 `<NOUS_LIBRARY>/Prompt`：每个子目录一条 `path`，至少要有 `PROMPT.md` + `nous.json`；
   缺哪份就在 `problem` 里点名，不许把坏目录从列表里抹掉。
 - `settings.json` 的 `default` 指向不存在的模板时照样回那个名字（不变成 null），
   并在 `problem` 里说清“不存在”。
@@ -1609,6 +1618,9 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
   #116 起每条还带 `version?` / `summary?`：读**该提交里**的 `<name>/nous.json`，清单里
   **有这两个键才出现**（键存在且是字符串就原样带，空串也带），缺键整个键省略（老客户端不受影响）。
 - `POST /v1/repos/:repo/{archive,restore,purge}` `{name, requestId}` → `{commit, pushed}`。
+  合仓后条目住在类别目录里（`<类别>/<name>`）：归档把它移到 `.<kind 根>/.archive/<name>`，
+  并在条目的 `nous.json` 里写 `archiveOrigin`（原类别路径，未分类是 `""`）；`restore`
+  按它搬回**原来的类别**。没有这一行的老归档落回 kind 根。目标已存在 → 409，不覆盖。
 - `POST /v1/repos/extend/rollback` `{name, hash}` → `{name, hash, head, filesChanged:[path]}`：
   `git checkout <hash> -- <name>/` 后**停在盘上** —— 不 commit、不 push、HEAD 不变（与
   `/v1/presets/:section/:name/rollback`、`/v1/trigger-projects/rollback` 相反，那两个是
@@ -1630,7 +1642,8 @@ Harness 钟**，不是进程 `SystemTime`）、`memo`（任务自己的 memos；
 
 #### 变体（#76，只给 `skills` / `extend`）
 
-绑定表是数据文件 `data/skills.local.json` / `data/extensions.local.json`：
+绑定表是数据文件 `NOUS_DATA/variants/skills.local.json` / `NOUS_DATA/variants/extend.local.json`
+（状态不进内容仓；没配 `NOUS_DATA` 时变体功能不装配，端点回 409）：
 `{v:1, variants:{family:{id:{root,branch}}}}`，本地状态，不进私库发布。变体是仓库自己的
 worktree + 分支：主干（main/master/HEAD）永远不许变。
 

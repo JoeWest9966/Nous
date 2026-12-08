@@ -148,7 +148,7 @@ impl AppState {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
-            upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            upstream_data: nous_env::data_root(),
             avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),
@@ -212,7 +212,7 @@ impl AppState {
                 .filter(|value| !value.is_empty())
                 .unwrap_or_else(|| "http://127.0.0.1:4789".to_string()),
             triggers: None,
-            upstream_data: std::env::var_os("NOUS_DATA").map(std::path::PathBuf::from),
+            upstream_data: nous_env::data_root(),
             avatar_base: None,
             repos: crate::repos::from_env(),
             variant_tables: crate::repos::variant_tables_from_env(),

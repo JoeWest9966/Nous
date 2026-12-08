@@ -91,17 +91,27 @@ impl LoadedManifest {
 /// 扫一个根目录：一个子目录一个扩展。顺序按目录名（确定性）。
 /// 私库根下**不是扩展**的目录名（运行时自己要用）。
 ///
-/// `data/` 尤其要紧：变体绑定表就住在 `<ext-root>/data/extensions.local.json`
-/// （见 `server::repos::variant_tables_from_env`）。不排除它，页面上会凭空多一条
+/// `data/` / `trash` 尤其要紧：老部署把变体绑定表放在 `<ext-root>/data/extensions.local.json`、
+/// 垃圾站放在 `data/` 下（见 `server::repos::variant_tables_from_env`）。2026-12-08 合仓后
+/// 状态都搬到 `NOUS_DATA`，但升级前的目录还在盘上；不排除它，页面上会凭空多一条
 /// 「加载失败：read …/data/nous.json: No such file」——把运行时的数据目录当成坏插件，
 /// 最容易把人引去查插件本身。
 pub const RESERVED_DIRS: &[&str] = &["data", "artifacts", "trash"];
 
 pub fn scan(root: &Path) -> Vec<(PathBuf, ExtResult<LoadedManifest>)> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root)
-        .into_iter()
+    let mut out = Vec::new();
+    walk(root, 0, nous_env::max_category_depth(), &mut out);
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out
+}
+
+/// 合仓后扩展可以住在类别目录里（`工具/搜索/<name>`）：有 `nous.json` 的目录
+/// = 一条扩展；没有的就是类别目录，最多再下 `max` 层。点开头目录 / 保留目录跳过。
+fn walk(dir: &Path, depth: usize, max: usize, out: &mut Vec<(PathBuf, ExtResult<LoadedManifest>)>) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else { return };
+    let mut dirs: Vec<PathBuf> = read_dir
         .flatten()
-        .filter_map(|entry| entry.ok().map(|item| item.path()))
+        .map(|entry| entry.path())
         .filter(|path| path.is_dir())
         // 私库根的 .git（以及其它点开头目录）不是扩展，不许当装载失败项上报。
         .filter(|path| !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.')))
@@ -112,12 +122,14 @@ pub fn scan(root: &Path) -> Vec<(PathBuf, ExtResult<LoadedManifest>)> {
         })
         .collect();
     dirs.sort();
-    dirs.into_iter()
-        .map(|dir| {
-            let loaded = LoadedManifest::load(&dir);
-            (dir, loaded)
-        })
-        .collect()
+    for path in dirs {
+        if path.join("nous.json").is_file() {
+            let loaded = LoadedManifest::load(&path);
+            out.push((path, loaded));
+        } else if depth < max {
+            walk(&path, depth + 1, max, out);
+        }
+    }
 }
 
 /// 装载后的产物：二进制路径 + 元数据。
@@ -215,9 +227,10 @@ mod loader_tests {
     }
 
     /// 运行时的数据目录（`data/` 放变体绑定表）不许被当成一条扩展 ——
-    /// 它会以「读不到 nous.json」的样子冒充坏插件。
+    /// 它会以「读不到 nous.json」的样子冒充坏插件。合仓后扩展还可以住在类别目录
+    /// （`工具/搜索/x`）：扫描得下两层，否则类别目录里的扩展永远装不上。
     #[test]
-    fn runtime_data_dir_is_not_an_extension() {
+    fn runtime_data_dir_is_not_an_extension_and_category_dirs_are_walked() {
         let root = scratch("scan-reserved");
         std::fs::create_dir_all(root.join("data")).expect("mkdir data");
         std::fs::write(root.join("data/extensions.local.json"), "{}").expect("write");
@@ -227,11 +240,28 @@ mod loader_tests {
             r#"{"name":"real","version":"0.1.0","protocol":1,"file":"real","entry":"real","sections":[{"key":"a","tag":"a"}]}"#,
         )
         .expect("write");
-        let names: Vec<String> = scan(&root)
+        // 两层类别目录里的扩展：`工具/搜索/x`。
+        std::fs::create_dir_all(root.join("工具/搜索/x")).expect("mkdir nested");
+        std::fs::write(
+            root.join("工具/搜索/x/nous.json"),
+            r#"{"name":"x","version":"0.1.0","protocol":1,"file":"x","entry":"x","sections":[{"key":"a","tag":"a"}]}"#,
+        )
+        .expect("write");
+        let mut rels: Vec<String> = scan(&root)
             .into_iter()
-            .map(|(dir, _)| dir.file_name().unwrap().to_string_lossy().into_owned())
+            .map(|(dir, _)| {
+                dir.strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .collect();
-        assert_eq!(names, vec!["real".to_string()], "data/ 不是扩展");
+        rels.sort();
+        assert_eq!(
+            rels,
+            vec!["real".to_string(), "工具/搜索/x".to_string()],
+            "data/ 不是扩展；类别目录里的扩展扫得出来"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -56,7 +56,46 @@ fn unpushed_names(root: &Path) -> String {
     String::new()
 }
 
-fn unit_of(path: &str) -> String {
+/// 仓里所有条目的 (相对目录, 名字)，最长 rel 在前 —— 路径 → 条目的映射靠前缀匹配。
+///
+/// 合仓后路径第一段是类别（`工程/code-review/SKILL.md`）：还按第一段切会把一个类别
+/// 当成一条条目，pending 的「N 个待发布」就变成「N 个类别」。
+fn entry_rels(root: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Vec<(String, String)>) {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+        let mut dirs: Vec<_> = read_dir.flatten().collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" || name == "test" {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let path = entry.path();
+            if crate::entries::is_entry_dir(&path) {
+                out.push((rel, name));
+            } else if depth < max {
+                walk(root, &rel, depth + 1, max, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", 0, nous_env::max_category_depth(), &mut out);
+    // 最长前缀优先：类别名与条目名重名时也不会认错。
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+fn unit_of(rels: &[(String, String)], path: &str) -> String {
+    for (rel, name) in rels {
+        if path == rel || path.starts_with(&format!("{rel}/")) {
+            return name.clone();
+        }
+    }
     path.split('/').next().unwrap_or(path).to_string()
 }
 
@@ -79,11 +118,12 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
     let porcelain = git::git_ok(root, &["status", "--porcelain"])?;
     let ahead = ahead_count(root);
+    let rels = entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
     for line in porcelain.lines() {
         // 行解析只留一份（`git::porcelain_entry`）：重命名取新路径、空路径跳过。
         let Some((code, path)) = git::porcelain_entry(line) else { continue };
-        let name = unit_of(path);
+        let name = unit_of(&rels, path);
         let state = if code.starts_with("??") { "untracked" } else { "tracked" };
         let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
             name: name.clone(), state: state.to_string(), ahead_commits: 0, paths: Vec::new(),
@@ -95,7 +135,7 @@ pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
         let names = unpushed_names(root);
         let mut seen = std::collections::BTreeSet::new();
         for line in names.lines() {
-            let name = unit_of(line);
+            let name = unit_of(&rels, line);
             if name.is_empty() { continue; }
             seen.insert(name.clone());
             let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
@@ -183,6 +223,13 @@ pub fn entry_draft_counts(
     }
 
     // 快照（一个子进程，整个仓的树）。
+    //
+    // 合仓后路径第一段是类别（`工程/code-review/...`），不是条目名 —— 先算出每个
+    // 条目的真实相对目录，再用「等于 rel 或以 `rel/` 开头」判断归属。
+    let rels: std::collections::BTreeMap<String, String> = wanted
+        .iter()
+        .filter_map(|name| crate::entries::entry_rel(root, name).map(|rel| (name.clone(), rel)))
+        .collect();
     let mut published: std::collections::BTreeMap<String, String> = Default::default();
     if let Some(rev) = published_rev(root) {
         if let Ok(listed) = git::git_ok(root, &["ls-tree", "-r", "-z", rev]) {
@@ -193,7 +240,7 @@ pub fn entry_draft_counts(
                 let Some(_mode) = fields.next() else { continue };
                 let Some(_kind) = fields.next() else { continue };
                 let Some(sha) = fields.next() else { continue };
-                if path.split('/').next().is_some_and(|unit| wanted.contains(unit)) {
+                if rels.values().any(|rel| path == rel || path.starts_with(&format!("{rel}/"))) {
                     published.insert(path.to_string(), sha.to_string());
                 }
             }
@@ -204,10 +251,8 @@ pub fn entry_draft_counts(
     let mut paths = Vec::new();
     let mut truncated: std::collections::BTreeMap<String, bool> = Default::default();
     for name in &wanted {
-        if !root.join(name).is_dir() {
-            continue;
-        }
-        let cut = crate::entries::walk(&root.join(name), name, &mut paths);
+        let Some(rel) = rels.get(name) else { continue };
+        let cut = crate::entries::walk(&root.join(rel), rel, &mut paths);
         truncated.insert(name.clone(), cut);
     }
     let disk_hashes = if paths.is_empty() {
@@ -227,8 +272,14 @@ pub fn entry_draft_counts(
         published.keys().map(String::as_str).collect();
     all.extend(disk.keys().map(String::as_str));
     for path in all {
-        let Some(unit) = path.split('/').next() else { continue };
-        let Some(entry) = counts.get_mut(unit) else { continue };
+        // 路径 → 条目：取「最长的那个 rel 前缀」（类别名可能和条目名重名，只按第一段
+        // 切会在合仓后把一个类别算成一条条目）。
+        let Some((unit, _)) = rels
+            .iter()
+            .filter(|(_, rel)| path == rel.as_str() || path.starts_with(&format!("{rel}/")))
+            .max_by_key(|(_, rel)| rel.len())
+        else { continue };
+        let Some(entry) = counts.get_mut(unit.as_str()) else { continue };
         if published.get(path).map(String::as_str) != disk.get(path).map(String::as_str) {
             entry.files += 1;
         }
@@ -267,7 +318,9 @@ pub fn history_diff(root: &Path, name: &str, hash: &str, path: &str) -> Result<D
     if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(crate::RepoError::BadRequest("hash 非法".into()));
     }
-    let full = format!("{name}/{path}");
+    let rel = crate::entries::entry_rel(root, name.trim().trim_matches('/'))
+        .ok_or_else(|| crate::RepoError::NotFound(format!("仓库里没有这个条目：{name}")))?;
+    let full = format!("{rel}/{path}");
     let before = git::content_at(root, &format!("{hash}^"), &full).unwrap_or_default();
     let after = git::content_at(root, hash, &full).unwrap_or_default();
     Ok(Diff { before, after })

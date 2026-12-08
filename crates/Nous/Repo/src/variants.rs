@@ -27,7 +27,8 @@ impl VariantFamily {
     /// `/v1/repos/extend` → `extend`）。
     ///
     /// 以前这里是 `skill` / `extension`：绑定表写成 `extension`，而路径是 `extend`、
-    /// 表文件又叫 `extensions.local.json`，三种叫法各活一处。客户端照路径名去读
+    /// 表文件又叫 `extensions.local.json`（今天叫 `NOUS_DATA/variants/extend.local.json`），
+    /// 三种叫法各活一处。客户端照路径名去读
     /// （`variants.extend`）永远读不到内核写的那一条 —— 页面上一片空，还以为没变体。
     fn key(self) -> &'static str {
         match self {

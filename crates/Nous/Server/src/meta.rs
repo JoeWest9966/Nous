@@ -14,9 +14,7 @@
 //! `docs/magento2-migration.md`）。`/v1/*` 的完整真相 = `ROUTES` ∪ 各插件 `routes()`，
 //! 两者由 [`registered`] 合流后交给插件判 enabled。
 
-use std::path::PathBuf;
-
-use nous_env::{ContentPath, PRESETS};
+use nous_env::PRESETS;
 use serde_json::{json, Value};
 
 /// `GET /v1/selection`：当前没有选中的会话，诚实回 `null`（客户端 0 处依赖）。
@@ -24,30 +22,10 @@ pub fn selection() -> Value {
     json!({ "id": std::env::var("NOUS_SELECTION").ok().and_then(|s| s.parse::<i64>().ok()) })
 }
 
-/// 一条私库路径的只读状态：`root` 永远给解析出的路径，`present` 才说它在不在盘上。
-/// 目录不存在时不建、不写、不 spawn —— "没装" 和 "不知道在哪" 从此可区分（#63）。
-fn content_status(path: ContentPath) -> (PathBuf, Value, bool) {
-    let root = path.resolve();
-    let present = root.is_dir();
-    let shown = Value::String(root.to_string_lossy().into_owned());
-    let status = if present {
-        json!({ "root": shown, "present": true, "missing": Value::Null })
-    } else {
-        json!({
-            "root": shown,
-            "present": false,
-            "missing": format!("私库路径不存在：{}（设 {} 指到你的副本）", path.default, path.var),
-        })
-    };
-    (root, status, present)
-}
-
 /// 模板数据根（#60 用）：只解析、只登记，不在这里读写私库。
 pub fn presets_root() -> std::path::PathBuf {
     PRESETS.resolve()
 }
-
-/// `GET /v1/extensions`：#81 真清单投影。没装配运行时就诚实回空数组。
 
 // ── 端点注册表：唯一真相（#47 拷问结果 §2/§4/§8 + #48 的 _routes）──────
 //
@@ -209,7 +187,7 @@ impl ModuleKind {
 pub const MANIFEST: &[ManifestEntry] = &[
     ManifestEntry { name: "Sessions", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-sessions`", description: "**pi 本体**（#44 落地）：最小轮次与取消收敛 + 会话读投影（`source`）/ 写命令（`commands`）/ 请求形状（`records`）/ 事件流（`hub` / `coalesce` / `project` / `observer`）+ **附件库**（#123：`/v1/resources*` 三条，落 `<data>/resources/`、元数据旁挂）；`/v1/sessions*` 十八条里 十七条自带 handler，`messages` 留在宿主侧（要组装根的 driver / completions 与提示词注入）；`POST /v1/sessions/:id/context/exclusions`（上下文排除 / 恢复，#167）也在这里；另自带 `POST /v1/tasks/:id/signal`（signal 投递，#139 B2）" },
     // #68：env 的本地目录浏览已落地，SSH 远端另票。
-    ManifestEntry { name: "env", reason: None, layer: Layer::Platform, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-env`", description: "契约；实现见 `env-local` / `env-ssh`。`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` / `NOUS_EXTEND` 一处解析，unit 不写；写回私库归 `skills-admin` / `Presets-Admin`。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环）" },
+    ManifestEntry { name: "env", reason: None, layer: Layer::Platform, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-env`", description: "契约；实现见 `env-local` / `env-ssh`。`NOUS_LIBRARY`（内容仓根）+ `NOUS_PRESETS` / `NOUS_TRIGGERS` / `NOUS_ELEMENTS` 一处解析，unit 不写；三个旧变量 `NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_EXTEND` 已删除（2026-12-08 合仓）。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环）" },
     // #75：四套私库共用的 git 发布 / 归档 / pending / diff / history。
     ManifestEntry { name: "Repo", reason: None, layer: Layer::Platform, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-repo`", description: "唯一的 git 进程调用面；六条私库路径解析沿用 `env`" },
     // #60：13 条 presets 端点 + 修订表已落地；形态取 docs/plugins.md 的第一条 presets 行。
@@ -217,7 +195,7 @@ pub const MANIFEST: &[ManifestEntry] = &[
     ManifestEntry { name: "Presets", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-presets`", description: "数据根 `NOUS_PRESETS=/opt/Nous-Template`（#63；段清单读 `<root>/sections.json`，路径解析归 `env`）。#98 补目录 / `plugin.toml` / README：实现暂时薄壳转发 `Presets-Admin`" },
     // #60：模板管理的判定层（TS 内核 `presets.js` / `presets-api.js` 的归位）。
     ManifestEntry { name: "Presets-Admin", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-presets-admin`", description: "从 TS 内核 `presets.js` 750 + `presets-api.js` 947 归位；段清单读 `<root>/sections.json`" },
-    ManifestEntry { name: "Skill", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`library-skill`", description: "默认根 `NOUS_SKILLS=/opt/Nous-skills`（#63，路径解析归 `env`）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`）" },
+    ManifestEntry { name: "Skill", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`library-skill`", description: "默认根 `<NOUS_LIBRARY>/Skill`（#63；2026-12-08 合仓后不再是独立仓）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`）" },
     ManifestEntry { name: "Data_Archive", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`data-archive`", description: "三条端点自带 handler（`crates/Data/Archive/src/routes.rs`）；供应商 `data`，包名 `data-archive`" },
     // #61：两条 combos 端点已落地；六列逐格取 docs/plugins.md 的 combos 行。
     ManifestEntry { name: "Combos", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-combos`", description: "数据根 `NOUS_PRESETS`（与 `Presets` 同根）；触发器存在性从 `NOUS_TRIGGER` 目录读。宿主能力四件事：两个盘面根 / 触发器判定视图 / 注入时钟 / 起会话 + 写血缘" },
@@ -229,7 +207,7 @@ pub const MANIFEST: &[ManifestEntry] = &[
     // 桌面端「路由漂移」一直报它们「引擎没有」（2026-11-28 真机验出来）。
     ManifestEntry { name: "About_Modules", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`aboutme-module-relationship-network`", description: "原料是各插件 `plugin.toml` 的 `[requires]`（`scripts/check-plugins.sh` 与 `cargo metadata` 双向逐条比对），构建期由 `build.rs` 抄成静态表内嵌 —— 图与产物同一份、启动零 IO；只表达 crate 边：「A 干活得靠 B」这种语义依赖内核里没有机器可读来源，缺的就不在图上，被依赖却没有对应模块的包名进 `unmapped`（不静默丢弃）" },
     ManifestEntry { name: "Device", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-device`", description: "#65：从 server 提成独立插件；自带 10 条端点（机器 / 模型三件套 / `device` / `POST /v1/modules/:name/enabled` / `_routes` / `capabilities` / `openapi.json` / 插件 README）；自省三件套的**原料归宿主、视图归插件**；模块开关只挡新请求，不停后台循环（L2）" },
-    ManifestEntry { name: "Prompts", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-prompts`", description: "默认根 `NOUS_PROMPTS=/opt/Nous-prompts`（#72，路径解析归 `env`）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点" },
+    ManifestEntry { name: "Prompts", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: true, crate_name: "`nous-prompts`", description: "默认根 `<NOUS_LIBRARY>/Prompt`（#72；2026-12-08 合仓后不再是独立仓）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点" },
     ManifestEntry { name: "Extend", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`library-extend`", description: "已落地（#17–#37，#81 解冻：真清单 / 熔断 / 热重载，#84 补管理面，#110 补引用扫描，#111 只读探针，#112 draft 文件差异）；自带 17 条 `/v1/extensions*` 端点（清单/重载 2 + 引用扫描 1 + 探针 1 + 管理面 9 + 编辑页 4；编辑页走 `nous_repo::entries`；#111 探针端点判定在 `src/probe.rs`）；`ext-host` 行是它后续的重划" },
     // 元素库：旧面板 `k3skws` 块的 Rust 落点；盘上真相 = 第五套私库。
     ManifestEntry { name: "Models", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-models`", description: "盘上真相在 `element-core`；解析 / 合并 / 投影是纯函数（不读盘、不联网、不看时钟）" },

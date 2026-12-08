@@ -1,8 +1,8 @@
 //! #84：扩展源码的管理动作。
 //!
-//! 这里只操作 `NOUS_EXTEND` 那份私库的源码目录（平台能力在 `nous-repo`，进程在
-//! `runtime`）：写文件是原子写，垃圾站移动是 rename，删除名单是随私库发布的 JSON。
-//! 本模块不 spawn git、不读取环境变量、不持有运行时状态。
+//! 这里只操作内容仓里 `Extension/` 那份源码目录（平台能力在 `nous-repo`，进程在
+//! `runtime`）：写文件是原子写，垃圾站移动是 rename，删除名单落数据根（`NOUS_DATA`，
+//! 这台机器的状态，不进内容仓）。本模块不 spawn git、不读取环境变量、不持有运行时状态。
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,8 +13,14 @@ use serde_json::{json, Value};
 use crate::error::{ExtError, ExtResult};
 use crate::runtime::now_ms;
 
-/// 私库根的删除名单（防 git pull 把本地删掉的扩展带回来）。
+/// 删除名单的**旧**位置（`<扩展私库根>/deleted-extensions.json`）。
+///
+/// 2026-12-08 合仓后名单搬到数据根（[`DATA_DELETED`]）：内容仓只放内容，
+/// 「谁卸载过什么」是这台机器的状态。这里只剩**升级兜底**：老部署的名单还在
+/// 私库根，照读一次（否则升级后已删的扩展会被 git pull 复活）。
 pub const REPO_DELETED_FILE: &str = "deleted-extensions.json";
+/// 删除名单在数据根下的相对路径（从垃圾站父目录推导：`NOUS_DATA/extend/deleted.json`）。
+pub const DATA_DELETED: &str = "extend/deleted.json";
 /// 类别词表（在私库里，随发布进历史）。
 pub const REPO_CATEGORIES_FILE: &str = "categories.json";
 /// 三个核心扩展：引擎自己需要，不能本地删。
@@ -32,9 +38,24 @@ fn split_trash_entry(entry: &str) -> (String, u64) {
     }
 }
 
-/// 扫描扩展目录时跳过删除名单里的名字（名单住在私库根，随发布走）。
-pub fn scan_active(root: &Path) -> Vec<(PathBuf, ExtResult<crate::manifest::LoadedManifest>)> {
-    let deleted = deleted_names(root);
+/// 删除名单在数据根下的位置：`<trash 父目录>/extend/deleted.json`（= `NOUS_DATA/extend/deleted.json`）。
+///
+/// 垃圾站与名单同属一套布局（`<data>/extend-trash` 的兄弟 `extend/deleted.json`），
+/// 所以数据根从垃圾站推导，不另读环境变量 —— 数据根只有一个入口（宿主装配时传下来）。
+/// 推导不出来（垃圾站是光名字的相对路径）就回 `None`，调用方退回旧位置，不猜数据根。
+pub fn deleted_file(trash: &Path) -> Option<PathBuf> {
+    let parent = trash.parent().filter(|parent| !parent.as_os_str().is_empty())?;
+    Some(parent.join(DATA_DELETED))
+}
+
+/// 扫描扩展目录时跳过删除名单里的名字（名单是机器状态，住在数据根，不随发布走）。
+///
+/// `at` 是名单的新位置；`None` 只读旧位置。两处取并集，见 [`deleted_names`]。
+pub fn scan_active(
+    root: &Path,
+    at: Option<&Path>,
+) -> Vec<(PathBuf, ExtResult<crate::manifest::LoadedManifest>)> {
+    let deleted = deleted_names(root, at);
     crate::manifest::scan(root)
         .into_iter()
         .filter(|(dir, _)| {
@@ -71,7 +92,7 @@ impl std::fmt::Debug for HeadRestore {
 #[derive(Debug, Clone)]
 pub struct AdminStore {
     pub root: PathBuf,
-    /// `data/extend-trash/`，不在私库里（不随发布走）。
+    /// `NOUS_DATA/extend-trash/`，不在内容仓里（机器状态，不随发布走）。
     pub trash: PathBuf,
     /// #84 HEAD 回退：由 app 装配注入（唯一 git 调用面在 nous-repo），ext 自己不 spawn git。
     pub head_restore: Option<HeadRestore>,
@@ -83,19 +104,55 @@ impl AdminStore {
     }
 
     fn dir(&self, name: &str) -> ExtResult<PathBuf> {
-        Ok(self.root.join(valid_name(name)?))
+        let name = valid_name(name)?;
+        // 合仓后扩展住在类别目录里（`工具/搜索/xxx`）：先找盘上真实位置，
+        // 找不到（新建时还不存在）就回落 kind 根。
+        Ok(nous_repo::entry_rel(&self.root, name)
+            .map(|rel| self.root.join(rel))
+            .unwrap_or_else(|| self.root.join(name)))
     }
 
+    /// 新建时要落的目录：`<类别>/<name>`（类别空 = kind 根）。
+    fn dir_for_new(&self, name: &str, category: &str) -> ExtResult<PathBuf> {
+        let name = valid_name(name)?;
+        let category = category.trim().trim_matches('/');
+        if category.is_empty() {
+            return Ok(self.root.join(name));
+        }
+        let category = nous_repo::check_category(category)
+            .map_err(|error| ExtError::Spawn(format!("类别不合法：{error}")))?;
+        Ok(self.root.join(category).join(name))
+    }
+
+    /// 删除名单的写入位置：`<trash 父目录>/extend/deleted.json`（= `NOUS_DATA/extend/deleted.json`）。
+    ///
+    /// 从垃圾站推导而不是从扩展根：垃圾站本来就在数据根下，两者同属一份机器状态；
+    /// 推导不出来（垃圾站是光名字的相对路径）就退回旧位置，不猜数据根。
     fn deleted_path(&self) -> PathBuf {
-        self.root.join(REPO_DELETED_FILE)
+        deleted_file(&self.trash).unwrap_or_else(|| self.root.join(REPO_DELETED_FILE))
     }
 
     fn categories_path(&self) -> PathBuf {
         self.root.join(REPO_CATEGORIES_FILE)
     }
 
+    /// 写删除名单：只写数据根那一处；旧位置（升级前的部署）存在时**一并改写**。
+    ///
+    /// 不写旧位置会让「装回来」失效：读取取的是并集（[`deleted_names`]），旧文件里的
+    /// 名字会永远压着它 —— 装回后下一次扫描又把它当成已删除，等于复活不了。
+    fn write_deleted(&self, names: &[String]) -> ExtResult<()> {
+        let bytes = serde_json::to_vec_pretty(names).unwrap_or_default();
+        let path = self.deleted_path();
+        write_file(&path, &bytes)?;
+        let legacy = self.root.join(REPO_DELETED_FILE);
+        if legacy != path && legacy.is_file() {
+            write_file(&legacy, &bytes)?;
+        }
+        Ok(())
+    }
+
     pub fn deleted(&self) -> Vec<String> {
-        deleted_names(&self.root)
+        deleted_names(&self.root, Some(&self.deleted_path()))
     }
 
     /// #110：名字在不在注册表里 —— 启用中目录 / 删除名单 / 垃圾站 / 内置都算。
@@ -104,7 +161,7 @@ impl AdminStore {
         if CORE_EXTENSIONS.contains(&name) || self.deleted().iter().any(|item| item == name) {
             return true;
         }
-        if scan_active(&self.root).iter().any(|(dir, _)| {
+        if scan_active(&self.root, Some(&self.deleted_path())).iter().any(|(dir, _)| {
             dir.file_name().is_some_and(|part| part.to_string_lossy() == name)
         }) {
             return true;
@@ -118,8 +175,9 @@ impl AdminStore {
 
     /// 新建扩展骨架：目录 + 三个文件，不做 git 提交。
     pub fn create(&self, input: &CreateOptions) -> ExtResult<Value> {
-        let dir = self.dir(&input.name)?;
-        if dir.exists() {
+        let category = input.category.as_deref().unwrap_or("");
+        let dir = self.dir_for_new(&input.name, category)?;
+        if dir.exists() || self.dir(&input.name)?.exists() {
             return Err(ExtError::Spawn(format!("扩展 {} 已存在", input.name)));
         }
         fs::create_dir_all(&dir)
@@ -154,10 +212,14 @@ impl AdminStore {
     /// 整目录复制：除 `nous.json` 外逐个文件字节不变。
     pub fn duplicate(&self, input: &DuplicateOptions) -> ExtResult<Value> {
         let source = self.dir(&input.name)?;
-        let target = self.dir(&input.to)?;
         if !source.is_dir() {
             return Err(ExtError::Spawn(format!("扩展 {} 不存在", input.name)));
         }
+        // 副本落在**源扩展所在的类别**里（同一条扩展的变体不该被搬到未分类）。
+        let category = nous_repo::entry_rel(&self.root, &input.name)
+            .and_then(|rel| rel.rsplit_once('/').map(|(category, _)| category.to_string()))
+            .unwrap_or_default();
+        let target = self.dir_for_new(&input.to, &category)?;
         if target.exists() {
             return Err(ExtError::Spawn(format!("扩展 {} 已存在", input.to)));
         }
@@ -209,7 +271,7 @@ impl AdminStore {
         if !deleted.iter().any(|item| item == name) {
             deleted.push(name.to_string());
             deleted.sort();
-            write_file(&self.deleted_path(), serde_json::to_vec_pretty(&deleted).unwrap_or_default().as_slice())?;
+            self.write_deleted(&deleted)?;
         }
         Ok(json!({
             "name": name,
@@ -298,7 +360,7 @@ impl AdminStore {
                 .map_err(|error| ExtError::Spawn(format!("从垃圾站装回失败：{error}")))?;
         }
         let deleted: Vec<String> = self.deleted().into_iter().filter(|item| item != name).collect();
-        write_file(&self.deleted_path(), serde_json::to_vec_pretty(&deleted).unwrap_or_default().as_slice())?;
+        self.write_deleted(&deleted)?;
         Ok(json!({ "name": name, "from": from }))
     }
 
@@ -336,11 +398,9 @@ impl AdminStore {
 
     fn rewrite_category(&self, from: &str, to: Option<&str>) -> ExtResult<Vec<String>> {
         let mut affected = Vec::new();
-        let Ok(entries) = fs::read_dir(&self.root) else { return Ok(affected) };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || path.file_name().is_some_and(|n| n == ".git") { continue; }
-            let manifest_path = path.join("nous.json");
+        // 合仓后扩展可能在类别目录里：走与运行时同一份扫描（`manifest::scan`）。
+        for (dir, _) in crate::manifest::scan(&self.root) {
+            let manifest_path = dir.join("nous.json");
             if !manifest_path.is_file() { continue; }
             let text = fs::read_to_string(&manifest_path)
                 .map_err(|error| ExtError::Spawn(format!("read {}: {error}", manifest_path.display())))?;
@@ -353,7 +413,9 @@ impl AdminStore {
                 map.remove("category");
             }
             write_file(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap_or_default().as_slice())?;
-            affected.push(entry.file_name().to_string_lossy().into_owned());
+            if let Some(name) = dir.file_name() {
+                affected.push(name.to_string_lossy().into_owned());
+            }
         }
         affected.sort();
         Ok(affected)
@@ -380,9 +442,22 @@ impl AdminStore {
     }
 }
 
-/// 私库根的删除名单（纯函数，运行时扫描也用它 —— 防 git pull 复活）。
-pub fn deleted_names(root: &Path) -> Vec<String> {
-    read_string_array(&root.join(REPO_DELETED_FILE))
+/// 删除名单（纯函数，运行时扫描也用它 —— 防 git pull 复活）。
+///
+/// 两处取并集：**新**位置 `at`（数据根，写入只写这里）与**旧**位置
+/// `<root>/deleted-extensions.json`。旧位置不作写入目标，是升级兜底：老部署的名单还在
+/// 私库根，不读它，升级后已删的扩展就会被下一次 git pull 复活（旧文件已存在时
+/// `AdminStore::write_deleted` 会把内容同步过去，并集才不会永远压住刚装回的名字）。
+pub fn deleted_names(root: &Path, at: Option<&Path>) -> Vec<String> {
+    let mut names = read_string_array(&root.join(REPO_DELETED_FILE));
+    if let Some(at) = at {
+        for name in read_string_array(at) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// 名字必须是单一普通路径段：防 `../` 逃出私库根。

@@ -41,7 +41,7 @@ fn snapshot(test: &str, value: &Value) {
 
 /// 一个**一定不存在**的路径：给「默认路径不存在」这类判据用。
 ///
-/// 别拿真路径当判据 —— `/opt/Nous-skills` 在有些机器上正好有（开发机就有一份真私库），
+/// 别拿真路径当判据 —— `<NOUS_LIBRARY>/Skill` 在有些机器上正好有（开发机就有一份真私库），
 /// 判据会随机器变红/变绿。判据要的是语义（「指到不存在的目录时怎么答」），不是这台机器。
 fn missing_repo() -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -153,12 +153,8 @@ impl ContentEnv {
     /// 清空本票涉及的变量；其余环境（HOME 等）原样保留 —— 路径解析不读 HOME。
     fn cleared() -> Self {
         let guard = CONTENT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let names = [
-            "NOUS_SKILLS",
-            "NOUS_PROMPTS",
-            "NOUS_PRESETS",
-            "NOUS_EXTEND",
-        ];
+        // 2026-12-08 合仓：内容仓根只有一个变量，三种内容的目录在它下面。
+        let names = ["NOUS_LIBRARY", "NOUS_PRESETS"];
         let previous = names
             .iter()
             .map(|name| {
@@ -189,18 +185,23 @@ impl Drop for ContentEnv {
 /// 私有内容根的测试替身：真目录、真条目；本测试夹具负责写入，产品代码只读。
 struct ContentRepo {
     _dir: tempfile::TempDir,
+    /// 内容仓根（`NOUS_LIBRARY`）。
+    lib: PathBuf,
+    /// 技能 kind 根：`<lib>/Skill`（真实布局，不在测试里另指一条）。
     root: PathBuf,
 }
 
 impl ContentRepo {
     fn with_two_skills() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
+        let lib = dir.path().to_path_buf();
+        let root = lib.join("Skill");
+        std::fs::create_dir_all(&root).unwrap();
         for name in ["alpha", "beta"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
             std::fs::write(root.join(name).join("SKILL.md"), format!("# {name}\n")).unwrap();
         }
-        Self { _dir: dir, root }
+        Self { _dir: dir, lib, root }
     }
 
     /// (路径, mtime 纳秒, sha256) —— 用独立入口 `sha256sum` 算摘要，不看产品代码。
@@ -246,7 +247,7 @@ async fn skills_response_pins_client_shape() {
     // 显式指到一个不存在的目录：`present:false` 才是确定性形状（机器上可能有真私库）。
     let missing = missing_repo();
     let mut env = ContentEnv::cleared();
-    env.set("NOUS_SKILLS", &missing);
+    env.set("NOUS_LIBRARY", &missing);
     let app = router(AppState::with_source(common::FakeSource::two_sessions()));
     let (status, body) = get_json(&app, "/v1/skills").await;
     drop(env);
@@ -283,7 +284,7 @@ async fn skills_default_root_is_the_private_repo_path() {
     let (status, body) = get_json(&app, "/v1/skills").await;
     drop(env);
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["root"], json!("/opt/Nous-skills"));
+    assert_eq!(body["root"], json!("/opt/Nous-Library/Skill"));
 }
 
 /// 判据 3：默认路径不存在时，root 照旧是路径，present=false，列表空。
@@ -293,23 +294,23 @@ async fn missing_private_repo_says_where_it_looked() {
     let missing = missing_repo();
     assert!(!missing.exists(), "测试自己的临时路径不该存在");
     let mut env = ContentEnv::cleared();
-    env.set("NOUS_SKILLS", &missing);
+    env.set("NOUS_LIBRARY", &missing);
     let app = router(AppState::with_source(common::FakeSource::two_sessions()));
     let (_, body) = get_json(&app, "/v1/skills").await;
     drop(env);
-    assert_eq!(body["root"], json!(missing.display().to_string()));
+    assert_eq!(body["root"], json!(missing.join("Skill").display().to_string()));
     assert_eq!(body["present"], json!(false));
     assert!(body["missing"].is_string(), "missing 要给一句人话");
     assert_eq!(body["skills"], json!([]));
 }
 
-/// 判据 4：NOUS_SKILLS 指向临时目录时，真条目可见，root 就是覆盖值。
+/// 判据 4：`NOUS_LIBRARY` 指向临时内容仓时，真条目可见，root 就是覆盖值下的 kind 目录。
 #[tokio::test]
 async fn skills_from_an_overridden_private_repo_are_visible() {
     let mut env = ContentEnv::cleared();
     let repo = ContentRepo::with_two_skills();
     let before = repo.fingerprint();
-    env.set("NOUS_SKILLS", &repo.root);
+    env.set("NOUS_LIBRARY", &repo.lib);
     let app = router(AppState::with_source(common::FakeSource::two_sessions()));
     let (_, body) = get_json(&app, "/v1/skills").await;
 
@@ -360,7 +361,7 @@ async fn prompts_report_the_default_root_and_its_presence() {
     let app = router(AppState::with_source(common::FakeSource::two_sessions()));
     let (_, body) = get_json(&app, "/v1/prompts").await;
     drop(env);
-    assert_eq!(body["root"], json!("/opt/Nous-prompts"));
+    assert_eq!(body["root"], json!("/opt/Nous-Library/Prompt"));
     assert_eq!(body["present"], json!(false));
     assert!(body["missing"].is_string());
     assert_eq!(body["prompts"], json!([]));

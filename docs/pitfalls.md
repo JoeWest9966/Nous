@@ -1480,3 +1480,13 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：观察者按「基线变了但没有帧」补推快照：`run_left` / `run_written` / 每次任务提交 /
   `pi.inbox` 文档变化（`publish_baseline_snapshots`），同一次提交同会话只补一帧。
   判据 `nous-sessions/tests/run_exit_snapshot.rs` 四种触发 + 流式增量负向。
+
+## 2026-12-08 · 删除名单搬到 `NOUS_DATA` 后，「装回来」装了个寂寞
+
+- 症状：`POST /v1/extensions/install` 回 `state:"running"`，`GET /v1/extensions` 里那条还是
+  `absent`；垃圾站明明清空了、目录也回到源码根。
+- 根因：读取取的是两处并集（`<Extension>/deleted-extensions.json` 升级兜底 + 数据根那份），
+  而写入只写了数据根 —— 旧文件里的名字永远压着刚装回的那条。
+- 解：`AdminStore::write_deleted` 写新位置的同时，旧文件**已存在**就同步改写同一份内容；
+  名单新旧两处的语义只有 `admin.rs` 一处（`deleted_file` / `deleted_names`）。
+  判据：`extension_admin_endpoints.rs::install_falls_back_to_head_when_trash_is_empty`（种了旧文件再装回）。

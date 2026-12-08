@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use crate::AppState;
 
-/// 生产入口：源码根走 `NOUS_EXTEND`（一处解析），产物根与它并列。
+/// 生产入口：源码根走 `NOUS_LIBRARY/Extension`（一处解析），产物根与它并列。
 pub fn assemble_extensions(state: Arc<AppState>, db: &str) -> Arc<AppState> {
     assemble_extensions_at(state, nous_env::EXTEND.resolve(), db)
 }
@@ -46,7 +46,17 @@ pub fn assemble_extensions_with(
 ) -> Arc<AppState> {
     let root = root.as_ref().to_path_buf();
     let artifacts = artifacts_for(&root);
+    // #84：管理面的垃圾站住在**数据根**下（`NOUS_DATA/extend-trash`），不在内容仓里 ——
+    // 卸载是这台机器做过的事，不该被 git pull 带回来；内容仓只放内容。
+    // 没配 `NOUS_DATA` 时保持旧行为（进程 workdir 的 `data/extend-trash`）：
+    // 不猜一个数据根，但也不让写入无处落。
+    let trash = nous_env::data_root()
+        .unwrap_or_else(|| PathBuf::from("data"))
+        .join("extend-trash");
     let mut config = library_extend::RuntimeConfig::new(root.clone(), artifacts);
+    // 删除名单与垃圾站同属数据根（`NOUS_DATA/extend/deleted.json`）：运行时扫描要跳过
+    // 名单里的名字，所以路径在装配时算一次、两边共用，别让 runtime 与 admin 各推一份。
+    config.deleted_file = library_extend::deleted_file(&trash);
     tweak(&mut config);
     // #159 ②：会话级 sink 由工厂按会话给（今天全库一个 Session，共用同一把写锁）。
     // 只读装配没有写后端 Session → 不注入（扩展运行时仍可装载，只是不落提交）。
@@ -66,8 +76,6 @@ pub fn assemble_extensions_with(
     let runtime = library_extend::Runtime::new(config);
     // 一个扩展坏了只记诊断，主进程照常监听（EX-66）。
     runtime.start_all();
-    // #84：管理面的垃圾站住在进程 workdir/data 下，不在私库里（不随发布走）。
-    let trash = PathBuf::from("data").join("extend-trash");
     state.with_ext(runtime).with_ext_admin(root, trash)
 }
 

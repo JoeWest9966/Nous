@@ -98,6 +98,42 @@ fn archive_does_not_ride_on_unrelated_staged_changes() {
     assert!(names.iter().any(|p| p.starts_with(".archive/unit-a")), "archive 要带走归档路径：{names:?}");
 }
 
+/// 合仓后的归档：条目住在类别目录（`工程/x`）里，归档要在 `nous.json` 里记下
+/// `archiveOrigin`（类别路径），恢复时按它搬回原类别目录 —— 归档不应把条目变成未分类。
+#[test]
+fn archive_records_the_category_origin_and_restore_puts_the_entry_back() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+    write_and_publish(
+        &repo,
+        "工程/x/SKILL.md",
+        b"---\nname: x\ndescription: t\n---\nbody\n",
+    );
+    write_and_publish(&repo, "工程/x/nous.json", br#"{"name":"x","category":["工程"]}"#);
+
+    repo.archive("x", None).unwrap();
+    assert!(!f.root.join("工程/x").exists(), "归档要把条目搬出类别目录");
+    assert!(f.root.join(".archive/x/SKILL.md").exists(), ".archive/<name> 形状不变");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.root.join(".archive/x/nous.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["archiveOrigin"],
+        serde_json::json!("工程"),
+        "归档要把原类别路径记进 nous.json：{manifest}"
+    );
+
+    repo.restore("x", None).unwrap();
+    assert!(f.root.join("工程/x/SKILL.md").exists(), "恢复按 archiveOrigin 回原类别");
+    assert!(!f.root.join("x").exists(), "未分类根下不该多出一份");
+    assert!(!f.root.join(".archive/x").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(f.root.join("工程/x/nous.json")).unwrap()).unwrap();
+    assert!(
+        manifest.get("archiveOrigin").is_none(),
+        "恢复后 archiveOrigin 要清掉（它只在归档区里有意义）：{manifest}"
+    );
+}
+
 fn incr(value: &str, by: i32) -> String {
     (value.parse::<i32>().unwrap() + by).to_string()
 }

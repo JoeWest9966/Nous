@@ -26,10 +26,15 @@ pub struct LoadState {
 pub struct SkillEntry {
     pub name: String,
     pub description: Option<String>,
+    /// **单值**（2026-12-08 合仓）：目录就是类别，父级由路径推导。
+    /// `[]` = 未分类（住在 kind 根）。frontmatter 里的 `category` 不再当真相。
     pub category: Vec<String>,
     pub hidden: bool,
     /// 本票不判定：恒 `None`（不碰 git）。
     pub tracked: Option<bool>,
+    /// 条目在 kind 根下的相对目录（`工程/事故/incident-postmortem` 或 `ask-matt`）。
+    /// 客户端靠它开文件、也靠它画类别树；`name` 永远只是最后一段。
+    pub path: String,
     pub dir: PathBuf,
     pub file: Option<PathBuf>,
     /// 目录内除 SKILL.md 外的文件数。
@@ -50,7 +55,12 @@ pub struct SkillEntry {
 pub fn assemble_prompts(root: &Path, selected: &[String]) -> String {
     let mut blocks = Vec::new();
     for name in selected {
-        let file = root.join(name).join("SKILL.md");
+        // 合仓后条目可能住在类别目录里（`工程/code-review`）：按盘上真实位置读。
+        let Some(rel) = nous_repo::entry_rel(root, name) else {
+            blocks.push(format!("skill: missing ({name})"));
+            continue;
+        };
+        let file = root.join(&rel).join("SKILL.md");
         let text = match fs::read_to_string(&file) {
             Ok(text) => text,
             Err(_) => {
@@ -88,32 +98,57 @@ pub struct SkillScan {
     pub categories: Vec<String>,
 }
 
-/// 扫一个私库根：每个子目录就是一条技能（隐藏目录跳过）。
+/// 扫一个私库根：条目可以住在类别目录里（`工程/事故/incident-postmortem`）。
+///
+/// 规则（2026-12-08 合仓）：有 `SKILL.md` 的目录 = 一条技能；没有的 = 类别目录，
+/// 最多再下 [`nous_env::max_category_depth`] 层。未分类 = kind 根直下。
+/// 点开头的目录（`.archive` 等）、`node_modules`、`test` 一律跳过。
 pub fn scan(root: &Path) -> SkillScan {
     let mut skills = Vec::new();
-    if let Ok(read_dir) = fs::read_dir(root) {
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !path.is_dir() || name.starts_with('.') || name == "node_modules" {
-                continue;
-            }
-            skills.push(scan_skill(&path, &name));
-        }
-    }
+    walk_skills(root, "", 0, nous_env::max_category_depth(), &mut skills);
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     let categories = collect_categories(&skills, root);
     SkillScan { skills, categories }
 }
 
-fn scan_skill(dir: &Path, dir_name: &str) -> SkillEntry {
+fn walk_skills(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Vec<SkillEntry>) {
+    let Ok(read_dir) = fs::read_dir(if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) }) else {
+        return;
+    };
+    let mut dirs: Vec<_> = read_dir.flatten().collect();
+    dirs.sort_by_key(|entry| entry.file_name());
+    for entry in dirs {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" || name == "test" {
+            continue;
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let path = entry.path();
+        if path.join("SKILL.md").is_file() {
+            out.push(scan_skill(&path, &name, &rel));
+        } else if depth < max {
+            walk_skills(root, &rel, depth + 1, max, out);
+        }
+    }
+}
+
+/// `rel` 是相对 kind 根的目录（`工程/code-review`）；类别就是它的父路径。
+fn scan_skill(dir: &Path, dir_name: &str, rel: &str) -> SkillEntry {
     let file = dir.join("SKILL.md");
+    let category = match rel.rsplit_once('/') {
+        Some((category, _)) => vec![category.to_string()],
+        None => Vec::new(),
+    };
     let mut skill = SkillEntry {
         name: dir_name.to_string(),
         description: None,
-        category: Vec::new(),
+        category,
         hidden: false,
         tracked: None,
+        path: rel.to_string(),
         dir: dir.to_path_buf(),
         file: None,
         attachments: 0,
@@ -138,8 +173,9 @@ fn scan_skill(dir: &Path, dir_name: &str) -> SkillEntry {
         Ok(front) => {
             skill.name = front.name.unwrap_or_else(|| dir_name.to_string());
             skill.description = front.description;
-            skill.category = front.category;
             skill.hidden = front.hidden;
+            // frontmatter 的 `category` **不再**覆盖目录：目录是唯一真相。
+            // 不一致由内容仓的 lint（`tools/lint.mjs`）当场红，不在内核里悄悄改口。
         }
         Err(detail) => {
             skill.load = LoadState { state: "problem".into(), detail: Some(detail) };

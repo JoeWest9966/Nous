@@ -92,9 +92,11 @@ fn alive(pid: u64) -> bool {
 
 /// 造一个最小扩展目录 + artifacts + 真哈希元数据，形状与 ext-probe 沙盒一致。
 fn install_sample(root: &Path, binary: &Path) {
-    let exts = root.join("exts");
-    let artifacts = root.join("artifacts");
-    let prompts = root.join("prompts");
+    // 合仓后的真实布局：`<库根>/Extension`（kind 目录名来自仓自描述），
+    // 产物在源码根旁 `artifacts/`，提示词在 `<库根>/Prompt`。
+    let exts = root.join("Extension");
+    let artifacts = exts.join("artifacts");
+    let prompts = root.join("Prompt");
     for dir in [&exts, &artifacts, &prompts] {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -132,7 +134,7 @@ fn copy_artifact(artifacts: &Path, binary: &Path, file: &str) {
 /// 造一个「入口立刻 panic」的扩展：evil 样例的 crash 模式由扩展目录里的 `mode` 打开。
 fn install_crashing_sample(root: &Path, binary: &Path) {
     install_sample(root, binary);
-    let exts = root.join("exts");
+    let exts = root.join("Extension");
     let ext = exts.join("probe-ext");
     let mut manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(ext.join("nous.json")).unwrap()).unwrap();
@@ -141,7 +143,7 @@ fn install_crashing_sample(root: &Path, binary: &Path) {
     manifest["sections"] = json!([{ "key": "evil", "tag": "evil" }]);
     std::fs::write(ext.join("nous.json"), manifest.to_string()).unwrap();
     std::fs::write(ext.join("mode"), "exit-after-hello").unwrap();
-    copy_artifact(&root.join("artifacts"), binary, "exts-evil");
+    copy_artifact(&root.join("Extension/artifacts"), binary, "exts-evil");
 }
 
 fn start_server(root: &Path, port: u16) -> Server {
@@ -151,9 +153,10 @@ fn start_server(root: &Path, port: u16) -> Server {
         .current_dir(&data)
         .env("NOUS_LISTEN", format!("127.0.0.1:{port}"))
         .env("NOUS_DB", data.join("nous.db"))
-        .env("NOUS_EXTEND", root.join("exts"))
-        .env("NOUS_SKILLS", root.join("skills"))
-        .env("NOUS_PROMPTS", root.join("prompts"))
+        // 内容仓根一个变量，三种内容在它下面（`Extension/` / `Skill/` / `Prompt/`）；
+        // 状态（垃圾站 / 删除名单 / 变体表）落 `NOUS_DATA`。
+        .env("NOUS_LIBRARY", root)
+        .env("NOUS_DATA", &data)
         // 指到临时目录里一个不存在的文件：`env_remove` 会退回到 `$HOME/.config/nous/token`
         // （开发机上真有），于是每个请求 401，判据变成「这台机器有没有 token 文件」。
         .env("NOUS_TOKEN_FILE", root.join("no-token"))
