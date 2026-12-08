@@ -407,7 +407,7 @@
       "required": false,
       "crate": "`element-core`",
       "vendor": "Element",
-      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素；8 条端点自带 handler（`crates/Element/Core/src/routes.rs`）",
+      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素、`media/<包 id>/` 放二进制素材（只读，只能 git 提交）；10 条端点自带 handler（`crates/Element/Core/src/routes.rs`）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [

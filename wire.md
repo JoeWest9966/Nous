@@ -1766,7 +1766,8 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 ### 元素库：组 / 包（`/v1/elements`）
 
 旧面板 `k3skws` 块的 Rust 落点。盘上真相是私库之一 `NOUS_ELEMENTS`
-（默认 `/opt/Nous-Elements`）：`groups/<id>.json`、`packages/<id>.json`，一份 JSON 一个元素。
+（默认 `/opt/Nous-Elements`）：`groups/<id>.json`、`packages/<id>.json`，一份 JSON 一个元素；
+包的二进制素材在 `media/<包 id>/`（只读，见本节末尾「包素材与挑图公式」）。
 写事务（落盘 + 提交 + 尽力推）在 `element-core`，git 只在 `nous-repo` 里。
 
 | 端点 | 回包 |
