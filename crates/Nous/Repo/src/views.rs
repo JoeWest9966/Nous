@@ -49,7 +49,7 @@ fn ahead_count(root: &Path) -> usize {
 
 fn unpushed_names(root: &Path) -> String {
     for range in ["@{upstream}..HEAD", "refs/remotes/origin/main..HEAD", "refs/remotes/origin/master..HEAD"] {
-        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range]) {
+        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range, "--", "."]) {
             if !out.trim().is_empty() { return out; }
         }
     }
@@ -84,7 +84,10 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
     // `--untracked-files=all`：默认会把未跟踪目录折叠成 `工程/`，按条目分组就只剩
     // 一个类别名；publish 也会把整类目录当成一条提交。要每个文件都列出来。
-    let porcelain = git::git_ok(root, &["status", "--porcelain", "--untracked-files=all"])?;
+    // `-- .`：只报**这个 kind 目录**里的改动。合仓后三种内容共用一个 git 仓，
+    // 从 `Skill/` 里跑 status 会看见 `Prompt/`、`Extension/` 的脏文件；
+    // 不限制的话某一个 kind 的「发布」会把别的 kind 的路径也拿去 `git add`。
+    let porcelain = git::git_ok(root, &["status", "--porcelain", "--untracked-files=all", "--", "."])?;
     let ahead = ahead_count(root);
     let rels = crate::entries::entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();

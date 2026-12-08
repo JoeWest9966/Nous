@@ -176,7 +176,10 @@ fn validate(root: &Path, paths: &[String]) -> Result<()> {
                 match serde_json::from_str::<serde_json::Value>(&content) {
                     Err(_) => Some(("nous.json".into(), "不是合法 JSON".into())),
                     Ok(v) => {
-                        let missing: Vec<&str> = ["name", "description", "prompt"]
+                        // 提示词清单的真实形状是 `{name, summary, category}`（`Skeleton::prompt`）；
+                        // 旧闸抄的是另一套字段（`description` / `prompt`），合仓后 untracked 目录
+                        // 不再折叠，这条错误闸第一次真的跑起来，把每次发布都挡成 400。
+                        let missing: Vec<&str> = ["name", "summary"]
                             .into_iter().filter(|k| v.get(k).is_none()).collect();
                         if missing.is_empty() { None }
                         else { Some(("nous.json".into(), format!("缺字段：{}", missing.join(", ")))) }
