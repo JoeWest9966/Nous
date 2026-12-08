@@ -76,7 +76,7 @@ fn bad_extend_without_entry_or_wrong_name_is_rejected() {
 fn good_samples_pass_all_four_gates() {
     for (kind, path, content) in [
         ("skills", "good/SKILL.md", &b"---\nname: good\ndescription: ok\n---\nbody\n"[..]),
-        ("prompts", "good/nous.json", br#"{"name":"g","description":"d","prompt":"p"}"#),
+        ("prompts", "good/nous.json", br#"{"name":"g","summary":"s","category":[]}"#),
         ("presets", "good/preset.json", br#"{"v":1,"name":"g"}"#),
         ("extend", "good/nous.json", br#"{"name":"good","entry":"index.js"}"#),
     ] {
