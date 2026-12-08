@@ -308,6 +308,55 @@ async fn pin<H: Host>(
     })?))
 }
 
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ResetBody {
+    /// 交接文本：省略 / `null` = 从零开始；`"…"` = 带这段用户消息起新上下文。
+    #[serde(default)]
+    handoff: Option<String>,
+    /// 幂等锚：同一个锚重放回第一次的回执（与 pin / context-exclusions 同一条口径）。
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+/// `POST /v1/sessions/:id/reset`（`#137`）：开一个新上下文。
+///
+/// 回包是 **202 + submission 形状**，不是 200「已重置」：
+/// - 空闲且没有排队项 → `{submissionId, entryId: N, status:"done"}`，`pi.reset` entry 已落地；
+/// - 忙或已有排队项 → `{submissionId, entryId: null, status:"queued"}`，真落地由
+///   `pi.generation` 在工具轮 / final 边界上做（当前 run 以 `reset` 结算）。
+///
+/// **不用 409**：reset 的语义本来就是「下一轮起新上下文」，排队是正常路径而不是拒绝；
+/// 客户端看到 `entryId:null` 就该等 `pi.reset` 帧，不许自己把边界画出来。
+///
+/// 空 body 与 `{}` 等价（`handoff` / `requestId` 都可省）；坏 JSON 才 400。
+async fn reset<H: Host>(
+    State(host): State<H>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<impl IntoResponse> {
+    let session = parse_session(&id)?;
+    let body: ResetBody = if body.is_empty() {
+        ResetBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|error| SessionError::BadRequest(format!("reset body: {error}")))?
+    };
+    let request_id = body.request_id.filter(|value| !value.is_empty());
+    let result = host
+        .commands()
+        .reset(session, body.handoff, request_id)
+        .await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "submissionId": result.submission_id,
+            "entryId": result.entry_id,
+            "status": result.status,
+        })),
+    ))
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextExclusionsBody {
@@ -912,6 +961,9 @@ where
         nous_routes::Route::new("GET", "/v1/sessions/{id}/events", MODULE, || get(events::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/abort", MODULE, || post(abort::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/fork", MODULE, || post(fork::<H>)),
+        // #137 的 HTTP 入口（库面早就有，缺的是这一层壳）。声明在这里，`_routes` /
+        // capabilities / openapi 三处自动跟上 —— 别在任何一处手写这条路径。
+        nous_routes::Route::new("POST", "/v1/sessions/{id}/reset", MODULE, || post(reset::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/rename", MODULE, || post(rename::<H>)),
         nous_routes::Route::new("POST", "/v1/sessions/{id}/pin", MODULE, || post(pin::<H>)),
         // #167：上下文排除 / 恢复（`pi.context-edit`）。声明在这里，`_routes` / capabilities /

@@ -68,9 +68,11 @@ pub fn declaration() -> Value {
             // D1 #150：HTTP 侧的 steer / reject 还没接（只有库面）。`followUp` 走 `queue` 别名。
             "steer": false,
             "followUp": true,
-            // A4 #137：reset / handoff 只有库面，没有 /v1 入口。
-            "reset": false,
-            "handoff": false,
+            // A4 #137：reset 的 HTTP 入口（`POST /v1/sessions/:id/reset`，202 + submission
+            // 形状）。`handoff` 走同一个请求体的 `handoff` 字段，所以它与 reset 同一个开关；
+            // 库面的 handoff（`pi.reset` 带 `model`）早就在，缺的只是这一层壳。
+            "reset": true,
+            "handoff": true,
             // D2 #151：配置层可用；手动 / 自动压缩还没接到任何入口。
             "compaction": { "configure": true, "manual": false, "auto": false, "triggers": [] },
             // #167：`POST /v1/sessions/:id/context/exclusions`（exclude / restore），

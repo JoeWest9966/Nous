@@ -14,10 +14,10 @@ use async_trait::async_trait;
 use pi_durable::actor::Actor;
 use pi_durable::session::commands::{
     abort, configure_session, fork, mark_read, purge_session, read_selection, rename_session,
-    scan_orphans, set_context_exclusions, set_pin, set_selection, submit_message, unread_map,
+    reset, scan_orphans, set_context_exclusions, set_pin, set_selection, submit_message, unread_map,
     CommandError, ScanOutcome, TakeoverLimits, TakeoverPlan,
     ConfigResult, ContextEditAction, ContextEditOutcome, ContextEditRequest, ForkRequest,
-    PinOutcome, PinRequest, PurgeResult, SelectionResult, SubmitRequest,
+    PinOutcome, PinRequest, PurgeResult, ResetRequest, SelectionResult, SubmitRequest,
     archive_conversation, list_archives, restore_conversation, ArchiveResult, RestoreResult,
 };
 use pi_durable::storage::archive::Generation;
@@ -56,6 +56,18 @@ pub struct SubmitResult {
 pub struct ForkResult {
     pub id: i64,
     pub at: i64,
+}
+
+/// reset 结果（`POST /reset` 的 202 体）。
+///
+/// `entryId` 只在**空闲落地**时有值（新建的 `pi.reset` entry）；忙时排队 → `null`
+/// （真落地由 `pi.generation` 在工具轮 / final 边界上做）。`status` 是 submission 的
+/// 四态原文，客户端不许把它改写成「已重置」。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResetResult {
+    pub submission_id: i64,
+    pub entry_id: Option<i64>,
+    pub status: String,
 }
 
 /// `POST /v1/read/:id` 的回执。
@@ -156,6 +168,22 @@ pub trait CommandSource: Send + Sync {
     }
 
     async fn fork(&self, session: i64, at: Option<i64>, name: Option<String>) -> Result<ForkResult>;
+
+    /// `POST /v1/sessions/:id/reset`（#137 的 HTTP 入口）：开一个新上下文。
+    ///
+    /// 空闲且没有排队项 → 直接追加 `head="self"` 的 `pi.reset` entry（`status="done"`）；
+    /// 忙或已有排队项 → 写一条 `write/queued` submission 排进 `pi.inbox`，真落地由
+    /// `pi.generation` 在边界上做。**不排队是错的口径**：reset 本来就是「下一轮起新上下文」，
+    /// 排队是它的正常语义，不是拒绝。`handoff` 非空 = 带一段用户消息起新上下文。
+    async fn reset(
+        &self,
+        session: i64,
+        handoff: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<ResetResult> {
+        let _ = (session, handoff, request_id);
+        Err(read_only())
+    }
 
     /// 全部会话的未读状态（平铺 map），只读。
     async fn unread(&self) -> Result<Value>;
@@ -409,6 +437,31 @@ impl CommandSource for DurableCommands {
     async fn abort(&self, session: i64) -> Result<()> {
         abort(&self.session, session).await.map_err(command_error)?;
         Ok(())
+    }
+
+    async fn reset(
+        &self,
+        session: i64,
+        handoff: Option<String>,
+        request_id: Option<String>,
+    ) -> Result<ResetResult> {
+        let outcome = reset(
+            &self.session,
+            ResetRequest {
+                conversation: session,
+                handoff,
+                request_id,
+            },
+            &self.actor,
+            wall_now_ms(),
+        )
+        .await
+        .map_err(command_error)?;
+        Ok(ResetResult {
+            submission_id: outcome.submission_id,
+            entry_id: outcome.entry_id,
+            status: outcome.status,
+        })
     }
 
     async fn busy(&self, session: i64) -> Result<bool> {

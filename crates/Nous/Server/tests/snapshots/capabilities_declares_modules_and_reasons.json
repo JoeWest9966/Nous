@@ -24,6 +24,7 @@
         "GET /v1/sessions/:id/events",
         "POST /v1/sessions/:id/abort",
         "POST /v1/sessions/:id/fork",
+        "POST /v1/sessions/:id/reset",
         "POST /v1/sessions/:id/rename",
         "POST /v1/sessions/:id/pin",
         "POST /v1/sessions/:id/context/exclusions",
@@ -485,8 +486,8 @@
       "approvals": false,
       "steer": false,
       "followUp": true,
-      "reset": false,
-      "handoff": false,
+      "reset": true,
+      "handoff": true,
       "compaction": {
         "configure": true,
         "manual": false,

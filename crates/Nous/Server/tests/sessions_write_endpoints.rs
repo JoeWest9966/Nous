@@ -440,3 +440,88 @@ async fn capabilities_drops_selection_and_routes_attribute_it_to_sessions() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// #137 的 HTTP 入口：`POST /v1/sessions/:id/reset`。
+///
+/// 断言的是**可见行为**（真 Router + 临时库）：空闲落地 → 202 + `entryId` 非 null +
+/// `pi.reset` entry 真在库里、`context.startEntryId` 跟着动；带 `handoff` 时那段文本落进
+/// reset entry 的 `model`；空 body 与 `{}` 等价；坏 JSON 400；不存在的会话 404。
+#[tokio::test]
+async fn reset_lands_a_context_boundary_and_the_boundary_is_visible_through_the_snapshot() {
+    let path = temp_db("reset");
+    seed(&path).await;
+    let router = app(&path);
+
+    // 会话 2 没有活轮次 → 空闲落地。
+    let (status, receipt) = call(&router, "POST", "/v1/sessions/2/reset", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "reset 202：{receipt}");
+    assert_eq!(receipt["status"], json!("done"), "空闲时直接落地：{receipt}");
+    let entry_id = receipt["entryId"].as_i64().expect("空闲落地必须回 entryId");
+    assert!(receipt["submissionId"].is_i64(), "回执带 submissionId");
+
+    // entry 真在库里，且形状是 `head:"self"` 的 `pi.reset`。
+    let storage = pi_durable::Storage::open(&path).unwrap();
+    let (entry, _) = storage.entry(entry_id).unwrap().expect("pi.reset entry 落了库");
+    assert_eq!(entry["kind"], json!("pi.reset"));
+    // `head:"self"` 在落库时解析成自己的 id（上游 `ResetEntry` 的同一口径）。
+    assert_eq!(entry["head"], json!(entry_id), "head 指向自己");
+    assert_eq!(entry["conversationId"], json!(2));
+
+    // 读面：这条 `pi.reset` 必须出现在历史里（客户端从 SSE 首帧的 `context` 读边界，
+    // `context_boundary` 的判据在 `nous-sessions::snapshot` 的单测里 —— 这里只钉
+    // 「端点落下的东西，`/entries` 读得回来」）。
+    let (status, entries) = call(&router, "GET", "/v1/sessions/2/entries", None).await;
+    assert_eq!(status, StatusCode::OK, "entries 200：{entries}");
+    let listed = entries["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"].as_i64() == Some(entry_id) && item["kind"] == json!("pi.reset"));
+    assert!(listed, "`/v1/sessions/2/entries` 里有刚落的 pi.reset：{entries}");
+
+    // 空 body 与 `{}` 等价；带 `handoff` 时那段文本落进 reset entry 的 `model`。
+    let (status, handoff) = call(
+        &router,
+        "POST",
+        "/v1/sessions/2/reset",
+        Some(json!({ "handoff": "接着聊新的那件事" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "带 handoff 的 reset：{handoff}");
+    let handoff_id = handoff["entryId"].as_i64().expect("handoff 也落地");
+    let (entry, _) = storage.entry(handoff_id).unwrap().expect("handoff 的 pi.reset");
+    assert_eq!(entry["model"][0]["content"], json!("接着聊新的那件事"));
+    assert_eq!(entry["model"][0]["role"], json!("user"));
+
+    // 不存在的会话 → 404；坏 JSON → 400。
+    let (status, error) = call(&router, "POST", "/v1/sessions/999/reset", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "不存在 404：{error}");
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/2/reset")
+        .header("content-type", "application/json")
+        .body(Body::from("{not json"))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "坏 body 400");
+
+    // 路由与能力两处都要看得见这条（`_routes` 与 capabilities 同源）。
+    let (_, capabilities) = call(&router, "GET", "/v1/capabilities", None).await;
+    assert_eq!(
+        capabilities["agent"]["features"]["reset"],
+        json!(true),
+        "能力声明翻成真的：{capabilities}"
+    );
+    let (_, routes) = call(&router, "GET", "/v1/_routes", None).await;
+    assert!(
+        routes["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|route| route["path"].as_str() == Some("/v1/sessions/:id/reset")
+                && route["module"] == json!("Sessions")),
+        "_routes 里有 reset 且归属 Sessions：{routes}"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}

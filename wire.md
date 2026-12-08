@@ -883,6 +883,29 @@ body `{ entryId?, name? }`。`entryId` 省略 = **从最后一条分叉**。回 
 - 分出来的会话在列表里带 `parent: {id, at}`。
 - 名字不给就是空串 `""`（本库不生成默认名，见上面 `GET /v1/sessions` 的 `name` 那条），要区分就自己带 `name`。
 
+### POST /v1/sessions/:id/reset
+
+开一个新上下文（spec §6 的 `reset` / `handoff`）。body `{ handoff?, requestId? }`，可省（空 body = `{}`）。
+
+回 **202** + submission 形状：
+
+```json
+{ "submissionId": 140200, "entryId": 140201, "status": "done" }
+```
+
+- **空闲且没有排队项**：直接追一条 `head="self"` 的 `pi.reset` entry，`status:"done"`、`entryId` 是那条 entry。
+- **忙（`pi.live.run` 在）或已有排队项**：写一条 `write/queued` submission 排进 `pi.inbox`，
+  `status:"queued"`、`entryId:null`。真落地由 `pi.generation` 在工具轮 / final 边界上做，当前 run 以 `reset` 结算。
+- **不用 409**：reset 的语义就是「下一轮起新上下文」，排队是正常路径，不是拒绝。
+  客户端看到 `entryId:null` 就该等 `pi.reset` 帧，**不许自己把边界画出来**。
+- `handoff` 非空 = 带这段用户消息起新上下文（落进 `pi.reset` 的 `model`）；省略 = 从零开始。
+- `requestId` 是幂等锚：同一个锚重放回第一次的回执（与 `pin` / `context/exclusions` 同一条口径）。
+- 会话不存在 → 404；body 不是合法 JSON → 400 `{error}`。
+
+**边界从哪读**：`GET /v1/sessions/:id` 的 `context.startEntryId`（快照同字段）—— 取
+最新一条 `pi.reset`（`head:"self"`）或 `pi.compaction`（`head: firstKept`）的位置，两者共用一个下界，
+**不新增第二个边界概念**。这条 entry 之前的历史仍在库里，只是不进模型取材面。
+
 ### POST /v1/sessions/:id/rename
 
 body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
@@ -990,8 +1013,8 @@ body `{"name":"…"}`。回 200 `{"id":514,"name":"新的名字"}`。
     "approvals": false,
     "steer": false,
     "followUp": true,
-    "reset": false,
-    "handoff": false,
+    "reset": true,
+    "handoff": true,
     "contextExclusions": true,
     "compaction": { "configure": true, "manual": false, "auto": false, "triggers": [] },
     "nestedTools": { "snapshot": true, "events": false },
