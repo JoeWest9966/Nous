@@ -76,7 +76,7 @@ jobs:
         working-directory: repo
         env:
           PACKAGES: ${{ inputs.packages || '--workspace' }}
-        run: cargo test $PACKAGES --quiet
+        run: cargo test $PACKAGES
 
       - name: EX 名单自检（EX-57；spec 缺失会打 SKIP 且没有 ids_equal=1 → 这里红）
         working-directory: repo
