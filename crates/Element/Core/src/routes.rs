@@ -666,9 +666,9 @@ mod tests {
         }
     }
 
-    /// 注册表里的形状：8 条、路径与模块名都对得上（`:id` 写法由 `nous-routes` 折）。
+    /// 注册表里的形状：10 条、路径与模块名都对得上（`:id` 写法由 `nous-routes` 折）。
     #[test]
-    fn routes_declare_the_eight_elements_endpoints_under_this_module() {
+    fn routes_declare_the_ten_elements_endpoints_under_this_module() {
         let declared: Vec<String> = routes::<FakeHost>()
             .iter()
             .map(|route| format!("{} [{}]", route.declared(), route.module()))
@@ -683,6 +683,8 @@ mod tests {
                 "PUT /v1/elements/:kind/:id [Element_Core]",
                 "DELETE /v1/elements/:kind/:id [Element_Core]",
                 "POST /v1/elements/:kind/:id/lock [Element_Core]",
+                "GET /v1/elements/:kind/:id/media [Element_Core]",
+                "GET /v1/elements/:kind/:id/media/:name [Element_Core]",
                 "POST /v1/elements/push [Element_Core]",
             ]
         );
