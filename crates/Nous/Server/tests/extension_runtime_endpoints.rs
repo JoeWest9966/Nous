@@ -93,9 +93,10 @@ fn alive(pid: u64) -> bool {
 /// 造一个最小扩展目录 + artifacts + 真哈希元数据，形状与 ext-probe 沙盒一致。
 fn install_sample(root: &Path, binary: &Path) {
     // 合仓后的真实布局：`<库根>/Extension`（kind 目录名来自仓自描述），
-    // 产物在源码根旁 `artifacts/`，提示词在 `<库根>/Prompt`。
+    // 产物在数据根（`NOUS_DATA/extensions-artifacts`，内容仓里不放构建产物），
+    // 提示词在 `<库根>/Prompt`。
     let exts = root.join("Extension");
-    let artifacts = exts.join("artifacts");
+    let artifacts = root.join("data/extensions-artifacts");
     let prompts = root.join("Prompt");
     for dir in [&exts, &artifacts, &prompts] {
         std::fs::create_dir_all(dir).unwrap();
@@ -143,7 +144,7 @@ fn install_crashing_sample(root: &Path, binary: &Path) {
     manifest["sections"] = json!([{ "key": "evil", "tag": "evil" }]);
     std::fs::write(ext.join("nous.json"), manifest.to_string()).unwrap();
     std::fs::write(ext.join("mode"), "exit-after-hello").unwrap();
-    copy_artifact(&root.join("Extension/artifacts"), binary, "exts-evil");
+    copy_artifact(&root.join("data/extensions-artifacts"), binary, "exts-evil");
 }
 
 fn start_server(root: &Path, port: u16) -> Server {
