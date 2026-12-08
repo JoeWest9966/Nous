@@ -16,7 +16,7 @@
 //!
 //! 时钟：本插件的端点一条都不看时钟（没有 `at` 参数，git 提交时间由 `nous-repo` 取）。
 //!
-//! 素材那两条（`/media`、`/media/{name}`）是**只读**的：素材只能走 git 提交，
+//! 素材那三条（`/media`、`/media/{layer}/{name}`、`/media/{layer}/{color}/{name}`）是**只读**的：素材只能走 git 提交，
 //! 不开上传（见 `crate::media` 开头）。回包是二进制，不是 JSON —— 这两条不复用
 //! [`EndpointResult`]。
 
@@ -559,10 +559,10 @@ fn require_packages(kind: Kind) -> std::result::Result<(), HttpRefusal> {
     }
 }
 
-/// `GET /v1/elements/{kind}/{id}/media`：一个包的素材清单（详情页预览用）。
+/// `GET /v1/elements/{kind}/{id}/media`：一个包的素材清单（详情页预览 + 挑图输入）。
 ///
-/// 包不存在 = 404（**不是**空清单）；包在但还没拷素材 = 200 + `items: []`。
-/// `consistent:false` = 包 JSON 声明的 `media.count` 跟实际文件数不符 —— 如实报，不改。
+/// 包不存在 = 404（**不是**空清单）；包在但没声明 `media` = 200 + `declared:false`。
+/// `consistent:false` = 声明的层 / 配色 / 编号跟磁盘上对不上 —— 如实报，不改写。
 async fn media_list<H: Host + Clone + Send + Sync + 'static>(
     State(host): State<H>,
     Path((kind, id)): Path<(String, String)>,
@@ -572,34 +572,73 @@ async fn media_list<H: Host + Clone + Send + Sync + 'static>(
     let repo = repo(&host)?;
     let item = crate::get(&repo, kind, &id).map_err(http)?;
     let declared = crate::media::Declared::from_fields(&item.fields);
-    let available = declared.as_ref().is_some_and(|d| d.count > 0 && !d.format.is_empty());
+    let available = declared.as_ref().is_some_and(|d| !d.layers.is_empty());
     let listing = crate::media::list(&repo, &id, declared.as_ref()).map_err(http)?;
     Ok(Json(json!({
         "kind": "media",
         "id": item.id,
-        "declaredCount": listing.declared_count,
+        "declared": listing.declared,
         "format": listing.format,
+        "colors": listing.colors,
+        "layers": listing.layers,
         "consistent": listing.consistent,
         "items": listing.items,
-        "pick": { "version": crate::media::PICK_VERSION, "available": available },
+        "pick": {
+            "version": crate::media::PICK_VERSION,
+            "available": available,
+            "modes": ["whole", "layer"],
+        },
     })))
 }
 
-/// `GET /v1/elements/{kind}/{id}/media/{name}`：一张素材的字节。
-///
-/// `ETag` 是内容指纹（`nous-repo` 的 sha256），客户端拿它做条件请求；
-/// `Cache-Control` 只给 60 秒 —— 素材改了要让头像在下一屏退到新版，不做长缓存。
-async fn media_read<H: Host + Clone + Send + Sync + 'static>(
+/// `GET /v1/elements/{kind}/{id}/media/{layer}/{name}`：无配色的套取一张图。
+async fn media_read_flat<H: Host + Clone + Send + Sync + 'static>(
     State(host): State<H>,
-    Path((kind, id, name)): Path<(String, String, String)>,
+    Path((kind, id, layer, name)): Path<(String, String, String, String)>,
+    incoming: axum::http::HeaderMap,
+) -> std::result::Result<Response, HttpRefusal> {
+    media_read(host, kind, id, layer, None, name, incoming).await
+}
+
+/// `GET /v1/elements/{kind}/{id}/media/{layer}/{color}/{name}`：有配色的套取一张图。
+async fn media_read_colored<H: Host + Clone + Send + Sync + 'static>(
+    State(host): State<H>,
+    Path((kind, id, layer, color, name)): Path<(String, String, String, String, String)>,
+    incoming: axum::http::HeaderMap,
+) -> std::result::Result<Response, HttpRefusal> {
+    media_read(host, kind, id, layer, Some(color), name, incoming).await
+}
+
+/// 取一张素材：`ETag` 是内容指纹（`nous-repo` 的 sha256），客户端拿它做条件请求；
+/// `Cache-Control` 只给 60 秒 —— 素材改了要让头像在下一屏退到新版，不做长缓存。
+///
+/// 层 / 配色不在包 JSON 的声明里 = 404（**不是**「文件在就给」）：声明是唯一的结构真相，
+/// 磁盘上多出来的东西只能经 git 提交进声明，不能靠猜路径取到。
+async fn media_read<H: Host + Clone + Send + Sync + 'static>(
+    host: H,
+    kind: String,
+    id: String,
+    layer: String,
+    color: Option<String>,
+    name: String,
     incoming: axum::http::HeaderMap,
 ) -> std::result::Result<Response, HttpRefusal> {
     let kind = parse_kind(&kind)?;
     require_packages(kind)?;
     let repo = repo(&host)?;
     // 包先读一遍：包不存在时回「没有这份包」的 404，而不是「没有这张素材」。
-    crate::get(&repo, kind, &id).map_err(http)?;
-    let (file, bytes) = crate::media::read(&repo, &id, &name).map_err(http)?;
+    let item = crate::get(&repo, kind, &id).map_err(http)?;
+    let declared = crate::media::Declared::from_fields(&item.fields)
+        .ok_or_else(|| HttpRefusal::not_found("这个包没有声明 media：取不到素材"))?;
+    let (file, bytes) = crate::media::read(
+        &repo,
+        &id,
+        &declared,
+        &layer,
+        color.as_deref(),
+        &name,
+    )
+    .map_err(http)?;
     let etag = format!("\"{}\"", file.etag);
     // 条件请求：客户端带着上次的 ETag 来，且内容没变 → 304，不重复发一张图。
     // 只认强比较的逐字相等（不做 `W/` 弱标签归一）：我们自己发的一定是强标签。
@@ -643,8 +682,11 @@ where
         Route::new("GET", "/v1/elements/{kind}/{id}/media", MODULE, || {
             get(media_list::<H>)
         }),
-        Route::new("GET", "/v1/elements/{kind}/{id}/media/{name}", MODULE, || {
-            get(media_read::<H>)
+        Route::new("GET", "/v1/elements/{kind}/{id}/media/{layer}/{name}", MODULE, || {
+            get(media_read_flat::<H>)
+        }),
+        Route::new("GET", "/v1/elements/{kind}/{id}/media/{layer}/{color}/{name}", MODULE, || {
+            get(media_read_colored::<H>)
         }),
         Route::new("POST", "/v1/elements/push", MODULE, || post(push::<H>)),
     ]
@@ -666,9 +708,9 @@ mod tests {
         }
     }
 
-    /// 注册表里的形状：10 条、路径与模块名都对得上（`:id` 写法由 `nous-routes` 折）。
+    /// 注册表里的形状：11 条、路径与模块名都对得上（`:id` 写法由 `nous-routes` 折）。
     #[test]
-    fn routes_declare_the_ten_elements_endpoints_under_this_module() {
+    fn routes_declare_the_eleven_elements_endpoints_under_this_module() {
         let declared: Vec<String> = routes::<FakeHost>()
             .iter()
             .map(|route| format!("{} [{}]", route.declared(), route.module()))
@@ -684,7 +726,8 @@ mod tests {
                 "DELETE /v1/elements/:kind/:id [Element_Core]",
                 "POST /v1/elements/:kind/:id/lock [Element_Core]",
                 "GET /v1/elements/:kind/:id/media [Element_Core]",
-                "GET /v1/elements/:kind/:id/media/:name [Element_Core]",
+                "GET /v1/elements/:kind/:id/media/:layer/:name [Element_Core]",
+                "GET /v1/elements/:kind/:id/media/:layer/:color/:name [Element_Core]",
                 "POST /v1/elements/push [Element_Core]",
             ]
         );

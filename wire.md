@@ -1780,8 +1780,9 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
 | `DELETE /v1/elements/{kind}/{id}` | `?base=&requestId=` → 删掉并提交；锁着 423 |
 | `POST /v1/elements/{kind}/{id}/lock` | `{ locked, base?, requestId? }` → 上锁 / 解锁 |
 | `POST /v1/elements/push` | 手动补推 → `{ kind:"elements", pushed, repo }` |
-| `GET /v1/elements/{kind}/{id}/media` | 包素材清单 → `{ kind:"media", id, declaredCount, format, consistent, items[], pick }` |
-| `GET /v1/elements/{kind}/{id}/media/{name}` | 一张素材的字节（二进制 + `etag` / `content-type` / `cache-control`） |
+| `GET /v1/elements/{kind}/{id}/media` | 包素材清单 → `{ kind:"media", id, declared, format, colors[], layers[], consistent, items[], pick }` |
+| `GET /v1/elements/{kind}/{id}/media/{layer}/{name}` | 无配色套的一张图（二进制 + `etag` / `content-type` / `cache-control`） |
+| `GET /v1/elements/{kind}/{id}/media/{layer}/{color}/{name}` | 有配色套的一张图（同上） |
 
 - `{kind}` 只认 `groups` / `packages`（单数 `group` / `package` 也收）；别的 400，不猜。
 - 一条元素：`{ kind, id, fields, etag, state, detail }`。`fields` 是整份 JSON（含未知字段）；
@@ -1866,51 +1867,87 @@ worktree + 分支：主干（main/master/HEAD）永远不许变。
   用完即删；`insecure_tls` 翻成 `-c http.<host>/.sslVerify=false`（按域，不是全局关 TLS）。
   引用的包**缺值 / 不存在 / ckind 读不出来** 一律 `kind:"auth-failed"`（不是 `unreachable`）。
 
-#### 包素材（`media/`）与挑图公式（v1）
+#### 包素材（`media/`）与挑图公式 v2
 
-素材是包的附带数据：`{NOUS_ELEMENTS}/media/<包 id>/<文件名>`，二进制，跟那份包 JSON
-同仓、同一次 git 提交。**只读** —— 没有上传端点（素材只经 git 提交；`Repo::write_file`
-的 `check_text` 本来就拒二进制）。组没有素材：组的 JSON 只是一份引用清单。
+素材是包的附带数据，二进制，跟那份包 JSON 同仓、同一次 git 提交。**只读** —— 没有上传端点
+（素材只经 git 提交；`Repo::write_file` 的 `check_text` 本来就拒二进制）。组没有素材：组的
+JSON 只是一份引用清单。
+
+**头像是图层叠出来的**，不是「包里存 N 张成品图」：
+
+```text
+{NOUS_ELEMENTS}/media/<包 id>/<层>/<配色>/<形状>.<格式>     # 有配色的套
+{NOUS_ELEMENTS}/media/<包 id>/<层>/<形状>.<格式>            # 无配色的套
+```
+
+包 JSON 声明**结构**，不声明数量：
+
+```jsonc
+"media": {
+  "format": "png",
+  "colors": ["blue", "brown", "green", "grey", "orange", "pink", "purple", "red", "white", "yellow"],
+  "layers": ["body", "face", "accessory", "eyes", "mouth"]   // 数组顺序 = 叠图顺序（先画的在下）
+}
+```
+
+- `format` 只认小写字母数字；`colors` 缺省/空 = 这套图不分配色；`layers` 不许为空、
+  名字不许重复、每个名字都得过 `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`（与元素 `id` 同宽）。
+- **数量不进 JSON**：一套图会长，计数会烂。形状数由清单端点按磁盘实报；
+  `consistent` 是「声明与磁盘逐目录对得上」（目录都在、编号从 `0000` 连续、没有多余目录或文件）。
 
 | 端点 | 回包 |
 |---|---|
-| `GET /v1/elements/{kind}/{id}/media` | `{ kind:"media", id, declaredCount, format, consistent, items[{name,bytes,etag}], pick:{version,available} }` |
-| `GET /v1/elements/{kind}/{id}/media/{name}` | 二进制 + `content-type`（按扩展名）/ `etag`（sha256 hex，带引号）/ `cache-control: public, max-age=60` / `x-content-type-options: nosniff` |
+| `GET /v1/elements/{kind}/{id}/media` | `{ kind:"media", id, declared, format, colors[], layers[{name, shapes[{color?, count}]}], consistent, items[{name, bytes, etag}], pick:{version, available, modes} }` |
+| `GET /v1/elements/{kind}/{id}/media/{layer}/{name}` | 二进制 + `content-type`（按扩展名）/ `etag`（sha256 hex，带引号）/ `cache-control: public, max-age=60` / `x-content-type-options: nosniff` |
+| `GET /v1/elements/{kind}/{id}/media/{layer}/{color}/{name}` | 同上（有配色的套） |
 
 - `{kind}` 只认 `packages`；`groups` → 404 `{error:"组没有素材…"}`。
-- 包不存在 → 404（「没有这份包」）；包在但还没拷素材 → 200 + `items:[]`（不是错误）。
-- `declaredCount` / `format` 来自包 JSON 的 `media` 块 `{count, format}`；`consistent` =
-  声明数 == 实际文件数。**不改写声明** —— 少拷一张就该被看见，不是静默对齐。
-- 清单只收 `[A-Za-z0-9][A-Za-z0-9._-]{0,127}` 的文件名；`.` 开头的临时文件不列。
-- 名字出格（`..` / 以 `.` 开头 / 非法字符）→ 400；路径再经 `nous_repo::files::safe_path`
-  （符号链接也逃不出仓根）。
-- 素材文件名是 `{index:04}.{format}`（四位零填充）。
+- 包不存在 → 404（「没有这份包」）；包在但 JSON 里没有 `media` 块 → 200 +
+  `declared:false` + `items:[]`（不是错误，`pick.available:false`）。
+- **层 / 配色不在声明里 → 404**，即使文件在磁盘上：声明是唯一的结构真相，
+  磁盘上多出来的东西只能经 git 提交进声明，不能靠猜路径取到。
+- 清单里 `items[].name` 是**相对路径**（`mouth/blue/0007.png`），直接拿去拼 URL / 当缓存键；
+  清单里的 `etag` 与取图回包逐字节相等。`shapes[].color` 只在有配色的套里出现。
+- 名字逐段校验（层 / 配色 / 文件名都过同一条规则），`.` 开头的临时文件不列、不算进形状数；
+  路径再经 `nous_repo::files::safe_path`（符号链接也逃不出仓根）。
+- 素材文件名是 `{index:04}.{format}`（四位零填充，从 `0000` 连续）。
 - 认不出的扩展名回 `application/octet-stream` —— 不猜 `image/*`。
 
-**挑图公式 v1（两端必须逐字节一致）**：
+**挑图公式 v2（两端必须逐字节一致）**：
 
 ```text
-h     = sha256(bytes(包 id) ‖ 0x00 ‖ bytes(seed))   # 单个 0x00 作分隔，两者都非空
-index = u64::from_be_bytes(h[0..8]) % declaredCount  # 大端
-name  = format!("{index:04}.{format}")
+H_avatar = sha256(bytes(包 id) ‖ 0x00 ‖ bytes(seed))
+H_layer  = sha256(bytes(包 id) ‖ 0x00 ‖ bytes(seed) ‖ 0x00 ‖ bytes(层名))
+
+颜色（有配色的套）：index = u64::from_be_bytes(H[0..8]) % colors.len()
+                     mode = "whole"（整张同色）取 H_avatar；"layer"（逐层配色）取 H_layer
+形状：              index = u64::from_be_bytes(H_layer[8..16]) % 该层该配色的形状数
 ```
 
-- `declaredCount == 0` / 包 id 空 / `media` 块缺失 → 挑不出图（客户端显示占位符，
-  **不猜第一张**）。
+- 颜色的两个槽分开取（`H[0..8]` 管颜色、`H[8..16]` 管形状）—— **换色不换脸**。
+- `mode` 只是消费方的选择，不是两套公式：`whole` 对齐 robohash.org 的「整张一个 color
+  目录」，`layer` 是逐层自由配色；同一个窄层在两种模式下挑出的形状一致。
+- 包 id 空 / `layers` 空 / 该层该配色 0 张 → 挑不出（客户端显示占位符，**不猜第一张**）。
 - `seed` 由消费方给：会话用 `sessionId`，模板 / 触发器 / 扩展用各自的稳定 id。
-  同一个 `(包 id, seed)` 在任何一端都得挑出同一张图 —— 客户端复刻公式时拿下面这组金矢量
-  做单测（`crates/Element/Core/src/media.rs` 的 `pick::GOLDEN`，改了公式 = 新版本，
-  **不原地改**）：
+  客户端复刻公式时拿这组金矢量做单测（`crates/Element/Core/src/media.rs` 的
+  `pick::GOLDEN`；改了公式 = 新版本、新开一套包，**不原地改**）：
 
 ```text
-["robohash-robots","sess-1",120]      = 77    -> 0077.png
-["robohash-robots","sess-2",120]      = 20    -> 0020.png
-["robohash-robots","",120]            = 83    -> 0083.png
-["robohash-robots","sess-1",1]        = 0     -> 0000.png
-["robohash-cats","sess-1",64]         = 52    -> 0052.png
-["robohash-robots","会话-中文",120]    = 97    -> 0097.png
-["robohash-robots","sess-1",999]      = 995   -> 0995.png
+# (包 id, seed, mode, 层, 形状数) → (配色, 形状序号)
+["robohash-robots", "sess-1",      "whole", "body",  10]  = ("red",  2)
+["robohash-robots", "sess-1",      "layer", "body",  10]  = ("blue", 2)
+["robohash-robots", "sess-2",      "whole", "mouth", 10]  = ("blue", 4)
+["robohash-robots", "会话-中文",   "layer", "eyes",  10]  = ("pink", 9)
+["robohash-cats",   "sess-1",      "whole", "fur",   10]  = (null,   6)
+["robohash-cats",   "sess-1",      "whole", "eyes",  15]  = (null,   9)
+["robohash-humans", "sess-1",      "whole", "top",   365] = (null,   348)
+["robohash-robots", "sess-1",      "whole", "body",  1]   = ("red",  0)
 ```
+
+- **v1 已作废**（它只发布过在分支里、从未合并 / 部署）：v1 = 包里 120 张成品图 +
+  `sha256(包 id ‖ 0x00 ‖ seed)[0..8] % count`，只有 120 种脸、没有逐层配色。
+  现在包里的 `media` 块一律按 v2 读；v1 那种「`media/<包>/0007.png` 平铺」的目录会被
+  `consistent:false` 标出来（旧残骸看得见，但取不到图）。
 
 ### GET /v1/models/elements —— 模型入口组 → 编目
 
