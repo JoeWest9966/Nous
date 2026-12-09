@@ -401,13 +401,13 @@
     },
     {
       "name": "Element_Core",
-      "version": "0.5.0",
+      "version": "0.7.0",
       "kind": "编译期",
       "layer": "app",
       "required": false,
       "crate": "`element-core`",
       "vendor": "Element",
-      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素；8 条端点自带 handler（`crates/Element/Core/src/routes.rs`）",
+      "description": "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素、`media/<包 id>/<层>/[<配色>/]` 放图层素材（只读，只能 git 提交，挑图公式 v2）；11 条端点自带 handler（`crates/Element/Core/src/routes.rs`）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
@@ -418,6 +418,9 @@
         "PUT /v1/elements/:kind/:id",
         "DELETE /v1/elements/:kind/:id",
         "POST /v1/elements/:kind/:id/lock",
+        "GET /v1/elements/:kind/:id/media",
+        "GET /v1/elements/:kind/:id/media/:layer/:name",
+        "GET /v1/elements/:kind/:id/media/:layer/:color/:name",
         "POST /v1/elements/push"
       ]
     }

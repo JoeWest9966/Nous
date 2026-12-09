@@ -28,6 +28,7 @@
 use nous_repo::{CommitResult, Pushed, Repo, RepoError, Result, WriteCommit};
 use serde_json::{json, Map, Value};
 
+pub mod media;
 pub mod routes;
 
 /// #103：凭证包在元素库里的 `kind` 字面量。值与元数据的分界线就靠它。

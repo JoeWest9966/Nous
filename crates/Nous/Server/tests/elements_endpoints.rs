@@ -297,7 +297,7 @@ async fn capabilities_declare_the_elements_module_with_its_endpoints() {
     assert_eq!(module["enabled"], true);
     assert_eq!(module["layer"], "app");
     assert_eq!(module["crate"], "`element-core`");
-    // 搬家后这 8 条由插件自己的 `routes()` 交上来，注册表写法是 `:kind` / `:id`
+    // 搬家后这 11 条由插件自己的 `routes()` 交上来，注册表写法是 `:kind` / `:id`
     // （`nous-routes::to_registry_path` 折的）；静态表里那批才是 `{kind}`。
     // 逐条比对整张表，不只抽两条 —— 漏一条、多一条都要红。
     let endpoints: Vec<&str> = module["endpoints"]
@@ -316,6 +316,9 @@ async fn capabilities_declare_the_elements_module_with_its_endpoints() {
             "PUT /v1/elements/:kind/:id",
             "DELETE /v1/elements/:kind/:id",
             "POST /v1/elements/:kind/:id/lock",
+            "GET /v1/elements/:kind/:id/media",
+            "GET /v1/elements/:kind/:id/media/:layer/:name",
+            "GET /v1/elements/:kind/:id/media/:layer/:color/:name",
             "POST /v1/elements/push",
         ]
     );
