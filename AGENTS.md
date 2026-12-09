@@ -58,9 +58,17 @@ NOUS_APP_BIN=/path/nous-app ./scripts/deploy.sh # 用现成静态产物（编译
 
 `env -u CARGO_TARGET_DIR` 不是装饰：这台机器的全局值指向仓外，不摘掉产物就落在别处。
 
-## 编译机（cargo check / test / clippy / 构建 一律在那台跑）
+## 编译在 GitHub Actions（默认），编译机是例外
 
-**本机只负责对话与验收**，资源少；Rust 编译一律丢给专用开发机（32 核 / 64G / Debian 13）。
+**本机不编译**：资源少，只负责对话与验收。`cargo check / test / clippy / 构建` 默认推分支让
+GitHub Actions 跑：
+
+- `verify.yml`（每次 push / PR）：`cargo test`。
+- `package.yml`（推 main / 打 tag / `workflow_dispatch` 且 `rolling=true`）：出 musl 静态产物。
+
+**只有用户指定时才改走专用开发机**（32 核 / 64G / Debian 13），例如要交互式快速迭代
+（CI 排队 + 冷编译常 13 分钟）、或 CI 不可用。机器目标每次从用户当轮的提示里取，
+规矩见下。
 
 - **ssh 目标每次都从用户当轮的提示里取**（形如 `…@cnb.space`），**机器号会变**：不写死、
   不缓存到任何文件、不猜上一轮的地址。提示里没给 = 先问，别在本机跑编译。
@@ -85,8 +93,11 @@ NOUS_APP_BIN=/path/nous-app ./scripts/deploy.sh # 用现成静态产物（编译
   没跑通的别写成「绿」。
 - **清理**：本机 `/opt/*/target` 只是缓存（可重建），别留在本机；那台机器的
   `/workspace/target-*` 也一样，告一段落就删。
-- **看得见的东西还是在本机验**：`cargo run` / 截图 / 中文输入法 / 剪贴板 / 窗口装饰 —— 本机
-  有 Wayland 桌面，那台没有。编译在远端，验收在本机。
+- **看得见的东西还是在本机验，但本机不编译**：从 CI 下载成品产物（`gh run download`
+  取的 artifact，或 `ci` 滚动预发布里的 `nous-app-<sha8>-x86_64-unknown-linux-musl`），
+  直接跑 —— 部署验收在本机/线上做。编译仍然只在 GitHub Actions。
+- **结果回收**：`gh run watch` / `gh run view --log-failed` 取结果，汇报里抄 `^error` 行与
+  `test result:` 的行数。
 
 ## 硬形状（动代码之前先认这几条）
 
@@ -146,7 +157,7 @@ Environment=NOUS_DB=/var/lib/nous/nous.db
 
 - **一票一 worktree**：`git worktree add /opt/nous-<主题> -b feat/<主题> origin/main`，
   干完 `--no-ff` 并进 `main`，再 `git worktree remove`。`main` 只由合并进入。
-- **做完就停**：本地提交、跑完判据，把分支与验证方法交回用户；用户说「没问题」之后才合并、
+- **做完就停**：本地提交、推分支等 CI 跑完判据，把分支与验证方法交回用户；用户说「没问题」之后才合并、
   打 tag、部署、关票。
 - **tag 是语义化版本**，默认 patch +1（升 minor/major 要用户明说），**两处同步**：
   `Cargo.toml` 的 `[workspace.package] version` 与 tag 本身。
@@ -158,9 +169,9 @@ Environment=NOUS_DB=/var/lib/nous/nous.db
 - **密钥只在内存**：不落盘、不进日志、不进会话记录、不进库。
 - `fixtures/agent.sqlite` 只读；`/var/lib/nous/` 只经 CLI 动。
 - 不为过判据开第二条写通道；协议加字段先改 `wire.md` 与类型，再让客户端跟。
-- **编译丢给专用开发机，本机只跑产物**：`ssh <开发机>` 上 `CARGO_TARGET_DIR` 指到工作区盘
+- **编译走 GitHub Actions，本机只跑产物**（用户指定编译机时才 ssh 过去，`CARGO_TARGET_DIR` 指到工作区盘
   （512G），别让它落根分区（256G，容易满）；产物拿回来用 `NOUS_APP_BIN=… scripts/deploy.sh` 部署。
-  详见「编译机」一节。
+  详见「编译在 GitHub Actions（默认）」一节。
 - 只做 Linux（开发机是 Debian 13 + Wayland）。Windows 的源码与打包配置原地冻结：不改、不删、不出包。
 - 踩一个坑就往 `docs/pitfalls.md` 追加一条（症状 / 根因 / 解，三行以内）；选了什么、为什么、
   什么时候该反悔，写进 `docs/decisions.md`。两份都是追加式：冲突时**两边都留**，不许整份取一边。
