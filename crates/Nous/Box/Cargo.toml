@@ -1,0 +1,22 @@
+[package]
+name = "nous-box"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "box 插件：工作空间（无限层级的盒子）+ 每个盒子的资料段（/v1/boxes*）"
+readme = "README.md"
+
+[dependencies]
+axum = { workspace = true }
+nous-routes = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# 数据面入口（`verify.sh` 判据 5）：本 crate 自己 `Connection::open` 盒子库。
+# 只有「这个库的所有者」才写这一行；别人想读它，走本 crate 的 API，不许再开连接。
+[package.metadata.nous]
+sqlite-entry = true

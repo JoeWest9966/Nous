@@ -270,3 +270,56 @@ fn refusal_exit_code_is_refused_not_generic() {
     // 与源码常量同值；判据 2b 也在 verify.sh 里做文本级核对。
     assert_eq!(nous_server::refusal::EXIT_REFUSED, 78);
 }
+
+/// 工作空间（Box 插件）：`nous-app --boxes` 与 `nous_box::routes::snapshot_value`
+/// **逐字节相同**（同一个视图函数，CLI 不另写 SQL）。
+#[test]
+fn boxes_cli_prints_the_same_json_as_the_endpoint_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable_db = dir.path().join("nous.db");
+    let _storage = pi_durable::Storage::open(&durable_db).unwrap();
+    let plugins_db = dir.path().join("nous-plugins.db");
+    let store = nous_box::BoxStore::open(&plugins_db).unwrap();
+    let root = store
+        .create(
+            nous_box::NewBox { parent: None, name: "工作台".into(), description: String::new() },
+            1_000,
+        )
+        .unwrap();
+    let child = store
+        .create(
+            nous_box::NewBox { parent: Some(root.id), name: "前端".into(), description: String::new() },
+            2_000,
+        )
+        .unwrap();
+    store
+        .write_section(
+            child.id,
+            "笔记",
+            nous_box::SectionWrite { body: Some("最深一层".into()), ..Default::default() },
+            3_000,
+        )
+        .unwrap();
+
+    let output = app()
+        .arg("--boxes")
+        .env("NOUS_DB", &durable_db)
+        .env("NOUS_PLUGINS_DB", &plugins_db)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+
+    // 同一个函数：比 stdout 原文，不是比解析后的 Value。
+    let expected = serde_json::to_string(
+        &nous_box::routes::snapshot_value(&store.snapshot().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(stdout(&output).trim_end_matches('\n'), expected);
+
+    // 父不存在 = 404 语义，CLI 也一样拒绝（不是悄悄建成根）。
+    let missing = store.create(
+        nous_box::NewBox { parent: Some(999), name: "孤儿".into(), description: String::new() },
+        4_000,
+    );
+    assert!(missing.is_err());
+}

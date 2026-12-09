@@ -53,6 +53,7 @@ nous-telemetry = { path = "crates/Nous/Telemetry", version = "0.1.0" }
 pi-chord = { path = "crates/Pi/Chord", version = "0.1.0" }
 nous-wire = { path = "crates/Nous/Wire", version = "0.1.0" }
 nous-env = { path = "crates/Nous/Env", version = "0.1.0" }
+nous-box = { path = "crates/Nous/Box", version = "0.1.0" }
 nous-repo = { path = "crates/Nous/Repo", version = "0.1.0" }
 element-core = { path = "crates/Element/Core", version = "0.1.0" }
 element-models = { path = "crates/Element/Models", version = "0.1.0" }

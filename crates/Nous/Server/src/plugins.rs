@@ -30,6 +30,7 @@ pub fn routes() -> Vec<nous_routes::Route<Arc<AppState>>> {
     all.extend(nous_sessions::routes::routes::<Arc<AppState>>());
     all.extend(trigger_core::routes::routes::<Arc<AppState>>());
     all.extend(aboutme_module_relationship_network::routes::routes::<Arc<AppState>>());
+    all.extend(nous_box::routes::routes::<Arc<AppState>>());
     all
 }
 
@@ -200,6 +201,20 @@ impl trigger_core::routes::Host for AppState {
     /// 回包的主人，触发器插件只读它，不另造一份「谁钉着我」的名单。
     fn combo_roots(&self) -> Option<nous_combos::ComboStore> {
         self.combos().cloned()
+    }
+}
+
+/// `box` 插件要的两件事：盒子库（`nous-plugins.db` 里的 `boxes` / `box_sections`）与时钟。
+///
+/// 库由 `main` 打开一次共享（与触发器同一个文件、不同的表）；没装配时 `None`，
+/// 端点回 409。时钟在这里注入，插件本身零墙钟。
+impl nous_box::routes::Host for AppState {
+    fn boxes(&self) -> Option<&nous_box::BoxStore> {
+        self.boxes()
+    }
+
+    fn now_ms(&self) -> i64 {
+        crate::clock::system_clock().now_ms() as i64
     }
 }
 

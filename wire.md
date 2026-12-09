@@ -407,6 +407,45 @@ cacheWrite / reasoning 分项和 cost。
 - WAL 与 freelist：各自的空闲量与字节数。
 - 维修命令：label / 原因 / 命令 / 危险级别 —— **只给文本不执行**（这页只读）。
 
+### 工作空间：`/v1/boxes*`（Box 插件）
+
+盒子是一棵树，深度不限（1 级、2 级、3 级……由父指针链给）；每个盒子挂若干段资料
+（`sections`，名字在盒子内唯一）。数据在 `nous-plugins.db` 的 `boxes` / `box_sections`。
+
+`GET /v1/boxes` 回整棵树（盒子按 id 升序、段按名字升序，两次序列化逐字节相同）：
+
+```json
+{
+  "count": 3,
+  "boxes": [
+    { "id": 1, "parent": null, "name": "工作台", "description": "", "createdAt": 1, "updatedAt": 1,
+      "depth": 1, "sections": [] },
+    { "id": 2, "parent": 1, "name": "前端", "description": "", "createdAt": 2, "updatedAt": 2,
+      "depth": 2, "sections": [ { "boxId": 2, "name": "笔记", "kind": "", "body": "…", "updatedAt": 3 } ] }
+  ],
+  "leaves": [ { "id": 2, "path": "工作台 / 前端", "weight": 1 } ]
+}
+```
+
+- `boxes[]` 是**平的**：父子关系只在 `parent` 上，客户端自己拼树（引擎不喂嵌套）。
+- `depth` 是根到它自己的长度（根 = 1），读口现算。
+- `leaves[]` 是 Treemap 的原料：只收没有子节点的叶子，`weight` = 段数（最少 1，
+  不然空盒子在图上没有面积）。
+- `GET /v1/boxes/:id` 同形，只含这个盒子与它的整棵子树；`:id` 不存在 → 404。
+
+写：
+
+| 方法 | 路径 | body / 语义 |
+|---|---|---|
+| `POST` | `/v1/boxes` | `{parent?, name, description?}`；`parent` 不给 = 新根，父不存在 404；回 `{box}` |
+| `PATCH` | `/v1/boxes/{id}` | `{name?, description?, parent?}`，没给的字段不动；`parent: null` = 搬到根；搬到自己是后代 → 400 `{error}`；回 `{box}` |
+| `DELETE` | `/v1/boxes/{id}` | 删盒子，子树与全部段级联；回 `{status:"deleted", id}` |
+| `PUT` | `/v1/boxes/{id}/sections/{name}` | `{name?, kind?, body?}`，没有就建、有就覆盖；改名撞已有名字 → 400；回 `{section}` |
+| `DELETE` | `/v1/boxes/{id}/sections/{name}` | 删一段；回 `{status:"deleted", boxId, name}` |
+
+错误形状只有 `{error}`：400（名字空、成环、段重名、id 不是数字）/ 404（盒子或段不存在）/
+409（这个进程没装配盒子库）/ 500（库自己坏了）。时间戳由宿主时钟注入。
+
 ### GET /v1/sessions/:id/entries
 
 历史。返回 `{ items: [{id, kind, text, parent, contextExcluded, contextExcludedBy}], next }`，

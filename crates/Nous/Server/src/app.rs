@@ -65,6 +65,9 @@ pub struct AppState {
     stats: Option<data_data_manager::routes::Paths>,
     /// #110：插件库路径（只读 refs 用；真正的写者仍是 `TriggerRuntime` 持有的 Store）。
     plugins_db: Option<std::path::PathBuf>,
+    /// 工作空间（`Box` 插件）：盒子库。与触发器共用 `nous-plugins.db`，各管各的表。
+    /// `None` = 这个进程没装配：`/v1/boxes*` 回 409，不假装空树。
+    boxes: Option<std::sync::Arc<nous_box::BoxStore>>,
     /// #81：扩展运行时。只有一个入口可 spawn 扩展子进程，装配一次后由端点读观测。
     ext: Option<Arc<library_extend::Runtime>>,
     /// #84：扩展源码管理面（私库根 + 垃圾站）。运行时装配时一并注入。
@@ -116,6 +119,7 @@ impl AppState {
             presets: self.presets.clone(),
             stats: self.stats.clone(),
             plugins_db: self.plugins_db.clone(),
+            boxes: self.boxes.clone(),
             ext: self.ext.clone(),
             ext_admin: self.ext_admin.clone(),
             combos: self.combos.clone(),
@@ -155,6 +159,7 @@ impl AppState {
             presets: None,
             stats: None,
             plugins_db: None,
+            boxes: None,
             ext: None,
             ext_admin: None,
             combos: None,
@@ -219,6 +224,7 @@ impl AppState {
             presets: None,
             stats: None,
             plugins_db: None,
+            boxes: None,
             ext: None,
             ext_admin: None,
             combos: None,
@@ -508,6 +514,17 @@ impl AppState {
 
     pub fn plugins_db(&self) -> Option<&std::path::PathBuf> {
         self.plugins_db.as_ref()
+    }
+
+    /// 工作空间：注入一份盒子库（生产由 `main` 打开一次；测试用内存库）。
+    pub fn with_boxes(self: Arc<Self>, store: std::sync::Arc<nous_box::BoxStore>) -> Arc<Self> {
+        self.rebuild(|this| {
+            this.boxes = Some(store);
+        })
+    }
+
+    pub fn boxes(&self) -> Option<&nous_box::BoxStore> {
+        self.boxes.as_deref()
     }
 
     /// #57 的点火装配（只有 main 注入一次）。

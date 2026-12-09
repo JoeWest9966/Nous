@@ -1,0 +1,12 @@
+name = "Box"
+vendor = "Nous"
+version = "0.1.0"   # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                    # 0.1.0：出生。工作空间 = 无限层级的盒子 + 每个盒子的资料段，7 条 /v1/boxes* 端点。
+layer = "app"       # 必须 == docs/plugins.md 的 layer 列
+crate = "nous-box"
+
+[requires]          # cargo metadata 里的内部 workspace 依赖
+nous-routes = "^0.1"
+
+[provides]
+capability = "box"

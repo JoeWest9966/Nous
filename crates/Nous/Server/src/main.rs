@@ -212,6 +212,23 @@ async fn run() -> Result<(), RunError> {
             println!("{}", pi_durable::ops::active_tasks(&db)?);
             return Ok(());
         }
+        Some("--boxes") => {
+            // 工作空间的观测读口：与 `GET /v1/boxes` 同一个函数、同一份序列化。
+            let db = std::env::var("NOUS_DB").unwrap_or_else(|_| DEFAULT_DB.to_string());
+            let plugins_db = nous_server::plugins_db_path(&db).to_string_lossy().into_owned();
+            let store = nous_box::BoxStore::open(&plugins_db)
+                .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
+            let snapshot = store
+                .snapshot()
+                .map_err(|error| RunError::Failed(format!("read {plugins_db}: {error}").into()))?;
+            // 同一个视图函数：端点的回包就是这一份，CLI 不另写 SQL。
+            println!(
+                "{}",
+                serde_json::to_string(&nous_box::routes::snapshot_value(&snapshot))
+                    .map_err(|e| RunError::Failed(e.to_string().into()))?
+            );
+            return Ok(());
+        }
         Some("--triggers") => {
             // #58：观测读口的 CLI 出口。与 `GET /v1/triggers` **同一个函数、同一份序列化**
             // （判据 4：不许另写一份 SQL）。库路径与启动同一套规则（同一个函数）。
@@ -411,6 +428,11 @@ async fn run() -> Result<(), RunError> {
     let state = state.with_plugins_db(&plugins_db);
     let trigger_store = nous_store::Store::open(&plugins_db)
         .map_err(|error| RunError::Failed(format!("open {plugins_db}: {error}").into()))?;
+    // 工作空间（`Box` 插件）：同一个 `nous-plugins.db`，它自己的表与迁移链。
+    // 打开一次共享给端点；库坏了是启动失败，不是静默空树。
+    let box_store = nous_box::BoxStore::open(&plugins_db)
+        .map_err(|error| RunError::Failed(format!("open {plugins_db} (boxes): {error}").into()))?;
+    let state = state.with_boxes(std::sync::Arc::new(box_store));
     // #60：模板面 = 模板私库根（NOUS_PRESETS）+ 同一份插件库（修订表）+ 三个外部名册根。
     // 路径解析只走 env 插件，不在这里自己读环境变量；写者在插件里，宿主只交来源。
     let state = state.with_presets(nous_presets_admin::routes::Sources {

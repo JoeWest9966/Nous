@@ -25,6 +25,10 @@ nous-env-local = ["nous-env"]
 nous-runtime = ["pi-ai"]
 pi-durable = ["pi-chord", "pi-ai", "nous-wire", "nous-telemetry", "nous-env", "nous-ai-types"]
 
+# box 插件（工作空间）：端点自带 handler 走 nous-routes；盒子库是真的 SQLite
+# （数据面入口，`[package.metadata.nous] sqlite-entry`），并且要一个注入的时钟。
+nous-box = ["nous-routes"]
+
 # 元素库只碰私库原语（写一次提交一次的原子事务在 repo 里），不自己 spawn git；
 # 端点也归本插件，所以还要 axum / nous-routes 和一条路径解析（nous-env）。
 element-core = ["nous-env", "nous-repo", "nous-routes"]
