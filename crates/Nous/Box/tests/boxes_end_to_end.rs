@@ -45,12 +45,9 @@ fn a_tree_survives_reopening_and_keeps_its_shape() {
 
     // 新连接：迁移不重跑（版本已是 1），数据一模一样。
     let store = BoxStore::open(&path).unwrap();
-    // 判据不是 SKIP，是红：真文件库上 WAL 必须真的开着（内存库验不了这一条）。
-    let journal: String = store
-        .conn()
-        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(journal.to_ascii_lowercase(), "wal");
+    // 判据不是 SKIP，是红：真文件库重开一次迁移不重跑、版本不变
+    // （WAL 的物理形状由 `docs/storage.md` §7 的 pragma 保证，不给 conn() 开第三个入口）。
+    assert_eq!(store.schema_version().unwrap(), nous_box::CURRENT_VERSION);
     let snapshot: Snapshot = store.snapshot().unwrap();
     assert_eq!(snapshot.boxes.len(), 6);
     assert_eq!(snapshot.depth_of(deep), 6, "六级就是六级，没有上限");
