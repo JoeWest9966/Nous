@@ -209,7 +209,7 @@ impl trigger_core::routes::Host for AppState {
 /// 库由 `main` 打开一次共享（与触发器同一个文件、不同的表）；没装配时 `None`，
 /// 端点回 409。时钟在这里注入，插件本身零墙钟。
 impl nous_box::routes::Host for AppState {
-    fn boxes(&self) -> Option<&nous_box::BoxStore> {
+    fn boxes(&self) -> Option<&std::sync::Arc<std::sync::Mutex<nous_box::BoxStore>>> {
         self.boxes()
     }
 

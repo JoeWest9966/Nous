@@ -432,7 +432,7 @@ async fn run() -> Result<(), RunError> {
     // 打开一次共享给端点；库坏了是启动失败，不是静默空树。
     let box_store = nous_box::BoxStore::open(&plugins_db)
         .map_err(|error| RunError::Failed(format!("open {plugins_db} (boxes): {error}").into()))?;
-    let state = state.with_boxes(std::sync::Arc::new(box_store));
+    let state = state.with_boxes(box_store.shared());
     // #60：模板面 = 模板私库根（NOUS_PRESETS）+ 同一份插件库（修订表）+ 三个外部名册根。
     // 路径解析只走 env 插件，不在这里自己读环境变量；写者在插件里，宿主只交来源。
     let state = state.with_presets(nous_presets_admin::routes::Sources {

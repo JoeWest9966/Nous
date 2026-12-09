@@ -27,7 +27,7 @@
 //! 库自己坏了 500。路径里的 `:id` 用字符串接再自己 parse，别让 axum 的 `Path<u64>`
 //! 吐一段纯文本。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::extract::{Path, State};
 use axum::routing::{delete, get, patch, post, put};
@@ -45,7 +45,8 @@ pub const MODULE: &str = "Box";
 ///
 /// 今天只有一件事：盒子库在哪。`None` = 没装配（端点回 409 + 一句人话，不假装成功）。
 pub trait Host {
-    fn boxes(&self) -> Option<&BoxStore>;
+    /// 盒子库。进程内共享一份（`BoxStore::shared`），端点各拿一个守卫。
+    fn boxes(&self) -> Option<&Arc<Mutex<BoxStore>>>;
 
     /// epoch 毫秒。宿主给时钟，插件不读墙钟。
     fn now_ms(&self) -> i64;
@@ -53,7 +54,7 @@ pub trait Host {
 
 /// `Arc<T>` 也是宿主：路由装进 `Router<Arc<AppState>>` 时不用再写一层转发。
 impl<T: Host + ?Sized> Host for Arc<T> {
-    fn boxes(&self) -> Option<&BoxStore> {
+    fn boxes(&self) -> Option<&Arc<Mutex<BoxStore>>> {
         (**self).boxes()
     }
 
@@ -85,10 +86,13 @@ where
 // ── 库与错误 ────────────────────────────────────────────────────────
 
 /// 库没装配：诚实 409（和「树里没有」的 404 是两件事）。
-fn store<H: Host>(host: &H) -> std::result::Result<&BoxStore, HttpRefusal> {
-    host.boxes().ok_or_else(|| {
-        HttpRefusal::conflict("工作空间库未装配（NOUS_PLUGINS_DB 指向的库打不开？）")
-    })
+fn store<H: Host>(host: &H) -> std::result::Result<MutexGuard<'_, BoxStore>, HttpRefusal> {
+    host.boxes()
+        .ok_or_else(|| {
+            HttpRefusal::conflict("工作空间库未装配（NOUS_PLUGINS_DB 指向的库打不开？）")
+        })?
+        .lock()
+        .map_err(|_| HttpRefusal::internal("工作空间库的锁被别的请求弄坏了（poisoned）"))
 }
 
 /// 存储错误 → HTTP：业务拒绝按语义给码，SQLite 自己的失败是 500。
@@ -241,11 +245,11 @@ mod tests {
 
     /// 一个只有内存库的宿主：时钟固定，判据才能断言时间。
     struct FakeHost {
-        store: Option<BoxStore>,
+        store: Option<Arc<Mutex<BoxStore>>>,
     }
 
     impl Host for FakeHost {
-        fn boxes(&self) -> Option<&BoxStore> {
+        fn boxes(&self) -> Option<&Arc<Mutex<BoxStore>>> {
             self.store.as_ref()
         }
 

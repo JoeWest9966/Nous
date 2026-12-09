@@ -21,6 +21,7 @@
 //! 的地方用它。
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
@@ -143,6 +144,16 @@ impl BoxStore {
         conn.execute_batch("PRAGMA foreign_keys=ON;")?;
         migrate(&mut conn)?;
         Ok(Self { conn })
+    }
+
+    /// 多个端点同时读它：一份库包在锁里共享。
+    ///
+    /// `rusqlite::Connection` 不是 `Sync`（里面是 `RefCell`），所以进程内共享只能靠
+    /// `Mutex`。一把锁而不是连接池：盒子库的写入是人的节奏（改名、搬家），
+    /// 读是整棵树一次拿完；池只会把「一个写者在排队」变复杂，不会更快。
+    /// 单写者的前提与 `docs/storage.md` §7 一致（WAL + busy_timeout）。
+    pub fn shared(self) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(self))
     }
 
     /// 库的 schema 版本（`--check` / 诊断用）。
