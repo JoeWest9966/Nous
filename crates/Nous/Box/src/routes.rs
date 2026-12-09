@@ -244,6 +244,8 @@ mod tests {
     use axum::http::StatusCode;
 
     /// 一个只有内存库的宿主：时钟固定，判据才能断言时间。
+    /// `Clone` 是 `routes()` 的约束（路由表装进 Router 时状态要能克隆）。
+    #[derive(Clone)]
     struct FakeHost {
         store: Option<Arc<Mutex<BoxStore>>>,
     }

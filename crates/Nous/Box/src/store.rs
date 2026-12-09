@@ -427,6 +427,15 @@ impl BoxStore {
     }
 }
 
+impl std::fmt::Debug for BoxStore {
+    /// 打印版本，不打印连接（连接里没有值得看的东西，`rusqlite::Connection` 也没实现 `Debug`）。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoxStore")
+            .field("schema_version", &self.schema_version().ok())
+            .finish()
+    }
+}
+
 /// 建版本表 → 读版本 → 按链推进（可重复调用，第二次什么都不做）。
 fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(&format!(
