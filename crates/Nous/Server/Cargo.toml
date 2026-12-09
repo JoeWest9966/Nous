@@ -43,6 +43,7 @@ nous-runtime = { workspace = true }
 nous-tools = { workspace = true }
 pi-ai = { workspace = true }
 nous-store = { workspace = true }
+nous-box = { workspace = true }
 nous-dispatcher = { workspace = true }
 aboutme-module-relationship-network = { workspace = true }
 tokio-util = { workspace = true }
