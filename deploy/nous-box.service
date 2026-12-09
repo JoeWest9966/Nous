@@ -1,0 +1,38 @@
+[Unit]
+Description=Nous kernel (nous-app) 的第二个实例：工作空间 box 分支，/v1/* on 0.0.0.0:4799（token 必需）
+Documentation=https://github.com/JoeWest9966/Nous
+After=network-online.target
+Wants=network-online.target
+
+# 与 nous-app.service 并列跑的第二个实例，不是替换：
+# - 端口 4799（生产那一个是 4789），产物在 /opt/nous-app-box/，
+# - 数据在 /var/lib/nous-box/（独立库，绝不与 /var/lib/nous 共用），
+# - unit 名不同，所以 `systemctl restart nous-app` 永远碰不到它，反之亦然。
+# 删掉它：systemctl disable --now nous-box && rm /etc/systemd/system/nous-box.service
+# 及其数据目录 /opt/nous-app-box /var/lib/nous-box。
+
+[Service]
+Type=simple
+User=nous
+Group=nous
+WorkingDirectory=/srv/nous/work
+Environment=HOME=/var/lib/nous-box
+Environment=NOUS_LISTEN=0.0.0.0:4799
+Environment=NOUS_DB=/var/lib/nous-box/nous.db
+Environment=NOUS_DATA=/var/lib/nous-box/data
+Environment=NOUS_TOKEN_FILE=/etc/nous-box/token
+# 供应商密钥与更新源沿用生产那两份只读文件：它们是配置，不是状态，不写进去。
+EnvironmentFile=-/etc/nous/providers.env
+EnvironmentFile=-/var/lib/nous/secrets/providers.env
+EnvironmentFile=-/etc/nous/updates.env
+ExecStart=/opt/nous-app-box/current/nous-app
+# 78 = EX_CONFIG：拒绝启动（库比代码新 / 没 token / workdir 不可写 …）。
+Restart=on-failure
+RestartPreventExitStatus=78
+RestartSec=3
+
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

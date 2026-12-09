@@ -234,6 +234,8 @@ pub const MANIFEST: &[ManifestEntry] = &[
     // 元素库：旧面板 `k3skws` 块的 Rust 落点；盘上真相 = 第五套私库。
     ManifestEntry { name: "Models", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-models`", description: "盘上真相在 `element-core`；解析 / 合并 / 投影是纯函数（不读盘、不联网、不看时钟）" },
     ManifestEntry { name: "Element_Core", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-core`", description: "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素、`media/<包 id>/<层>/[<配色>/]` 放图层素材（只读，只能 git 提交，挑图公式 v2）；11 条端点自带 handler（`crates/Element/Core/src/routes.rs`）" },
+    // 工作空间（盒子）：七条 `/v1/boxes*` 端点自带 handler，表在 `nous-plugins.db`。
+        ManifestEntry { name: "Box", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-box`", description: "工作空间（无限层级的盒子）+ 每个盒子的资料段；7 条 `/v1/boxes*` 端点自带 handler；CLI 读口 `nous-app --boxes` 与 `GET /v1/boxes` 同一份序列化" },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
