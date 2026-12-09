@@ -235,7 +235,7 @@ pub const MANIFEST: &[ManifestEntry] = &[
     ManifestEntry { name: "Models", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-models`", description: "盘上真相在 `element-core`；解析 / 合并 / 投影是纯函数（不读盘、不联网、不看时钟）" },
     ManifestEntry { name: "Element_Core", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`element-core`", description: "元素库（组 / 包）：数据根 `NOUS_ELEMENTS=/opt/Nous-Elements`，一份 JSON 一个元素、`media/<包 id>/<层>/[<配色>/]` 放图层素材（只读，只能 git 提交，挑图公式 v2）；11 条端点自带 handler（`crates/Element/Core/src/routes.rs`）" },
     // 工作空间（盒子）：七条 `/v1/boxes*` 端点自带 handler，表在 `nous-plugins.db`。
-        ManifestEntry { name: "Box", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-box`", description: "工作空间（无限层级的盒子）+ 每个盒子的资料段；7 条 `/v1/boxes*` 端点自带 handler；CLI 读口 `nous-app --boxes` 与 `GET /v1/boxes` 同一份序列化" },
+    ManifestEntry { name: "Box", reason: None, layer: Layer::App, kind: ModuleKind::Compiled, required: false, crate_name: "`nous-box`", description: "表在 `nous-plugins.db`（`boxes` / `box_sections`，独立迁移链）；深度不限由父指针链给，搬家判环在 `spec::is_descendant`" },
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
