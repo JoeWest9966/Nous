@@ -423,6 +423,27 @@
         "GET /v1/elements/:kind/:id/media/:layer/:color/:name",
         "POST /v1/elements/push"
       ]
+    },
+    {
+      "name": "Box",
+      "version": "0.1.0",
+      "kind": "编译期",
+      "layer": "app",
+      "required": false,
+      "crate": "`nous-box`",
+      "vendor": "Nous",
+      "description": "表在 `nous-plugins.db`（`boxes` / `box_sections`，独立迁移链）；深度不限由父指针链给，搬家判环在 `spec::is_descendant`；CLI 读口 `nous-app --boxes` 与 `GET /v1/boxes` 同一份序列化",
+      "enabledSource": "manifest",
+      "enabled": true,
+      "endpoints": [
+        "GET /v1/boxes",
+        "GET /v1/boxes/:id",
+        "POST /v1/boxes",
+        "PATCH /v1/boxes/:id",
+        "DELETE /v1/boxes/:id",
+        "PUT /v1/boxes/:id/sections/:name",
+        "DELETE /v1/boxes/:id/sections/:name"
+      ]
     }
   ],
   "runtime": {
