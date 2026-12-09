@@ -1,4 +1,4 @@
-//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 38 条（#75 / #76 / #77 / #101 / #104 / #105 / #106 / #116 / #125）。
+//! `repo` 模块自己的端点：`/v1/repos/{repo}/*` 那 39 条（#75 / #76 / #77 / #101 / #104 / #105 / #106 / #116 / #125）。
 //!
 //! handler 住在插件里（Magento 2 那种「模块自带 controller」）。插件不认识
 //! `server` 的 `AppState`，只声明它需要什么（[`Host`]），由宿主实现并注入。
@@ -8,7 +8,8 @@
 //!
 //! 三组端点共用同一个 `:repo` 前缀，`REPO_KINDS` 是那六个值的唯一真相：
 //!
-//! - 前 19 条是私库本体（status / pending / history / archive / variants / rollback）；
+//! - 前 20 条是私库本体（status / pending / history / archive / variants / rollback /
+//!   categories）；
 //! - 后 19 条是上游追踪（sources / upstream/*），只挂在 `skills` 上。
 
 use std::path::PathBuf;
@@ -124,6 +125,19 @@ pub struct NameBody {
     pub name: String,
     #[serde(default)]
     pub request_id: Option<String>,
+}
+
+/// 类别目录动作的请求体（`POST /v1/repos/{repo}/categories`）。
+///
+/// `op` 是 `add` / `rename` / `remove`；`from` 是类别路径（`工程/事故`），
+/// `rename` 时 `to` 必填。合仓后类别是目录，`from` 为空一律 400。
+#[derive(Debug, Clone, Deserialize)]
+pub struct CategoryBody {
+    pub op: String,
+    #[serde(default)]
+    pub from: String,
+    #[serde(default)]
+    pub to: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -427,6 +441,19 @@ async fn archive<H: Host>(
     Json(body): Json<NameBody>,
 ) -> EndpointResult {
     lifecycle(select(&host, &kind)?, |r| r.archive(&body.name, body.request_id.as_deref()))
+}
+
+/// `POST /v1/repos/{repo}/categories`：类别目录的增 / 改名 / 删。
+///
+/// 与 create / duplicate 一样**只动工作区**：回执带 `moved`（被挪目录的条目）和
+/// 改完之后盘上真有的 `categories`，发布仍走 `POST /v1/{kind}/publish`。
+async fn categories<H: Host>(
+    State(host): State<H>,
+    AxumPath(kind): AxumPath<String>,
+    Json(body): Json<CategoryBody>,
+) -> EndpointResult {
+    let repo = select(&host, &kind)?;
+    json_result(repo.category_op(&body.op, &body.from, body.to.as_deref()))
 }
 
 async fn restore<H: Host>(
@@ -842,6 +869,7 @@ where
         nous_routes::Route::new("POST", "/v1/repos/{repo}/rollback", MODULE, || post(rollback::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/commit", MODULE, || post(commit::<H>)),
         nous_routes::Route::new("GET", "/v1/repos/{repo}/archive", MODULE, || get(archived::<H>)),
+        nous_routes::Route::new("POST", "/v1/repos/{repo}/categories", MODULE, || post(categories::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/archive", MODULE, || post(archive::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/restore", MODULE, || post(restore::<H>)),
         nous_routes::Route::new("POST", "/v1/repos/{repo}/purge", MODULE, || post(purge::<H>)),

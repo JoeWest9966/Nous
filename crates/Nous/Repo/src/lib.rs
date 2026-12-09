@@ -19,9 +19,10 @@ mod views;
 
 pub use credentials::{CredentialKind, ProbeFailure, Spec, Store, MASK};
 pub use entries::{
-    check_category, check_name, check_path, create_entry, duplicate_entry, entry_category,
-    entry_rel, entry_rels, list_entry_files, publish_entry, read_text, require_entry, write_text,
-    Duplicate, EntryFile, Published, Skeleton, MAX_FILES, MAX_NAME, RESERVED,
+    category_dirs, category_op, check_category, check_name, check_path, create_entry,
+    duplicate_entry, entry_category, entry_rel, entry_rels, list_entry_files, publish_entry,
+    read_text, require_entry, write_text, CategoryChange, Duplicate, EntryFile, Published,
+    Skeleton, MAX_FILES, MAX_NAME, RESERVED,
 };
 pub use error::{Refusal, RepoError, Result, PATH_GONE_KIND, PATH_GONE_MESSAGE};
 pub use git::materialize_head_dir;
@@ -210,6 +211,14 @@ impl Repo {
 
     /// 归档区（`.archive/`）里的单元名。写端点早就有（archive / restore / purge），
     /// 没有读就等于「归档了就再也看不见」—— 客户端只能猜。
+    /// 类别目录的增 / 改名 / 删（合仓后类别就是目录）。
+    ///
+    /// 与 create / duplicate 同一条规矩：**只动工作区，不提交**，发布走 `publish`。
+    pub fn category_op(&self, op: &str, from: &str, to: Option<&str>) -> Result<CategoryChange> {
+        let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
+        entries::category_op(&self.root, op, from, to)
+    }
+
     pub fn archived(&self) -> Result<Vec<ArchivedUnit>> {
         views::archived(&self.root)
     }

@@ -443,6 +443,231 @@ pub fn publish_entry(repo: &Repo, message: &str) -> Result<Published> {
     Err(RepoError::BadRequest("没有待发布的改动".into()))
 }
 
+/// 类别目录操作的回执：`{op, from, to, moved, categories}`。
+///
+/// `moved` 是被挪了目录的条目名（排序）；`categories` 是改完之后盘上真有的类别路径
+/// （父在子前）—— 客户端拿它直接重画树，不必再猜一次。
+#[derive(Debug, Clone, Serialize)]
+pub struct CategoryChange {
+    pub op: String,
+    pub from: String,
+    pub to: String,
+    pub moved: Vec<String>,
+    pub categories: Vec<String>,
+}
+
+/// 盘上真有的类别路径（每个含条目的目录及其祖先），父在子前、按名字排。
+///
+/// 与 [`entry_rels`] 同一个遍历口径：一条 `工程/事故/x` 贡献 `工程` 与 `工程/事故`。
+pub fn category_dirs(root: &Path) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    for (rel, _) in entry_rels(root) {
+        let parts: Vec<&str> = rel.split('/').collect();
+        // 最后一段是条目目录名，前面的才是类别。
+        let mut acc = String::new();
+        for seg in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            set.insert(acc.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// 类别目录的增 / 改名 / 删（`POST /v1/repos/{repo}/categories`）。
+///
+/// 合仓后类别就是目录，所以这三个动作是**目录动作**，不是一份词表的增删：
+/// - `add`：建目录（父目录一起建）。条目一条不动。
+/// - `rename`：`from` 连同子类别改前缀（`写作` → `文字` 时 `写作/长文` → `文字/长文`），
+///   被挪条目的 `nous.json` 的 `category` 跟着改，目录用 `git mv` 挪（历史不断）。
+/// - `remove`：目录删掉，里面的条目清成未分类（挪回 kind 根，不删内容），
+///   子类别目录一起删。**它不删条目** —— 那是 `archive` / `purge` 的事。
+///
+/// 只动工作区，**不提交**：调用方接着走 `publish`（与 create / duplicate 同一条规矩）。
+pub fn category_op(root: &Path, op: &str, from: &str, to: Option<&str>) -> Result<CategoryChange> {
+    let from = check_category(from)?;
+    let to = match to {
+        Some(raw) => check_category(raw)?,
+        None => String::new(),
+    };
+    match op {
+        "add" => {
+            if from.is_empty() {
+                return Err(RepoError::BadRequest("加类别要给名字".into()));
+            }
+            let dir = root.join(&from);
+            if dir.is_dir() {
+                return Err(RepoError::Conflict {
+                    message: format!("类别已经在了：{from}"),
+                    current: None,
+                    etag: None,
+                });
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| RepoError::Io(e.to_string()))?;
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to: String::new(),
+                moved: Vec::new(),
+                categories: category_dirs(root),
+            })
+        }
+        "rename" => {
+            if from.is_empty() || to.is_empty() {
+                return Err(RepoError::BadRequest("改名要给原名和新名字".into()));
+            }
+            let from_dir = root.join(&from);
+            if !from_dir.is_dir() {
+                return Err(RepoError::NotFound(format!("类别目录不存在：{from}")));
+            }
+            if from == to {
+                return Ok(CategoryChange {
+                    op: op.into(),
+                    from,
+                    to,
+                    moved: Vec::new(),
+                    categories: category_dirs(root),
+                });
+            }
+            let to_dir = root.join(&to);
+            if to_dir.exists() {
+                return Err(RepoError::Conflict {
+                    message: format!("目标类别已经在了：{to}"),
+                    current: None,
+                    etag: None,
+                });
+            }
+            let moved: Vec<String> = entries_under(root, &from)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect();
+            if let Some(parent) = to_dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| RepoError::Io(e.to_string()))?;
+            }
+            // 已跟踪的目录用 `git mv`（历史跟着走）；没跟踪的（新建没发布）直接 rename。
+            move_dir(root, &from, &to)?;
+            // 挪过去之后，每条的真实目录前缀变成 `to`（含子类别 `to/子`）。
+            for (rel, _) in entries_under(root, &to) {
+                let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("").to_string();
+                rewrite_manifest_category(root, &rel, &parent)?;
+            }
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to,
+                moved,
+                categories: category_dirs(root),
+            })
+        }
+        "remove" => {
+            if from.is_empty() {
+                return Err(RepoError::BadRequest("删类别要给名字".into()));
+            }
+            let from_dir = root.join(&from);
+            if !from_dir.is_dir() {
+                return Err(RepoError::NotFound(format!("类别目录不存在：{from}")));
+            }
+            // 不删内容：里面的条目挪回 kind 根（清成未分类），子类别目录一起没了。
+            let mut moved = Vec::new();
+            for (rel, name) in entries_under(root, &from) {
+                let landing = unique_landing(root, &name);
+                if git_tracked(root, &rel)? {
+                    let repo_rel = crate::git::repo_path(root, &rel);
+                    let repo_dest = crate::git::repo_path(root, &landing);
+                    crate::git::git_ok(root, &["mv", &repo_rel, &repo_dest])?;
+                } else {
+                    std::fs::rename(root.join(&rel), root.join(&landing))
+                        .map_err(|e| RepoError::Io(e.to_string()))?;
+                }
+                rewrite_manifest_category(root, &landing, "")?;
+                moved.push(name);
+            }
+            if from_dir.exists() {
+                std::fs::remove_dir_all(&from_dir).map_err(|e| RepoError::Io(e.to_string()))?;
+            }
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to: String::new(),
+                moved,
+                categories: category_dirs(root),
+            })
+        }
+        other => Err(RepoError::BadRequest(format!(
+            "不认识的 op：{other}（只有 add / rename / remove）"
+        ))),
+    }
+}
+
+/// 某个类别前缀下所有条目（含子类别）的 `(相对目录, 名字)`；口径同 [`entry_rels`]。
+fn entries_under(root: &Path, category: &str) -> Vec<(String, String)> {
+    entry_rels(root)
+        .into_iter()
+        .filter(|(rel, _)| {
+            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            parent == category || parent.starts_with(&format!("{category}/"))
+        })
+        .collect()
+}
+
+/// 挪类别目录：跟踪过就 `git mv`（index 里有记录，历史不断），没跟踪过就直接 rename。
+fn move_dir(root: &Path, from: &str, to: &str) -> Result<()> {
+    let from_repo = crate::git::repo_path(root, from);
+    let to_repo = crate::git::repo_path(root, to);
+    if git_tracked(root, from)? {
+        crate::git::git_ok(root, &["mv", &from_repo, &to_repo])
+    } else {
+        let src = root.join(from);
+        let dest = root.join(to);
+        std::fs::rename(&src, &dest).map_err(|e| RepoError::Io(e.to_string()))
+    }
+}
+
+fn git_tracked(root: &Path, rel: &str) -> Result<bool> {
+    let repo_rel = crate::git::repo_path(root, rel);
+    Ok(!crate::git::git_ok(root, &["ls-files", "--", &repo_rel])?.trim().is_empty())
+}
+
+/// 条目挪到 kind 根时撞名 → `name-2`、`name-3`…（不覆盖别人的内容）。
+fn unique_landing(root: &Path, name: &str) -> String {
+    if !root.join(name).exists() {
+        return name.to_string();
+    }
+    for n in 2..1000 {
+        let candidate = format!("{name}-{n}");
+        if !root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{name}-{}", std::process::id())
+}
+
+/// 改一条条目 `nous.json` 的 `category`（单值目录化之后是 `[前缀]`，空 = 未分类）。
+fn rewrite_manifest_category(root: &Path, rel: &str, category: &str) -> Result<()> {
+    let path = root.join(rel).join("nous.json");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| RepoError::Io(e.to_string()))?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| RepoError::Io(format!("解析清单：{e}")))?;
+    let Some(map) = manifest.as_object_mut() else {
+        return Ok(());
+    };
+    if category.is_empty() {
+        map.remove("category");
+    } else {
+        map.insert("category".into(), serde_json::json!([category]));
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap_or_default();
+    let mut bytes = bytes;
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).map_err(|e| RepoError::Io(e.to_string()))
+}
+
 /// 复制一条目的回执：`{name, to, files}`，与扩展的 `duplicate` 同形。
 #[derive(Debug, Clone, Serialize)]
 pub struct Duplicate {
