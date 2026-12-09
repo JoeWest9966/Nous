@@ -1377,6 +1377,21 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 - 私库没装配（`NOUS_LIBRARY` 下对应 kind 目录不存在）→ 409，不退回空 200。
 - 判据见 `crates/Nous/Server/tests/resource_admin_endpoints.rs`。
 
+### POST /v1/repos/{repo}/categories
+
+类别就是目录（合仓之后），所以建 / 改名 / 删类别是**目录动作**，不再是模板系统那份词表。
+
+body `{op: "add"|"rename"|"remove", from, to?}`，回
+`{op, from, to, moved, categories}`：
+
+- `moved` 是被挪了目录的条目名（排序），`categories` 是改完之后盘上真有的类别路径（父在子前）。
+- `add`：建 `<from>` 目录（父目录一起建）；已存在 409，空名 400。
+- `rename`：`<from>` 整棵改成 `<to>`，**子类别跟着改前缀**（`写作/长文` → `文字/长文`），
+  被挪条目的 `nous.json` 的 `category` 一并改写；目标已存在 409，源不存在 404。
+- `remove`：`<from>` 整棵删掉，里面的条目**挪回 kind 根、清成未分类**（撞名落 `name-2`）——
+  不删内容，删条目是 `archive` / `purge` 的事。
+- 只动工作区、**不提交**（与 create / duplicate 同规矩），发布走 `POST /v1/{kind}/publish`。
+
 ### GET /v1/extensions
 
 正常回真装载清单（#81 解冻，不再是 `{ items: [] }` 的冻结占位）：
