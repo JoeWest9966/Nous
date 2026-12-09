@@ -618,7 +618,7 @@ fn move_dir(root: &Path, from: &str, to: &str) -> Result<()> {
     let from_repo = crate::git::repo_path(root, from);
     let to_repo = crate::git::repo_path(root, to);
     if git_tracked(root, from)? {
-        crate::git::git_ok(root, &["mv", &from_repo, &to_repo])
+        crate::git::git_ok(root, &["mv", &from_repo, &to_repo]).map(|_| ())
     } else {
         let src = root.join(from);
         let dest = root.join(to);
