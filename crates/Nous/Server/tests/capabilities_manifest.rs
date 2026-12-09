@@ -23,7 +23,7 @@ fn doc_cells(module: &str) -> Vec<Vec<String>> {
 #[test]
 fn manifest_metadata_matches_the_plugins_table_cell_by_cell() {
     let manifest = nous_server::meta::MANIFEST;
-    assert_eq!(manifest.len(), 16, "#90 下线 documents、#60 补 presets-admin、元素库 elements 后 MANIFEST 应为 15 行；\n             2026-11-28 补 AboutME 关系网（端点一直可见、清单一直缺）→ 16 行");
+    assert_eq!(manifest.len(), 17, "#90 下线 documents、#60 补 presets-admin、元素库 elements 后 MANIFEST 应为 15 行；\n             2026-11-28 补 AboutME 关系网（端点一直可见、清单一直缺）→ 16 行；\n             工作空间 Box（7 条 /v1/boxes* 端点）→ 17 行");
     for entry in manifest {
         // 表头：`| module | vendor | crate | layer | 形态 | API 面 | 必需 | 备注 |`
         // split('|') → ["", module, vendor, crate, layer, 形态, API, 必需, 备注, ""]
@@ -50,7 +50,7 @@ fn manifest_covers_every_user_facing_module_and_no_dev_module() {
     let names: Vec<&str> = manifest.iter().map(|e| e.name).collect();
     for name in ["Sessions", "env", "Repo", "Presets", "Presets-Admin", "Skill", "Data_Archive",
                  "Combos", "Trigger_Core", "Data_DataManager", "Device", "Prompts",
-                 "Extend", "Element_Core", "Models"] {
+                 "Extend", "Element_Core", "Models", "Box"] {
         assert!(names.contains(&name), "MANIFEST 缺 {name}");
     }
     assert!(!names.contains(&"Fixture"), "dev 层不是用户功能面");
