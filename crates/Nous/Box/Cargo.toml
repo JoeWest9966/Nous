@@ -10,6 +10,7 @@ readme = "README.md"
 [dependencies]
 axum = { workspace = true }
 nous-routes = { workspace = true }
+rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
