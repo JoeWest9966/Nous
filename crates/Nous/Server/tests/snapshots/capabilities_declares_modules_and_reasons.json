@@ -76,6 +76,7 @@
         "GET /v1/repos/:repo/history/diff",
         "POST /v1/repos/:repo/rollback",
         "POST /v1/repos/:repo/commit",
+        "POST /v1/repos/:repo/categories",
         "GET /v1/repos/:repo/archive",
         "POST /v1/repos/:repo/archive",
         "POST /v1/repos/:repo/restore",
