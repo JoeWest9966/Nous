@@ -1,6 +1,6 @@
 {
  "release": "0.1.52",
- "generatedAt": "2026-12-09T09:26:32Z",
+ "generatedAt": "2026-12-09T13:12:39Z",
  "modules": [
   {
    "name": "About_Modules",
@@ -100,7 +100,7 @@
   {
    "name": "Server",
    "crate": "nous-server",
-   "version": "0.7.2"
+   "version": "0.7.3"
   },
   {
    "name": "Sessions",

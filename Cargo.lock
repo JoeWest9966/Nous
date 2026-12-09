@@ -1427,6 +1427,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nous-box"
+version = "0.1.52"
+dependencies = [
+ "axum",
+ "nous-routes",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nous-combos"
 version = "0.1.52"
 dependencies = [
@@ -1633,6 +1645,7 @@ dependencies = [
  "libc",
  "library-extend",
  "library-skill",
+ "nous-box",
  "nous-combos",
  "nous-device",
  "nous-dispatcher",
