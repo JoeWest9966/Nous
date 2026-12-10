@@ -651,6 +651,27 @@ fn in_worktree(root: &Path, path: &str) -> bool {
     root.join(path).symlink_metadata().is_ok()
 }
 
+/// 这些路径里，盘上（工作区 + index）还有变化的那些 —— 按**调用方给的顺序**保留。
+///
+/// 一条 `git status --porcelain -- <paths>` 同时覆盖未跟踪 / 改动 / 删除，而历史提交里
+/// 的旧路径（`unpushed` 单元的 `paths[]`）不会出现在输出里 —— 这正是要剔除的那一类。
+fn changed_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
+    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    args.extend(paths.iter().copied());
+    let porcelain = git::git_ok(root, &args)?;
+    let hits: std::collections::HashSet<String> = porcelain
+        .lines()
+        .filter_map(git::porcelain_entry)
+        // `status` 的路径是仓库根相对的（`Skill/工程/x`），回给调用方的要仓根相对。
+        .map(|(_, path)| git::strip_prefix(root, path))
+        .collect();
+    Ok(paths
+        .iter()
+        .filter(|path| hits.contains(**path))
+        .map(|path| path.to_string())
+        .collect())
+}
+
 pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&str>) -> Result<CommitResult> {
     if paths.is_empty() { return Err(RepoError::BadRequest("paths 不能为空".into())); }
     validate(root, paths)?;
@@ -679,14 +700,21 @@ pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&
         git::git_ok(root, &add_args)?;
     }
 
-    // 全都不在了（被并发提交 / 本来就是纯 unpushed 的路径）：这是操作问题不是仓库坏了，
-    // 400 说清楚，不让 git 的「未匹配」以 500 的形式回到用户眼前。
-    if !paths.iter().any(|path| in_worktree(root, path)) {
-        let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
-        status_args.extend(path_refs.iter().copied());
-        if git::git_ok(root, &status_args)?.trim().is_empty() {
-            return Err(RepoError::BadRequest("没有可提交的改动".into()));
-        }
+    // 只把**真的还有变化**的路径交给 commit。
+    //
+    // `pending` 里 `unpushed` 单元的 `paths[]` 是历史提交里的路径，工作区与 index 里
+    // 早就没有它们了（改名 / 删过）。把它们塞进 `git commit -- <pathspec>` 就是
+    // `fatal: pathspec ... did not match any file(s) known to git` → 发布 500
+    // （2026-12-10 真机第二次踩：抽屉里勾了「新目录 4 项」，其中两项是 unpushed）。
+    //
+    // 判据用一次 `status --porcelain`：它在同一条路径上同时说清 `??`（未跟踪）、
+    // `M`（改动）、`D`（删除）、以及**什么都没有**（历史里的旧路径）。比按
+    // `state` 猜更硬 —— 状态位是内核给的，但真正能不能提交由盘上说话。
+    let changed = changed_paths(root, &path_refs)?;
+    if changed.is_empty() {
+        return Err(RepoError::BadRequest(
+            "这些路径都没有可提交的改动（只有「已提交没推」的内容请直接推送）".into(),
+        ));
     }
 
     let subject = match request_id {
@@ -694,7 +722,7 @@ pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&
         _ => message.to_string(),
     };
     let mut commit_args = vec!["commit", "-m", &subject, "--"];
-    commit_args.extend(path_refs.iter().copied());
+    commit_args.extend(changed.iter().map(String::as_str));
     git::git_ok(root, &commit_args)?;
 
     let hash = git::git_ok(root, &["rev-parse", "HEAD"])?;

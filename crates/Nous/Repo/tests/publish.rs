@@ -328,3 +328,77 @@ fn commit_of_unchanged_paths_is_a_bad_request_not_io() {
         "应当 400，得到 {err:?}"
     );
 }
+
+/// 2026-12-10 真机第二次踩的回归：勾的单元里混着 `unpushed` 的历史路径。
+///
+/// `pending` 里 `unpushed` 单元的 `paths[]` 是**历史提交里**的路径，工作区与 index 早就
+/// 没有它们了（改名 / 删过）。把它们塞进 `git commit -- <pathspec>` 就是
+/// `fatal: pathspec ... did not match any file(s) known to git` → 发布 500。
+///
+/// 修法：提交前用一次 `status --porcelain` 只留下**盘上还有变化**的路径。
+#[test]
+fn commit_ignores_paths_that_only_exist_in_history() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+
+    // ① 历史里有一个旧路径，后来被删掉并提交（= unpushed 单元里会出现的那种路径）。
+    std::fs::create_dir_all(f.root.join("工程/code-review")).unwrap();
+    std::fs::write(f.root.join("工程/code-review/SKILL.md"), "---\nname: a\ndescription: a\n---\n")
+        .unwrap();
+    repo.commit(&["工程/code-review/SKILL.md".into()], "建旧目录", None).unwrap();
+    std::fs::remove_dir_all(f.root.join("工程")).unwrap();
+    repo.commit(&["工程/code-review/SKILL.md".into()], "删旧目录", None).unwrap();
+
+    // ② 改名后的新目录还在工作区里（未跟踪）。
+    std::fs::create_dir_all(f.root.join("asd工程234/code-review")).unwrap();
+    std::fs::write(
+        f.root.join("asd工程234/code-review/SKILL.md"),
+        "---\nname: a\ndescription: a\n---\n",
+    )
+    .unwrap();
+
+    // ③ 一次提交里同时给了旧路径（历史里的）和新路径（盘上真有的）。
+    let result = repo
+        .commit(
+            &[
+                "工程/code-review/SKILL.md".into(),
+                "asd工程234/code-review/SKILL.md".into(),
+            ],
+            "只提交新路径",
+            None,
+        )
+        .expect("历史路径必须被忽略，不该 fatal");
+
+    let names = git(
+        &f.root,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--pretty=format:",
+            "--name-only",
+            &result.commit,
+        ],
+    );
+    assert_eq!(
+        names.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
+        vec!["asd工程234/code-review/SKILL.md"],
+        "历史路径不能进提交，新路径必须进"
+    );
+}
+
+/// 全是历史路径（只有「已提交没推」）：400 说清楚，不让 git 的「未匹配」变成 500。
+#[test]
+fn commit_of_history_only_paths_is_a_bad_request() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+
+    std::fs::create_dir_all(f.root.join("工程/x")).unwrap();
+    std::fs::write(f.root.join("工程/x/a.md"), "a\n").unwrap();
+    repo.commit(&["工程/x/a.md".into()], "建", None).unwrap();
+    std::fs::remove_dir_all(f.root.join("工程")).unwrap();
+    repo.commit(&["工程/x/a.md".into()], "删", None).unwrap();
+
+    let err = repo.commit(&["工程/x/a.md".into()], "再删一次", None).unwrap_err();
+    assert!(matches!(&err, RepoError::BadRequest(_)), "应当 400，得到 {err:?}");
+}
