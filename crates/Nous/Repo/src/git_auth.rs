@@ -276,11 +276,15 @@ mod tests {
     /// 填 `github.com`、远端是 `https://github.com/...`，注入就悄悄失效了。
     #[test]
     fn 域比较忽略_scheme_与默认端口() {
-        assert!(same_host("github.com", "https://github.com/JoeWest9966/Nous-Library.git"));
+        // 真实调用形状：URL 先过 `url_host`（剥掉路径 / userinfo），再和凭证包的 host 比。
+        let github = url_host("https://github.com/JoeWest9966/Nous-Library.git").unwrap();
+        assert_eq!(github, "github.com");
+        assert!(same_host("github.com", &github));
         assert!(same_host("https://github.com", "github.com:443"));
         assert!(same_host("GitHub.com", "github.com"));
         assert!(same_host("github.com:443", "github.com"));
-        assert!(same_host("git.acme.internal:8443", "https://git.acme.internal:8443/x.git"));
+        let acme = url_host("https://git.acme.internal:8443/x.git").unwrap();
+        assert!(same_host("git.acme.internal:8443", &acme));
         assert!(!same_host("github.com", "gitlab.com"));
         // 非默认端口是两个不同的服务端点，不能混用凭证。
         assert!(!same_host("git.acme.internal:8443", "git.acme.internal"));
