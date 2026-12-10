@@ -659,15 +659,21 @@ fn changed_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
     let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
     args.extend(paths.iter().copied());
     let porcelain = git::git_ok(root, &args)?;
-    let hits: std::collections::HashSet<String> = porcelain
+    let hits: Vec<String> = porcelain
         .lines()
         .filter_map(git::porcelain_entry)
         // `status` 的路径是仓库根相对的（`Skill/工程/x`），回给调用方的要仓根相对。
         .map(|(_, path)| git::strip_prefix(root, path))
         .collect();
+    // 调用方给的可能是**文件**（`类别/条目/SKILL.md`）也可能是**目录**（`类别/条目`）：
+    // 目录在 porcelain 里只会以它下面的文件出现，所以前缀也算命中。
     Ok(paths
         .iter()
-        .filter(|path| hits.contains(**path))
+        .filter(|path| {
+            hits.iter().any(|hit| {
+                hit == *path || hit.strip_prefix(**path).is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
         .map(|path| path.to_string())
         .collect())
 }
