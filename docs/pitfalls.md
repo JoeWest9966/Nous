@@ -1515,3 +1515,18 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
   5–300 秒复用发请求全部成功，证明内核不收空闲连接。
 - 解：会碰 git 的端点用独立的长超时（Desk `GIT_CALL_TIMEOUT = 150s` > 内核 120 秒兜底），
   两者要一起看；诊断先量「谁先断」，别从错误文案推断链路。
+
+## 2026-12-10 · 「类别就是目录」改了一半：列表侧还在按条目反推
+
+- 症状：`POST /v1/repos/skills/categories {op:"add"}` 回 200、目录真建出来了，界面上却还是
+  什么都没有；同时老的 `写作` / `写作/长文` 在树的清单里阴魂不散（点开必空）。
+- 根因：类别清单有**两条路**——`category_op` 的回包走 `category_dirs(root)`（已改成扫目录），
+  但列表侧 `GET /v1/skills` 的 `categories` 走 `Skill::scan → collect_categories`，
+  它读根目录那份**化石** `categories.json`（老模型的词表，对象形状，新的解析根本不认）
+  再并上条目自己挂的类别 → 空目录看不见、化石里的名字复活。
+- 解：`Skill::scan` 与 `Prompts::catalog_value` 都用 `nous_repo::category_dirs(root)`，
+  与 `category_op` 同一份判据；`collect_categories` 删掉，化石文件读都不读（内容仓里那份
+  用一次 `POST /v1/repos/skills/commit` 删掉）。
+  判据：`scan.rs::categories_deduplicate_across_skills`、
+  `scan.rs::legacy_categories_file_is_ignored_and_never_written`、
+  `skills_endpoints.rs::endpoint_deduplicates_categories_and_leaves_tracked_null`。
