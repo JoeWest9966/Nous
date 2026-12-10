@@ -81,7 +81,10 @@ info "产物 $BIN_LOCAL（sha256 前 8 位 $SHA）"
 # ── 远端：目录、用户、token ──────────────────────────────────────────────
 # 与生产同一个系统用户 `nous`（unit 里就是它），只是数据目录不同。
 remote sh -c "id -u nous >/dev/null 2>&1 || useradd --system --home /srv/nous/work --shell /usr/sbin/nologin nous"
-remote sh -c "install -d -m 0755 $REMOTE_ROOT && install -d -m 0750 -o nous -g nous $DATA_DIR $DATA_DIR/data && install -d -m 0750 $TOKEN_DIR"
+remote sh -c "install -d -m 0755 $REMOTE_ROOT && install -d -m 0750 -o nous -g nous $DATA_DIR $DATA_DIR/data && install -d -m 0750 -o root -g nous $TOKEN_DIR"
+# 目录是 root:nous 0750 而不是 root:root：token 是 `nous` 读的，
+# 目录不让人穿过去的话，文件权限再对也是 Permission denied（真踩过）。
+remote sh -c "chown root:nous $TOKEN_DIR && chmod 0750 $TOKEN_DIR"
 if ! ssh -o BatchMode=yes "$HOST" "sudo -n -- test -s $TOKEN_PATH"; then
 	info "生成 $TOKEN_PATH（只在这个实例自己的目录里）"
 	TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
