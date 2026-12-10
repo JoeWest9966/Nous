@@ -172,7 +172,13 @@ async fn endpoint_deduplicates_categories_and_leaves_tracked_null() {
     let repo = Repo::fixture();
     let body = get_skills(&repo.lib).await;
     let categories = body["categories"].as_array().unwrap();
-    assert_eq!(categories, &vec![json!("工具/搜索")], "类目词表只来自目录：{body}");
+    // 类别 = 目录：父级也在（树要能逐层走），同一目录下的两条技能只贡献一次；
+    // `gamma` 有内容但没主文件 —— 新语义下它就是**类目目录**，不是一条问题技能。
+    assert_eq!(
+        categories,
+        &vec![json!("gamma"), json!("工具"), json!("工具/搜索")],
+        "类目词表只来自目录：{body}"
+    );
     for skill in body["skills"].as_array().unwrap() {
         assert!(skill["tracked"].is_null(), "tracked 必须是 null，不是 false：{skill}");
     }
