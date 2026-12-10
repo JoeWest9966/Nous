@@ -15,10 +15,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use futures::StreamExt;
-use pi_durable::session::{CommitOptions, ObserverRegistry, Session};
-use pi_durable::{DocumentContent, StorageWrite};
 use nous_server::runtime::AssembledRuntime;
 use nous_server::{router, AppState, DurableCommands, SessionObserver};
+use pi_durable::session::{CommitOptions, ObserverRegistry, Session};
+use pi_durable::{DocumentContent, StorageWrite};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -57,7 +57,10 @@ async fn seed(path: &PathBuf, model: Option<&str>) {
             },
         });
     }
-    session.commit(writes, CommitOptions::default()).await.unwrap();
+    session
+        .commit(writes, CommitOptions::default())
+        .await
+        .unwrap();
     session.close().await.unwrap();
 }
 
@@ -73,7 +76,9 @@ async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (St
         .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body = if bytes.is_empty() {
         Value::Null
     } else {
@@ -93,7 +98,11 @@ fn read_rows(path: &PathBuf, table: &str) -> Vec<Value> {
         ])
         .output()
         .expect("python3 可用");
-    assert!(output.status.success(), "查库失败：{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "查库失败：{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     serde_json::from_slice(&output.stdout).expect("库里的 record 是 JSON")
 }
 
@@ -106,7 +115,10 @@ async fn wait_for(path: &PathBuf, table: &str, predicate: impl Fn(&Value) -> boo
         if rows.iter().any(&predicate) {
             return rows;
         }
-        assert!(tokio::time::Instant::now() < deadline, "{table} 5 秒内没出现期望行：{rows:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{table} 5 秒内没出现期望行：{rows:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -131,7 +143,10 @@ async fn a_real_provider_answer_is_persisted_and_finishes_the_submission() {
     let provider = pi_ai::providers::faux::FauxProvider::new({
         let script = pi_ai::providers::faux::FauxScript::new();
         script.append_responses(vec![pi_ai::providers::faux::FauxStep::factory(|_| {
-            pi_ai::providers::faux::faux_assistant_message("from real provider", pi_ai::StopReason::Stop)
+            pi_ai::providers::faux::faux_assistant_message(
+                "from real provider",
+                pi_ai::StopReason::Stop,
+            )
         })]);
         script
     });
@@ -152,15 +167,29 @@ async fn a_real_provider_answer_is_persisted_and_finishes_the_submission() {
 
     let entries = wait_for(&path, "entries", |entry| {
         entry["kind"] == json!("pi.assistant")
-    }).await;
-    let assistant = entries.iter().find(|entry| entry["kind"] == json!("pi.assistant")).unwrap();
+    })
+    .await;
+    let assistant = entries
+        .iter()
+        .find(|entry| entry["kind"] == json!("pi.assistant"))
+        .unwrap();
     assert_eq!(assistant["reason"], json!("done"));
     assert_eq!(assistant["submissionId"], json!(submission));
-    assert_eq!(assistant["model"][0]["content"][0]["text"], json!("from real provider"));
+    assert_eq!(
+        assistant["model"][0]["content"][0]["text"],
+        json!("from real provider")
+    );
 
     let submissions = read_rows(&path, "submissions");
-    let record = submissions.iter().find(|row| row["id"] == json!(submission)).unwrap();
-    assert_eq!(record["status"], json!("done"), "submission 必须推进到 done：{record}");
+    let record = submissions
+        .iter()
+        .find(|row| row["id"] == json!(submission))
+        .unwrap();
+    assert_eq!(
+        record["status"],
+        json!("done"),
+        "submission 必须推进到 done：{record}"
+    );
 }
 
 /// 假 provider 的回复文本固定；模型 id 由 FauxProvider 自动写进 assistant entry 的
@@ -185,7 +214,9 @@ fn app_for_model_resolution(
         session,
     );
     assembled.provider_kind = "real";
-    let state = AppState::durable(path).unwrap().with_runtime(Arc::new(assembled));
+    let state = AppState::durable(path)
+        .unwrap()
+        .with_runtime(Arc::new(assembled));
     let state = match catalog {
         Some(catalog) => state.with_models(catalog),
         None => state,
@@ -234,7 +265,11 @@ fn elements_root_with_group(default: &str) -> tempfile::TempDir {
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .output()
             .unwrap();
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     git(&["init", "-q"]);
     git(&["config", "user.email", "t@e"]);
@@ -290,18 +325,28 @@ fn catalog_with_default(provider: &str, id: &str) -> nous_device::ModelsResponse
 async fn answer_model(app: &Router, path: &PathBuf, body: Value) -> String {
     let (status, response) = call(app, "POST", "/v1/sessions/1/messages", Some(body)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {response}");
-    let entries = wait_for(path, "entries", |entry| entry["kind"] == json!("pi.assistant")).await;
-    let assistant = entries.iter().find(|entry| entry["kind"] == json!("pi.assistant")).unwrap();
-    assistant["model"][0]["model"].as_str().expect("assistant 带 model id").to_string()
+    let entries = wait_for(path, "entries", |entry| {
+        entry["kind"] == json!("pi.assistant")
+    })
+    .await;
+    let assistant = entries
+        .iter()
+        .find(|entry| entry["kind"] == json!("pi.assistant"))
+        .unwrap();
+    assistant["model"][0]["model"]
+        .as_str()
+        .expect("assistant 带 model id")
+        .to_string()
 }
 
-fn app_with_provider(path: &PathBuf, provider: Arc<dyn pi_ai::Provider>, default_id: &str) -> Router {
+fn app_with_provider(
+    path: &PathBuf,
+    provider: Arc<dyn pi_ai::Provider>,
+    default_id: &str,
+) -> Router {
     let session = Arc::new(Session::open(path).unwrap());
-    let mut assembled = nous_server::runtime::assemble_with_provider(
-        provider,
-        Arc::new(BTreeMap::new()),
-        session,
-    );
+    let mut assembled =
+        nous_server::runtime::assemble_with_provider(provider, Arc::new(BTreeMap::new()), session);
     assembled.provider_kind = "real";
     let state = AppState::durable(path)
         .unwrap()
@@ -314,7 +359,10 @@ fn app_with_provider(path: &PathBuf, provider: Arc<dyn pi_ai::Provider>, default
 async fn a_model_in_the_request_body_wins_over_session_and_catalog() {
     let path = temp_db("model-body");
     seed(&path, Some("session/session-model")).await;
-    let app = app_for_model_resolution(&path, Some(catalog_with_default("catalog", "default-model")));
+    let app = app_for_model_resolution(
+        &path,
+        Some(catalog_with_default("catalog", "default-model")),
+    );
     let used = answer_model(
         &app,
         &path,
@@ -328,7 +376,10 @@ async fn a_model_in_the_request_body_wins_over_session_and_catalog() {
 async fn a_session_model_is_used_when_the_request_has_none() {
     let path = temp_db("model-session");
     seed(&path, Some("session/session-model")).await;
-    let app = app_for_model_resolution(&path, Some(catalog_with_default("catalog", "default-model")));
+    let app = app_for_model_resolution(
+        &path,
+        Some(catalog_with_default("catalog", "default-model")),
+    );
     let used = answer_model(&app, &path, json!({"content": "ping"})).await;
     assert_eq!(used, "session-model");
 }
@@ -337,7 +388,10 @@ async fn a_session_model_is_used_when_the_request_has_none() {
 async fn the_catalog_default_is_used_when_nobody_specified_a_model() {
     let path = temp_db("model-catalog");
     seed(&path, None).await;
-    let app = app_for_model_resolution(&path, Some(catalog_with_default("catalog", "default-model")));
+    let app = app_for_model_resolution(
+        &path,
+        Some(catalog_with_default("catalog", "default-model")),
+    );
     let used = answer_model(&app, &path, json!({"content": "ping"})).await;
     assert_eq!(used, "default-model");
 }
@@ -347,11 +401,27 @@ async fn with_no_model_anywhere_the_request_is_503_not_202() {
     let path = temp_db("model-none");
     seed(&path, None).await;
     let app = app_for_model_resolution(&path, Some(nous_device::ModelsResponse::default()));
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "全都没有模型必须 503：{body}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "全都没有模型必须 503：{body}"
+    );
     assert_eq!(body["error"], json!("没有可用模型"));
-    assert!(read_rows(&path, "submissions").is_empty(), "503 之前不许写 submission");
-    assert!(read_rows(&path, "entries").is_empty(), "503 之前不许写 user entry");
+    assert!(
+        read_rows(&path, "submissions").is_empty(),
+        "503 之前不许写 submission"
+    );
+    assert!(
+        read_rows(&path, "entries").is_empty(),
+        "503 之前不许写 user entry"
+    );
 }
 
 /// 线上 503 的复现：编目只在元素库的组里，device 文件来源是空的。
@@ -363,7 +433,13 @@ async fn model_resolution_sees_the_elements_group_when_no_catalog_is_injected() 
     let elements = elements_root_with_group("faux/echo");
     let app = app_with_elements(&path, elements.path());
 
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping"})),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::ACCEPTED,
@@ -380,8 +456,12 @@ struct WatchingProvider {
 
 #[async_trait::async_trait]
 impl pi_ai::provider::Provider for WatchingProvider {
-    fn id(&self) -> &str { self.inner.id() }
-    fn models(&self) -> &[pi_ai::Model] { self.inner.models() }
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn models(&self) -> &[pi_ai::Model] {
+        self.inner.models()
+    }
     async fn stream_simple(
         &self,
         model: &pi_ai::Model,
@@ -428,11 +508,8 @@ async fn abort_settles_the_submission_with_user_cancel_and_an_aborted_entry() {
         session.clone(),
         pi_durable::session::ObserverRegistry::new(),
     );
-    let mut assembled = nous_server::runtime::assemble_with_provider(
-        provider,
-        Arc::new(BTreeMap::new()),
-        session,
-    );
+    let mut assembled =
+        nous_server::runtime::assemble_with_provider(provider, Arc::new(BTreeMap::new()), session);
     assembled.provider_kind = "real";
     let state = AppState::durable_with_commands(
         nous_server::ImportedSource::open(&path).unwrap(),
@@ -442,7 +519,13 @@ async fn abort_settles_the_submission_with_user_cancel_and_an_aborted_entry() {
     .with_models(catalog_with_default("catalog", "slow-model"));
     let app = router(state);
 
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {body}");
     let submission = body["submissionId"].as_i64().unwrap();
 
@@ -452,26 +535,40 @@ async fn abort_settles_the_submission_with_user_cancel_and_an_aborted_entry() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let submissions = read_rows(&path, "submissions");
-        let record = submissions.iter().find(|row| row["id"] == json!(submission));
+        let record = submissions
+            .iter()
+            .find(|row| row["id"] == json!(submission));
         if record.is_some_and(|row| row["status"] == json!("unanswered")) {
             let record = record.unwrap();
-            assert_eq!(record["reason"], json!("user_cancel"), "abort 归因：{record}");
+            assert_eq!(
+                record["reason"],
+                json!("user_cancel"),
+                "abort 归因：{record}"
+            );
             break;
         }
-        assert!(tokio::time::Instant::now() < deadline, "abort 后 submission 没收敛：{submissions:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "abort 后 submission 没收敛：{submissions:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let entries = read_rows(&path, "entries");
     let terminal = entries
         .iter()
-        .find(|entry| entry["kind"] == json!("pi.assistant") && entry["reason"] == json!("user_cancel"))
+        .find(|entry| {
+            entry["kind"] == json!("pi.assistant") && entry["reason"] == json!("user_cancel")
+        })
         .expect("abort 应落一条 user_cancel 的 assistant entry");
     assert_eq!(terminal["model"][0]["stopReason"], json!("aborted"));
     // 真停 = 取消信号到过 provider；只写标志不会让这里为真。
     // watcher 任务可能比落库慢一个调度点；给 1 秒，仍远小于 provider 的 20 秒自然完成。
     let mut saw = false;
     for _ in 0..50 {
-        if saw_cancel.load(std::sync::atomic::Ordering::SeqCst) { saw = true; break; }
+        if saw_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            saw = true;
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(saw, "abort 必须真的停掉 provider 轮次");
@@ -498,7 +595,10 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         nous_server::ImportedSource::open(&path).unwrap(),
         commands.clone(),
     );
-    commands.attach(SessionObserver::new(state.hub().clone(), state.source().clone()));
+    commands.attach(SessionObserver::new(
+        state.hub().clone(),
+        state.source().clone(),
+    ));
     let state = state
         .with_runtime(Arc::new(assembled))
         .with_models(catalog_with_default("catalog", "sse-model"));
@@ -524,9 +624,18 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         .expect("流不该先关")
         .expect("块可读");
     let text = String::from_utf8(first.to_vec()).unwrap();
-    assert!(text.contains("\"snapshot\""), "第一帧必须是 snapshot：{text}");
+    assert!(
+        text.contains("\"snapshot\""),
+        "第一帧必须是 snapshot：{text}"
+    );
 
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {body}");
 
     let mut seen: Vec<(String, Value)> = Vec::new();
@@ -563,10 +672,22 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         }
     }
     for expected in ["message_start", "message_end", "entry_appended"] {
-        assert!(seen.iter().any(|(kind, _)| kind == expected), "缺 {expected}：{seen:?}");
+        assert!(
+            seen.iter().any(|(kind, _)| kind == expected),
+            "缺 {expected}：{seen:?}"
+        );
     }
-    let end_at = seen.iter().position(|(kind, _)| kind == "message_end").expect("message_end 已收");
-    let snap_at = seen.iter().position(|(kind, _)| kind == "snapshot").expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
+    let end_at = seen
+        .iter()
+        .position(|(kind, _)| kind == "message_end")
+        .expect("message_end 已收");
+    // **最后一帧** snapshot，不是最早的：连接一开就有一帧基线 snapshot，轮内基线变化
+    // （run 写入 / 任务 / inbox）也会补帧。`#170` 判的是「run 离场那次提交补的帧」，
+    // 取第一个会把开头的基线当证据（在慢 runner 上真红过）。
+    let snap_at = seen
+        .iter()
+        .rposition(|(kind, _)| kind == "snapshot")
+        .expect("run 离场后必须补一帧 snapshot（#170）：{seen:?}");
     assert!(snap_at > end_at, "补帧必须在增量之后：{seen:?}");
     let snapshot = &seen[snap_at].1;
     assert!(
@@ -574,10 +695,17 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         "补帧里 run 必须已经离场：{}",
         snapshot["live"]
     );
-    assert_eq!(snapshot["sessionId"], json!(1), "补帧要挂回会话：{snapshot}");
+    assert_eq!(
+        snapshot["sessionId"],
+        json!(1),
+        "补帧要挂回会话：{snapshot}"
+    );
     let end_seq = seen[end_at].1["seq"].as_i64().unwrap_or_default();
     let snap_seq = snapshot["seq"].as_i64().expect("补帧带切点 seq");
-    assert!(snap_seq >= end_seq, "切点不早于增量：snapshot seq {snap_seq} vs message_end seq {end_seq}");
+    assert!(
+        snap_seq >= end_seq,
+        "切点不早于增量：snapshot seq {snap_seq} vs message_end seq {end_seq}"
+    );
 }
 
 /// waitMs=0 与负数的判据：0 立即 202；负数/非数字 400。
@@ -586,29 +714,71 @@ async fn wait_ms_zero_accepts_immediately_and_invalid_wait_ms_is_400() {
     let path = temp_db("wait-zero");
     seed(&path, Some("catalog/wait-model")).await;
     let app = app_for_model_resolution(&path, Some(catalog_with_default("catalog", "wait-model")));
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "waitMs": 0}))).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "waitMs": 0})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "waitMs=0 必须 202：{body}");
     assert_eq!(body["status"], json!("queued"));
 
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "waitMs": -1}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "负数 waitMs 必须 400：{body}");
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "waitMs": "soon"}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "非数字 waitMs 必须 400：{body}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "waitMs": -1})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "负数 waitMs 必须 400：{body}"
+    );
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "waitMs": "soon"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非数字 waitMs 必须 400：{body}"
+    );
 }
 
 #[tokio::test]
 async fn wait_ms_waits_for_the_answer_and_times_out_when_it_is_slow() {
     let path = temp_db("wait-timeout");
     seed(&path, Some("catalog/wait-model")).await;
-    let (status, body) = call(&app_with_provider(&path, slow_provider(), "wait-model"), "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "waitMs": 50}))).await;
+    let (status, body) = call(
+        &app_with_provider(&path, slow_provider(), "wait-model"),
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "waitMs": 50})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "慢轮次超时必须 202：{body}");
     assert_eq!(body["status"], json!("running"), "超时回 running：{body}");
 
     let path2 = temp_db("wait-answer");
     seed(&path2, Some("catalog/wait-model")).await;
-    let (status, body) = call(&app_with_provider(&path2, echo_model_provider(), "wait-model"), "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "waitMs": 5000}))).await;
+    let (status, body) = call(
+        &app_with_provider(&path2, echo_model_provider(), "wait-model"),
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "waitMs": 5000})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "轮次完成后必须 200 + 答案：{body}");
-    assert_eq!(body["kind"], json!("pi.assistant"), "200 体带答案 entry：{body}");
+    assert_eq!(
+        body["kind"],
+        json!("pi.assistant"),
+        "200 体带答案 entry：{body}"
+    );
     assert_eq!(body["model"][0]["content"][0]["text"], json!("pong"));
 }
 
@@ -618,24 +788,42 @@ async fn when_busy_interrupt_stops_the_old_turn_before_accepting_a_new_one() {
     seed(&path, Some("catalog/slow-model")).await;
     let app = app_with_provider(&path, slow_provider(), "slow-model");
 
-    let (status, first) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "first"}))).await;
+    let (status, first) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "first"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {first}");
     let first_submission = first["submissionId"].as_i64().unwrap();
 
     // 旧轮次还在跑：interrupt 必须先停它。
-    let (status, second) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "second", "whenBusy": "interrupt"}))).await;
+    let (status, second) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "second", "whenBusy": "interrupt"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {second}");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let submissions = read_rows(&path, "submissions");
-        if let Some(old) = submissions.iter().find(|row| row["id"] == json!(first_submission)) {
+        if let Some(old) = submissions
+            .iter()
+            .find(|row| row["id"] == json!(first_submission))
+        {
             if old["status"] == json!("unanswered") {
                 assert_eq!(old["reason"], json!("user_cancel"));
                 break;
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "旧轮次没被中断：{submissions:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "旧轮次没被中断：{submissions:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -645,8 +833,18 @@ async fn an_unknown_when_busy_value_is_400() {
     let path = temp_db("busy-invalid");
     seed(&path, Some("catalog/model")).await;
     let app = app_for_model_resolution(&path, Some(catalog_with_default("catalog", "model")));
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping", "whenBusy": "explode"}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "非法 whenBusy 必须 400：{body}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping", "whenBusy": "explode"})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "非法 whenBusy 必须 400：{body}"
+    );
 }
 
 /// 空脚本 provider（= unconfigured/offline 的真实行为）：不许静默受理后停在 queued。
@@ -654,10 +852,17 @@ async fn an_unknown_when_busy_value_is_400() {
 async fn a_provider_with_no_answer_leaves_the_submission_unanswered_not_queued() {
     let path = temp_db("empty-provider");
     seed(&path, Some("catalog/empty-model")).await;
-    let provider = pi_ai::providers::faux::FauxProvider::new(pi_ai::providers::faux::FauxScript::new());
+    let provider =
+        pi_ai::providers::faux::FauxProvider::new(pi_ai::providers::faux::FauxScript::new());
     let app = app_with_provider(&path, provider, "empty-model");
 
-    let (status, body) = call(&app, "POST", "/v1/sessions/1/messages", Some(json!({"content": "ping"}))).await;
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/sessions/1/messages",
+        Some(json!({"content": "ping"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "实测 {body}");
     let submission = body["submissionId"].as_i64().unwrap();
 
@@ -666,11 +871,17 @@ async fn a_provider_with_no_answer_leaves_the_submission_unanswered_not_queued()
         let rows = read_rows(&path, "submissions");
         if let Some(record) = rows.iter().find(|row| row["id"] == json!(submission)) {
             if record["status"] == json!("unanswered") {
-                assert!(record["reason"].is_string(), "unanswered 必须有 reason：{record}");
+                assert!(
+                    record["reason"].is_string(),
+                    "unanswered 必须有 reason：{record}"
+                );
                 break;
             }
         }
-        assert!(tokio::time::Instant::now() < deadline, "空 provider 没收敛 submission（仍在 queued 是失败）：{rows:?}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "空 provider 没收敛 submission（仍在 queued 是失败）：{rows:?}"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
