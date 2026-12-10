@@ -224,3 +224,87 @@ fn pending_diff_before_is_head_content_and_empty_for_new_file() {
     assert_eq!(diff.before, "", "新文件 before 必须为空串");
     assert_eq!(diff.after, "brand new\n");
 }
+
+/// 2026-12-10 真机回归：一条**已暂存删除**的路径 + 一条修改，同一次提交。
+///
+/// 病根：`git add -- <已暂存删除的路径>` 是 fatal（工作区里没有这个文件），
+/// 整条命令失败 → 发布 500。现场是类别改名留下的
+/// 「旧目录删除已 stage + 新目录 untracked」，Desk 只勾其中一条。
+///
+/// 修法：add 只加工作区里真存在的路径，删除交给 `commit -- pathspec`。
+#[test]
+fn commit_takes_staged_deletion_and_modification_together() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+
+    std::fs::create_dir_all(f.root.join("类别/条目")).unwrap();
+    std::fs::write(f.root.join("类别/条目/a.md"), "a\n").unwrap();
+    std::fs::write(f.root.join("类别/条目/b.md"), "b\n").unwrap();
+    repo.commit(&["类别/条目".into()], "建条目", None).unwrap();
+
+    // 已暂存删除 + 另一处未暂存的修改（git 语句与内核一致：`add` 单条路径）。
+    std::fs::remove_file(f.root.join("类别/条目/a.md")).unwrap();
+    git(&f.root, &["add", "--", "类别/条目/a.md"]);
+    std::fs::write(f.root.join("类别/条目/b.md"), "b\nedited\n").unwrap();
+
+    let result = repo
+        .commit(
+            &["类别/条目/a.md".into(), "类别/条目/b.md".into()],
+            "删一个改一个",
+            None,
+        )
+        .unwrap();
+
+    let names = git(
+        &f.root,
+        &["show", "--pretty=format:", "--name-only", &result.commit],
+    );
+    let names: Vec<&str> = names.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        names,
+        vec!["类别/条目/a.md", "类别/条目/b.md"],
+        "删除与修改必须进同一笔提交"
+    );
+    assert_eq!(
+        git(&f.root, &["status", "--porcelain"]).trim(),
+        "",
+        "提交完不该留下半截 index 态"
+    );
+}
+
+/// 未跟踪的新条目目录：`git commit` 对 index 里没有的路径会 fatal，
+/// 所以这一条必须仍走 `add`（判据是「工作区里存在」）。
+#[test]
+fn commit_adds_untracked_entry_dir() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+
+    std::fs::create_dir_all(f.root.join("新类/新条目")).unwrap();
+    std::fs::write(f.root.join("新类/新条目/SKILL.md"), "---\nname: x\n---\n").unwrap();
+    let result = repo
+        .commit(&["新类/新条目/SKILL.md".into()], "新条目", None)
+        .unwrap();
+
+    let names = git(
+        &f.root,
+        &["show", "--pretty=format:", "--name-only", &result.commit],
+    );
+    assert_eq!(
+        names.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
+        vec!["新类/新条目/SKILL.md"],
+        "未跟踪的新文件要进提交"
+    );
+}
+
+/// 一条路径都没有变化（并发提交 / 纯 unpushed）：这是操作问题，400 说清楚，
+/// 不能把 git 的「未匹配任何 git 已知文件」当 500 回去。
+#[test]
+fn commit_of_unchanged_paths_is_a_bad_request_not_io() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+    let err = repo.commit(&["不存在的路径/x.md".into()], "空的", None).unwrap_err();
+    assert!(
+        matches!(&err, RepoError::BadRequest(_)),
+        "应当 400，得到 {err:?}"
+    );
+}

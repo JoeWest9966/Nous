@@ -644,15 +644,50 @@ fn detect_kind(root: &Path) -> String {
     String::new()
 }
 
+/// 这条路径在**工作区**里存在吗（含坏掉的符号链接）。
+///
+/// 只用来分「要不要进 `git add`」：删除的路径工作区里没有，add 它会 fatal。
+fn in_worktree(root: &Path, path: &str) -> bool {
+    root.join(path).symlink_metadata().is_ok()
+}
+
 pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&str>) -> Result<CommitResult> {
     if paths.is_empty() { return Err(RepoError::BadRequest("paths 不能为空".into())); }
     validate(root, paths)?;
 
-    // pathspec 防搭车：`--` 之后只列请求的路径，绝不 `git add .`。
-    let mut add_args = vec!["add", "--"];
     let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    add_args.extend(path_refs.iter().copied());
-    git::git_ok(root, &add_args)?;
+    // `git add` 只负责一件事：让**未跟踪**的路径进 index —— `git commit -- <pathspec>`
+    // 对 index 里没有的路径会直接 fatal（`pathspec ... did not match any file`）。
+    // 已经 tracked 的路径（修改 / 已暂存删除）不需要 add，而**多 add 会坏事**：
+    // 对「已暂存删除」的路径再 `git add --` 是 fatal（工作区里已经没有这个文件），
+    // 整条命令失败 → 一次发布 500。2026-12-10 真机踩的就是这个：
+    // 类别改名留下「旧目录删除已 stage + 新目录 untracked」，两条 unit 分属不同顶层名，
+    // Desk 只勾其中一条，提交时把那条已暂存删除的路径又塞进 `git add`。
+    //
+    // 判据只用文件系统：**路径在工作区里存在才 add**。删除（工作区没有）交给下面
+    // `commit -- pathspec`（它认 tracked 路径），改名两半（新 add、旧 commit）一提交就对。
+    // 不查 `ls-files`：已暂存删除后它对同一条路径返回空，会把删除误判成未跟踪再 add 一次。
+    // （`symlink_metadata` 而不是 `exists`：坏掉的符号链接也是 index 里能 add 的东西。）
+    let present: Vec<&str> = paths
+        .iter()
+        .filter(|path| in_worktree(root, path))
+        .map(String::as_str)
+        .collect();
+    if !present.is_empty() {
+        let mut add_args = vec!["add", "--"];
+        add_args.extend(present.iter().copied());
+        git::git_ok(root, &add_args)?;
+    }
+
+    // 全都不在了（被并发提交 / 本来就是纯 unpushed 的路径）：这是操作问题不是仓库坏了，
+    // 400 说清楚，不让 git 的「未匹配」以 500 的形式回到用户眼前。
+    if !paths.iter().any(|path| in_worktree(root, path)) {
+        let mut status_args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+        status_args.extend(path_refs.iter().copied());
+        if git::git_ok(root, &status_args)?.trim().is_empty() {
+            return Err(RepoError::BadRequest("没有可提交的改动".into()));
+        }
+    }
 
     let subject = match request_id {
         Some(id) if !id.is_empty() => format!("{message}\n\nRequest-Id: {id}"),
