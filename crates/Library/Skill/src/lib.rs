@@ -290,4 +290,3 @@ fn count_attachments(dir: &Path, depth: usize) -> usize {
     total
 }
 
-/// `categories.json` 存在就用它的词表，不写回；否则只汇总技能身上的 category。
