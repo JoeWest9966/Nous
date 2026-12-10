@@ -5288,3 +5288,37 @@ fork 从零起算），回答「这台机器花了多少」；`contextUsage` 回
    这次改造的范围翻倍。`NOUS_PRESETS` 保持独立。
 5. **旧三个仓不冻结，验收后删除**（拍板）：j1900 的 `/opt/Nous-skills` 等旧树在
    `deploy-check` 全绿后清掉，避免两份内容各自被改。
+
+## 2026-12-10 · 出网凭证按 host 注入；内容仓 origin 迁到 Gitee
+
+**决定**：`nous-repo` 里的 git 出网命令（`push` / `fetch` / `ls-remote`）统一走
+`git_auth`：按远端 **host** 命中元素库里 `kind: credential` 的包，取
+`NOUS_DATA/credentials.json` 里的值，生成一个**用完即删的 askpass**（或临时 ssh key）
+注入子进程。凭证包只是元数据（`host` / `ckind` / `insecure_tls`）进 git 仓；值不进。
+内容仓 `Nous-Library` 的 `origin` 从 GitHub 换到 Gitee 私库，GitHub 远端留作 `github` 备份。
+
+**为什么**：
+
+1. **私有仓 + 清干净环境 = 结构性必败**。`git.rs` 给每个子进程带
+   `GIT_TERMINAL_PROMPT=0` / `GIT_CONFIG_GLOBAL=/dev/null` / `stdin(null)`，一个 askpass 都没有 ——
+   `https` 私有远端只能停住等用户名，25 秒后被 kill，出口是静默的 `pushed:false`。
+   这不是「网络偶尔慢」，是**每次都会发生**，而且症状和「推成功了没变」不可区分。
+2. **按 host 而不是按仓**。同一台 `github.com` 上的私有仓共享一张凭证包；换仓不用加配置。
+   上游源（`upstream.rs`）本来就按域注入，这次是把那套机制**抽出来共用**，不是新造第二份。
+3. **值绝不出现在 argv**。askpass 脚本里只有环境变量名，值走 `command.env`；临时目录 `0700`、
+   脚本 `0700`、Drop 即删；报错文本过 `redact()`。手工把 token 写进 remote URL 的做法
+   （曾经在 `/opt/stt-proxy` 上出现过）不再有理由存在。
+4. **失败要带原因**。25 秒硬 kill 换成 `http.lowSpeedLimit=1000` + `http.lowSpeedTime=60`，
+   让 git 自己带着 stderr 退出；兜底上限提到 120 秒只作保险。客户端那边必须比它长
+   （Desk 150 秒），否则后端结论永远回不来。
+
+**代价 / 反悔点**：
+
+1. 凭证是**部署期状态**，不进仓 → 换机器 / 重装后要重建那张包（`docs/deploy.md`
+   「出网凭证」一节）。忘了配 = push 静默失败。这是有意的：值进 git 比忘配更坏。
+2. 只按 host 匹配，**同一 host 下的多账号**不支持（Gitee 一个号、GitHub 一个号这样没问题）。
+   要支持多账号就得把 host 变成 `host/owner`，那是形状变化，别悄悄加。
+3. `ckind: token` 的用户名写死 `x-access-token`（GitHub 的口径）。Gitee 这类要真用户名，
+   用 `userpass`。若将来要按 host 自动推用户名，改 `git_auth::build` 一处，别在调用点分叉。
+4. `rollback_extend` 有意**不注入**（只 `checkout`，不出网）—— 别顺手给它加 auth。
+5. GitHub 远端先留着当备份；等内容仓在 Gitee 上稳定一段、确认没有别的东西引用，再删。

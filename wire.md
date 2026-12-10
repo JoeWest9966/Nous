@@ -1377,6 +1377,17 @@ Desk 的三个编辑页（技能 / 提示词 / 扩展）共用这一副骨架：
 - 私库没装配（`NOUS_LIBRARY` 下对应 kind 目录不存在）→ 409，不退回空 200。
 - 判据见 `crates/Nous/Server/tests/resource_admin_endpoints.rs`。
 
+### POST /v1/repos/{repo}/commit
+
+body `{paths, message, request_id}` → `{commit, pushed, refs}`。`paths` 是**仓根相对**
+（`GET /v1/repos/{repo}/pending` 的 `units[].paths` 原样给回去）。
+
+- 按 pathspec 限住，**不** `git add .`：只有工作区里真在的路径才 `add`，删除 / 改名靠
+  `git commit -- <pathspec>`；`changed_paths` 既认精确路径也认**目录前缀**（porcelain 只列文件）。
+- 这些路径都没有可提交的改动 → **400**（不是 500）；仓不存在 → 404。
+- `request_id` 是幂等锚：同一锚重放回第一次的回执，不落第二条提交。
+- 只有「已提交没推」的内容不走这里 —— `POST /v1/{kind}/publish` 在没有 dirty 路径时只推。
+
 ### POST /v1/repos/{repo}/categories
 
 类别就是目录（合仓之后），所以建 / 改名 / 删类别是**目录动作**，不再是模板系统那份词表。

@@ -1490,3 +1490,28 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：`AdminStore::write_deleted` 写新位置的同时，旧文件**已存在**就同步改写同一份内容；
   名单新旧两处的语义只有 `admin.rs` 一处（`deleted_file` / `deleted_names`）。
   判据：`extension_admin_endpoints.rs::install_falls_back_to_head_when_trash_is_empty`（种了旧文件再装回）。
+
+## 2026-12-10 · 私有仓库的 push 是**结构性**必败，而且失败得一声不响
+
+- 症状：`POST /v1/skills/publish` 稳定 25 秒后回 `pushed:false`，日志里**一个字的原因都没有**；
+  同一台机器上手工带 askpass 跑 `git push` 只要 2 秒；`git ls-remote` 挂 90 秒不出声。
+- 根因：`git.rs` 给每个 git 子进程都上锁（`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_GLOBAL=/dev/null`、
+  `stdin(null)`）**且没有任何 askpass / credential helper** —— 私有 `https` 远端只能停在
+  `could not read Username` 上，直到 25 秒的 `GIT_TIMEOUT` 被 kill。而出口是 `pushed:false`，
+  于是「推成功了没变」和「根本推不了」在调用方看起来一模一样（`has_push_target()` 只查 remote 在不在）。
+- 解：`git_auth` 按 **host** 命中元素库的 `kind:credential` 包，值走临时 askpass 注入
+  （值不进 argv、临时目录用完即删），`push` / `fetch` / `ls-remote` 全带；兜底上限提到 120 秒，
+  真正的失败判据交给 `http.lowSpeedLimit=1000` / `http.lowSpeedTime=60`（git 自己带原因退出），
+  stderr 打码后进日志。
+  判据：`git_auth::tests::私有仓库按_host_找到凭证包并生成_askpass`、
+  `域比较忽略_scheme_与默认端口`、`报错里的_凭据要打码`。
+
+## 2026-12-10 · 「空闲连接被对端关了」是错判 —— 超时倒挂才是真的
+
+- 症状：Desk 点发布一分多钟没反应，客户端报 `网络：error sending request for url (…/publish)`，
+  看着像连接坏了；内核那头其实还活着。
+- 根因：客户端 10 秒总超时 < 内核 `git push` 的 25 秒兜底。**谁先不等了，报错就写成谁的视角** ——
+  `error sending request` 是 reqwest 在说「我主动断了」，不是链路报错。同期在一条 TCP 上隔
+  5–300 秒复用发请求全部成功，证明内核不收空闲连接。
+- 解：会碰 git 的端点用独立的长超时（Desk `GIT_CALL_TIMEOUT = 150s` > 内核 120 秒兜底），
+  两者要一起看；诊断先量「谁先断」，别从错误文案推断链路。

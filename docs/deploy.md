@@ -22,6 +22,35 @@
 unit 里写这四个变量就会变成两份真相 —— 要换路径只在环境里改一处；缺目录是正常状态，
 `/v1/skills` / `/v1/prompts` 仍回 `root` 字符串 + `present=false`，不会回 `null`。
 
+## 出网凭证（push / fetch / ls-remote）—— 换一台机器先配这一块
+
+内核跑 git 时**故意把环境清干净**（`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_GLOBAL=/dev/null`、
+`stdin(null)`）。私有远端因此**必须有凭证注入**，否则 `git push` 只会停在
+`could not read Username` 上直到超时 —— 症状是发布「卡一分多钟 / 静默 `pushed:false`」，
+不是网络故障（`pitfalls.md` 2026-12-10 两条）。
+
+凭证住在**元素库**里，一张包一个 host：
+
+```jsonc
+// <NOUS_ELEMENTS>/packages/gitee.json —— 元数据进 git，值不进
+{ "id": "gitee", "name": "Gitee", "kind": "credential",
+  "host": "gitee.com", "ckind": "userpass" }
+```
+
+- 值（`{user, pass}` 或裸 token）落在 `NOUS_DATA/credentials.json`（`0600`），用
+  `POST /v1/elements/packages` 写才会先 probe 再落盘；**别手工编辑那个文件**。
+- `ckind`：`userpass`（Gitee 这类要真用户名的）、`token`（用户名写死 `x-access-token`，
+  GitHub 那一路）、`ssh-key`（临时私钥，`GIT_SSH_COMMAND`）、`api-key`。
+- 匹配只按 **host**（忽略 scheme 与默认端口）：`https://gitee.com/<owner>/<repo>.git`
+  命中 `host: gitee.com`。**不要**把 token 写进 remote URL —— 它会随 `git remote -v` 泄露。
+- 换托管商 = 新建一张包 + `git remote set-url`，代码一行不改。
+- 报错里的凭据会被打码（`git_auth::redact`），日志可以放心贴。
+
+**当前生产**（j1900，2026-12-10）：内容仓 `origin` 是 Gitee 私库
+`https://gitee.com/joewest9966/Nous-Library.git`，凭证包 `elements/packages/gitee.json`；
+旧的 GitHub 远端留作 `github` 备份。j1900 直连 github.com 的吞吐实测低于 1KB/s
+（`Operation too slow … last 60 seconds`），到 gitee.com 是 0.5 秒 —— 所以内容仓走 Gitee。
+
 ## 发版清单（涨版本号时别漏第 2 条）
 
 1. `Cargo.toml` 的 workspace `version` 涨一格 + `cargo metadata --offline` 刷 `Cargo.lock`。
