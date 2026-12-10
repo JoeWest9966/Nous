@@ -542,9 +542,14 @@ async fn a_real_turn_emits_message_start_message_end_and_entry_appended_on_sse()
         if settled(&seen) || tokio::time::Instant::now() >= deadline {
             break;
         }
-        let chunk = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        // 3 秒是「有帧就该到」的判据，但两次帧之间可能是**合法**的静默：SSE 的
+        // keep-alive 节拍是 15 秒（`nous_sessions::routes` 的 `KeepAlive::interval`），
+        // CI 的慢 runner 上整轮也可能超过 3 秒才推下一帧。所以单次等待给 20 秒
+        // （> keep-alive 一段时间 + 余量），整轮的总上限仍是上面的 8 秒 deadline ——
+        // 超时只会让循环在 deadline 处退出，由后面的断言点名缺了哪一帧，不会假绿。
+        let chunk = tokio::time::timeout(Duration::from_secs(20), stream.next())
             .await
-            .expect("帧 3 秒内到")
+            .expect("20 秒内该有下一帧（keep-alive 15 秒 + 余量）")
             .expect("流不该先关")
             .expect("块可读");
         for line in String::from_utf8(chunk.to_vec()).unwrap().lines() {
