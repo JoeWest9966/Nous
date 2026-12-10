@@ -678,7 +678,13 @@ fn changed_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
-pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&str>) -> Result<CommitResult> {
+pub fn commit(
+    root: &Path,
+    paths: &[String],
+    message: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<CommitResult> {
     if paths.is_empty() { return Err(RepoError::BadRequest("paths 不能为空".into())); }
     validate(root, paths)?;
 
@@ -733,7 +739,7 @@ pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&
 
     let hash = git::git_ok(root, &["rev-parse", "HEAD"])?;
     let hash = hash.trim().to_string();
-    let pushed = git::git_push(root)?;
+    let pushed = git::git_push(root, auth)?;
     let refs = lines(&git::git_ok(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?);
     Ok(CommitResult { commit: hash, pushed, refs })
 }
@@ -955,7 +961,13 @@ pub fn project_history(root: &Path, name: &str) -> Result<Vec<ProjectHistoryItem
     Ok(items)
 }
 
-fn commit_and_push(root: &Path, pathspecs: &[&str], message: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+fn commit_and_push(
+    root: &Path,
+    pathspecs: &[&str],
+    message: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     // git mv / rm 已把变更放进 index；commit 仍按 pathspec 约束，避免无关 staged 文件搭车。
     // 注意：pathspec 里只能放「index 里有记录」的路径，否则 git 直接报未匹配。
     let subject = match request_id {
@@ -966,7 +978,7 @@ fn commit_and_push(root: &Path, pathspecs: &[&str], message: &str, request_id: O
     args.extend_from_slice(pathspecs);
     git::git_ok(root, &args)?;
     let hash = git::git_ok(root, &["rev-parse", "HEAD"])?.trim().to_string();
-    Ok(LifecycleResult { commit: hash, pushed: git::git_push(root)? })
+    Ok(LifecycleResult { commit: hash, pushed: git::git_push(root, auth)? })
 }
 
 /// index 里有没有这个路径（未发布过的新单元 = 没有）。
@@ -974,7 +986,12 @@ fn is_tracked(root: &Path, path: &str) -> Result<bool> {
     Ok(!git::git_ok(root, &["ls-files", "--", path])?.trim().is_empty())
 }
 
-pub fn archive(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+pub fn archive(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     // 合仓后条目住在类别目录里：先定位它真实住在哪儿（`<类别>/<name>`）。
     let rel = crate::entries::entry_rel(root, name)
         .ok_or_else(|| RepoError::NotFound(format!("要归档的单元不存在：{name}")))?;
@@ -996,13 +1013,13 @@ pub fn archive(root: &Path, name: &str, request_id: Option<&str>) -> Result<Life
     if is_tracked(root, &rel)? {
         // 已跟踪：mv 会同时 stage「删除旧路径 + 新增 .archive 路径」，两条都在 index 里。
         git::git_ok(root, &["mv", &rel, &format!(".archive/{name}")])?;
-        commit_and_push(root, &[&rel, &format!(".archive/{name}")], &message, request_id)
+        commit_and_push(root, &[&rel, &format!(".archive/{name}")], &message, request_id, auth)
     } else {
         // 建完没发布的项目在 index 里一条记录都没有：`git mv` 报「源目录为空」，
         // 而且 pathspec 放 `rel` 也会报未匹配 —— 直接改名 + 只提交新路径。
         std::fs::rename(&safe, &target).map_err(|e| RepoError::Io(format!("改名失败：{e}")))?;
         git::git_ok(root, &["add", "-A", "--", &format!(".archive/{name}")])?;
-        commit_and_push(root, &[&format!(".archive/{name}")], &message, request_id)
+        commit_and_push(root, &[&format!(".archive/{name}")], &message, request_id, auth)
     }
 }
 
@@ -1044,7 +1061,12 @@ fn clear_archive_origin(dir: &Path) -> Result<()> {
     std::fs::write(&manifest, text).map_err(|e| RepoError::Io(e.to_string()))
 }
 
-pub fn restore(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+pub fn restore(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     let archived = format!(".archive/{name}");
     if !root.join(&archived).is_dir() {
         return Err(RepoError::NotFound(format!("没有归档单元：{name}")));
@@ -1059,7 +1081,7 @@ pub fn restore(root: &Path, name: &str, request_id: Option<&str>) -> Result<Life
     if is_tracked(root, &archived)? {
         git::git_ok(root, &["mv", &archived, &target])?;
         clear_archive_origin(&root.join(&target))?;
-        commit_and_push(root, &[&target, &archived], &message, request_id)
+        commit_and_push(root, &[&target, &archived], &message, request_id, auth)
     } else {
         if let Some(parent) = root.join(&target).parent() {
             std::fs::create_dir_all(parent).map_err(|e| RepoError::Io(e.to_string()))?;
@@ -1068,11 +1090,16 @@ pub fn restore(root: &Path, name: &str, request_id: Option<&str>) -> Result<Life
             .map_err(|e| RepoError::Io(format!("改名失败：{e}")))?;
         clear_archive_origin(&root.join(&target))?;
         git::git_ok(root, &["add", "-A", "--", &target])?;
-        commit_and_push(root, &[&target], &message, request_id)
+        commit_and_push(root, &[&target], &message, request_id, auth)
     }
 }
 
-pub fn purge(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+pub fn purge(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     let archived = format!(".archive/{name}");
     if !root.join(&archived).is_dir() {
         return Err(RepoError::NotFound(format!("没有归档单元：{name}")));
@@ -1080,12 +1107,12 @@ pub fn purge(root: &Path, name: &str, request_id: Option<&str>) -> Result<Lifecy
     let message = format!("purge: {name}");
     if is_tracked(root, &archived)? {
         git::git_ok(root, &["rm", "-r", "-q", "--", &archived])?;
-        commit_and_push(root, &[&archived], &message, request_id)
+        commit_and_push(root, &[&archived], &message, request_id, auth)
     } else {
         // 归档时没进过 index 的目录：盘上删掉就行，没有提交可做。
         std::fs::remove_dir_all(root.join(&archived)).map_err(|e| RepoError::Io(format!("删除失败：{e}")))?;
         let hash = git::git_ok(root, &["rev-parse", "HEAD"])?.trim().to_string();
-        Ok(LifecycleResult { commit: hash, pushed: git::git_push(root)? })
+        Ok(LifecycleResult { commit: hash, pushed: git::git_push(root, auth)? })
     }
 }
 
@@ -1131,7 +1158,11 @@ fn has_commits(root: &Path) -> Result<bool> {
 }
 
 /// 写 / 删一条路径，再提交它（写一次提交一次）；同一个 `requestId` 只做一次。
-pub fn write_and_commit(root: &Path, input: WriteCommit<'_>) -> Result<WriteCommitResult> {
+pub fn write_and_commit(
+    root: &Path,
+    input: WriteCommit<'_>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<WriteCommitResult> {
     // 幂等：这条 requestId 已经提交过 = 上次的写入就是结果，重放一个字节都不碰。
     if let Some(request_id) = input.request_id.filter(|id| !id.is_empty()) {
         if find_request_id(root, request_id)?.is_some() {
@@ -1171,7 +1202,7 @@ pub fn write_and_commit(root: &Path, input: WriteCommit<'_>) -> Result<WriteComm
         return Ok(WriteCommitResult { etag, commit: None, replay: false });
     }
 
-    let commit = match commit(root, std::slice::from_ref(&path), input.message, input.request_id) {
+    let commit = match commit(root, std::slice::from_ref(&path), input.message, input.request_id, auth) {
         Ok(commit) => commit,
         Err(error) => {
             // **提交失败 = 这次什么也没发生**：把内容和索引都还原回去，再把错误交出去。

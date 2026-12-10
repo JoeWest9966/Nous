@@ -7,6 +7,7 @@
 
 pub mod avatar;
 pub mod credentials;
+mod git_auth;
 mod entries;
 mod error;
 mod files;
@@ -44,7 +45,7 @@ pub use variants::{
 pub use views::{ArchivedUnit, Diff, EntryDraft, PendingUnit, RepoStatus};
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// 一个私库工作树。所有写操作经同一把仓根锁串行；不同 `Repo` 实例互不阻塞。
@@ -54,6 +55,17 @@ pub struct Repo {
     /// 归档操作的第二把锁（与写锁不交叉，统一由 `with_write` 取锁）。
     _archive_lock: Arc<Mutex<()>>,
     _locks: Arc<Mutex<HashMap<std::path::PathBuf, Arc<Mutex<()>>>>>,
+    /// 私有仓库出网要的凭证住在哪：`data`（值 0600）+ `elements`（包元数据 host/ckind）。
+    ///
+    /// `None` = 没装配（测试、单机本地仓）：行为与以前逐字一致，一个字节都不变。
+    credential_home: Option<CredentialHome>,
+}
+
+/// 凭证的两个根（`data/credentials.json` 与元素库 `packages/`）。
+#[derive(Debug, Clone)]
+struct CredentialHome {
+    data: PathBuf,
+    elements: PathBuf,
 }
 
 impl Repo {
@@ -70,7 +82,29 @@ impl Repo {
             write_lock: Arc::new(Mutex::new(())),
             _archive_lock: Arc::new(Mutex::new(())),
             _locks: Arc::new(Mutex::new(HashMap::new())),
+            credential_home: None,
         })
+    }
+
+    /// 装上凭证根：从此这个私库的 `push` / `fetch` / `ls-remote` 会按**远端 host**
+    /// 去元素库里找凭证包（私有仓库没有这一步就永远停在 `could not read Username`）。
+    ///
+    /// 装不上（路径不对）不算错误：匿名仓库照旧能用，只是私有仓库推不上去。
+    pub fn with_credentials(mut self, data: impl AsRef<Path>, elements: impl AsRef<Path>) -> Self {
+        self.credential_home = Some(CredentialHome {
+            data: data.as_ref().to_path_buf(),
+            elements: elements.as_ref().to_path_buf(),
+        });
+        self
+    }
+
+    /// 这一次出网该带哪份凭证：`None` = 不用带（没装配 / 没远端 / 没凭据包）。
+    ///
+    /// **按 host 匹配**，因为私库的远端不是在凭证包里配的，只是 URL。
+    fn git_auth(&self) -> Result<Option<git_auth::GitAuth>> {
+        let Some(home) = &self.credential_home else { return Ok(None) };
+        let Some(url) = self.remote_url()? else { return Ok(None) };
+        git_auth::for_url(&url, &home.data, &home.elements)
     }
 
     pub fn root(&self) -> &Path {
@@ -103,7 +137,8 @@ impl Repo {
 
     pub fn commit(&self, paths: &[String], message: &str, request_id: Option<&str>) -> Result<CommitResult> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        publish::commit(&self.root, paths, message, request_id)
+        let auth = self.git_auth()?;
+        publish::commit(&self.root, paths, message, request_id, auth.as_ref())
     }
 
     /// 同一个 `requestId` 提交过没有？有就给那条提交的 hash（幂等回执的判据）。
@@ -120,13 +155,15 @@ impl Repo {
     /// 内容与盘上一致时不制造空提交（回 `commit: None`），也不假装写了什么。
     pub fn write_and_commit(&self, input: WriteCommit<'_>) -> Result<WriteCommitResult> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        publish::write_and_commit(&self.root, input)
+        let auth = self.git_auth()?;
+        publish::write_and_commit(&self.root, input, auth.as_ref())
     }
 
     /// 把已 commit 未 push 的提交推上去（``sync``）。无远端返回 `Pushed::Unknown`。
     pub fn sync(&self) -> Result<Pushed> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        git::git_push(&self.root)
+        let auth = self.git_auth()?;
+        git::git_push(&self.root, auth.as_ref())
     }
 
     pub fn status(&self) -> Result<RepoStatus> {
@@ -196,17 +233,20 @@ impl Repo {
 
     pub fn archive(&self, name: &str, request_id: Option<&str>) -> Result<publish::LifecycleResult> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        publish::archive(&self.root, name, request_id)
+        let auth = self.git_auth()?;
+        publish::archive(&self.root, name, request_id, auth.as_ref())
     }
 
     pub fn restore(&self, name: &str, request_id: Option<&str>) -> Result<publish::LifecycleResult> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        publish::restore(&self.root, name, request_id)
+        let auth = self.git_auth()?;
+        publish::restore(&self.root, name, request_id, auth.as_ref())
     }
 
     pub fn purge(&self, name: &str, request_id: Option<&str>) -> Result<publish::LifecycleResult> {
         let _guard = self.write_lock.lock().map_err(|_| RepoError::LockPoisoned)?;
-        publish::purge(&self.root, name, request_id)
+        let auth = self.git_auth()?;
+        publish::purge(&self.root, name, request_id, auth.as_ref())
     }
 
     /// 归档区（`.archive/`）里的单元名。写端点早就有（archive / restore / purge），

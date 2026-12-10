@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{RepoError, Result};
+use crate::git_auth::GitAuth;
 use crate::files::safe_path;
 use crate::git;
 
@@ -1378,100 +1379,25 @@ impl Upstream {
         Ok(Some(self.auth_env(&spec, &secret)?))
     }
 
-    /// 把一份值变成一个「只管这一次 git」的临时候命目录 + 环境变量。
+    /// 把一份值变成「只管这一次 git」的临时候命目录 + 环境变量。
     ///
-    /// **值不进 argv**：https 走 `GIT_ASKPASS` 脚本（脚本从 env 读），ssh 走临时 key 文件
-    /// （路径进 `GIT_SSH_COMMAND`，key 内容不进去）。Drop 即删。
+    /// 实现搬去了 [`crate::git_auth`]：私库自己的推送也要用同一套（私有仓库
+    /// 没有凭证就永远推不上去），两份实现只会慢慢走歪。
     fn auth_env(
         &self,
         spec: &crate::credentials::Spec,
         secret: &serde_json::Value,
     ) -> Result<GitAuth> {
-        let mut config = Vec::new();
-        if spec.insecure_tls && !spec.host.starts_with("http://") {
-            // 按域信任自签证书：只对这一条 `https://<host>/` 关校验，不是全局关 TLS
-            //（明文 `http://` 的 host 没有证书可关，别写一条没意义的 `-c`）。
-            let host = spec.host.trim_end_matches('/');
-            let base = if host.starts_with("http://") || host.starts_with("https://") {
-                format!("{host}/")
-            } else {
-                format!("https://{host}/")
-            };
-            config.push(format!("http.{base}.sslVerify=false"));
-        }
-        if spec.kind == crate::credentials::CredentialKind::SshKey {
-            let dir = TempFiles::new(&self.data)?;
-            let key = dir.0.join("id_key");
-            let mut text = secret.as_str().unwrap_or_default().to_string();
-            if !text.ends_with('\n') {
-                text.push('\n');
-            }
-            fs::write(&key, text).map_err(|e| RepoError::Io(format!("临时 key 写不了：{e}")))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&key, fs::Permissions::from_mode(0o600))
-                    .map_err(|e| RepoError::Io(format!("临时 key 权限设不了：{e}")))?;
-            }
-            let known_hosts = dir.0.join("known_hosts");
-            fs::write(&known_hosts, "").map_err(|e| RepoError::Io(e.to_string()))?;
-            let command = format!(
-                "ssh -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={}",
-                sh_quote(&key.to_string_lossy()),
-                sh_quote(&known_hosts.to_string_lossy()),
-            );
-            return Ok(GitAuth {
-                config,
-                env: vec![("GIT_SSH_COMMAND".to_string(), command)],
-                _dir: Some(dir),
-            });
-        }
-
-        let (username, password) = match spec.kind {
-            crate::credentials::CredentialKind::UserPass => (
-                secret.get("user").and_then(serde_json::Value::as_str).unwrap_or_default(),
-                secret.get("pass").and_then(serde_json::Value::as_str).unwrap_or_default(),
-            ),
-            // GitHub 这一路认任意非空 user + token 当密码；API 源的 token 也走同一个形状。
-            _ => ("x-access-token", secret.as_str().unwrap_or_default()),
-        };
-        let dir = TempFiles::new(&self.data)?;
-        let askpass = dir.0.join("askpass.sh");
-        fs::write(
-            &askpass,
-            "#!/bin/sh\n\
-             # nous credential（每次出网临时生成，用完即删）。\
-             值只从环境变量读，不进 argv、不进日志。\n\
-             case \"$1\" in *ser*|*Ser*) printf '%s\\n' \"$NOUS_GIT_USERNAME\" ;; *) printf '%s\\n' \"$NOUS_GIT_PASSWORD\" ;; esac\n",
-        )
-        .map_err(|e| RepoError::Io(format!("临时 askpass 写不了：{e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700))
-                .map_err(|e| RepoError::Io(format!("临时 askpass 权限设不了：{e}")))?;
-        }
-        Ok(GitAuth {
-            config,
-            env: vec![
-                ("GIT_ASKPASS".to_string(), askpass.to_string_lossy().into_owned()),
-                ("NOUS_GIT_USERNAME".to_string(), username.to_string()),
-                ("NOUS_GIT_PASSWORD".to_string(), password.to_string()),
-            ],
-            _dir: Some(dir),
-        })
+        crate::git_auth::build(spec, secret, &self.data)
     }
 
     /// 一次「可能带凭证」的 git 调用：`-c` 配置拼在参数前面，环境变量交给 `git_with`。
     fn git_ok_auth(&self, auth: Option<&GitAuth>, root: &Path, args: &[&str]) -> Result<String> {
         let Some(auth) = auth else { return git::git_ok(root, args) };
-        let mut full: Vec<&str> = Vec::with_capacity(auth.config.len() * 2 + args.len());
-        for item in &auth.config {
-            full.push("-c");
-            full.push(item);
-        }
-        full.extend_from_slice(args);
-        git::git_ok_with(root, &full, &auth.env)
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let full = auth.args(&owned);
+        let full_refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        git::git_ok_with(root, &full_refs, &auth.env)
     }
 
     /// 凭证问题的统一出口：`auth-failed` + 记一次健康证据（不会自愈，一次就判死；
@@ -2370,43 +2296,6 @@ fn mentions_word(text: &str, word: &str) -> bool {
 }
 
 /// #103：一次出网 git 的凭证上下文。临时文件都在 `data/.auth/` 下，最后一份引用消失即删。
-struct GitAuth {
-    /// 追加给 git 的 `-c` 配置（自签证书按域放行）。
-    config: Vec<String>,
-    env: Vec<(String, String)>,
-    /// 临时目录的所有权：删掉 askpass / key / known_hosts。
-    _dir: Option<TempFiles>,
-}
-
-/// 一个用完即删的目录（不引 `tempfile` 作为运行依赖）。
-struct TempFiles(PathBuf);
-
-impl TempFiles {
-    fn new(data: &Path) -> Result<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = data.join(".auth").join(format!("p{}-{n}", std::process::id()));
-        fs::create_dir_all(&dir).map_err(|e| RepoError::Io(format!("凭证临时目录建不了：{e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
-        Ok(Self(dir))
-    }
-}
-
-impl Drop for TempFiles {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `GIT_SSH_COMMAND` 是 shell 串：路径里有空格 / 引号得先包起来。
-fn sh_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
 /// #105：根目录的协议文件候选（不区分大小写，只看文件名不看位置）。
 fn is_license_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();

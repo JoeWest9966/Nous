@@ -17,6 +17,9 @@ use nous_repo::Repo;
 
 /// 生产装配：从 `nous_env` 的六条路径解析（不另读环境变量）。
 pub fn from_env() -> std::collections::BTreeMap<String, Arc<Repo>> {
+    // 私有仓库出网要凭证：值在 `NOUS_DATA/credentials.json`，host/ckind 在元素库里。
+    // 两个根都拿不到就退回匿名行为（单机本地仓照旧能用，只是私有远端推不上去）。
+    let credential_home = nous_env::data_root().map(|data| (data, nous_env::ELEMENTS.resolve()));
     let mut map = std::collections::BTreeMap::new();
     for (name, path) in [
         ("presets", nous_env::PRESETS.resolve()),
@@ -27,6 +30,10 @@ pub fn from_env() -> std::collections::BTreeMap<String, Arc<Repo>> {
         ("elements", nous_env::ELEMENTS.resolve()),
     ] {
         if let Ok(repo) = Repo::open(&path) {
+            let repo = match &credential_home {
+                Some((data, elements)) => repo.with_credentials(data, elements),
+                None => repo,
+            };
             map.insert(name.to_string(), Arc::new(repo));
         }
     }
