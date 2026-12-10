@@ -142,27 +142,38 @@ fn categories_deduplicate_across_skills() {
     for skill in &scanned.skills {
         assert_eq!(skill.category, vec!["工具/搜索".to_string()], "类别 = 目录");
     }
-    assert_eq!(scanned.categories.len(), 1, "同一类别挂两个技能只留一条");
-    assert!(scanned.categories.iter().filter(|c| *c == "工具/搜索").count() == 1);
+    // 类别就是目录：`工具/搜索` 与它的父级 `工具` 都在清单里（树要能逐层走），各自只一条。
+    assert_eq!(
+        scanned.categories,
+        vec!["工具".to_string(), "工具/搜索".to_string()],
+        "父在子前、同一类别挂两个技能只留一条"
+    );
 }
 
-/// 判据 4 续：`categories.json` 存在时词表取它（零计数类别保留），不写回。
+/// 判据 4 续：根目录那份 `categories.json` 是**化石**，读都不读 —— 类别只看目录。
+///
+/// 症状（2026-12-10 真机）：文件里留着迁移前的 `写作` / `写作/长文`，盘上早就没有那两个
+/// 目录了。旧实现把文件当词表，于是界面上出现点开必空的幽灵类别；反过来，刚 `add` 出来的
+/// 空目录因为不在文件里，看不见。一份清单两个来源就是这个下场。
 #[test]
-fn categories_file_is_read_but_never_written() {
+fn legacy_categories_file_is_ignored_and_never_written() {
     let dir = tempfile::tempdir().unwrap();
-    let vocab = dir.path().join("categories.json");
-    std::fs::write(&vocab, r#"["写作", "空类别"]"#).unwrap();
-    let before = std::fs::read(&vocab).unwrap();
+    let fossil = dir.path().join("categories.json");
+    std::fs::write(&fossil, r#"{"v":1,"categories":["写作","写作/长文"]}"#).unwrap();
+    let before = std::fs::read(&fossil).unwrap();
     let skill = dir.path().join("工具/搜索/one");
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(skill.join("SKILL.md"), "---\nname: x\n---\n").unwrap();
+    // 空目录也是类别。
+    std::fs::create_dir_all(dir.path().join("空类别")).unwrap();
 
     let scanned = scan(dir.path());
-    assert_eq!(scanned.categories.len(), 3, "词表 = 文件 + 技能目录类别的并集");
-    for wanted in ["工具/搜索", "写作", "空类别"] {
-        assert!(scanned.categories.iter().any(|c| c == wanted), "词表缺 {wanted}");
-    }
-    assert_eq!(std::fs::read(&vocab).unwrap(), before, "categories.json 是只读的");
+    assert_eq!(
+        scanned.categories,
+        vec!["工具".to_string(), "工具/搜索".to_string(), "空类别".to_string()],
+        "只看盘：化石文件里的 `写作` 不许复活，空目录要在"
+    );
+    assert_eq!(std::fs::read(&fossil).unwrap(), before, "化石一个字都不动");
 }
 
 /// 判据 5：tracked 本票不判定 —— 所有条目都是 null，不是 false。

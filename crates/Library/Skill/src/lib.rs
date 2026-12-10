@@ -107,7 +107,10 @@ pub fn scan(root: &Path) -> SkillScan {
     let mut skills = Vec::new();
     walk_skills(root, "", 0, nous_env::max_category_depth(), &mut skills);
     skills.sort_by(|a, b| a.name.cmp(&b.name));
-    let categories = collect_categories(&skills, root);
+    // 类别 = 盘上的目录（**含空目录**）。别按条目反推：刚建出来的空类别会因此看不见，
+    // 用户点了「加类别」以为没生效（2026-12-10 真机）。`category_dirs` 与
+    // `POST /v1/repos/{repo}/categories` 的回包同一份判据，两边不会各说一套。
+    let categories = nous_repo::category_dirs(root);
     SkillScan { skills, categories }
 }
 
@@ -288,27 +291,3 @@ fn count_attachments(dir: &Path, depth: usize) -> usize {
 }
 
 /// `categories.json` 存在就用它的词表，不写回；否则只汇总技能身上的 category。
-fn collect_categories(skills: &[SkillEntry], root: &Path) -> Vec<String> {
-    let mut seen = Vec::new();
-    let file = root.join("categories.json");
-    if let Ok(text) = fs::read_to_string(&file) {
-        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) {
-            for item in items {
-                if let Some(name) = item.as_str() {
-                    if !seen.contains(&name.to_string()) {
-                        seen.push(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    for skill in skills {
-        for category in &skill.category {
-            if !seen.contains(category) {
-                seen.push(category.clone());
-            }
-        }
-    }
-    seen.sort();
-    seen
-}

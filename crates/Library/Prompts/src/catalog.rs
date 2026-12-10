@@ -1,6 +1,5 @@
 //! 私库目录的只读扫描：`PROMPT.md` + `nous.json` + 根目录 `settings.json`。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -145,15 +144,12 @@ pub fn catalog_value(root: &Path) -> Value {
             "problem": if entry.problem.is_empty() { Value::Null } else { Value::String(entry.problem.clone()) },
         }));
     }
-    let mut categories: BTreeMap<String, ()> = BTreeMap::new();
-    for entry in &catalog.entries {
-        for category in &entry.category {
-            categories.insert(category.clone(), ());
-        }
-    }
+    // 类别 = 盘上的目录（含空目录）—— 与技能同一份判据（`nous_repo::category_dirs`）。
+    // 按条目反推会让「刚建出来的空类别」看不见（2026-12-10 真机）。
+    let categories = nous_repo::category_dirs(root);
     let mut body = serde_json::json!({
         "default": catalog.default,
-        "categories": categories.keys().collect::<Vec<_>>(),
+        "categories": categories,
         "prompts": prompts,
     });
     if let Some(default) = catalog.default.as_deref() {
