@@ -255,9 +255,18 @@ fn commit_takes_staged_deletion_and_modification_together() {
         )
         .unwrap();
 
+    // `core.quotepath` 默认开着：中文路径会被转成八进制转义（`"\347..."`）。
+    // 这是**测试的读法**问题，不是提交内容的问题 —— 关掉再读。
     let names = git(
         &f.root,
-        &["show", "--pretty=format:", "--name-only", &result.commit],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--pretty=format:",
+            "--name-only",
+            &result.commit,
+        ],
     );
     let names: Vec<&str> = names.lines().filter(|l| !l.trim().is_empty()).collect();
     assert_eq!(
@@ -280,14 +289,25 @@ fn commit_adds_untracked_entry_dir() {
     let repo = Repo::open(&f.root).unwrap();
 
     std::fs::create_dir_all(f.root.join("新类/新条目")).unwrap();
-    std::fs::write(f.root.join("新类/新条目/SKILL.md"), "---\nname: x\n---\n").unwrap();
+    std::fs::write(
+        f.root.join("新类/新条目/SKILL.md"),
+        "---\nname: x\ndescription: 测试条目\n---\n",
+    )
+    .unwrap();
     let result = repo
         .commit(&["新类/新条目/SKILL.md".into()], "新条目", None)
         .unwrap();
 
     let names = git(
         &f.root,
-        &["show", "--pretty=format:", "--name-only", &result.commit],
+        &[
+            "-c",
+            "core.quotepath=false",
+            "show",
+            "--pretty=format:",
+            "--name-only",
+            &result.commit,
+        ],
     );
     assert_eq!(
         names.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>(),
