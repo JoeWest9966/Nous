@@ -2,8 +2,12 @@
 # 在 j1900 上装 / 升 / 卸 **第二个内核实例**：box 分支的产物，端口 4799。
 #
 #   scripts/deploy-box.sh                        装或升级（幂等：同 sha 再跑什么都不做）
+#   scripts/deploy-box.sh --token                只打印这个实例的 token（贴进客户端的 desktop.toml）
 #   scripts/deploy-box.sh --uninstall            停服务 + 摘 unit + 删 /opt/nous-app-box
 #   NOUS_APP_BIN=/path/nous-app scripts/deploy-box.sh   用现成产物（CI 下载的那份）
+#
+# **这个实例的 token 与生产那一份不是同一个**：两个实例各有一把，混用就是 401。
+# 装完脚本会把 token 打出来，客户端 `desktop.toml` 里那行 `token = "…"` 就抄它。
 #
 # 与生产那一个（nous-app.service，4789，/opt/nous-app，/var/lib/nous）**完全并列**：
 # - 不同的 unit、端口、产物目录、数据目录、token；
@@ -33,6 +37,7 @@ usage() {
 	cat <<'EOF'
 用法：
   scripts/deploy-box.sh                 装或升级（幂等）
+  scripts/deploy-box.sh --token         只打印 token（这个实例自己的那一把）
   scripts/deploy-box.sh --uninstall     停服务 + 摘 unit + 删 /opt/nous-app-box（数据留着）
 
 环境：
@@ -47,6 +52,7 @@ info() { printf '→ %s\n' "$*"; }
 for arg in "$@"; do
 	case "$arg" in
 		--uninstall) MODE=uninstall ;;
+		--token) MODE=token ;;
 		-h|--help) usage; exit 0 ;;
 		*) usage; exit 2 ;;
 	esac
@@ -59,6 +65,12 @@ remote() {
 	for a in "$@"; do cmd="$cmd$(q_ "$a") "; done
 	ssh -o BatchMode=yes "$HOST" "sudo -n -- $cmd"
 }
+
+if [ "$MODE" = token ]; then
+	# 只读远端那一份，不部署、不重启。
+	ssh -o BatchMode=yes "$HOST" "sudo -n -- cat $TOKEN_PATH" || die "读不到 $TOKEN_PATH（先跑一次不带参数的部署）"
+	exit 0
+fi
 
 if [ "$MODE" = uninstall ]; then
 	info "停 $UNIT_NAME 并摘 unit（数据 $DATA_DIR 留着）"
@@ -113,4 +125,9 @@ for _ in 1 2 3 4 5 6; do
 	sleep 3
 done
 [ "$ok" = 1 ] || die "4799 上的 /v1/device 没有回话：ssh $HOST journalctl -u $UNIT_NAME -n 50"
+# token 直接打出来：混用生产那一把就是 401，而 401 从客户端那边看不出是谁的错。
+printf '\n客户端 desktop.toml（便携包放在 nousdesk 同一个目录）：\n'
+printf '  host = "http://<j1900 的地址>:4799"\n'
+printf '  token = "%s"\n' "$(ssh -o BatchMode=yes "$HOST" "sudo -n -- cat $TOKEN_PATH" 2>/dev/null)"
+printf '  # 与生产那一把不是同一个：抄错了就是 401\n'
 info "完成。实例：$UNIT_NAME @ 0.0.0.0:4799（数据 $DATA_DIR）"
