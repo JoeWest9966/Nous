@@ -1,6 +1,6 @@
 name = "Box"
 vendor = "Nous"
-version = "0.1.6"   # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.1.8"   # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
                     # 0.1.6：自指的代价（docs/plugin-versions.md 那段）—— 每动一次插件/清单，
                     #        考古就再涨一格；照规则 8 老实涨，不为了让它不涨去藏改动
                     # 0.1.4：考古结论（按 git 痕迹机械推出来的是 0.1.4，判据要求盘上不低于它）
