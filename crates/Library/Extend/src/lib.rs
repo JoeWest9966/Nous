@@ -37,7 +37,9 @@ pub mod spawn;
 pub mod state;
 pub mod wraps;
 
-pub use admin::{AdminStore, CreateOptions, DuplicateOptions, HeadRestore, REPO_DELETED_FILE};
+pub use admin::{
+    deleted_file, AdminStore, CreateOptions, DuplicateOptions, HeadRestore, REPO_DELETED_FILE,
+};
 pub use audit::{ExtensionState, EXT_DOC_KIND};
 pub use clock::SystemClock;
 pub use config::{HandleValue, Isolation, Limits, RuntimeConfig};

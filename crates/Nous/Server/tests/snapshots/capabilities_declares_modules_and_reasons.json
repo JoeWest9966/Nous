@@ -43,13 +43,13 @@
     },
     {
       "name": "env",
-      "version": "0.3.4",
+      "version": "0.4.0",
       "kind": "编译期",
       "layer": "platform",
       "required": true,
       "crate": "`nous-env`",
       "vendor": "Nous",
-      "description": "契约；实现见 `env-local` / `env-ssh`。`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_PRESETS` / `NOUS_EXTEND` 一处解析，unit 不写；写回私库归 `skills-admin` / `Presets-Admin`。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环）",
+      "description": "契约；实现见 `env-local` / `env-ssh`。`NOUS_LIBRARY`（内容仓根）+ `NOUS_PRESETS` / `NOUS_TRIGGERS` / `NOUS_ELEMENTS` 一处解析，unit 不写；三个旧变量 `NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_EXTEND` 已删除（2026-12-08 合仓）。自带 `GET /v1/fs/dirs`（远端分支是宿主能力 trait：`nous-env-ssh` 的 requires 里有本 crate，反向依赖会成环）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
@@ -77,6 +77,7 @@
         "POST /v1/repos/:repo/rollback",
         "POST /v1/repos/:repo/commit",
         "GET /v1/repos/:repo/archive",
+        "POST /v1/repos/:repo/categories",
         "POST /v1/repos/:repo/archive",
         "POST /v1/repos/:repo/restore",
         "POST /v1/repos/:repo/purge",
@@ -176,7 +177,7 @@
       "required": false,
       "crate": "`library-skill`",
       "vendor": "Library",
-      "description": "默认根 `NOUS_SKILLS=/opt/Nous-skills`（#63，路径解析归 `env`）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`）",
+      "description": "默认根 `<NOUS_LIBRARY>/Skill`（#63；2026-12-08 合仓后不再是独立仓）；`SKILL.md` frontmatter / 附件 / 类别词表解析仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Prompts` / `Extend` 共用同一份；不 spawn git（发布走 `nous-repo`）",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [
@@ -339,7 +340,7 @@
       "required": true,
       "crate": "`nous-prompts`",
       "vendor": "Library",
-      "description": "默认根 `NOUS_PROMPTS=/opt/Nous-prompts`（#72，路径解析归 `env`）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点",
+      "description": "默认根 `<NOUS_LIBRARY>/Prompt`（#72；2026-12-08 合仓后不再是独立仓）；`PROMPT.md` + `nous.json` + `settings.json` 的只读扫描与纯 `render()` 仍在 `lib.rs`；盘面规矩（名字 / 路径校验、递归清单、骨架落盘、发布）在 `nous_repo::entries`，与 `Skill` / `Extend` 共用同一份；`RepoError → 状态码` 的翻译在 `nous_repo::Refusal`（HTTP 回包壳在 `nous_routes::HttpRefusal`）；自带 7 条 `/v1/prompts*` 端点",
       "enabledSource": "manifest",
       "enabled": true,
       "endpoints": [

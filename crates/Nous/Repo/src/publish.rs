@@ -176,7 +176,10 @@ fn validate(root: &Path, paths: &[String]) -> Result<()> {
                 match serde_json::from_str::<serde_json::Value>(&content) {
                     Err(_) => Some(("nous.json".into(), "不是合法 JSON".into())),
                     Ok(v) => {
-                        let missing: Vec<&str> = ["name", "description", "prompt"]
+                        // 提示词清单的真实形状是 `{name, summary, category}`（`Skeleton::prompt`）；
+                        // 旧闸抄的是另一套字段（`description` / `prompt`），合仓后 untracked 目录
+                        // 不再折叠，这条错误闸第一次真的跑起来，把每次发布都挡成 400。
+                        let missing: Vec<&str> = ["name", "summary"]
                             .into_iter().filter(|k| v.get(k).is_none()).collect();
                         if missing.is_empty() { None }
                         else { Some(("nous.json".into(), format!("缺字段：{}", missing.join(", ")))) }
@@ -211,9 +214,21 @@ fn validate(root: &Path, paths: &[String]) -> Result<()> {
                         if declared != dir_name {
                             Some(("name".into(), format!("name 必须等于目录名 {dir_name}")))
                         } else {
+                            // `entry` 只有**源码入口**（`index.js` / `src/x.js`）才要求在
+                            // 条目目录里存在；原生扩展的 entry 是产物二进制名（`exts-nous`），
+                            // 它在数据根的 artifacts 里，不在源码目录 —— 拿它当源码文件查
+                            // 会把每一条原生扩展的发布都挡成 400（合仓后 -uall 把这条旧闸
+                            // 从「未跟踪目录折叠」的遮蔽里露了出来）。
                             let entry = v.get("entry").and_then(|e| e.as_str()).unwrap_or("index.js");
-                            if full.parent().unwrap().join(entry).is_file() { None }
-                            else { Some(("entry".into(), format!("入口文件不存在：{entry}"))) }
+                            let source_entry = entry.ends_with(".js")
+                                || entry.ends_with(".ts")
+                                || entry.ends_with(".mjs")
+                                || entry.contains('/');
+                            if !source_entry || full.parent().unwrap().join(entry).is_file() {
+                                None
+                            } else {
+                                Some(("entry".into(), format!("入口文件不存在：{entry}")))
+                            }
                         }
                     }
                 }
@@ -608,35 +623,123 @@ fn trigger_manifest_issue(full: &Path) -> Option<(String, String)> {
         .map(|issue| (issue.field, issue.problem))
 }
 
+/// 这条内容仓根是哪一种内容：内容闸（`validate`）按它挑规矩。
+///
+/// 2026-12-08 合仓后目录名是 `Skill` / `Prompt` / `Extension`（单数、含大写），
+/// 老形状（`Nous-skills` 这类）还得认一段时间 —— 先精确匹配新目录，再退回包含匹配。
 fn detect_kind(root: &Path) -> String {
     let name = root.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let exact = match name.as_str() {
+        "skill" => Some("skills"),
+        "prompt" => Some("prompts"),
+        "extension" => Some("extend"),
+        _ => None,
+    };
+    if let Some(kind) = exact {
+        return kind.to_string();
+    }
     for kind in ["presets", "skills", "prompts", "extend", "trigger"] {
         if name.contains(kind) { return kind.to_string(); }
     }
     String::new()
 }
 
-pub fn commit(root: &Path, paths: &[String], message: &str, request_id: Option<&str>) -> Result<CommitResult> {
+/// 这条路径在**工作区**里存在吗（含坏掉的符号链接）。
+///
+/// 只用来分「要不要进 `git add`」：删除的路径工作区里没有，add 它会 fatal。
+fn in_worktree(root: &Path, path: &str) -> bool {
+    root.join(path).symlink_metadata().is_ok()
+}
+
+/// 这些路径里，盘上（工作区 + index）还有变化的那些 —— 按**调用方给的顺序**保留。
+///
+/// 一条 `git status --porcelain -- <paths>` 同时覆盖未跟踪 / 改动 / 删除，而历史提交里
+/// 的旧路径（`unpushed` 单元的 `paths[]`）不会出现在输出里 —— 这正是要剔除的那一类。
+fn changed_paths(root: &Path, paths: &[&str]) -> Result<Vec<String>> {
+    let mut args = vec!["status", "--porcelain", "--untracked-files=all", "--"];
+    args.extend(paths.iter().copied());
+    let porcelain = git::git_ok(root, &args)?;
+    let hits: Vec<String> = porcelain
+        .lines()
+        .filter_map(git::porcelain_entry)
+        // `status` 的路径是仓库根相对的（`Skill/工程/x`），回给调用方的要仓根相对。
+        .map(|(_, path)| git::strip_prefix(root, path))
+        .collect();
+    // 调用方给的可能是**文件**（`类别/条目/SKILL.md`）也可能是**目录**（`类别/条目`）：
+    // 目录在 porcelain 里只会以它下面的文件出现，所以前缀也算命中。
+    Ok(paths
+        .iter()
+        .filter(|path| {
+            hits.iter().any(|hit| {
+                hit == *path || hit.strip_prefix(**path).is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .map(|path| path.to_string())
+        .collect())
+}
+
+pub fn commit(
+    root: &Path,
+    paths: &[String],
+    message: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<CommitResult> {
     if paths.is_empty() { return Err(RepoError::BadRequest("paths 不能为空".into())); }
     validate(root, paths)?;
 
-    // pathspec 防搭车：`--` 之后只列请求的路径，绝不 `git add .`。
-    let mut add_args = vec!["add", "--"];
     let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    add_args.extend(path_refs.iter().copied());
-    git::git_ok(root, &add_args)?;
+    // `git add` 只负责一件事：让**未跟踪**的路径进 index —— `git commit -- <pathspec>`
+    // 对 index 里没有的路径会直接 fatal（`pathspec ... did not match any file`）。
+    // 已经 tracked 的路径（修改 / 已暂存删除）不需要 add，而**多 add 会坏事**：
+    // 对「已暂存删除」的路径再 `git add --` 是 fatal（工作区里已经没有这个文件），
+    // 整条命令失败 → 一次发布 500。2026-12-10 真机踩的就是这个：
+    // 类别改名留下「旧目录删除已 stage + 新目录 untracked」，两条 unit 分属不同顶层名，
+    // Desk 只勾其中一条，提交时把那条已暂存删除的路径又塞进 `git add`。
+    //
+    // 判据只用文件系统：**路径在工作区里存在才 add**。删除（工作区没有）交给下面
+    // `commit -- pathspec`（它认 tracked 路径），改名两半（新 add、旧 commit）一提交就对。
+    // 不查 `ls-files`：已暂存删除后它对同一条路径返回空，会把删除误判成未跟踪再 add 一次。
+    // （`symlink_metadata` 而不是 `exists`：坏掉的符号链接也是 index 里能 add 的东西。）
+    let present: Vec<&str> = paths
+        .iter()
+        .filter(|path| in_worktree(root, path))
+        .map(String::as_str)
+        .collect();
+    if !present.is_empty() {
+        let mut add_args = vec!["add", "--"];
+        add_args.extend(present.iter().copied());
+        git::git_ok(root, &add_args)?;
+    }
+
+    // 只把**真的还有变化**的路径交给 commit。
+    //
+    // `pending` 里 `unpushed` 单元的 `paths[]` 是历史提交里的路径，工作区与 index 里
+    // 早就没有它们了（改名 / 删过）。把它们塞进 `git commit -- <pathspec>` 就是
+    // `fatal: pathspec ... did not match any file(s) known to git` → 发布 500
+    // （2026-12-10 真机第二次踩：抽屉里勾了「新目录 4 项」，其中两项是 unpushed）。
+    //
+    // 判据用一次 `status --porcelain`：它在同一条路径上同时说清 `??`（未跟踪）、
+    // `M`（改动）、`D`（删除）、以及**什么都没有**（历史里的旧路径）。比按
+    // `state` 猜更硬 —— 状态位是内核给的，但真正能不能提交由盘上说话。
+    let changed = changed_paths(root, &path_refs)?;
+    if changed.is_empty() {
+        return Err(RepoError::BadRequest(
+            "这些路径都没有可提交的改动（只有「已提交没推」的内容请直接推送）".into(),
+        ));
+    }
 
     let subject = match request_id {
         Some(id) if !id.is_empty() => format!("{message}\n\nRequest-Id: {id}"),
         _ => message.to_string(),
     };
     let mut commit_args = vec!["commit", "-m", &subject, "--"];
-    commit_args.extend(path_refs.iter().copied());
+    commit_args.extend(changed.iter().map(String::as_str));
     git::git_ok(root, &commit_args)?;
 
     let hash = git::git_ok(root, &["rev-parse", "HEAD"])?;
     let hash = hash.trim().to_string();
-    let pushed = git::git_push(root)?;
+    let pushed = git::git_push(root, auth)?;
     let refs = lines(&git::git_ok(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])?);
     Ok(CommitResult { commit: hash, pushed, refs })
 }
@@ -657,8 +760,12 @@ pub fn commit_files(root: &Path, hash: &str) -> Result<Vec<CommitFile>> {
     let names = git::git_ok(root, &["show", "--pretty=format:", "--name-only", hash])?;
     let mut files = Vec::new();
     for path in lines(&names) {
-        let parent = format!("{hash}^:{path}");
-        let blob = format!("{hash}:{path}");
+        // `show --name-only` 是仓库根相对的：去掉 kind 前缀，回执才是仓根相对。
+        let path = git::strip_prefix(root, &path);
+        // 回执里的 `path` 是仓根相对；`rev:path` 必须用仓库根相对。
+        let git_path = git::repo_path(root, &path);
+        let parent = format!("{hash}^:{git_path}");
+        let blob = format!("{hash}:{git_path}");
         let before = git::git_ok(root, &[&parent]).unwrap_or_default();
         let after = git::git_ok(root, &["cat-file", "-p", &blob]).unwrap_or_default();
         files.push(CommitFile { path, before, after });
@@ -676,12 +783,15 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
     if name.is_empty() || name.contains("..") || name.starts_with('/') {
         return Err(RepoError::BadRequest("name 非法".into()));
     }
+    // 合仓后历史按条目的真实目录走（`<类别>/<name>`）。
+    let rel = crate::entries::entry_rel(root, name)
+        .ok_or_else(|| RepoError::NotFound(format!("仓库里没有这个条目：{name}")))?;
     let format = "%H%x1f%aI%x1f%an%x1f%s";
-    let out = git::git_ok(root, &["log", &format!("-{limit}"), &format!("--pretty=format:{format}"), "--", name])?;
+    let out = git::git_ok(root, &["log", &format!("-{limit}"), &format!("--pretty=format:{format}"), "--", &rel])?;
     Ok(out.lines().filter_map(|line| {
         let parts: Vec<&str> = line.split('\x1f').collect();
         if parts.len() != 4 { return None; }
-        let manifest = manifest_at(root, parts[0], name);
+        let manifest = manifest_at(root, parts[0], &rel);
         Some(HistoryItem {
             hash: parts[0].into(),
             at: parts[1].into(),
@@ -693,9 +803,10 @@ pub fn history(root: &Path, name: &str, limit: usize) -> Result<Vec<HistoryItem>
     }).collect())
 }
 
-/// 某个提交里的 `<name>/nous.json`（读不到 / 不是 JSON / 已删除 → `None`）。
-fn manifest_at(root: &Path, hash: &str, name: &str) -> Option<serde_json::Value> {
-    git::git(root, &["show", &format!("{hash}:{name}/nous.json")])
+/// 某个提交里的 `<rel>/nous.json`（`rel` 是仓内相对目录；读不到 / 不是 JSON /
+/// 已删除 → `None`）。触发器的调用方直接传条目目录名。
+fn manifest_at(root: &Path, hash: &str, rel: &str) -> Option<serde_json::Value> {
+    git::git(root, &["show", &format!("{hash}:{}", git::repo_path(root, &format!("{rel}/nous.json")))])
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| serde_json::from_slice::<serde_json::Value>(&output.stdout).ok())
@@ -751,20 +862,23 @@ fn is_lower_hex(text: &str) -> bool {
 /// 不扫目录，也就不可能误删草稿。
 pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackResult> {
     let name = crate::check_name(name)?;
+    // 合仓后条目在类别目录里：pathspec 与 `git checkout` 都按真实相对路径走。
+    let rel = crate::entries::entry_rel(root, &name)
+        .ok_or_else(|| RepoError::NotFound("该版本不存在".into()))?;
     let hash = hash.trim();
     // 与 `commit_files` 同一层校验：只认小写 hex（wire 的 `[0-9a-f]+`）。`HEAD` / 版本号 /
     // 带 `..` 的一律 400，不交给 git 去猜（`git checkout` 认得的东西比「一条提交」多得多）。
     if !is_lower_hex(hash) {
         return Err(RepoError::BadRequest(format!("hash 非法：{hash}")));
     }
-    if !commit_exists(root, hash) || !path_in_commit(root, hash, &name) {
+    if !commit_exists(root, hash) || !path_in_commit(root, hash, &rel) {
         // 文案逐字是 wire 的那句，不带 hash：客户端原样显示，不拼第二句。
         return Err(RepoError::NotFound("该版本不存在".into()));
     }
 
-    let prefix = format!("{name}/");
+    let prefix = format!("{rel}/");
     // 第 1 步：checkout **之前**的工作树 vs 目标提交（含回滚前就脏、且会被覆盖的那些）。
-    let diff_before = git::git_ok(root, &["diff", "--name-only", hash, "--", &prefix])?;
+    let diff_before = git::git_ok(root, &["diff", "--name-only", "--relative", hash, "--", &prefix])?;
     let mut files_changed: Vec<String> = diff_before
         .lines()
         .map(str::trim)
@@ -772,14 +886,19 @@ pub fn rollback_extend(root: &Path, name: &str, hash: &str) -> Result<RollbackRe
         .map(str::to_string)
         .collect();
 
-    git::checkout_path(root, hash, &name)?;
+    git::checkout_path(root, hash, &rel)?;
 
     // 第 2 步：HEAD 里多出来的已跟踪文件（目标提交里没有）从盘上删掉 —— 否则盘上不是旧快照。
     // 两边都走 `ls-tree`（已跟踪面），取**集合差**：`git diff` 会把「两边都有但内容不同」也算进来，
     // 那些已经被 checkout 写成旧版，删掉就把回滚做成了删除。
     let tracked_at = |rev: &str| -> Result<std::collections::BTreeSet<String>> {
         let out = git::git_ok(root, &["ls-tree", "-r", "--name-only", rev, "--", &prefix])?;
-        Ok(out.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect())
+        Ok(out
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(|line| git::strip_prefix(root, line))
+            .collect())
     };
     let in_target = tracked_at(hash)?;
     let in_head = tracked_at("HEAD")?;
@@ -807,7 +926,7 @@ fn commit_exists(root: &Path, hash: &str) -> bool {
 
 /// 这条提交的树里有没有 `<name>/`（没有 = 「该扩展的那一版」不存在，不是空目录）。
 fn path_in_commit(root: &Path, hash: &str, name: &str) -> bool {
-    git::git(root, &["cat-file", "-e", &format!("{hash}:{name}")])
+    git::git(root, &["cat-file", "-e", &format!("{hash}:{}", git::repo_path(root, name))])
         .is_ok_and(|output| output.status.success())
 }
 
@@ -842,7 +961,13 @@ pub fn project_history(root: &Path, name: &str) -> Result<Vec<ProjectHistoryItem
     Ok(items)
 }
 
-fn commit_and_push(root: &Path, pathspecs: &[&str], message: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+fn commit_and_push(
+    root: &Path,
+    pathspecs: &[&str],
+    message: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     // git mv / rm 已把变更放进 index；commit 仍按 pathspec 约束，避免无关 staged 文件搭车。
     // 注意：pathspec 里只能放「index 里有记录」的路径，否则 git 直接报未匹配。
     let subject = match request_id {
@@ -853,7 +978,7 @@ fn commit_and_push(root: &Path, pathspecs: &[&str], message: &str, request_id: O
     args.extend_from_slice(pathspecs);
     git::git_ok(root, &args)?;
     let hash = git::git_ok(root, &["rev-parse", "HEAD"])?.trim().to_string();
-    Ok(LifecycleResult { commit: hash, pushed: git::git_push(root)? })
+    Ok(LifecycleResult { commit: hash, pushed: git::git_push(root, auth)? })
 }
 
 /// index 里有没有这个路径（未发布过的新单元 = 没有）。
@@ -861,8 +986,16 @@ fn is_tracked(root: &Path, path: &str) -> Result<bool> {
     Ok(!git::git_ok(root, &["ls-files", "--", path])?.trim().is_empty())
 }
 
-pub fn archive(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
-    let safe = crate::files::safe_path(root, name)?;
+pub fn archive(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
+    // 合仓后条目住在类别目录里：先定位它真实住在哪儿（`<类别>/<name>`）。
+    let rel = crate::entries::entry_rel(root, name)
+        .ok_or_else(|| RepoError::NotFound(format!("要归档的单元不存在：{name}")))?;
+    let safe = root.join(&rel);
     if !safe.is_dir() || safe == root {
         return Err(RepoError::NotFound(format!("要归档的单元不存在：{name}")));
     }
@@ -870,42 +1003,103 @@ pub fn archive(root: &Path, name: &str, request_id: Option<&str>) -> Result<Life
     std::fs::create_dir_all(&archive_root).map_err(|e| RepoError::Io(e.to_string()))?;
     let target = archive_root.join(name);
     if target.exists() { return Err(RepoError::Conflict { message: format!("已归档过：{name}"), current: None, etag: None }); }
-    let rel = format!(".archive/{name}");
+    let category = match rel.rsplit_once('/') {
+        Some((category, _)) => category.to_string(),
+        None => String::new(),
+    };
+    // 先记下来源类别（恢复时按它搬回去）；`nous.json` 是内容，跟着目录一起进提交。
+    write_archive_origin(&safe, &category)?;
     let message = format!("archive: {name}");
-    if is_tracked(root, name)? {
+    if is_tracked(root, &rel)? {
         // 已跟踪：mv 会同时 stage「删除旧路径 + 新增 .archive 路径」，两条都在 index 里。
-        git::git_ok(root, &["mv", name, &rel])?;
-        commit_and_push(root, &[name, &rel], &message, request_id)
+        git::git_ok(root, &["mv", &rel, &format!(".archive/{name}")])?;
+        commit_and_push(root, &[&rel, &format!(".archive/{name}")], &message, request_id, auth)
     } else {
         // 建完没发布的项目在 index 里一条记录都没有：`git mv` 报「源目录为空」，
-        // 而且 pathspec 放 `name` 也会报未匹配 —— 直接改名 + 只提交新路径。
+        // 而且 pathspec 放 `rel` 也会报未匹配 —— 直接改名 + 只提交新路径。
         std::fs::rename(&safe, &target).map_err(|e| RepoError::Io(format!("改名失败：{e}")))?;
-        git::git_ok(root, &["add", "-A", "--", &rel])?;
-        commit_and_push(root, &[&rel], &message, request_id)
+        git::git_ok(root, &["add", "-A", "--", &format!(".archive/{name}")])?;
+        commit_and_push(root, &[&format!(".archive/{name}")], &message, request_id, auth)
     }
 }
 
-pub fn restore(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+/// 归档前把「原来住在哪个类别」写进条的 `nous.json`（未分类写空串）。
+///
+/// 没有这一行，恢复只能落回 kind 根 —— 类别是目录，盘上就只有这一处能记住它。
+fn write_archive_origin(dir: &Path, category: &str) -> Result<()> {
+    let manifest = dir.join("nous.json");
+    let Ok(bytes) = std::fs::read(&manifest) else {
+        // 没有清单的条目（罕见）：仍然按「未分类」归档，恢复时落 kind 根。
+        return Ok(());
+    };
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| RepoError::Io(format!("解析 nous.json：{e}")))?;
+    value["archiveOrigin"] = serde_json::json!(category);
+    let text = serde_json::to_string_pretty(&value)
+        .map(|text| text + "\n")
+        .unwrap_or_else(|_| "{}\n".to_string());
+    std::fs::write(&manifest, text).map_err(|e| RepoError::Io(e.to_string()))
+}
+
+/// 读归档物记住的来源类别；没有这个键 = 老归档，落回 kind 根。
+fn read_archive_origin(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("nous.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("archiveOrigin")?.as_str().map(|origin| origin.trim().to_string())
+}
+
+/// 恢复时清掉 `archiveOrigin`：它只在归档区里有意义。
+fn clear_archive_origin(dir: &Path) -> Result<()> {
+    let manifest = dir.join("nous.json");
+    let Ok(bytes) = std::fs::read(&manifest) else { return Ok(()) };
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(()) };
+    let Some(object) = value.as_object_mut() else { return Ok(()) };
+    object.remove("archiveOrigin");
+    let text = serde_json::to_string_pretty(&value)
+        .map(|text| text + "\n")
+        .unwrap_or_else(|_| "{}\n".to_string());
+    std::fs::write(&manifest, text).map_err(|e| RepoError::Io(e.to_string()))
+}
+
+pub fn restore(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     let archived = format!(".archive/{name}");
     if !root.join(&archived).is_dir() {
         return Err(RepoError::NotFound(format!("没有归档单元：{name}")));
     }
-    if root.join(name).exists() {
-        return Err(RepoError::Conflict { message: format!("目标已存在：{name}"), current: None, etag: None });
+    // 回原来的类别目录（`archiveOrigin`）；老归档没有这一行 → 落 kind 根。
+    let origin = read_archive_origin(&root.join(&archived)).unwrap_or_default();
+    let target = if origin.is_empty() { name.to_string() } else { format!("{origin}/{name}") };
+    if root.join(&target).exists() {
+        return Err(RepoError::Conflict { message: format!("目标已存在：{target}"), current: None, etag: None });
     }
     let message = format!("restore: {name}");
     if is_tracked(root, &archived)? {
-        git::git_ok(root, &["mv", &archived, name])?;
-        commit_and_push(root, &[name, &archived], &message, request_id)
+        git::git_ok(root, &["mv", &archived, &target])?;
+        clear_archive_origin(&root.join(&target))?;
+        commit_and_push(root, &[&target, &archived], &message, request_id, auth)
     } else {
-        std::fs::rename(root.join(&archived), root.join(name))
+        if let Some(parent) = root.join(&target).parent() {
+            std::fs::create_dir_all(parent).map_err(|e| RepoError::Io(e.to_string()))?;
+        }
+        std::fs::rename(root.join(&archived), root.join(&target))
             .map_err(|e| RepoError::Io(format!("改名失败：{e}")))?;
-        git::git_ok(root, &["add", "-A", "--", name])?;
-        commit_and_push(root, &[name], &message, request_id)
+        clear_archive_origin(&root.join(&target))?;
+        git::git_ok(root, &["add", "-A", "--", &target])?;
+        commit_and_push(root, &[&target], &message, request_id, auth)
     }
 }
 
-pub fn purge(root: &Path, name: &str, request_id: Option<&str>) -> Result<LifecycleResult> {
+pub fn purge(
+    root: &Path,
+    name: &str,
+    request_id: Option<&str>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<LifecycleResult> {
     let archived = format!(".archive/{name}");
     if !root.join(&archived).is_dir() {
         return Err(RepoError::NotFound(format!("没有归档单元：{name}")));
@@ -913,12 +1107,12 @@ pub fn purge(root: &Path, name: &str, request_id: Option<&str>) -> Result<Lifecy
     let message = format!("purge: {name}");
     if is_tracked(root, &archived)? {
         git::git_ok(root, &["rm", "-r", "-q", "--", &archived])?;
-        commit_and_push(root, &[&archived], &message, request_id)
+        commit_and_push(root, &[&archived], &message, request_id, auth)
     } else {
         // 归档时没进过 index 的目录：盘上删掉就行，没有提交可做。
         std::fs::remove_dir_all(root.join(&archived)).map_err(|e| RepoError::Io(format!("删除失败：{e}")))?;
         let hash = git::git_ok(root, &["rev-parse", "HEAD"])?.trim().to_string();
-        Ok(LifecycleResult { commit: hash, pushed: git::git_push(root)? })
+        Ok(LifecycleResult { commit: hash, pushed: git::git_push(root, auth)? })
     }
 }
 
@@ -964,7 +1158,11 @@ fn has_commits(root: &Path) -> Result<bool> {
 }
 
 /// 写 / 删一条路径，再提交它（写一次提交一次）；同一个 `requestId` 只做一次。
-pub fn write_and_commit(root: &Path, input: WriteCommit<'_>) -> Result<WriteCommitResult> {
+pub fn write_and_commit(
+    root: &Path,
+    input: WriteCommit<'_>,
+    auth: Option<&crate::git_auth::GitAuth>,
+) -> Result<WriteCommitResult> {
     // 幂等：这条 requestId 已经提交过 = 上次的写入就是结果，重放一个字节都不碰。
     if let Some(request_id) = input.request_id.filter(|id| !id.is_empty()) {
         if find_request_id(root, request_id)?.is_some() {
@@ -1004,7 +1202,7 @@ pub fn write_and_commit(root: &Path, input: WriteCommit<'_>) -> Result<WriteComm
         return Ok(WriteCommitResult { etag, commit: None, replay: false });
     }
 
-    let commit = match commit(root, std::slice::from_ref(&path), input.message, input.request_id) {
+    let commit = match commit(root, std::slice::from_ref(&path), input.message, input.request_id, auth) {
         Ok(commit) => commit,
         Err(error) => {
             // **提交失败 = 这次什么也没发生**：把内容和索引都还原回去，再把错误交出去。

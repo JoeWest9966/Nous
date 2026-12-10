@@ -39,12 +39,14 @@ async fn post(app: &axum::Router, uri: &str, body: Value) -> (StatusCode, Value)
 
 async fn fixture(tag: &str, template: Option<&str>) -> (i64, axum::Router, std::path::PathBuf) {
     let db = temp_db(tag);
-    let root = std::env::temp_dir().join(format!("nous-inject-prompts-{tag}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
+    let library = std::env::temp_dir().join(format!("nous-inject-prompts-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&library);
+    // 合仓后模板住在 `<NOUS_LIBRARY>/Prompt`：夹具按真实布局落盘，环境变量只剩库根一个。
+    let root = library.join("Prompt");
     fs::create_dir_all(root.join("X")).unwrap();
     fs::write(root.join("X/PROMPT.md"), UNIQUE_BODY).unwrap();
     fs::write(root.join("X/nous.json"), json!({"description":"X","category":[]}).to_string()).unwrap();
-    std::env::set_var("NOUS_PROMPTS", &root);
+    std::env::set_var("NOUS_LIBRARY", &library);
 
     let session = Arc::new(Session::open(&db).unwrap());
     let config = json!({"name": "", "template": template});

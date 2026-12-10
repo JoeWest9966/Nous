@@ -41,7 +41,7 @@ fn fixture(family: VariantFamily) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let remote = tmp.path().join("remote.git");
     let root = tmp.path().join("skills");
-    let bind_table = tmp.path().join("data/skills.local.json");
+    let bind_table = tmp.path().join("variants/skills.local.json");
     std::fs::create_dir_all(&root).unwrap();
     git(tmp.path(), &["init", "--bare", "-q", remote.to_str().unwrap()]);
     git(&root, &["init", "-q"]);

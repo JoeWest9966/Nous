@@ -118,6 +118,12 @@ pub struct RuntimeConfig {
     pub exts_root: PathBuf,
     /// 产物目录：`<file>` 在这里。装载前校验哈希 / triple / protocol。
     pub artifacts_dir: PathBuf,
+    /// 删除名单的落盘位置（`NOUS_DATA/extend/deleted.json`）。
+    ///
+    /// 名单是**这台机器的状态**（谁卸载过什么），不进内容仓；由宿主装配时从垃圾站
+    /// 的父目录推导（见 [`crate::admin::deleted_file`]）。`None` = 没有数据根，
+    /// 只读旧位置 `<exts_root>/deleted-extensions.json`（升级兜底）。
+    pub deleted_file: Option<PathBuf>,
     /// 句柄名 → 值。全库只一处（spec 6.1）。
     pub handles: BTreeMap<String, HandleValue>,
     /// 运行时数据目录（诊断、重载计数这类**可丢**的东西）。
@@ -144,6 +150,7 @@ impl RuntimeConfig {
         Self {
             exts_root: exts_root.into(),
             artifacts_dir: artifacts_dir.into(),
+            deleted_file: None,
             handles: BTreeMap::new(),
             data_dir: std::env::temp_dir(),
             db: None,

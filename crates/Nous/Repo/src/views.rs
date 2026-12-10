@@ -49,14 +49,19 @@ fn ahead_count(root: &Path) -> usize {
 
 fn unpushed_names(root: &Path) -> String {
     for range in ["@{upstream}..HEAD", "refs/remotes/origin/main..HEAD", "refs/remotes/origin/master..HEAD"] {
-        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range]) {
+        if let Ok(out) = git::git_ok(root, &["log", "--name-only", "--pretty=format:", range, "--", "."]) {
             if !out.trim().is_empty() { return out; }
         }
     }
     String::new()
 }
 
-fn unit_of(path: &str) -> String {
+fn unit_of(rels: &[(String, String)], path: &str) -> String {
+    for (rel, name) in rels {
+        if path == rel || path.starts_with(&format!("{rel}/")) {
+            return name.clone();
+        }
+    }
     path.split('/').next().unwrap_or(path).to_string()
 }
 
@@ -77,25 +82,35 @@ pub fn status(root: &Path) -> Result<RepoStatus> {
 
 /// tracked 未提交 / 未跟踪 / 已提交没推（`aheadCommits`）三种状态，按单元（顶层目录）分组。
 pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
-    let porcelain = git::git_ok(root, &["status", "--porcelain"])?;
+    // `--untracked-files=all`：默认会把未跟踪目录折叠成 `工程/`，按条目分组就只剩
+    // 一个类别名；publish 也会把整类目录当成一条提交。要每个文件都列出来。
+    // `-- .`：只报**这个 kind 目录**里的改动。合仓后三种内容共用一个 git 仓，
+    // 从 `Skill/` 里跑 status 会看见 `Prompt/`、`Extension/` 的脏文件；
+    // 不限制的话某一个 kind 的「发布」会把别的 kind 的路径也拿去 `git add`。
+    let porcelain = git::git_ok(root, &["status", "--porcelain", "--untracked-files=all", "--", "."])?;
     let ahead = ahead_count(root);
+    let rels = crate::entries::entry_rels(root);
     let mut units: std::collections::BTreeMap<String, PendingUnit> = Default::default();
     for line in porcelain.lines() {
         // 行解析只留一份（`git::porcelain_entry`）：重命名取新路径、空路径跳过。
         let Some((code, path)) = git::porcelain_entry(line) else { continue };
-        let name = unit_of(path);
+        // `status --porcelain` 的路径是**仓库根**相对的（`Skill/工程/x`）：去掉 kind 前缀，
+        // 再按条目分组，回给客户端的才是仓根相对路径。
+        let path = git::strip_prefix(root, path);
+        let name = unit_of(&rels, &path);
         let state = if code.starts_with("??") { "untracked" } else { "tracked" };
         let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
             name: name.clone(), state: state.to_string(), ahead_commits: 0, paths: Vec::new(),
         });
         if entry.state == "untracked" && state == "tracked" { entry.state = state.to_string(); }
-        entry.paths.push(path.to_string());
+        entry.paths.push(path.clone());
     }
     if ahead > 0 {
         let names = unpushed_names(root);
         let mut seen = std::collections::BTreeSet::new();
         for line in names.lines() {
-            let name = unit_of(line);
+            let line = &git::strip_prefix(root, line);
+            let name = unit_of(&rels, line);
             if name.is_empty() { continue; }
             seen.insert(name.clone());
             let entry = units.entry(name.clone()).or_insert_with(|| PendingUnit {
@@ -103,7 +118,7 @@ pub fn pending(root: &Path) -> Result<Vec<PendingUnit>> {
             });
             entry.state = "unpushed".into();
             entry.ahead_commits = ahead;
-            entry.paths.push(line.to_string());
+            entry.paths.push(line.clone());
         }
         if seen.is_empty() {
             units.insert("<repo>".into(), PendingUnit {
@@ -183,6 +198,13 @@ pub fn entry_draft_counts(
     }
 
     // 快照（一个子进程，整个仓的树）。
+    //
+    // 合仓后路径第一段是类别（`工程/code-review/...`），不是条目名 —— 先算出每个
+    // 条目的真实相对目录，再用「等于 rel 或以 `rel/` 开头」判断归属。
+    let rels: std::collections::BTreeMap<String, String> = wanted
+        .iter()
+        .filter_map(|name| crate::entries::entry_rel(root, name).map(|rel| (name.clone(), rel)))
+        .collect();
     let mut published: std::collections::BTreeMap<String, String> = Default::default();
     if let Some(rev) = published_rev(root) {
         if let Ok(listed) = git::git_ok(root, &["ls-tree", "-r", "-z", rev]) {
@@ -193,7 +215,8 @@ pub fn entry_draft_counts(
                 let Some(_mode) = fields.next() else { continue };
                 let Some(_kind) = fields.next() else { continue };
                 let Some(sha) = fields.next() else { continue };
-                if path.split('/').next().is_some_and(|unit| wanted.contains(unit)) {
+                let path = &git::strip_prefix(root, path);
+                if rels.values().any(|rel| path == rel || path.starts_with(&format!("{rel}/"))) {
                     published.insert(path.to_string(), sha.to_string());
                 }
             }
@@ -204,10 +227,8 @@ pub fn entry_draft_counts(
     let mut paths = Vec::new();
     let mut truncated: std::collections::BTreeMap<String, bool> = Default::default();
     for name in &wanted {
-        if !root.join(name).is_dir() {
-            continue;
-        }
-        let cut = crate::entries::walk(&root.join(name), name, &mut paths);
+        let Some(rel) = rels.get(name) else { continue };
+        let cut = crate::entries::walk(&root.join(rel), rel, &mut paths);
         truncated.insert(name.clone(), cut);
     }
     let disk_hashes = if paths.is_empty() {
@@ -227,8 +248,14 @@ pub fn entry_draft_counts(
         published.keys().map(String::as_str).collect();
     all.extend(disk.keys().map(String::as_str));
     for path in all {
-        let Some(unit) = path.split('/').next() else { continue };
-        let Some(entry) = counts.get_mut(unit) else { continue };
+        // 路径 → 条目：取「最长的那个 rel 前缀」（类别名可能和条目名重名，只按第一段
+        // 切会在合仓后把一个类别算成一条条目）。
+        let Some((unit, _)) = rels
+            .iter()
+            .filter(|(_, rel)| path == rel.as_str() || path.starts_with(&format!("{rel}/")))
+            .max_by_key(|(_, rel)| rel.len())
+        else { continue };
+        let Some(entry) = counts.get_mut(unit.as_str()) else { continue };
         if published.get(path).map(String::as_str) != disk.get(path).map(String::as_str) {
             entry.files += 1;
         }
@@ -252,7 +279,7 @@ pub fn remote_url(root: &Path) -> Result<Option<String>> {
 pub fn pending_diff(root: &Path, path: &str) -> Result<Diff> {
     let safe = crate::files::safe_path(root, path)?;
     // 契约里 `before` 是字符串（`wire.md`：`{before, after}` 全文）：HEAD 里没有就是空串。
-    let before = git::content_at(root, "HEAD", path).unwrap_or_default();
+    let before = git::content_at(root, "HEAD", &git::repo_path(root, path)).unwrap_or_default();
     let after = std::fs::read_to_string(safe).unwrap_or_default();
     Ok(Diff { before, after })
 }
@@ -267,7 +294,9 @@ pub fn history_diff(root: &Path, name: &str, hash: &str, path: &str) -> Result<D
     if !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(crate::RepoError::BadRequest("hash 非法".into()));
     }
-    let full = format!("{name}/{path}");
+    let rel = crate::entries::entry_rel(root, name.trim().trim_matches('/'))
+        .ok_or_else(|| crate::RepoError::NotFound(format!("仓库里没有这个条目：{name}")))?;
+    let full = git::repo_path(root, &format!("{rel}/{path}"));
     let before = git::content_at(root, &format!("{hash}^"), &full).unwrap_or_default();
     let after = git::content_at(root, hash, &full).unwrap_or_default();
     Ok(Diff { before, after })
@@ -382,6 +411,22 @@ mod draft_tests {
             .files
     }
 
+    /// 合仓后类别是中文目录：`git status --porcelain` 默认会把路径写成
+    /// `"\345\267\245\347\250\213/"`（带引号 + 八进制）。这条钉住「路径是原样的 UTF-8」，
+    /// 否则 pending 会报一条不存在的 `"工程/`，publish 的 `git add` 直接失败。
+    #[test]
+    fn 中文类别路径不会被_git_转义() {
+        let root = scratch("cjk");
+        std::fs::create_dir_all(root.join("工程/事故")).unwrap();
+        std::fs::write(root.join("工程/事故/nous.json"), "{}").unwrap();
+        let units = pending(&root).expect("pending");
+        assert!(
+            units.iter().any(|unit| unit.paths.iter().any(|path| path == "工程/事故/nous.json")),
+            "pending 的路径必须是原样中文：{units:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn 未发布的新建条目所有文件都算草稿() {
         let root = scratch("new");
@@ -415,8 +460,12 @@ mod draft_tests {
         git(&root, &["commit", "-qm", "publish"]);
         std::fs::write(root.join("alpha/README.md"), "new").unwrap();
         assert_eq!(draft(&root, "alpha"), 1);
-        std::fs::remove_file(root.join("alpha/nous.json")).unwrap();
-        assert_eq!(draft(&root, "alpha"), 2);
+        std::fs::write(root.join("alpha/second.md"), "new2").unwrap();
+        assert_eq!(draft(&root, "alpha"), 2, "再来一个新文件 = 又一处");
+        // 删掉新加的那个（**保留 nous.json**：目录得有清单或主文件才认得出是条目；
+        // 只剩 README 的目录与「空类别目录」在盘上无法区分）。
+        std::fs::remove_file(root.join("alpha/second.md")).unwrap();
+        assert_eq!(draft(&root, "alpha"), 1, "删一个已发布过的文件 = 一处");
         let _ = std::fs::remove_dir_all(&root);
     }
 

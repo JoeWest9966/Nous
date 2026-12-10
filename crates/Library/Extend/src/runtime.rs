@@ -418,7 +418,7 @@ impl Runtime {
     /// 装载所有扩展。**一个扩展坏了不许把宿主拖死**（EX-66）：其余照常，进程不退。
     pub fn start_all(&self) -> BTreeMap<String, ExtResult<()>> {
         let mut results = BTreeMap::new();
-        for (dir, loaded) in crate::admin::scan_active(&self.config.exts_root) {
+        for (dir, loaded) in crate::admin::scan_active(&self.config.exts_root, self.config.deleted_file.as_deref()) {
             let loaded = match loaded {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -1764,7 +1764,7 @@ impl Runtime {
     ///   只在 403 的文案里，界面只能等用户点一次才知道。
     pub fn items(&self) -> Vec<Value> {
         let mut items = Vec::new();
-        for (dir, loaded) in crate::admin::scan_active(&self.config.exts_root) {
+        for (dir, loaded) in crate::admin::scan_active(&self.config.exts_root, self.config.deleted_file.as_deref()) {
             let dirname = dir
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -1841,7 +1841,7 @@ impl Runtime {
         // 卸载过的扩展不在源码根里（目录被搬进 `<data>/extend-trash`），但删除名单记着名字。
         // 不把它们列出来，界面上就永远没有「安装」这个入口 —— 装过又卸掉的东西等于消失，
         // 而「装回来」正是卸载的另一半。`kind`/`state` 都叫 `absent`：它不是坏，是不在。
-        for name in crate::admin::deleted_names(&self.config.exts_root) {
+        for name in crate::admin::deleted_names(&self.config.exts_root, self.config.deleted_file.as_deref()) {
             if items.iter().any(|item| item["name"] == name.as_str()) {
                 continue;
             }

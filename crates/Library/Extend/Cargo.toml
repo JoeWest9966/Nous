@@ -13,6 +13,7 @@ pi-durable = { workspace = true }
 # nous-repo 是唯一的 git 调用面（编辑页的写锁 / etag / 提交都在里面），
 # nous-routes 只提供 Route 声明与 HTTP 回包壳。
 nous-repo = { workspace = true }
+nous-env = { workspace = true }
 nous-routes = { workspace = true }
 axum = { workspace = true }
 serde = { workspace = true }

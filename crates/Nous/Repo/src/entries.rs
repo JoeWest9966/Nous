@@ -25,6 +25,7 @@ pub const MAX_NAME: usize = 64;
 /// 仓库根下不是条目的保留名（撞上它们 = 把 index.json 当技能编辑）。
 pub const RESERVED: &[&str] = &[
     "categories.json",
+    // 删除名单的旧位置（升级兜底读；新位置在 `NOUS_DATA/extend/deleted.json`）。
     "deleted-extensions.json",
     "index.json",
     "index.mjs",
@@ -90,6 +91,131 @@ pub fn check_path(raw: &str) -> Result<String> {
     Ok(path.to_string())
 }
 
+/// 类别路径里每一段最长多少字（`工程/事故` 的 `工程`、`事故` 各算一段）。
+const MAX_CATEGORY_SEGMENT: usize = 40;
+
+/// 类别路径校验：`工程` / `工程/事故`；空串 = 未分类。
+///
+/// 类别是**目录**（2026-12-08 合仓），所以这里只挡路径穿越与深度：
+/// - 段数上限由 `library.json` 的 `categories.maxDepth` 给（默认 2）；
+/// - 允许中文（现有词表就是中文），但禁止 `.` / `..` / 反斜杠 / 点开头段 / 空段。
+///
+/// 返回规范化后的 `a/b`（未分类回 `""`）。
+pub fn check_category(raw: &str) -> Result<String> {
+    let text = raw.trim().trim_matches('/');
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    if text.contains('\\') {
+        return Err(RepoError::BadRequest(format!("类别路径不许有反斜杠：{text}")));
+    }
+    let parts: Vec<&str> = text.split('/').collect();
+    let depth = nous_env::max_category_depth();
+    if parts.len() > depth {
+        return Err(RepoError::BadRequest(format!(
+            "类别最多 {depth} 段（形状是 <类别>/<条目>）：{text}"
+        )));
+    }
+    for part in &parts {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err(RepoError::BadRequest(format!("类别路径里有空段或 ..：{text}")));
+        }
+        if part.starts_with('.') {
+            return Err(RepoError::BadRequest(format!("类别段不许以点开头：{part}")));
+        }
+        if part.chars().count() > MAX_CATEGORY_SEGMENT {
+            return Err(RepoError::BadRequest(format!(
+                "类别段太长（最多 {MAX_CATEGORY_SEGMENT} 字）：{part}"
+            )));
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+/// 条目在仓里的相对目录（`工程/事故/incident-postmortem` 或 `code-review`）。
+///
+/// 合仓后条目住在类别目录里，深度由 `library.json` 封顶（默认 2）。判定「这是一个
+/// 条目」只看盘：目录里有 `nous.json`，或该目录里有主文件（`SKILL.md` / `PROMPT.md`
+/// / `index.js`）。**不读 `index.json`** —— 索引是生成物，盘才是真相。
+///
+/// 找不到 → `None`（调用方翻 404，不猜）。
+pub fn entry_rel(root: &Path, name: &str) -> Option<String> {
+    fn walk(dir: &Path, prefix: &str, depth: usize, max: usize, name: &str) -> Option<String> {
+        let mut dirs: Vec<_> = std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .filter(|entry| entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false))
+            .collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            let child = entry.file_name().to_string_lossy().into_owned();
+            if child.starts_with('.') || child == "node_modules" || child == "test" {
+                continue;
+            }
+            let rel = if prefix.is_empty() { child.clone() } else { format!("{prefix}/{child}") };
+            let path = entry.path();
+            if child == name && is_entry_dir(&path) {
+                return Some(rel);
+            }
+            if depth < max {
+                if let Some(found) = walk(&path, &rel, depth + 1, max, name) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    walk(root, "", 0, nous_env::max_category_depth(), name)
+}
+
+/// 仓里所有条目的 `(相对目录, 名字)`，最长 rel 在前。
+///
+/// 路径 → 条目的映射（pending 分组、上游对比、归档）都靠它：合仓后路径第一段是类别，
+/// 只按第一段切会把一个类别当成一条条目。与 [`entry_rel`] 同一个遍历口径。
+pub fn entry_rels(root: &Path) -> Vec<(String, String)> {
+    fn walk(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Vec<(String, String)>) {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+        let mut dirs: Vec<_> = read_dir.flatten().collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "node_modules" || name == "test" {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+            let path = entry.path();
+            if is_entry_dir(&path) {
+                out.push((rel, name));
+            } else if depth < max {
+                walk(root, &rel, depth + 1, max, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, "", 0, nous_env::max_category_depth(), &mut out);
+    // 最长前缀优先：类别名与条目名重名时也不会认错。
+    out.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    out
+}
+
+/// 一个目录「是一条条目」的盘上证据：有清单，或有任一主文件。
+pub(crate) fn is_entry_dir(dir: &Path) -> bool {
+    ["nous.json", "SKILL.md", "PROMPT.md", "index.js"]
+        .iter()
+        .any(|file| dir.join(file).is_file())
+}
+
+/// 条目目录的绝对路径（找不到 → 404，不猜）。
+fn entry_dir(repo: &Repo, name: &str, label: &str) -> Result<(String, std::path::PathBuf)> {
+    let rel = entry_rel(repo.root(), name)
+        .ok_or_else(|| RepoError::NotFound(format!("仓库里没有这个{label}：{name}")))?;
+    Ok((rel.clone(), repo.root().join(rel)))
+}
+
 /// 清单里的一行：相对路径 + 字节数（面板据此画树、判断要不要给预览）。
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct EntryFile {
@@ -103,9 +229,9 @@ pub struct EntryFile {
 /// 不是任意路径的读口）；超过 [`MAX_FILE_BYTES`] 的也不列（读它必然失败）。
 /// 遍历口径只有 [`walk`] 一份（draft 计数也用它）；200 文件上限由 `walk` 刹车。
 pub fn list_entry_files(repo: &Repo, name: &str) -> Result<Vec<EntryFile>> {
-    require_entry(repo, name, "条目")?;
+    let (_, dir) = entry_dir(repo, name, "条目")?;
     let mut out = Vec::new();
-    walk(&repo.root().join(name), "", &mut out);
+    walk(&dir, "", &mut out);
     Ok(out)
 }
 
@@ -161,10 +287,16 @@ pub(crate) fn walk(dir: &Path, rel: &str, out: &mut Vec<EntryFile>) -> bool {
 /// 条目在不在（是目录才算）。不在 → 404，**不是**空清单：
 /// 「这条没了」和「这条一个文件都没有」是两件事。
 pub fn require_entry(repo: &Repo, name: &str, label: &str) -> Result<()> {
-    if !repo.root().join(name).is_dir() {
-        return Err(RepoError::NotFound(format!("仓库里没有这个{label}：{name}")));
-    }
-    Ok(())
+    entry_dir(repo, name, label).map(|_| ())
+}
+
+/// 条目所在类别（`""` = 未分类）。`entry_rel` 的父路径。
+pub fn entry_category(repo: &Repo, name: &str) -> Result<String> {
+    let (rel, _) = entry_dir(repo, name, "条目")?;
+    Ok(match rel.rsplit_once('/') {
+        Some((category, _)) => category.to_string(),
+        None => String::new(),
+    })
 }
 
 /// 一条新条目要落的那两个文件：主文件（`SKILL.md` / `PROMPT.md`）+ `nous.json`。
@@ -227,20 +359,26 @@ impl Skeleton {
 /// 先写点开头的暂存目录再 `rename` —— 半截目录不许落到条目根里
 /// （落一半就失败的话，面板会看见一条缺 `nous.json` 的「技能」）。
 /// 已存在 → 409：换个名字，或者直接去改它。
-pub fn create_entry(repo: &Repo, name: &str, skeleton: &Skeleton) -> Result<()> {
-    let landing = repo.root().join(name);
-    if landing.exists() {
+pub fn create_entry(repo: &Repo, name: &str, category: &str, skeleton: &Skeleton) -> Result<()> {
+    let category = check_category(category)?;
+    let rel = if category.is_empty() { name.to_string() } else { format!("{category}/{name}") };
+    let landing = repo.root().join(&rel);
+    if landing.exists() || entry_rel(repo.root(), name).is_some() {
         return Err(RepoError::Conflict {
             message: format!("{name}/ 已经在了 —— 换个名字，或者直接去改它"),
             current: None,
             etag: None,
         });
     }
+    // 暂存目录落在**父目录**里（不是仓根）：跨目录 `rename` 在挂载点边界会 EXDEV，
+    // 而且半截目录落进类别目录本来就会出现在别人的列表里。
+    let parent = if category.is_empty() { repo.root().to_path_buf() } else { repo.root().join(&category) };
+    std::fs::create_dir_all(&parent).map_err(|e| RepoError::Io(e.to_string()))?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let staging = repo.root().join(format!(".new-{name}-{stamp}"));
+    let staging = parent.join(format!(".new-{name}-{stamp}"));
     std::fs::create_dir(&staging).map_err(|e| RepoError::Io(e.to_string()))?;
     let landed = (|| {
         std::fs::write(staging.join(skeleton.primary), &skeleton.primary_text)
@@ -305,6 +443,263 @@ pub fn publish_entry(repo: &Repo, message: &str) -> Result<Published> {
     Err(RepoError::BadRequest("没有待发布的改动".into()))
 }
 
+/// 类别目录操作的回执：`{op, from, to, moved, categories}`。
+///
+/// `moved` 是被挪了目录的条目名（排序）；`categories` 是改完之后盘上真有的类别路径
+/// （父在子前）—— 客户端拿它直接重画树，不必再猜一次。
+#[derive(Debug, Clone, Serialize)]
+pub struct CategoryChange {
+    pub op: String,
+    pub from: String,
+    pub to: String,
+    pub moved: Vec<String>,
+    pub categories: Vec<String>,
+}
+
+/// 盘上真有的类别路径（每个含条目的目录及其祖先），父在子前、按名字排。
+///
+/// 与 [`entry_rels`] 同一个遍历口径：一条 `工程/事故/x` 贡献 `工程` 与 `工程/事故`。
+pub fn category_dirs(root: &Path) -> Vec<String> {
+    use std::collections::BTreeSet;
+    // **按盘扫目录，不按条目反推**。反推那版有个致命的可见性 bug：刚 `add` 出来的空类别
+    // 一条条目都没有，于是 `categories` 里没有它 —— 用户在界面上点了「加类别」，什么都
+    // 没出现（2026-12-10 真机：`POST …/categories {op:add}` 回 200 + `categories: []`）。
+    // 类别就是目录，盘的真相就该是这一层的真相。
+    fn walk(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut BTreeSet<String>) {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+        let mut dirs: Vec<_> = read_dir.flatten().collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 与 `entry_rels` 同一套跳过规则（点开头、`node_modules`、`test`）。
+            if name.starts_with('.') || name == "node_modules" || name == "test" {
+                continue;
+            }
+            let path = entry.path();
+            // 条目目录不是类别（它自己带 `nous.json` / 主文件）。
+            if is_entry_dir(&path) {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            out.insert(rel.clone());
+            if depth + 1 < max {
+                walk(root, &rel, depth + 1, max, out);
+            }
+        }
+    }
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    walk(root, "", 0, nous_env::max_category_depth(), &mut set);
+    // 条目反推那一路留着兜底：`max_category_depth` 收紧、或者盘上出现「条目深过类别上限」
+    // 的历史数据时，条目自己说的类别也不能从清单里消失。
+    for (rel, _) in entry_rels(root) {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let mut acc = String::new();
+        for seg in parts.iter().take(parts.len().saturating_sub(1)) {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            set.insert(acc.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// 类别目录的增 / 改名 / 删（`POST /v1/repos/{repo}/categories`）。
+///
+/// 合仓后类别就是目录，所以这三个动作是**目录动作**，不是一份词表的增删：
+/// - `add`：建目录（父目录一起建）。条目一条不动。
+/// - `rename`：`from` 连同子类别改前缀（`写作` → `文字` 时 `写作/长文` → `文字/长文`），
+///   被挪条目的 `nous.json` 的 `category` 跟着改，目录用 `git mv` 挪（历史不断）。
+/// - `remove`：目录删掉，里面的条目清成未分类（挪回 kind 根，不删内容），
+///   子类别目录一起删。**它不删条目** —— 那是 `archive` / `purge` 的事。
+///
+/// 只动工作区，**不提交**：调用方接着走 `publish`（与 create / duplicate 同一条规矩）。
+pub fn category_op(root: &Path, op: &str, from: &str, to: Option<&str>) -> Result<CategoryChange> {
+    let from = check_category(from)?;
+    let to = match to {
+        Some(raw) => check_category(raw)?,
+        None => String::new(),
+    };
+    match op {
+        "add" => {
+            if from.is_empty() {
+                return Err(RepoError::BadRequest("加类别要给名字".into()));
+            }
+            let dir = root.join(&from);
+            if dir.is_dir() {
+                return Err(RepoError::Conflict {
+                    message: format!("类别已经在了：{from}"),
+                    current: None,
+                    etag: None,
+                });
+            }
+            std::fs::create_dir_all(&dir).map_err(|e| RepoError::Io(e.to_string()))?;
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to: String::new(),
+                moved: Vec::new(),
+                categories: category_dirs(root),
+            })
+        }
+        "rename" => {
+            if from.is_empty() || to.is_empty() {
+                return Err(RepoError::BadRequest("改名要给原名和新名字".into()));
+            }
+            let from_dir = root.join(&from);
+            if !from_dir.is_dir() {
+                return Err(RepoError::NotFound(format!("类别目录不存在：{from}")));
+            }
+            if from == to {
+                return Ok(CategoryChange {
+                    op: op.into(),
+                    from,
+                    to,
+                    moved: Vec::new(),
+                    categories: category_dirs(root),
+                });
+            }
+            let to_dir = root.join(&to);
+            if to_dir.exists() {
+                return Err(RepoError::Conflict {
+                    message: format!("目标类别已经在了：{to}"),
+                    current: None,
+                    etag: None,
+                });
+            }
+            let moved: Vec<String> = entries_under(root, &from)
+                .into_iter()
+                .map(|(_, name)| name)
+                .collect();
+            if let Some(parent) = to_dir.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| RepoError::Io(e.to_string()))?;
+            }
+            // 已跟踪的目录用 `git mv`（历史跟着走）；没跟踪的（新建没发布）直接 rename。
+            move_dir(root, &from, &to)?;
+            // 挪过去之后，每条的真实目录前缀变成 `to`（含子类别 `to/子`）。
+            for (rel, _) in entries_under(root, &to) {
+                let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("").to_string();
+                rewrite_manifest_category(root, &rel, &parent)?;
+            }
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to,
+                moved,
+                categories: category_dirs(root),
+            })
+        }
+        "remove" => {
+            if from.is_empty() {
+                return Err(RepoError::BadRequest("删类别要给名字".into()));
+            }
+            let from_dir = root.join(&from);
+            if !from_dir.is_dir() {
+                return Err(RepoError::NotFound(format!("类别目录不存在：{from}")));
+            }
+            // 不删内容：里面的条目挪回 kind 根（清成未分类），子类别目录一起没了。
+            let mut moved = Vec::new();
+            for (rel, name) in entries_under(root, &from) {
+                let landing = unique_landing(root, &name);
+                if git_tracked(root, &rel)? {
+                    let repo_rel = crate::git::repo_path(root, &rel);
+                    let repo_dest = crate::git::repo_path(root, &landing);
+                    crate::git::git_ok(root, &["mv", &repo_rel, &repo_dest])?;
+                } else {
+                    std::fs::rename(root.join(&rel), root.join(&landing))
+                        .map_err(|e| RepoError::Io(e.to_string()))?;
+                }
+                rewrite_manifest_category(root, &landing, "")?;
+                moved.push(name);
+            }
+            if from_dir.exists() {
+                std::fs::remove_dir_all(&from_dir).map_err(|e| RepoError::Io(e.to_string()))?;
+            }
+            Ok(CategoryChange {
+                op: op.into(),
+                from,
+                to: String::new(),
+                moved,
+                categories: category_dirs(root),
+            })
+        }
+        other => Err(RepoError::BadRequest(format!(
+            "不认识的 op：{other}（只有 add / rename / remove）"
+        ))),
+    }
+}
+
+/// 某个类别前缀下所有条目（含子类别）的 `(相对目录, 名字)`；口径同 [`entry_rels`]。
+fn entries_under(root: &Path, category: &str) -> Vec<(String, String)> {
+    entry_rels(root)
+        .into_iter()
+        .filter(|(rel, _)| {
+            let parent = rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+            parent == category || parent.starts_with(&format!("{category}/"))
+        })
+        .collect()
+}
+
+/// 挪类别目录：跟踪过就 `git mv`（index 里有记录，历史不断），没跟踪过就直接 rename。
+fn move_dir(root: &Path, from: &str, to: &str) -> Result<()> {
+    let from_repo = crate::git::repo_path(root, from);
+    let to_repo = crate::git::repo_path(root, to);
+    if git_tracked(root, from)? {
+        crate::git::git_ok(root, &["mv", &from_repo, &to_repo]).map(|_| ())
+    } else {
+        let src = root.join(from);
+        let dest = root.join(to);
+        std::fs::rename(&src, &dest).map_err(|e| RepoError::Io(e.to_string()))
+    }
+}
+
+fn git_tracked(root: &Path, rel: &str) -> Result<bool> {
+    let repo_rel = crate::git::repo_path(root, rel);
+    Ok(!crate::git::git_ok(root, &["ls-files", "--", &repo_rel])?.trim().is_empty())
+}
+
+/// 条目挪到 kind 根时撞名 → `name-2`、`name-3`…（不覆盖别人的内容）。
+fn unique_landing(root: &Path, name: &str) -> String {
+    if !root.join(name).exists() {
+        return name.to_string();
+    }
+    for n in 2..1000 {
+        let candidate = format!("{name}-{n}");
+        if !root.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format!("{name}-{}", std::process::id())
+}
+
+/// 改一条条目 `nous.json` 的 `category`（单值目录化之后是 `[前缀]`，空 = 未分类）。
+fn rewrite_manifest_category(root: &Path, rel: &str, category: &str) -> Result<()> {
+    let path = root.join(rel).join("nous.json");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| RepoError::Io(e.to_string()))?;
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| RepoError::Io(format!("解析清单：{e}")))?;
+    let Some(map) = manifest.as_object_mut() else {
+        return Ok(());
+    };
+    if category.is_empty() {
+        map.remove("category");
+    } else {
+        map.insert("category".into(), serde_json::json!([category]));
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest).unwrap_or_default();
+    let mut bytes = bytes;
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).map_err(|e| RepoError::Io(e.to_string()))
+}
+
 /// 复制一条目的回执：`{name, to, files}`，与扩展的 `duplicate` 同形。
 #[derive(Debug, Clone, Serialize)]
 pub struct Duplicate {
@@ -330,11 +725,14 @@ pub fn duplicate_entry(
 ) -> Result<Duplicate> {
     let from = check_name(from)?;
     let to = check_name(to)?;
-    let source = repo.root().join(&from);
-    if !source.is_dir() {
-        return Err(RepoError::NotFound(format!("仓库里没有这个条目：{from}")));
-    }
-    let landing = repo.root().join(&to);
+    // 副本落在**源条目所在的类别**里：复制一条技能不该把它搬到未分类。
+    let (from_rel, source) = entry_dir(repo, &from, "条目")?;
+    let category = match from_rel.rsplit_once('/') {
+        Some((category, _)) => category.to_string(),
+        None => String::new(),
+    };
+    let to_rel = if category.is_empty() { to.clone() } else { format!("{category}/{to}") };
+    let landing = repo.root().join(&to_rel);
     if landing.exists() {
         return Err(RepoError::Conflict {
             message: format!("{to}/ 已经在了 —— 换个名字，或者直接去改它"),
@@ -346,7 +744,16 @@ pub fn duplicate_entry(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or_default();
-    let staging = repo.root().join(format!(".dup-{to}-{stamp}"));
+    if entry_rel(repo.root(), &to).is_some() {
+        return Err(RepoError::Conflict {
+            message: format!("{to}/ 已经在了 —— 换个名字，或者直接去改它"),
+            current: None,
+            etag: None,
+        });
+    }
+    let staging_parent = if category.is_empty() { repo.root().to_path_buf() } else { repo.root().join(&category) };
+    std::fs::create_dir_all(&staging_parent).map_err(|e| RepoError::Io(e.to_string()))?;
+    let staging = staging_parent.join(format!(".dup-{to}-{stamp}"));
     let mut files: Vec<String> = Vec::new();
     let landed = (|| -> Result<()> {
         copy_tree(&source, &staging, "", &mut files)?;

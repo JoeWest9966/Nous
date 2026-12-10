@@ -45,7 +45,7 @@ pub trait Host {
     /// 模板私库的仓库句柄。
     fn prompts_repo(&self) -> Option<Arc<nous_repo::Repo>>;
 
-    /// 模板私库的根目录（`NOUS_PROMPTS` 解析结果）。只读投影用它 ——
+    /// 提示词内容根的目录（`NOUS_LIBRARY/Prompt`）。只读投影用它 ——
     /// `nous_prompts::catalog_value` 要的是路径，不是仓库句柄。
     fn prompts_root(&self) -> PathBuf;
 }
@@ -76,11 +76,21 @@ fn http_bad_request(message: impl Into<String>) -> HttpRefusal {
     HttpRefusal::bad_request(message)
 }
 
+/// 条目在 kind 根下的相对目录（找不到就 404，不猜）。
+fn entry_rel(
+    repo: &nous_repo::Repo,
+    name: &str,
+    label: &str,
+) -> std::result::Result<String, HttpRefusal> {
+    nous_repo::entry_rel(repo.root(), name)
+        .ok_or_else(|| http(nous_repo::RepoError::NotFound(format!("仓库里没有这个{label}：{name}"))))
+}
+
 
 /// 私库没装配时那句熟话（三个仓共用同一个形状，只换标签）。
 fn repo<H: Host>(host: &H) -> std::result::Result<Arc<nous_repo::Repo>, HttpRefusal> {
     host.prompts_repo()
-        .ok_or_else(|| http_conflict("模板私库未装配（NOUS_PROMPTS 指向的目录不存在？）"))
+        .ok_or_else(|| http_conflict("提示词私库未装配（NOUS_LIBRARY/Prompt 目录不存在？）"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,9 +156,10 @@ async fn prompts<H: Host>(State(host): State<H>) -> EndpointResult {
             "root": shown,
             "present": false,
             "missing": format!(
-                "私库路径不存在：{}（设 {} 指到你的副本）",
-                nous_env::PROMPTS.default,
-                nous_env::PROMPTS.var
+                "私库路径不存在：{}/{}（设 {} 指到内容仓根）",
+                nous_env::content::LIBRARY_DEFAULT,
+                nous_env::PROMPTS.dir,
+                nous_env::content::LIBRARY_VAR
             ),
         })
     };
@@ -178,9 +189,9 @@ async fn file<H: Host>(State(host): State<H>, Query(query): Query<FileQuery>) ->
     let repo = repo(&host)?;
     let name = nous_repo::check_name(&query.name).map_err(http)?;
     let path = nous_repo::check_path(&query.path).map_err(http)?;
-    nous_repo::require_entry(&repo, &name, "模板").map_err(http)?;
+    let rel = entry_rel(&repo, &name, "模板")?;
     let (text, etag) =
-        nous_repo::read_text(&repo, &format!("{name}/{path}")).map_err(http)?;
+        nous_repo::read_text(&repo, &format!("{rel}/{path}")).map_err(http)?;
     Ok(Json(json!({ "name": name, "path": path, "text": text, "etag": etag })))
 }
 
@@ -189,11 +200,11 @@ async fn save<H: Host>(State(host): State<H>, Json(body): Json<SaveBody>) -> End
     let repo = repo(&host)?;
     let name = nous_repo::check_name(&body.name).map_err(http)?;
     let path = nous_repo::check_path(&body.path).map_err(http)?;
-    nous_repo::require_entry(&repo, &name, "模板").map_err(http)?;
+    let rel = entry_rel(&repo, &name, "模板")?;
     let created = body.base.is_none();
     let etag = nous_repo::write_text(
         &repo,
-        &format!("{name}/{path}"),
+        &format!("{rel}/{path}"),
         &body.text,
         body.base.as_deref(),
     )
@@ -214,11 +225,15 @@ async fn create<H: Host>(
             "summary 不能空 —— 人靠这一行决定选不选它",
         ));
     }
-    let skeleton = nous_repo::Skeleton::prompt(&name, summary, &body.body).with_category(body.category);
-    nous_repo::create_entry(&repo, &name, &skeleton).map_err(http)?;
+    let category = nous_repo::check_category(&body.category.first().cloned().unwrap_or_default())
+        .map_err(http)?;
+    let declared = if category.is_empty() { Vec::new() } else { vec![category.clone()] };
+    let skeleton = nous_repo::Skeleton::prompt(&name, summary, &body.body).with_category(declared);
+    nous_repo::create_entry(&repo, &name, &category, &skeleton).map_err(http)?;
+    let path = if category.is_empty() { name.clone() } else { format!("{category}/{name}") };
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "name": name, "path": name, "files": 2 })),
+        Json(json!({ "name": name, "path": path, "files": 2 })),
     ))
 }
 
@@ -338,7 +353,7 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(
-            body["error"].as_str().unwrap().contains("NOUS_PROMPTS"),
+            body["error"].as_str().unwrap().contains("NOUS_LIBRARY"),
             "文案要点名环境变量：{body}"
         );
     }
@@ -369,7 +384,7 @@ mod tests {
         assert_eq!(body["prompts"], json!([]));
         assert_eq!(body["categories"], json!([]));
         assert!(
-            body["missing"].as_str().unwrap().contains("NOUS_PROMPTS"),
+            body["missing"].as_str().unwrap().contains("NOUS_LIBRARY"),
             "missing 要点名环境变量：{body}"
         );
     }

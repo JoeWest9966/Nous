@@ -394,7 +394,7 @@ worktree 新建的 `skill/<id>` 分支没有 upstream，push 直接失败。
 **症状**：扩展清单里冒出一条名字叫 `data` 的「坏插件」，错误是读不到 `nous.json`；去查那条
 扩展本身永远查不出问题（因为它根本不是扩展）。
 
-**根因**：变体绑定表住在 `<NOUS_EXTEND>/data/extensions.local.json`（`repos::variant_tables_from_env`），
+**根因**：变体绑定表住在 `<NOUS_EXTEND>/data/extensions.local.json`（`repos::variant_tables_from_env`；2026-12-08 合仓后已搬到 `NOUS_DATA/variants/`），
 而 `manifest::scan` 把扩展根下的**每个目录**都当成候选扩展。运行时的数据目录被当成坏插件上报。
 
 **怎么防**：`manifest::RESERVED_DIRS = ["data", "artifacts", "trash"]` 在扫描时跳过（点开头照旧跳过）；
@@ -1480,3 +1480,38 @@ id 若等于 `next_id`（或只差几个），运行期建任务 / 摘要 entry 
 - 解：观察者按「基线变了但没有帧」补推快照：`run_left` / `run_written` / 每次任务提交 /
   `pi.inbox` 文档变化（`publish_baseline_snapshots`），同一次提交同会话只补一帧。
   判据 `nous-sessions/tests/run_exit_snapshot.rs` 四种触发 + 流式增量负向。
+
+## 2026-12-08 · 删除名单搬到 `NOUS_DATA` 后，「装回来」装了个寂寞
+
+- 症状：`POST /v1/extensions/install` 回 `state:"running"`，`GET /v1/extensions` 里那条还是
+  `absent`；垃圾站明明清空了、目录也回到源码根。
+- 根因：读取取的是两处并集（`<Extension>/deleted-extensions.json` 升级兜底 + 数据根那份），
+  而写入只写了数据根 —— 旧文件里的名字永远压着刚装回的那条。
+- 解：`AdminStore::write_deleted` 写新位置的同时，旧文件**已存在**就同步改写同一份内容；
+  名单新旧两处的语义只有 `admin.rs` 一处（`deleted_file` / `deleted_names`）。
+  判据：`extension_admin_endpoints.rs::install_falls_back_to_head_when_trash_is_empty`（种了旧文件再装回）。
+
+## 2026-12-10 · 私有仓库的 push 是**结构性**必败，而且失败得一声不响
+
+- 症状：`POST /v1/skills/publish` 稳定 25 秒后回 `pushed:false`，日志里**一个字的原因都没有**；
+  同一台机器上手工带 askpass 跑 `git push` 只要 2 秒；`git ls-remote` 挂 90 秒不出声。
+- 根因：`git.rs` 给每个 git 子进程都上锁（`GIT_TERMINAL_PROMPT=0`、`GIT_CONFIG_GLOBAL=/dev/null`、
+  `stdin(null)`）**且没有任何 askpass / credential helper** —— 私有 `https` 远端只能停在
+  `could not read Username` 上，直到 25 秒的 `GIT_TIMEOUT` 被 kill。而出口是 `pushed:false`，
+  于是「推成功了没变」和「根本推不了」在调用方看起来一模一样（`has_push_target()` 只查 remote 在不在）。
+- 解：`git_auth` 按 **host** 命中元素库的 `kind:credential` 包，值走临时 askpass 注入
+  （值不进 argv、临时目录用完即删），`push` / `fetch` / `ls-remote` 全带；兜底上限提到 120 秒，
+  真正的失败判据交给 `http.lowSpeedLimit=1000` / `http.lowSpeedTime=60`（git 自己带原因退出），
+  stderr 打码后进日志。
+  判据：`git_auth::tests::私有仓库按_host_找到凭证包并生成_askpass`、
+  `域比较忽略_scheme_与默认端口`、`报错里的_凭据要打码`。
+
+## 2026-12-10 · 「空闲连接被对端关了」是错判 —— 超时倒挂才是真的
+
+- 症状：Desk 点发布一分多钟没反应，客户端报 `网络：error sending request for url (…/publish)`，
+  看着像连接坏了；内核那头其实还活着。
+- 根因：客户端 10 秒总超时 < 内核 `git push` 的 25 秒兜底。**谁先不等了，报错就写成谁的视角** ——
+  `error sending request` 是 reqwest 在说「我主动断了」，不是链路报错。同期在一条 TCP 上隔
+  5–300 秒复用发请求全部成功，证明内核不收空闲连接。
+- 解：会碰 git 的端点用独立的长超时（Desk `GIT_CALL_TIMEOUT = 150s` > 内核 120 秒兜底），
+  两者要一起看；诊断先量「谁先断」，别从错误文案推断链路。

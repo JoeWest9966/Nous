@@ -17,6 +17,9 @@ use nous_repo::Repo;
 
 /// 生产装配：从 `nous_env` 的六条路径解析（不另读环境变量）。
 pub fn from_env() -> std::collections::BTreeMap<String, Arc<Repo>> {
+    // 私有仓库出网要凭证：值在 `NOUS_DATA/credentials.json`，host/ckind 在元素库里。
+    // 两个根都拿不到就退回匿名行为（单机本地仓照旧能用，只是私有远端推不上去）。
+    let credential_home = nous_env::data_root().map(|data| (data, nous_env::ELEMENTS.resolve()));
     let mut map = std::collections::BTreeMap::new();
     for (name, path) in [
         ("presets", nous_env::PRESETS.resolve()),
@@ -27,6 +30,10 @@ pub fn from_env() -> std::collections::BTreeMap<String, Arc<Repo>> {
         ("elements", nous_env::ELEMENTS.resolve()),
     ] {
         if let Ok(repo) = Repo::open(&path) {
+            let repo = match &credential_home {
+                Some((data, elements)) => repo.with_credentials(data, elements),
+                None => repo,
+            };
             map.insert(name.to_string(), Arc::new(repo));
         }
     }
@@ -42,13 +49,22 @@ pub fn from_path(kind: &str, root: &Path) -> std::collections::BTreeMap<String, 
     map
 }
 
-/// #76：生产装配的变体绑定表路径。位于各私库根的 `data/` 下，沿用 env 的路径解析。
+/// #76：生产装配的变体绑定表路径。
+///
+/// 2026-12-08 合仓：内容仓只放内容，**绑定关系是这台机器的状态**，所以表搬到
+/// `NOUS_DATA/variants/` 下（`skills.local.json` / `extend.local.json`）。
+/// 没配 `NOUS_DATA` 就没有落盘处 —— 返回空表，变体功能不装配（`/v1/repos/:repo/variants/*`
+/// 回 409，与「私库未装配」同一句既有语义），不猜一个默认数据根出来。
 pub fn variant_tables_from_env() -> std::collections::BTreeMap<String, std::path::PathBuf> {
-    [
-        ("skills", nous_env::SKILLS.resolve().join("data/skills.local.json")),
-        ("extend", nous_env::EXTEND.resolve().join("data/extensions.local.json")),
-    ]
-    .into_iter()
-    .map(|(k, v)| (k.to_string(), v))
-    .collect()
+    let mut tables = std::collections::BTreeMap::new();
+    let Some(data) = nous_env::data_root() else {
+        return tables;
+    };
+    for (kind, file) in [
+        ("skills", "skills.local.json"),
+        ("extend", "extend.local.json"),
+    ] {
+        tables.insert(kind.to_string(), data.join("variants").join(file));
+    }
+    tables
 }

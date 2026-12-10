@@ -91,7 +91,7 @@ async fn commit_endpoint_publishes_only_requested_paths() {
     let (_tmp, root) = fixture("prompts");
     let app = app_with("prompts", &root);
     std::fs::create_dir_all(root.join("unit")).unwrap();
-    std::fs::write(root.join("unit/nous.json"), r#"{"name":"unit","description":"d","prompt":"p"}"#).unwrap();
+    std::fs::write(root.join("unit/nous.json"), r#"{"name":"unit","summary":"d","category":[]}"#).unwrap();
     std::fs::write(root.join("UNRELATED.md"), "搭车\n").unwrap();
 
     let (status, result) = call(&app, "POST", "/v1/repos/prompts/commit", Some(json!({
@@ -151,7 +151,7 @@ async fn archive_restore_purge_are_one_unified_route_family() {
     let (_tmp, root) = fixture("prompts");
     let app = app_with("prompts", &root);
     std::fs::create_dir_all(root.join("unit")).unwrap();
-    std::fs::write(root.join("unit/nous.json"), r#"{"name":"unit","description":"d","prompt":"p"}"#).unwrap();
+    std::fs::write(root.join("unit/nous.json"), r#"{"name":"unit","summary":"d","category":[]}"#).unwrap();
     git(&root, &["add", "unit/nous.json"]);
     git(&root, &["commit", "-qm", "seed"]);
 

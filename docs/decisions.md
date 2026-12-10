@@ -5334,3 +5334,73 @@ fork 从零起算），回答「这台机器花了多少」；`contextUsage` 回
    删除回收（与 v1 的反悔点 ① 同一条）。
 3. **要让「层」可稀疏**（某些 seed 没胡子、没配饰）时，公式得加「出现概率」维度 ——
    现在每层必出一张。上游 set6 的加权只影响频率，不影响「有 / 无」，所以还没逼到这一步。
+## 2026-12-08 · 三种内容合成一个仓（`Nous-Library`），类别就是目录
+
+**决定**：技能 / 提示词 / 扩展不再各一个 git 仓、各一个环境变量，统一成
+`JoeWest9966/Nous-Library` 一个仓：`Skill/`、`Prompt/`、`Extension/` 三个顶层目录，
+每个目录里「类别目录 / 条目目录」最多两层（`Skill/工程/事故/incident-postmortem`）。
+内核只改根解析：`NOUS_LIBRARY` → 三个 kind 目录；`/v1/*` 路由与 Desk 契约一条不改。
+`NOUS_SKILLS` / `NOUS_PROMPTS` / `NOUS_EXTEND` 删除，不留双名兼容。
+
+**为什么**：
+
+1. **一个 feature 一笔提交**。给一个功能配 skill + prompt + 扩展，本来要开三个仓、提三笔、
+   发布三次；合仓后一笔提交、一次回滚。
+2. **一份规矩一处进化**。`index.mjs` 的 frontmatter 解析器在两个仓里是「同源复制、改一处
+   必须两处一起改」—— 这类漂移在合仓后从结构上消失（内核扫盘是唯一实现）。
+3. **类别本来就是标签，不是位置**。旧仓把类别写在 `nous.json` 的多值数组里，目录是平的；
+   于是「这条住在哪」和「它属于什么」是两份账。合仓顺手把类别做成目录：**单值、两段封顶、
+   未分类 = kind 根直下**，目录就是唯一真相。
+4. **上游不进类别**。`sources.json` 只住 `Skill/`，来源是 `nous.json` 的 `upstream` 脚标
+   （`<源>/<路径>@<sha>`）+ `/v1/repos/skills/upstream/*`；「上游」永远不是一个类别目录 ——
+   一条技能可以既来自上游又属于「工程」，来源和归属是两个维度。
+
+**代价 / 反悔点**：
+
+1. **内容仓里不能再放状态**。变体绑定表、扩展垃圾站、已删除名单、上游镜像全部搬到
+   `NOUS_DATA`（`variants/*.local.json`、`extend-trash/`、`extend/deleted.json`、`upstream/`）。
+   要退回「状态跟内容一起进 git」，就改 `Server/repos.rs::variant_tables_from_env` 与
+   `Library/Extend` 的 `AdminStore` 构造 —— 但那样 `git add -A` 会把运行时垃圾卷进发布。
+2. **类别单值**。旧数据里的多值类别（`deep-dive` 同挂「写作」+「写作/长文」）迁移时取最深
+   那一条，父级由路径推导，冗余本来就不承载信息。要恢复多值，得把类别从目录里拿出来回到
+   `nous.json` —— 等于这次改造白做。
+3. **条目名仍是会话键**（`skill:<name>`），移动目录不改名，所以老会话不失忆；`.archive/`
+   里记 `archiveOrigin` 保证恢复回原类别。改目录名（不是换类别）仍等于换身份，别做。
+4. **`Nous-Template` 绝不并入**（拍板）：模板是 #60 的运行时数据根，性质不同；合进来会把
+   这次改造的范围翻倍。`NOUS_PRESETS` 保持独立。
+5. **旧三个仓不冻结，验收后删除**（拍板）：j1900 的 `/opt/Nous-skills` 等旧树在
+   `deploy-check` 全绿后清掉，避免两份内容各自被改。
+
+## 2026-12-10 · 出网凭证按 host 注入；内容仓 origin 迁到 Gitee
+
+**决定**：`nous-repo` 里的 git 出网命令（`push` / `fetch` / `ls-remote`）统一走
+`git_auth`：按远端 **host** 命中元素库里 `kind: credential` 的包，取
+`NOUS_DATA/credentials.json` 里的值，生成一个**用完即删的 askpass**（或临时 ssh key）
+注入子进程。凭证包只是元数据（`host` / `ckind` / `insecure_tls`）进 git 仓；值不进。
+内容仓 `Nous-Library` 的 `origin` 从 GitHub 换到 Gitee 私库，GitHub 远端留作 `github` 备份。
+
+**为什么**：
+
+1. **私有仓 + 清干净环境 = 结构性必败**。`git.rs` 给每个子进程带
+   `GIT_TERMINAL_PROMPT=0` / `GIT_CONFIG_GLOBAL=/dev/null` / `stdin(null)`，一个 askpass 都没有 ——
+   `https` 私有远端只能停住等用户名，25 秒后被 kill，出口是静默的 `pushed:false`。
+   这不是「网络偶尔慢」，是**每次都会发生**，而且症状和「推成功了没变」不可区分。
+2. **按 host 而不是按仓**。同一台 `github.com` 上的私有仓共享一张凭证包；换仓不用加配置。
+   上游源（`upstream.rs`）本来就按域注入，这次是把那套机制**抽出来共用**，不是新造第二份。
+3. **值绝不出现在 argv**。askpass 脚本里只有环境变量名，值走 `command.env`；临时目录 `0700`、
+   脚本 `0700`、Drop 即删；报错文本过 `redact()`。手工把 token 写进 remote URL 的做法
+   （曾经在 `/opt/stt-proxy` 上出现过）不再有理由存在。
+4. **失败要带原因**。25 秒硬 kill 换成 `http.lowSpeedLimit=1000` + `http.lowSpeedTime=60`，
+   让 git 自己带着 stderr 退出；兜底上限提到 120 秒只作保险。客户端那边必须比它长
+   （Desk 150 秒），否则后端结论永远回不来。
+
+**代价 / 反悔点**：
+
+1. 凭证是**部署期状态**，不进仓 → 换机器 / 重装后要重建那张包（`docs/deploy.md`
+   「出网凭证」一节）。忘了配 = push 静默失败。这是有意的：值进 git 比忘配更坏。
+2. 只按 host 匹配，**同一 host 下的多账号**不支持（Gitee 一个号、GitHub 一个号这样没问题）。
+   要支持多账号就得把 host 变成 `host/owner`，那是形状变化，别悄悄加。
+3. `ckind: token` 的用户名写死 `x-access-token`（GitHub 的口径）。Gitee 这类要真用户名，
+   用 `userpass`。若将来要按 host 自动推用户名，改 `git_auth::build` 一处，别在调用点分叉。
+4. `rollback_extend` 有意**不注入**（只 `checkout`，不出网）—— 别顺手给它加 auth。
+5. GitHub 远端先留着当备份；等内容仓在 Gitee 上稳定一段、确认没有别的东西引用，再删。

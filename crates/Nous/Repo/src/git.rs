@@ -7,7 +7,35 @@ use std::time::Duration;
 
 use crate::error::{RepoError, Result};
 
-pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(25);
+/// 出网命令（push / fetch / ls-remote）的**兜底**上限。
+///
+/// 它不该是第一个失败点：真正决定「网络不通」的是下面那对
+/// `http.lowSpeedLimit` / `http.lowSpeedTime` —— git 自己会在 60 秒低速率后
+/// 带着一句可读的报错退出。这里只是防一个彻底卡死的子进程。
+///
+/// 踩过（2026-12-10 j1900）：以前只有 25 秒硬杀，于是「私有仓库没有凭证」这种
+/// 立刻能说清的事，表现成「等 25 秒、然后静默 `pushed:false`」—— 客户端那边
+/// 10 秒就超时了，用户连这句都看不到。
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 出网命令的公共参数：HTTP/1.1 + 低速即失败（让 git 自己报错，而不是被我们砍掉）。
+pub(crate) fn network_args(args: &[&str]) -> Vec<String> {
+    let mut full: Vec<String> = [
+        "-c",
+        "http.version=HTTP/1.1",
+        // 60 秒内低于 1KB/s 就放弃 —— 这是「卡在 TLS 握手 / 服务器不理人」的
+        // 唯一可读出口，比杀进程多一句原因。
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=60",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    full.extend(args.iter().map(|s| s.to_string()));
+    full
+}
 
 pub(crate) fn git(root: &Path, args: &[&str]) -> Result<Output> {
     git_with(root, args, &[])
@@ -34,7 +62,13 @@ pub(crate) fn git_with(root: &Path, args: &[&str], extra: &[(String, String)]) -
         .env("GIT_AUTHOR_NAME", "nous")
         .env("GIT_AUTHOR_EMAIL", "nous@nous.local")
         .env("GIT_COMMITTER_NAME", "nous")
-        .env("GIT_COMMITTER_EMAIL", "nous@nous.local");
+        .env("GIT_COMMITTER_EMAIL", "nous@nous.local")
+        // 路径原样输出：默认 `core.quotepath=true` 会把中文类别目录写成
+        // `"\345\267\245\347\250\213/"`（带引号 + 八进制），`porcelain_entry`
+        // 解出来就是一条不存在的路径 —— 合仓后类别全是中文，pending / publish 必踩。
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.quotepath")
+        .env("GIT_CONFIG_VALUE_0", "false");
     for (key, value) in extra {
         command.env(key, value);
     }
@@ -42,6 +76,35 @@ pub(crate) fn git_with(root: &Path, args: &[&str], extra: &[(String, String)]) -
         .output()
         .map_err(|e| RepoError::Io(format!("git {:?}: {e}", args.first())))?;
     Ok(output)
+}
+
+/// 这个仓根在它所属 git 工作树里的前缀（`Skill/` / `Prompt/`；仓根就是工作树根时是空串）。
+///
+/// 合仓后三种内容共用一个 git 仓：`Repo::root` 是 kind 目录，而 git 的输出路径
+/// （`status --porcelain` / `ls-tree` / `show --name-only`）默认是**仓库根**相对的，
+/// `git show <rev>:<path>` 的 path 也必须是仓库根相对。这两类地方都要过这一层，
+/// 否则会写出 `Skill/Skill/工程/...` 这种不存在的路径（真撞过）。
+pub(crate) fn prefix(root: &Path) -> String {
+    git_ok(root, &["rev-parse", "--show-prefix"])
+        .map(|out| out.trim_end_matches('\n').to_string())
+        .unwrap_or_default()
+}
+
+/// 把仓根相对的路径换成**仓库根**相对的路径（`工程/x` → `Skill/工程/x`）。
+/// 已经带前缀（老调用点传全路径）时原样返回。
+pub(crate) fn repo_path(root: &Path, rel: &str) -> String {
+    let prefix = prefix(root);
+    if prefix.is_empty() || rel.starts_with(&prefix) {
+        rel.to_string()
+    } else {
+        format!("{prefix}{rel}")
+    }
+}
+
+/// 把 git 输出的仓库根相对路径换成仓根相对路径（`Skill/工程/x` → `工程/x`）。
+pub(crate) fn strip_prefix(root: &Path, path: &str) -> String {
+    let prefix = prefix(root);
+    path.strip_prefix(&prefix).unwrap_or(path).to_string()
 }
 
 pub(crate) fn git_ok(root: &Path, args: &[&str]) -> Result<String> {
@@ -163,10 +226,15 @@ pub fn has_push_target(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 带 25s 软超时的 push（poll 子进程，超时 kill；不把控制权交给外部 shell）。
+/// 带兜底超时的 push（poll 子进程，超时 kill；不把控制权交给外部 shell）。
 ///
-/// `Unknown`（wire null）留给没有配置远端的情况；失败是 `No`，绝不报成功。
-pub(crate) fn git_push(root: &Path) -> Result<crate::Pushed> {
+/// `auth` 是**私有仓库的唯一出路**：给了就注入 askpass / ssh key（见 `git_auth`），
+/// 没给就是匿名推送 —— 匿名推私有仓库会停在 `could not read Username` 上等，
+/// 现在由 `http.lowSpeedTime` 把它在 60 秒内变成一条可读的错误。
+///
+/// `Unknown`（wire null）留给没有配置远端的情况；**失败不再静默**：`No` 之前先把
+/// git 的 stderr 写进日志，超时直接回 `Err`（客户端能说「推送超时」而不是「没推」）。
+pub(crate) fn git_push(root: &Path, auth: Option<&crate::git_auth::GitAuth>) -> Result<crate::Pushed> {
     use std::thread;
     use std::time::Instant;
 
@@ -174,30 +242,55 @@ pub(crate) fn git_push(root: &Path) -> Result<crate::Pushed> {
         return Ok(crate::Pushed::Unknown);
     }
 
-    let mut child = Command::new("git")
-        .args(["-c", "http.version=HTTP/1.1", "push", "--porcelain"])
+    let args = network_args(&["push", "--porcelain"]);
+    let args = match auth {
+        Some(auth) => auth.args(&args),
+        None => args,
+    };
+    let mut command = Command::new("git");
+    command
+        .args(args.iter().map(String::as_str))
         .current_dir(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if let Some(auth) = auth {
+        // 值只走 env（askpass 脚本从环境读），不进 argv —— `ps` / 日志里都不该出现。
+        command.envs(auth.env.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| RepoError::Io(format!("git push 启动失败：{e}")))?;
     let started = Instant::now();
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
+            Ok(Some(_)) => {
                 let out = child.wait_with_output().map_err(|e| RepoError::Io(e.to_string()))?;
-                let _ = status;
-                return Ok(if out.status.success() { crate::Pushed::Yes } else { crate::Pushed::No });
+                if out.status.success() {
+                    return Ok(crate::Pushed::Yes);
+                }
+                // `No` 只是「没推上去」，原因（凭证 / 冲突 / 断网）必须留痕：
+                // 这一句以前是没有的（2026-12-10 j1900 排查时，日志里只有
+                // `pushed:false`，看不出是没凭证还是网络断）。本 crate 没有日志设施，
+                // 也不该为一行引一个 —— stderr 直接进进程 stderr（systemd → journald）。
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "nous-repo: git push 没推上去：{}",
+                    crate::git_auth::redact(stderr.trim())
+                );
+                return Ok(crate::Pushed::No);
             }
             Ok(None) if started.elapsed() < GIT_TIMEOUT => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Ok(crate::Pushed::No);
+                return Err(RepoError::Io(format!(
+                    "推送超时：{} 秒内 git push 没有结束",
+                    GIT_TIMEOUT.as_secs()
+                )));
             }
             Err(e) => return Err(RepoError::Io(format!("git push 等待失败：{e}"))),
         }

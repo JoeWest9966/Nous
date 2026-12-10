@@ -20,8 +20,12 @@ pub struct Template {
 pub struct PromptEntry {
     pub name: String,
     pub description: Option<String>,
+    /// **单值**（2026-12-08 合仓）：目录就是类别；`[]` = 未分类。
     pub category: Vec<String>,
+    /// 绝对路径（wire 原样保留，客户端用 `rel` 开文件）。
     pub path: String,
+    /// 条目在 kind 根下的相对目录（`写作/one-sentence` 或 `smart-ass`）。
+    pub rel: String,
     pub problem: String,
 }
 
@@ -47,37 +51,12 @@ struct Settings {
 }
 
 /// 只读扫描一个提示词根目录。目录不存在时回空表，不建、不写。
+///
+/// 条目可以住在类别目录里（`写作/one-sentence`）；有 `PROMPT.md` 的目录 = 一条模板，
+/// 没有的就是类别目录（最多 `library.json` 给的 `categories.maxDepth` 层）。
 pub fn read_catalog(root: &Path) -> Catalog {
     let mut entries = Vec::new();
-    if let Ok(read_dir) = std::fs::read_dir(root) {
-        for entry in read_dir.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let manifest = path.join("nous.json");
-            let prompt = path.join("PROMPT.md");
-            let metadata: Option<NousJson> = std::fs::read_to_string(&manifest)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok());
-            let body = std::fs::read_to_string(&prompt).ok();
-            let mut problems = Vec::new();
-            if metadata.is_none() {
-                problems.push("缺少 nous.json".to_string());
-            }
-            if body.is_none() {
-                problems.push("缺少 PROMPT.md".to_string());
-            }
-            entries.push(PromptEntry {
-                name: name.clone(),
-                description: metadata.as_ref().and_then(|m| m.description.clone()),
-                category: metadata.map(|m| m.category).unwrap_or_default(),
-                path: path.to_string_lossy().into_owned(),
-                problem: problems.join("；"),
-            });
-        }
-    }
+    walk_catalog(root, "", 0, nous_env::max_category_depth(), &mut entries);
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let default = std::fs::read_to_string(root.join("settings.json"))
         .ok()
@@ -86,9 +65,57 @@ pub fn read_catalog(root: &Path) -> Catalog {
     Catalog { default, entries }
 }
 
+fn walk_catalog(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut Vec<PromptEntry>) {
+    let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+    let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+    let mut dirs: Vec<_> = read_dir.flatten().collect();
+    dirs.sort_by_key(|entry| entry.file_name());
+    for entry in dirs {
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == "node_modules" || name == "test" {
+            continue;
+        }
+        let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
+        let path = entry.path();
+        // 条目 = 有主文件，或有一份 `nous.json`（缺 `PROMPT.md` 要报 problem，
+        // 不能静默当类别目录）。
+        if path.join("PROMPT.md").is_file() || path.join("nous.json").is_file() {
+            let manifest = path.join("nous.json");
+            let metadata: Option<NousJson> = std::fs::read_to_string(&manifest)
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+            let mut problems = Vec::new();
+            if metadata.is_none() {
+                problems.push("缺少 nous.json".to_string());
+            }
+            if !path.join("PROMPT.md").is_file() {
+                problems.push("缺少 PROMPT.md".to_string());
+            }
+            let category = match rel.rsplit_once('/') {
+                Some((category, _)) => vec![category.to_string()],
+                None => Vec::new(),
+            };
+            out.push(PromptEntry {
+                name,
+                description: metadata.as_ref().and_then(|m| m.description.clone()),
+                category,
+                path: path.to_string_lossy().into_owned(),
+                rel,
+                problem: problems.join("；"),
+            });
+        } else if depth < max {
+            walk_catalog(root, &rel, depth + 1, max, out);
+        }
+    }
+}
+
 /// 读一条模板正文（给注入用）。`None` = 磁盘上没有 PROMPT.md。
 pub fn read_template(root: &Path, name: &str) -> Option<Template> {
-    let dir = root.join(name);
+    let rel = nous_repo::entry_rel(root, name)?;
+    let dir = root.join(&rel);
     let body = std::fs::read_to_string(dir.join("PROMPT.md")).ok()?;
     let metadata: Option<NousJson> = std::fs::read_to_string(dir.join("nous.json"))
         .ok()
@@ -96,7 +123,10 @@ pub fn read_template(root: &Path, name: &str) -> Option<Template> {
     Some(Template {
         name: name.to_string(),
         description: metadata.as_ref().and_then(|m| m.description.clone()),
-        category: metadata.map(|m| m.category).unwrap_or_default(),
+        category: match rel.rsplit_once('/') {
+            Some((category, _)) => vec![category.to_string()],
+            None => Vec::new(),
+        },
         body,
     })
 }
@@ -111,6 +141,7 @@ pub fn catalog_value(root: &Path) -> Value {
             "description": entry.description,
             "category": entry.category,
             "path": entry.path,
+            "rel": entry.rel,
             "problem": if entry.problem.is_empty() { Value::Null } else { Value::String(entry.problem.clone()) },
         }));
     }
@@ -133,7 +164,7 @@ pub fn catalog_value(root: &Path) -> Value {
     body
 }
 
-/// 兼容旧调用点：默认私库路径由调用方解析后传进来。
+/// 兼容旧调用点：默认私库路径由 `nous-env` 统一解析（合仓后是 `<library>/Prompt`）。
 pub fn default_root() -> PathBuf {
-    PathBuf::from("/opt/Nous-prompts")
+    nous_env::PROMPTS.resolve()
 }

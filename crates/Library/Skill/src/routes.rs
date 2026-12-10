@@ -42,7 +42,7 @@ pub trait Host {
     /// 技能私库的仓库句柄。
     fn skills_repo(&self) -> Option<Arc<nous_repo::Repo>>;
 
-    /// 技能私库的根目录（`NOUS_SKILLS` 解析结果）。只读投影用它 ——
+    /// 技能内容根的目录（`NOUS_LIBRARY/Skill`）。只读投影用它 ——
     /// `library_skill::scan` 要的是路径，不是仓库句柄。
     fn skills_root(&self) -> PathBuf;
 
@@ -85,8 +85,14 @@ fn http_bad_request(message: impl Into<String>) -> HttpRefusal {
 /// 私库没装配时那句熟话（三个仓共用同一个形状，只换标签）。
 fn repo<H: Host>(host: &H) -> std::result::Result<Arc<nous_repo::Repo>, HttpRefusal> {
     host.skills_repo().ok_or_else(|| {
-        http_conflict("技能私库未装配（NOUS_SKILLS 指向的目录不存在？）")
+        http_conflict("技能私库未装配（NOUS_LIBRARY/Skill 目录不存在？）")
     })
+}
+
+/// 条目在 kind 根下的相对目录（找不到就是 404，不猜）。
+fn entry_rel(repo: &nous_repo::Repo, name: &str) -> std::result::Result<String, HttpRefusal> {
+    nous_repo::entry_rel(repo.root(), name)
+        .ok_or_else(|| http(nous_repo::RepoError::NotFound(format!("仓库里没有这个技能：{name}"))))
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,8 +122,18 @@ pub struct CreateBody {
     /// 技能用它（落 `SKILL.md` 的 frontmatter）。
     #[serde(default)]
     pub description: String,
+    /// 类别路径（`工程` / `工程/事故`）；空数组 = 未分类，落 kind 根。
+    /// 合仓后类别是**目录**，所以这里只取第一个值（单值类别）。
     #[serde(default)]
     pub category: Vec<String>,
+}
+
+impl CreateBody {
+    /// 目录所在的类别：`category[0]`（多值在合仓后不再合法，取首个不报错是为了
+    /// 兼容还没升级的 Desk）。
+    fn category_dir(&self) -> &str {
+        self.category.first().map(String::as_str).unwrap_or("")
+    }
 }
 
 /// 复制：`{name, to}` —— 把 `name` 那条整目录复制成 `to`。
@@ -176,6 +192,8 @@ async fn skills<H: Host>(State(host): State<H>, Query(query): Query<UsageQuery>)
                 "category": skill.category,
                 "hidden": skill.hidden,
                 "tracked": skill.tracked,
+                // 条目在 kind 根下的相对目录（`工程/code-review`）—— 类别树与开文件都靠它。
+                "path": skill.path,
                 "dir": skill.dir.to_string_lossy().into_owned(),
                 "file": skill.file.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 "attachments": skill.attachments,
@@ -193,9 +211,10 @@ async fn skills<H: Host>(State(host): State<H>, Query(query): Query<UsageQuery>)
             "root": shown,
             "present": false,
             "missing": format!(
-                "私库路径不存在：{}（设 {} 指到你的副本）",
-                nous_env::SKILLS.default,
-                nous_env::SKILLS.var
+                "私库路径不存在：{}/{}（设 {} 指到内容仓根）",
+                nous_env::content::LIBRARY_DEFAULT,
+                nous_env::SKILLS.dir,
+                nous_env::content::LIBRARY_VAR
             ),
         })
     };
@@ -221,8 +240,8 @@ async fn file<H: Host>(State(host): State<H>, Query(query): Query<FileQuery>) ->
     let repo = repo(&host)?;
     let name = nous_repo::check_name(&query.name).map_err(http)?;
     let path = nous_repo::check_path(&query.path).map_err(http)?;
-    nous_repo::require_entry(&repo, &name, "技能").map_err(http)?;
-    let (text, etag) = nous_repo::read_text(&repo, &format!("{name}/{path}"))
+    let rel = entry_rel(&repo, &name)?;
+    let (text, etag) = nous_repo::read_text(&repo, &format!("{rel}/{path}"))
         .map_err(http)?;
     Ok(Json(json!({ "name": name, "path": path, "text": text, "etag": etag })))
 }
@@ -232,11 +251,11 @@ async fn save<H: Host>(State(host): State<H>, Json(body): Json<SaveBody>) -> End
     let repo = repo(&host)?;
     let name = nous_repo::check_name(&body.name).map_err(http)?;
     let path = nous_repo::check_path(&body.path).map_err(http)?;
-    nous_repo::require_entry(&repo, &name, "技能").map_err(http)?;
+    let rel = entry_rel(&repo, &name)?;
     let created = body.base.is_none();
     let etag = nous_repo::write_text(
         &repo,
-        &format!("{name}/{path}"),
+        &format!("{rel}/{path}"),
         &body.text,
         body.base.as_deref(),
     )
@@ -260,11 +279,16 @@ async fn create<H: Host>(
     if description.contains(['\n', '\r']) {
         return Err(http_bad_request("description 只能是一行"));
     }
-    let skeleton = nous_repo::Skeleton::skill(&name, description).with_category(body.category);
-    nous_repo::create_entry(&repo, &name, &skeleton).map_err(http)?;
+    let category = nous_repo::check_category(body.category_dir()).map_err(http)?;
+    // 单值：骨架里也只写一个（空 = 未分类），免得刚建出来就让 lint 红。
+    let declared = if category.is_empty() { Vec::new() } else { vec![category.clone()] };
+    let skeleton = nous_repo::Skeleton::skill(&name, description).with_category(declared);
+    nous_repo::create_entry(&repo, &name, &category, &skeleton).map_err(http)?;
+    // 回执的 `path` 是条目相对 kind 根的目录（未分类就是名字本身）—— 客户端拿它开文件。
+    let path = if category.is_empty() { name.clone() } else { format!("{category}/{name}") };
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "name": name, "path": name, "files": 2 })),
+        Json(json!({ "name": name, "path": path, "files": 2 })),
     ))
 }
 
@@ -383,7 +407,7 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
         assert!(
-            body["error"].as_str().unwrap().contains("NOUS_SKILLS"),
+            body["error"].as_str().unwrap().contains("NOUS_LIBRARY"),
             "文案要点名环境变量：{body}"
         );
     }

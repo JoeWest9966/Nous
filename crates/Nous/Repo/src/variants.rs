@@ -27,7 +27,8 @@ impl VariantFamily {
     /// `/v1/repos/extend` → `extend`）。
     ///
     /// 以前这里是 `skill` / `extension`：绑定表写成 `extension`，而路径是 `extend`、
-    /// 表文件又叫 `extensions.local.json`，三种叫法各活一处。客户端照路径名去读
+    /// 表文件又叫 `extensions.local.json`（今天叫 `NOUS_DATA/variants/extend.local.json`），
+    /// 三种叫法各活一处。客户端照路径名去读
     /// （`variants.extend`）永远读不到内核写的那一条 —— 页面上一片空，还以为没变体。
     fn key(self) -> &'static str {
         match self {
@@ -166,9 +167,14 @@ fn checkout(root: &Path, branch: &str) -> Result<()> {
 /// 把未发布的工作区改动拷进变体 worktree，并在变体分支提交。
 fn carry_unpublished(root: &Path, variant_root: &Path, paths: &[&str], id: &str) -> Result<()> {
     let mut copied = Vec::new();
+    // 变体 worktree 是**整棵库仓**的检出：kind 前缀要带上，路径才是 worktree 里真实的位置
+    // （`工程/x` → `Skill/工程/x`）。commit 的 pathspec 也用它。
+    // 仓根就是工作树根时（测试 / 老的单库仓）前缀是空串。
+    let prefix = git::prefix(root);
     for rel in paths {
         let from = crate::files::safe_path(root, rel)?;
-        let to = crate::files::safe_path(variant_root, rel)?;
+        let in_worktree = format!("{prefix}{rel}");
+        let to = crate::files::safe_path(variant_root, &in_worktree)?;
         if !from.exists() {
             continue;
         }
@@ -180,7 +186,7 @@ fn carry_unpublished(root: &Path, variant_root: &Path, paths: &[&str], id: &str)
             }
             std::fs::copy(&from, &to).map_err(|e| RepoError::Io(e.to_string()))?;
         }
-        copied.push((*rel).to_string());
+        copied.push(in_worktree);
     }
     if copied.is_empty() {
         return Ok(());
@@ -219,8 +225,20 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
 }
 
 fn worktree_root(root: &Path, id: &str) -> PathBuf {
-    let parent = root.parent().unwrap_or(root);
-    parent.join(format!("{}-{id}", root.file_name().unwrap_or_default().to_string_lossy()))
+    let kind = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    // 合仓后 `root` 是库里的 kind 目录（`<库>/Skill`）：worktree 绝不能落在**库根里面**
+    // —— 那是主工作树的未跟踪目录，会把 `git status` 污染成一条新类别。
+    // 有数据根就放 `<NOUS_DATA>/variants/worktrees/`（机器状态，不进内容仓）；
+    // 没有就放库根外面的兄弟目录（老的单库仓同样是「根的兄弟」）。
+    if let Some(data) = nous_env::data_root() {
+        return data.join("variants/worktrees").join(format!("{kind}-{id}"));
+    }
+    let parent = if git::prefix(root).is_empty() {
+        root.parent().unwrap_or(root).to_path_buf()
+    } else {
+        root.parent().and_then(|parent| parent.parent()).unwrap_or(root).to_path_buf()
+    };
+    parent.join(format!("{kind}-{id}"))
 }
 
 pub fn variants(table_path: &Path) -> Result<serde_json::Value> {
@@ -238,6 +256,9 @@ pub fn bind(
     let id = input.id;
     let branch = branch_of(family, id);
     let target = worktree_root(root, id);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| RepoError::Io(e.to_string()))?;
+    }
     let mut table = VariantTable::load(table_path)?;
     if table.variants.get(family.key()).is_some_and(|rows| rows.contains_key(id)) {
         return Err(RepoError::Conflict { message: format!("变体已绑定：{family_key}/{id}", family_key = family.key()), current: None, etag: None });

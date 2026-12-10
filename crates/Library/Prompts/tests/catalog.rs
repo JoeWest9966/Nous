@@ -1,9 +1,12 @@
 //! #72 判据 1/2/3：真读 PROMPT.md + settings.default，render 是纯函数。
+//!
+//! 2026-12-08 合仓：**类别是目录**（`写作/complete`）；`nous.json` 里的 `category` 不再
+//! 当真相，条目还多一个相对 kind 根的 `rel`（客户端开文件/画树用它）。
 
 use std::collections::BTreeMap;
 use std::fs;
 
-use nous_prompts::{catalog_value, read_template, render};
+use nous_prompts::{catalog_value, read_catalog, read_template, render};
 use serde_json::json;
 
 fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -16,17 +19,32 @@ fn temp_root(tag: &str) -> std::path::PathBuf {
 #[test]
 fn listing_reports_the_missing_prompt_file_on_the_second_template() {
     let root = temp_root("listing");
-    fs::create_dir_all(root.join("complete")).unwrap();
-    fs::write(root.join("complete/PROMPT.md"), "你是一名助手").unwrap();
-    fs::write(root.join("complete/nous.json"), json!({"description": "完整模板", "category": ["写作"]}).to_string()).unwrap();
+    fs::create_dir_all(root.join("写作/complete")).unwrap();
+    fs::write(root.join("写作/complete/PROMPT.md"), "你是一名助手").unwrap();
+    // 清单里的 `category` 故意写别的：目录才是唯一真相。
+    fs::write(root.join("写作/complete/nous.json"), json!({"description": "完整模板", "category": ["别的"]}).to_string()).unwrap();
+    // 有清单、缺正文：这是条目（problem），不是类别目录 —— 空目录才会被当类别跳过。
     fs::create_dir_all(root.join("broken")).unwrap();
+    fs::write(root.join("broken/nous.json"), json!({"summary": "缺正文"}).to_string()).unwrap();
 
     let body = catalog_value(&root);
     let items = body["prompts"].as_array().expect("prompts 是数组");
     assert_eq!(items.len(), 2, "两个目录两条：{body}");
+    let complete = items.iter().find(|item| item["name"] == json!("complete")).expect("complete 在列表里");
+    assert_eq!(complete["category"], json!(["写作"]), "类别是目录，不是 nous.json 的 category：{body}");
+    assert_eq!(
+        complete["path"],
+        json!(root.join("写作/complete").display().to_string()),
+        "path 是条目的绝对目录：{body}"
+    );
+    let catalog = read_catalog(&root);
+    let entry = catalog.entries.iter().find(|entry| entry.name == "complete").expect("complete 扫得出来");
+    assert_eq!(entry.rel, "写作/complete", "rel = 条目相对 kind 根的目录");
+    assert_eq!(entry.category, vec!["写作".to_string()], "类别单值，父级由路径推导");
     let broken = items.iter().find(|item| item["name"] == json!("broken")).expect("broken 在列表里");
     let problem = broken["problem"].as_str().unwrap_or_default();
     assert!(problem.contains("PROMPT.md"), "缺文件要说清是哪个：{problem}");
+    assert_eq!(broken["category"], json!([]), "kind 根直下 = 未分类");
 }
 
 #[test]
