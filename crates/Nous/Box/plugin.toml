@@ -1,6 +1,8 @@
 name = "Box"
 vendor = "Nous"
-version = "0.1.4"   # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+version = "0.1.6"   # 插件自己的版本（semver，独立演进；docs/plugins.md 规则 8）
+                    # 0.1.6：自指的代价（docs/plugin-versions.md 那段）—— 每动一次插件/清单，
+                    #        考古就再涨一格；照规则 8 老实涨，不为了让它不涨去藏改动
                     # 0.1.4：考古结论（按 git 痕迹机械推出来的是 0.1.4，判据要求盘上不低于它）
                     # 0.1.0：出生。工作空间 = 无限层级的盒子 + 每个盒子的资料段，7 条 /v1/boxes* 端点。
 layer = "app"       # 必须 == docs/plugins.md 的 layer 列
