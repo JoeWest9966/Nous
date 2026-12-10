@@ -461,10 +461,42 @@ pub struct CategoryChange {
 /// 与 [`entry_rels`] 同一个遍历口径：一条 `工程/事故/x` 贡献 `工程` 与 `工程/事故`。
 pub fn category_dirs(root: &Path) -> Vec<String> {
     use std::collections::BTreeSet;
+    // **按盘扫目录，不按条目反推**。反推那版有个致命的可见性 bug：刚 `add` 出来的空类别
+    // 一条条目都没有，于是 `categories` 里没有它 —— 用户在界面上点了「加类别」，什么都
+    // 没出现（2026-12-10 真机：`POST …/categories {op:add}` 回 200 + `categories: []`）。
+    // 类别就是目录，盘的真相就该是这一层的真相。
+    fn walk(root: &Path, prefix: &str, depth: usize, max: usize, out: &mut BTreeSet<String>) {
+        let dir = if prefix.is_empty() { root.to_path_buf() } else { root.join(prefix) };
+        let Ok(read_dir) = std::fs::read_dir(&dir) else { return };
+        let mut dirs: Vec<_> = read_dir.flatten().collect();
+        dirs.sort_by_key(|entry| entry.file_name());
+        for entry in dirs {
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 与 `entry_rels` 同一套跳过规则（点开头、`node_modules`、`test`）。
+            if name.starts_with('.') || name == "node_modules" || name == "test" {
+                continue;
+            }
+            let path = entry.path();
+            // 条目目录不是类别（它自己带 `nous.json` / 主文件）。
+            if is_entry_dir(&path) {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            out.insert(rel.clone());
+            if depth + 1 < max {
+                walk(root, &rel, depth + 1, max, out);
+            }
+        }
+    }
     let mut set: BTreeSet<String> = BTreeSet::new();
+    walk(root, "", 0, nous_env::max_category_depth(), &mut set);
+    // 条目反推那一路留着兜底：`max_category_depth` 收紧、或者盘上出现「条目深过类别上限」
+    // 的历史数据时，条目自己说的类别也不能从清单里消失。
     for (rel, _) in entry_rels(root) {
         let parts: Vec<&str> = rel.split('/').collect();
-        // 最后一段是条目目录名，前面的才是类别。
         let mut acc = String::new();
         for seg in parts.iter().take(parts.len().saturating_sub(1)) {
             if !acc.is_empty() {

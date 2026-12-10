@@ -114,11 +114,16 @@ fn remove_does_not_overwrite_a_namesake() {
 }
 
 /// 加类别：建目录；已有的报冲突；空名报 400。
+///
+/// 顺带钉住 2026-12-10 那条真机 bug：**空类别必须出现在回包的 `categories` 里**。
+/// 类别清单曾是「按条目反推」的，刚建出来一条条目都没有的类别于是从清单里消失 ——
+/// 界面上点完「加类别」什么都没发生，用户以为创建失败。
 #[test]
 fn add_creates_dir_and_refuses_duplicates() {
     let f = fixture();
     let repo = Repo::open(&f.root).unwrap();
-    repo.category_op("add", "工具/搜索", None).unwrap();
+    let out = repo.category_op("add", "工具/搜索", None).unwrap();
+    assert_eq!(out.categories, vec!["工具".to_string(), "工具/搜索".to_string()], "空类别也要在清单里（含父级）");
     assert!(f.root.join("工具/搜索").is_dir());
     assert!(repo.category_op("add", "工具/搜索", None).is_err(), "已有的类别要拒绝");
     assert!(repo.category_op("add", "", None).is_err(), "空名要拒绝");
