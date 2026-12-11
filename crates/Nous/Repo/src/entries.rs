@@ -140,7 +140,23 @@ pub fn check_category(raw: &str) -> Result<String> {
 ///
 /// 找不到 → `None`（调用方翻 404，不猜）。
 pub fn entry_rel(root: &Path, name: &str) -> Option<String> {
-    fn walk(dir: &Path, prefix: &str, depth: usize, max: usize, name: &str) -> Option<String> {
+    // 两个名字都得认：**目录名**和 `nous.json` 里的 `name`。
+    //
+    // 症状（2026-12-10 真机）：一条技能的目录是 `123-2`（当年撞名落的后缀），而
+    // `nous.json` 的 `name` 还是 `123`；列表 / 归档按钮给的是 `nous.json` 那个名字，
+    // 老实现只拿目录名比，于是 `POST /v1/skills/archive {"name":"123"}` 回
+    // `要归档的单元不存在：123` —— 盘上明明有。
+    //
+    // 目录名精确命中优先：撞名后缀那一条（`123-2`）与「名字就叫 `123` 的目录」是两条时，
+    // 用户点哪条就是哪条，不能被 manifest 的同名条目抢走。
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        depth: usize,
+        max: usize,
+        name: &str,
+        manifest_hit: &mut Option<String>,
+    ) -> Option<String> {
         let mut dirs: Vec<_> = std::fs::read_dir(dir)
             .ok()?
             .flatten()
@@ -154,18 +170,32 @@ pub fn entry_rel(root: &Path, name: &str) -> Option<String> {
             }
             let rel = if prefix.is_empty() { child.clone() } else { format!("{prefix}/{child}") };
             let path = entry.path();
-            if child == name && is_entry_dir(&path) {
-                return Some(rel);
+            if is_entry_dir(&path) {
+                if child == name {
+                    return Some(rel);
+                }
+                if manifest_hit.is_none() && manifest_name(&path).as_deref() == Some(name) {
+                    *manifest_hit = Some(rel);
+                }
+                continue;
             }
             if depth < max {
-                if let Some(found) = walk(&path, &rel, depth + 1, max, name) {
+                if let Some(found) = walk(&path, &rel, depth + 1, max, name, manifest_hit) {
                     return Some(found);
                 }
             }
         }
         None
     }
-    walk(root, "", 0, nous_env::max_category_depth(), name)
+    let mut manifest_hit = None;
+    walk(root, "", 0, nous_env::max_category_depth(), name, &mut manifest_hit).or(manifest_hit)
+}
+
+/// 条目 `nous.json` 里的 `name`（读不到 / 不是字符串 → `None`）。
+fn manifest_name(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("nous.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get("name").and_then(serde_json::Value::as_str).map(str::to_string)
 }
 
 /// 仓里所有条目的 `(相对目录, 名字)`，最长 rel 在前。
