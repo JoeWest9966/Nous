@@ -205,3 +205,35 @@ fn concurrent_writes_to_same_repo_are_serialized_and_both_commits_survive() {
     let messages = git(&f.root, &["log", "-2", "--pretty=%s"]);
     assert!(messages.contains("writer-0") && messages.contains("writer-1"));
 }
+
+/// 归档按 `nous.json` 的 `name` 也要找得到 —— 目录名跟它不一样的时候。
+///
+/// 真机（2026-12-10）：技能目录是 `123-2`（早先撞名落的后缀），`nous.json` 里 `name` 仍是
+/// `123`；列表和归档按钮给的是 `nous.json` 那个名字，老实现只拿**目录名**比 →
+/// `要归档的单元不存在：123`（盘上明明有）。
+#[test]
+fn archive_finds_the_unit_by_manifest_name_when_the_dir_differs() {
+    let f = fixture();
+    let repo = Repo::open(&f.root).unwrap();
+    // 目录叫 `123-2`，清单里叫 `123`（撞名后缀那一条的现场）。
+    std::fs::create_dir_all(f.root.join("123-2")).unwrap();
+    std::fs::write(
+        f.root.join("123-2/SKILL.md"),
+        "---\nname: 123\ndescription: 撞名后缀\n---\n",
+    )
+    .unwrap();
+    std::fs::write(f.root.join("123-2/nous.json"), "{\n  \"name\": \"123\",\n  \"summary\": \"\"\n}\n").unwrap();
+    git(&f.root, &["add", "-A"]);
+    git(&f.root, &["commit", "-qm", "content"]);
+
+    let a = repo.archive("123", None).unwrap();
+    assert_eq!(a.pushed, Pushed::Yes, "按清单名找到 → 归档要真提交");
+    assert!(!f.root.join("123-2").exists(), "源目录搬走了");
+    assert!(f.root.join(".archive/123/nous.json").is_file(), "落在清单名那个位置");
+
+    // 恢复按**单元名**落回（`<archiveOrigin>/<name>`）：目录名是 `123`，历史里那个
+    // `-2` 后缀是当年撞名的产物，恢复时不再复现。
+    repo.restore("123", None).unwrap();
+    assert!(f.root.join("123/SKILL.md").is_file(), "恢复落回单元名");
+    assert!(f.root.join("123/nous.json").is_file());
+}
