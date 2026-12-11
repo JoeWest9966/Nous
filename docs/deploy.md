@@ -46,10 +46,22 @@ unit 里写这四个变量就会变成两份真相 —— 要换路径只在环�
 - 换托管商 = 新建一张包 + `git remote set-url`，代码一行不改。
 - 报错里的凭据会被打码（`git_auth::redact`），日志可以放心贴。
 
-**当前生产**（j1900，2026-12-10）：内容仓 `origin` 是 Gitee 私库
-`https://gitee.com/joewest9966/Nous-Library.git`，凭证包 `elements/packages/gitee.json`；
-旧的 GitHub 远端留作 `github` 备份。j1900 直连 github.com 的吞吐实测低于 1KB/s
-（`Operation too slow … last 60 seconds`），到 gitee.com 是 0.5 秒 —— 所以内容仓走 Gitee。
+**当前生产**（j1900，2026-12-11）：两个私库的 `origin` 都在 Gitee，凭证包共用
+`elements/packages/gitee.json`；旧的 GitHub 远端一律改名 `github` 留作备份、不再推送。
+
+| 仓 | 路径 | origin |
+|---|---|---|
+| 内容仓 | `/opt/Nous-Library`（`Skill/` `Prompt/` `Extension/`） | `https://gitee.com/joewest9966/Nous-Library.git` |
+| 模板仓 | `/opt/Nous-Template`（`Session-Template/` `Ultimate-Template/`） | `https://gitee.com/joewest9966/Nous-Template.git` |
+
+j1900 直连 github.com 的吞吐实测低于 1KB/s（`Operation too slow … last 60 seconds`），
+到 gitee.com 是 0.5 秒 —— 所以私库都走 Gitee。
+
+**换 remote 的顺序别搞反**（2026-12-11 踩过）：`git remote rename origin github` 会把
+`branch.<name>.remote` 一起改写成 `github`，于是之后裸 `git push` 还在往旧地址推、
+凭证按 host 命中 GitHub 的包 → `Invalid username or token`。改完 remote 要补
+`git config branch.main.remote origin`（或 `branch --set-upstream-to`），再看一眼
+`git status -sb` 那行是不是 `...origin/main`。
 
 ## 发版清单（涨版本号时别漏第 2 条）
 
